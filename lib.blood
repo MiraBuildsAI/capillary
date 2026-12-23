@@ -8,6 +8,9 @@ namespace capillary
 /// The longest id, label or link kind, in bytes.
 pub const MAX_NAME: u64 = 1024
 
+/// The most one node or link can hold: its names and texts together, in bytes.
+pub const MAX_RECORD: u64 = 4_194_304
+
 @derive(Eq, Show, std.Json)
 pub enum Value {
     Text(str)
@@ -43,6 +46,8 @@ pub enum Error {
     BadName { name: str }
     /// The same label or property name appears twice on one node or link.
     Repeated { name: str }
+    /// A node or link holds more than [[MAX_RECORD]] bytes.
+    TooBig { bytes: u64 }
     /// A link needs both of its ends to exist first.
     NoSuchNode { id: str }
     /// A stored record can't be read.
@@ -51,6 +56,9 @@ pub enum Error {
     BadRow { why: str }
     /// A file to load from or save to can't be read or written.
     File { path: str, kind: std.sys.IoKind }
+    /// A saved file is complete and in place, but the disk didn't confirm it. If the power goes out
+    /// now, the older file could come back.
+    Unconfirmed { path: str }
     Storage { cause: kv.Error }
 }
 
@@ -90,15 +98,22 @@ priv fn check_node(n: Node) fails { Error } {
         check_name(label)?
         if !seen.insert(label.clone()) { fail .Repeated { name: label.clone() } }
     }
-    check_props(n.props)?
+    let bytes = check_props(n.props)? + n.id.len()
+    for label in n.labels { bytes += label.len() }
+    if bytes > MAX_RECORD { fail .TooBig { bytes } }
 }
 
-priv fn check_props(props: [Prop]) fails { Error } {
+/// Returns how many bytes the properties hold.
+priv fn check_props(props: [Prop]) -> u64 fails { Error } {
+    let bytes: u64 = 0
     let seen: Set<str> = Set.new()
     for p in props {
         check_name(p.name)?
         if !seen.insert(p.name.clone()) { fail .Repeated { name: p.name.clone() } }
+        bytes += p.name.len() + (if p.value is .Text(s) { s.len() } else { 8 })
     }
+    if bytes > MAX_RECORD { fail .TooBig { bytes } }
+    bytes
 }
 
 priv fn check_link(from: str, kind: str, to: str) fails { Error } {
@@ -190,7 +205,11 @@ pub fn Graph.targets(g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.F
 /// Which nodes point at `id` with a link of this kind, sorted.
 pub fn Graph.sources(g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { tails(g, "i\0$id\0$kind\0")? }
 
-priv const MAX_KNOWN: u64 = 250_000
+/// Nodes that are stored for sure, so that they're looked up only once.
+priv struct Known { ids: Set<str> = Set.new(), bytes: u64 = 0 }
+
+/// About how much memory [[Known]] may use.
+priv const MAX_KNOWN: u64 = 16_777_216
 
 /// Changes that passed their checks and wait to be written together.
 priv struct Pending {
@@ -210,13 +229,13 @@ pub fn Graph.apply(mut g: Graph, change: Change) needs { std.sys.Fs } fails { Er
 /// Every write waits for the disk, so one call with many changes is much faster than many calls.
 pub fn Graph.apply_all(mut g: Graph, changes: [Change]) needs { std.sys.Fs } fails { Error } {
     let at: u64 = 0
-    let known: Set<str> = Set.new()
+    let known = Known {}
     write_all(mut g, changes, mut known, mut at)?
 }
 
-/// `at` ends up at the change that was refused. `known` collects nodes that are stored, so that they're
-/// looked up only once. It can be used for the next list too, as long as no list removes a node.
-priv fn write_all(mut g: Graph, changes: [Change], mut known: Set<str>, mut at: u64) needs { std.sys.Fs } fails { Error } {
+/// `at` ends up at the change that was refused. `known` can be used for the next list too, as long as
+/// no list removes a node.
+priv fn write_all(mut g: Graph, changes: [Change], mut known: Known, mut at: u64) needs { std.sys.Fs } fails { Error } {
     let removes = changes.any({ c => c is .Remove { .. } })
     let p = Pending { batch: kv.WriteBatch.new(), nodes: Map.new(), links: if removes { .Some(Map.new()) } else { .None } }
     for i in 0..changes.len {
@@ -232,23 +251,24 @@ priv fn node_after(mut g: Graph, p: Pending, changes: [Change], id: str) -> Opti
     if changes[i] is .Put(n) { .Some(n.clone()) } else { .None }
 }
 
-priv fn need_node(mut g: Graph, p: Pending, mut known: Set<str>, changes: [Change], id: str) needs { std.sys.Fs } fails { Error } {
+priv fn need_node(mut g: Graph, p: Pending, mut known: Known, changes: [Change], id: str) needs { std.sys.Fs } fails { Error } {
     let there = match p.nodes.lookup(id) {
         .Some(i) => changes[i] is .Put(_)
-        .None => known.contains(id) || is_stored(mut g, mut known, id)?
+        .None => known.ids.contains(id) || is_stored(mut g, mut known, id)?
     }
     if !there { fail .NoSuchNode { id: id.clone() } }
 }
 
-priv fn is_stored(mut g: Graph, mut known: Set<str>, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn is_stored(mut g: Graph, mut known: Known, id: str) -> bool needs { std.sys.Fs } fails { Error } {
     if !(try { g.db.contains(node_key(id))? } catch { e => fail .Storage { cause: e } }) { return false }
     // A huge graph mustn't fill the memory with ids.
-    if known.len() >= MAX_KNOWN { known = Set.new() }
-    let _ = known.insert(id.clone())
+    if known.bytes >= MAX_KNOWN { known = Known {} }
+    known.bytes += id.len() + 40
+    let _ = known.ids.insert(id.clone())
     true
 }
 
-priv fn stage(mut g: Graph, mut p: Pending, mut known: Set<str>, changes: [Change], i: u64) needs { std.sys.Fs } fails { Error } {
+priv fn stage(mut g: Graph, mut p: Pending, mut known: Known, changes: [Change], i: u64) needs { std.sys.Fs } fails { Error } {
     match changes[i] {
         .Put(n) => {
             check_node(n)?
@@ -270,14 +290,12 @@ priv fn stage(mut g: Graph, mut p: Pending, mut known: Set<str>, changes: [Chang
                 let (kind, other) = split_tail(rest)?
                 unlink(mut p.batch, other, kind, id)
             }
-            if p.links is .Some(links) && links.lookup(id) is .Some(added) {
-                for j in added { if changes[j] is .Connect(l) { unlink(mut p.batch, l.from, l.kind, l.to) } }
-            }
+            for j in take_links(mut p, id) { if changes[j] is .Connect(l) { unlink(mut p.batch, l.from, l.kind, l.to) } }
             p.nodes.insert(id.clone(), i)
         }
         .Connect(l) => {
             check_link(l.from, l.kind, l.to)?
-            check_props(l.props)?
+            let _ = check_props(l.props)?
             need_node(mut g, p, mut known, changes, l.from)?
             need_node(mut g, p, mut known, changes, l.to)?
             p.batch.put(out_key(l.from, l.kind, l.to), std.bytes.of_str(std.json.encode(l)))
@@ -296,6 +314,14 @@ priv fn note_link(mut p: Pending, l: Link, i: u64) {
     links.push_entry(l.from.clone(), i)
     links.push_entry(l.to.clone(), i)
     p.links = .Some(move links)
+}
+
+/// The links added to this node so far. Its removal deletes them, so they're forgotten here.
+priv fn take_links(mut p: Pending, id: str) -> Vec<u64> {
+    let .Some(links) = std.mem.take(mut p.links) else { return [] }
+    let added: Vec<u64> = links.remove(id) ?? []
+    p.links = .Some(move links)
+    added
 }
 
 priv fn unlink(mut batch: kv.WriteBatch, from: str, kind: str, to: str) {

@@ -41,6 +41,8 @@ g.save_json("copy.jsonl")?
 - Links have a kind and properties, and can be followed both ways.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
+- Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
+- One thing or link can hold up to 4 MB.
 - Long walks visit each thing once, so loops can't make them explode.
 - A second program can't open the same folder and overwrite it.
 
@@ -52,14 +54,14 @@ g.save_json("copy.jsonl")?
 
 ## Speed
 
-100,000 people and 1,000,000 links, from a 76 MB file:
+100,000 people and 1,000,000 links, from a 76 MB file. Ten of the people are known by about 5,000 others each:
 
 | | |
 |---|---|
-| Load | 5.8 s, using 59 MB of memory |
+| Load | 6.9 s, using 59 MB of memory |
 | Save | 0.6 s |
 | Friends of friends, for 1,000 people | 0.4 s |
-| Shortest way between two people, up to 6 links | 0.5 to 0.9 s each |
+| Shortest way between two people, up to 6 links | 0.5 s each |
 
 Measured once on 2026-12-23, on a desktop PC that was busy with other work. The shortest way is slow because the search starts from one end only.
 

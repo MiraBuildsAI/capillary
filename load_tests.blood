@@ -77,6 +77,7 @@ test "loads nodes and links from CSV" {
     }
 }
 
+@derive(Copy)
 priv enum Way { Json, Nodes, Links }
 
 /// Which line of the text is refused, and the reason in words.
@@ -112,8 +113,15 @@ test "says which line is wrong, and why" {
             (.Json, "{\"id\":\"b\",\"from\":\"a\"}", 1, "a node has")
             (.Json, "{\"id\":\"b\"} {\"id\":\"c\"}", 1, "follows")
             (.Json, "{\"id\":\"b\"", 1, "expected")
+            (.Json, "{\"id\":\"b\",x}", 1, "at byte 11 ")
             (.Json, "[1]", 1, "expected")
-            (.Json, "{\"id\":7}", 1, "expected")
+            (.Json, "{\"id\":7}", 1, "\"id\" has to be text")
+            (.Json, "{\"id\":\"b\",\"labels\":\"T\"}", 1, "\"labels\" has to be a list")
+            (.Json, "{\"id\":\"b\",\"labels\":[1]}", 1, "\"labels\" has to be text")
+            (.Json, "{\"id\":\"b\",\"props\":[]}", 1, "\"props\" has to be an object")
+            // The first mistake is reported, although the third line can't even be read.
+            (.Json, "{\"id\":\"a\"}\n{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\"}\nx", 2, "NoSuchNode")
+            (.Links, "from,kind,to\nq,k,q\na,\"b", 2, "NoSuchNode")
             (.Json, "{\"id\":\"\"}", 1, "BadName")
             (.Json, "\n\n{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\"}", 3, "NoSuchNode")
             (.Nodes, "name\nali", 1, "\"id\"")
@@ -152,7 +160,7 @@ test "text that isn't UTF-8 and files that aren't there are refused" {
     }
 }
 
-test "a big file is written in parts, and a bad line keeps the parts before it" {
+test "a big file is written in parts, and a bad line keeps every row before it" {
     provide { std.sys.MemFs } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
@@ -160,8 +168,103 @@ test "a big file is written in parts, and a bad line keeps the parts before it" 
         for i in 1..=25_000 { text.push_str(if i == 15_000 { "{}\n" } else { "{\"id\":\"n$i\",\"labels\":[\"T\"]}\n" }) }
         std.sys.Fs.write("/in", std.bytes.Bytes.into_vec(move text))?
         let e = (try g.load_json("/in")).err()
-        assert e is .Some(LoadError { line: 15_000, cause: .BadRow { .. }, saved: Loaded { nodes: 10_000, links: 0 } })
-        assert g.labelled("T")?.len() == 10_000
+        assert e is .Some(LoadError { line: 15_000, cause: .BadRow { .. }, saved: Loaded { nodes: 14_999, links: 0 } })
+        assert g.labelled("T")?.len() == 14_999
+        // Also when the row can be read, but the graph refuses it.
+        put_file("/next", "{\"id\":\"x\"}\n{\"id\":\"\"}\n{\"id\":\"y\"}\n")?
+        assert (try g.load_json("/next")).err() is .Some(LoadError { line: 2, cause: .BadName { .. }, saved: Loaded { nodes: 1, links: 0 } })
+        assert g.node("x")? is .Some(_) && g.node("y")? is .None
+    }
+}
+
+test "rows are written before they fill the memory" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let l = Loader {}
+        add_row(mut l, mut g, .Put(Node { id: "a" }), 1, BATCH_BYTES - 1)?
+        assert l.changes.len() == 1
+        add_row(mut l, mut g, .Put(Node { id: "b" }), 2, 1)?
+        assert l.changes.is_empty() && l.bytes == 0 && l.saved.nodes == 2
+        assert g.node("b")? is .Some(_)
+    }
+}
+
+test "a file read a few bytes at a time gives the same graph" {
+    let json = "\u{FEFF}{\"id\":\"é\",\"labels\":[\"T\"]}\r\n\n{\"id\":\"b\",\"props\":{\"x\":\"\\\"\\n\"}}\n{\"from\":\"é\",\"kind\":\"k\",\"to\":\"b\"}"
+    let nodes = "\u{FEFF}id,labels,x\r\né,T,\r\n\r\nb,,\"\"\"\n\""
+    let links = "from,kind,to\né,k,b"
+    for piece in 1..=9 {
+        provide { std.sys.MemFs } {
+            put_file("/j", json)?
+            put_file("/n", nodes)?
+            put_file("/l", links)?
+            let a = Graph.open("/a")?
+            defer a.close_quiet()
+            assert load_lines(mut a, "/j", piece)? == Loaded { nodes: 2, links: 1 }
+            let b = Graph.open("/b")?
+            defer b.close_quiet()
+            assert load_csv(mut b, "/n", true, piece)? == Loaded { nodes: 2, links: 0 }
+            assert load_csv(mut b, "/l", false, piece)? == Loaded { nodes: 0, links: 1 }
+            for id in ["é", "b"] { assert a.node(id)? is .Some(_) && a.node(id)? == b.node(id)? }
+            assert a.link("é", "k", "b")? is .Some(_) && b.link("é", "k", "b")? is .Some(_)
+        }
+    }
+}
+
+priv fn long_text(of: str, bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    while out.len() < bytes { out.push_str(of) }
+    out.to_str() ?? ""
+}
+
+test "the biggest node comes back from a file, and a bigger one is refused" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // This character takes six bytes in JSON, more than any other.
+        let big = Node { id: "n", props: [Prop { name: "p", value: .Text(long_text("\u{1}", MAX_RECORD - 2)) }] }
+        g.apply(.Put(big.clone()))?
+        g.save_json("/j")?
+        g.save_nodes("/n")?
+        g.apply(.Remove { id: "n" })?
+        let _ = g.load_json("/j")?
+        assert g.node("n")? == .Some(big.clone())
+        g.apply(.Remove { id: "n" })?
+        let _ = g.load_nodes("/n")?
+        assert g.node("n")? == .Some(big.clone())
+        let more = Node { id: "nn", props: big.props.clone() }
+        assert (try g.apply(.Put(more))).err() == .Some(.TooBig { bytes: MAX_RECORD + 1 })
+    }
+}
+
+test "a node with very many properties comes back from CSV" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let n = Node { id: "n" }
+        for i in 100_000..170_000 { n.props.push(Prop { name: "p$i", value: .Text("") }) }
+        g.apply(.Put(n.clone()))?
+        g.save_nodes("/n")?
+        g.apply(.Remove { id: "n" })?
+        let _ = g.load_nodes("/n")?
+        assert g.node("n")? == .Some(n)
+    }
+}
+
+test "linking to a node and removing it over and over stays quick" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "x" }), .Put(Node { id: "hub" })]
+        for _ in 0..5_000 {
+            changes.push(.Connect(Link { from: "x", kind: "k", to: "hub" }))
+            changes.push(.Remove { id: "hub" })
+            changes.push(.Put(Node { id: "hub" }))
+        }
+        g.apply_all(changes)?
+        assert g.targets("x", "k")?.is_empty()
+        assert g.sources("hub", "k")?.is_empty()
     }
 }
 
@@ -185,39 +288,67 @@ priv fn odd_props(mut t: std.Tape) -> Vec<Prop> {
         }
         props.push(Prop { name, value })
     }
-    // Columns come back sorted by name, so start that way.
-    props.sort_by({ a, b => column_name(.Prop { name: a.name.clone(), kind: kind_of(a.value) }).cmp(column_name(.Prop { name: b.name.clone(), kind: kind_of(b.value) })) })
     props
 }
 
-priv fn there_and_back(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error, LoadError, std.sys.IoError, Malformed } {
+/// CSV has one order of columns for the whole file.
+priv fn as_columns(props: [Prop]) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    for p in props { out.push(p.clone()) }
+    out.sort_by({ a, b => prop_column_name(a.name, kind_of(a.value)).cmp(prop_column_name(b.name, kind_of(b.value))) })
+    out
+}
+
+/// Whether the graph holds exactly these, asked one by one.
+priv fn holds(mut g: Graph, nodes: [Node], links: [Link], csv: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let ends: u64 = 0
+    for n in nodes {
+        let want = Node { id: n.id.clone(), labels: n.labels.clone(), props: if csv { as_columns(n.props) } else { n.props.clone() } }
+        if g.node(n.id)? != .Some(want) { return false }
+        for p in n.props { if !g.find(p.name, p.value)?.contains(n.id) { return false } }
+        for kind in odd() { ends += g.targets(n.id, kind)?.len() + g.sources(n.id, kind)?.len() }
+    }
+    for l in links {
+        let want = Link { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), props: if csv { as_columns(l.props) } else { l.props.clone() } }
+        if g.link(l.from, l.kind, l.to)? != .Some(want) { return false }
+    }
+    ends == links.len * 2
+}
+
+priv fn there_and_back(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error, LoadError } {
+    let nodes: Vec<Node> = []
     let changes: Vec<Change> = []
     for id in odd() {
         let labels: Vec<str> = []
         for label in odd() { if t.pick(8) == 0 { labels.push(label.clone()) } }
-        changes.push(.Put(Node { id: id.clone(), labels, props: odd_props(mut t) }))
+        let n = Node { id: id.clone(), labels, props: odd_props(mut t) }
+        changes.push(.Put(n.clone()))
+        nodes.push(move n)
     }
+    let links: Vec<Link> = []
     for _ in 0..t.pick(10) {
-        changes.push(.Connect(Link { from: choose(mut t, odd()), kind: choose(mut t, odd()), to: choose(mut t, odd()), props: odd_props(mut t) }))
+        let l = Link { from: choose(mut t, odd()), kind: choose(mut t, odd()), to: choose(mut t, odd()), props: odd_props(mut t) }
+        if links.any({ m => m.from == l.from && m.kind == l.kind && m.to == l.to }) { continue }
+        changes.push(.Connect(l.clone()))
+        links.push(move l)
     }
     let g = Graph.open("/g")?
     defer g.close_quiet()
     g.apply_all(changes)?
-    let want = whole(g)?
-
-    std.sys.Fs.write("/in", std.bytes.of_str(want))?
-    let from_json = Graph.open("/json")?
-    defer from_json.close_quiet()
-    let _ = from_json.load_json("/in")?
-    if whole(from_json)? != want { return false }
-
+    g.save_json("/j")?
     g.save_nodes("/n")?
     g.save_links("/l")?
+
+    let from_json = Graph.open("/json")?
+    defer from_json.close_quiet()
+    if from_json.load_json("/j")? != (Loaded { nodes: nodes.len(), links: links.len() }) { return false }
+    if !holds(mut from_json, nodes, links, false)? { return false }
+
     let from_csv = Graph.open("/csv")?
     defer from_csv.close_quiet()
-    let _ = from_csv.load_nodes("/n")?
-    let _ = from_csv.load_links("/l")?
-    whole(from_csv)? == want
+    if from_csv.load_nodes("/n")? != (Loaded { nodes: nodes.len(), links: 0 }) { return false }
+    if from_csv.load_links("/l")? != (Loaded { nodes: 0, links: links.len() }) { return false }
+    holds(mut from_csv, nodes, links, true)?
 }
 
 test "any graph comes back the same from JSON lines and from CSV" {
@@ -243,16 +374,33 @@ test "a save that fails leaves the older file alone" {
     }
 }
 
+/// Saves on a disk that fails at write `at`, then cuts the power. Answers whether the new file is there,
+/// or `.None` when something is wrong with it.
 priv fn save_on(at: u64) -> Option<bool> needs { std.sys.Fs, std.sim.Disk } fails { Error, std.sys.IoError, Malformed } {
-    let g = Graph.open("/g")?
-    defer g.close_quiet()
-    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-    let saved = (try g.save_json("/out/n")).err() is .None
-    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-    let text = std.sys.Fs.read_text("/out/n")?
-    // Either the older file or the whole new one, and no half-written file beside it.
+    let error: Option<Error> = {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+        let error = (try g.save_json("/out/n")).err()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        error
+    }
+    // Nothing half-written stays beside it.
     if std.sys.Fs.list("/out")?.len() != 1 { return .None }
-    if text == "older" && !saved { return .Some(false) }
+    let before = is_new()?
+    std.sim.Disk.crash(at)
+    let after = is_new()?
+    let right = match error {
+        .None => before == .Some(true) && after == .Some(true)
+        .Some(.Unconfirmed { .. }) => before == .Some(true) && after is .Some(_)
+        .Some(_) => before == .Some(false) && after == .Some(false)
+    }
+    if right { before } else { .None }
+}
+
+priv fn is_new() -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let text = std.sys.Fs.read_text("/out/n")?
+    if text == "older" { return .Some(false) }
     if text.lines().len() == 1_500 && text.ends_with("}\n") { .Some(true) } else { .None }
 }
 
@@ -269,7 +417,7 @@ test "a disk that fails while saving never leaves half a file" {
                 for i in 0..1_500 { changes.push(.Put(Node { id: "node number $i", labels: ["Label", "Other"] })) }
                 g.apply_all(changes)?
                 std.sys.Fs.make_dir_all("/out")?
-                std.sys.Fs.write("/out/n", std.bytes.of_str("older"))?
+                std.sys.Fs.write_durable("/out/n", std.bytes.of_str("older"), .Stable)?
             }
             let state = save_on(at)?
             assert state is .Some(_)
@@ -277,4 +425,22 @@ test "a disk that fails while saving never leaves half a file" {
         }
     }
     assert kept > 0 && replaced > 0
+}
+
+test "saving over a file keeps it private, and follows a link to it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("capillary")?
+        defer { let _ = try dir.close() }
+        let g = Graph.open("${dir.path()}/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        let real = "${dir.path()}/real"
+        let link = "${dir.path()}/link"
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(real), .CreateNew, 0o600)?)?
+        std.sys.Fs.symlink("real", link)?
+        g.save_json(link)?
+        assert std.sys.Fs.read_link(link)? == "real"
+        assert std.sys.Fs.read_text(real)?.contains("\"a\"")
+        assert std.sys.Fs.stat(real)?.mode & 0o777 == 0o600
+    }
 }

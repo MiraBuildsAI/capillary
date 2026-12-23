@@ -21,21 +21,31 @@
 /// ```
 ///
 /// Put nodes before the links that need them. Loading the same file twice changes nothing.
+///
+/// Whatever `save_json` writes can be loaded again exactly. CSV has one order of columns for the whole
+/// file, so properties come back in that order.
 namespace capillary
 
 /// A write to the graph happens each time this many rows, or this many bytes, have been read.
 priv const BATCH_ROWS: u64 = 10_000
 priv const BATCH_BYTES: u64 = 4_194_304
 
-/// The longest line in a JSON lines file, in bytes.
-pub const MAX_LINE: u64 = 16_777_216
+/// The longest line that is read, in bytes. The biggest node or link needs less, whatever is in it: one
+/// byte of text takes at most 6 in JSON, and the marks around the shortest property another 6. This only
+/// stops a file that isn't made of lines from filling the memory.
+priv const MAX_LINE: u64 = 16 * MAX_RECORD
+
+/// How much of a file is read at a time.
+priv const PIECE: u64 = 65_536
 
 /// How many rows were read. A row that replaces an earlier one counts too.
 @derive(Eq, Show, Copy)
 pub struct Loaded { pub nodes: u64 = 0, pub links: u64 = 0 }
 
-/// Loading stopped at `line`, counted from 1, or 0 when it isn't about a line. The rows counted in
-/// `saved` are in the graph and nothing after them is, so fix the line and load the file again.
+/// Loading stopped at `line`, counted from 1. Every row before it is in the graph and nothing after it
+/// is, so fix the line and load the file again.
+///
+/// `line` is 0 when the disk failed instead. The rows counted in `saved` are in the graph for sure.
 @derive(Eq, Show)
 pub struct LoadError { pub line: u64, pub cause: Error, pub saved: Loaded }
 
@@ -46,27 +56,40 @@ priv struct Loader {
     lines: Vec<u64> = []
     bytes: u64 = 0
     /// Nodes that links were already checked against. Loading never removes one.
-    known: Set<str> = Set.new()
+    known: Known = Known {}
     saved: Loaded = Loaded {}
 }
 
 priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { LoadError { line, cause: move cause, saved: l.saved } }
 
-priv fn Loader.add(mut l: Loader, mut g: Graph, move change: Change, line: u64, bytes: u64) needs { std.sys.Fs } fails { LoadError } {
+priv fn add_row(mut l: Loader, mut g: Graph, move change: Change, line: u64, bytes: u64) needs { std.sys.Fs } fails { LoadError } {
     l.changes.push(move change)
     l.lines.push(line)
     l.bytes += bytes
     if l.changes.len() >= BATCH_ROWS || l.bytes >= BATCH_BYTES { l.write(mut g)? }
 }
 
+/// Writes the waiting rows. If one is refused, the rows before it are still written.
 priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
     if l.changes.is_empty() { return }
     let at: u64 = 0
-    try { write_all(mut g, l.changes, mut l.known, mut at)? } catch { e => fail l.stop(l.lines[at], e) }
+    try { write_all(mut g, l.changes, mut l.known, mut at)? } catch { e => {
+        if e is .Storage { .. } { fail l.stop(0, e) }
+        let line = l.lines[at]
+        l.changes.truncate(at)
+        l.write(mut g)?
+        fail l.stop(line, e)
+    } }
     for change in l.changes { if change is .Put(_) { l.saved.nodes += 1 } else { l.saved.links += 1 } }
     l.changes.clear()
     l.lines.clear()
     l.bytes = 0
+}
+
+/// Writes the rows before a line that can't be read, so that an earlier mistake is reported first.
+priv fn Loader.refuse(mut l: Loader, mut g: Graph, line: u64, move cause: Error) -> LoadError needs { std.sys.Fs } fails { LoadError } {
+    l.write(mut g)?
+    l.stop(line, move cause)
 }
 
 priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
@@ -74,36 +97,40 @@ priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.
 }
 
 /// Adds the next piece of the file to `into`, and returns 0 at the end.
-priv fn read_more(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
-    try { std.sys.Fs.read_some(fd, mut into)? } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
+priv fn read_more(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes, piece: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_some_max(fd, mut into, piece)? } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
 }
 
 /// Some editors put these three bytes at the start of a text file. They aren't part of the text.
 priv fn skip_mark(data: [u8]) -> u64 { csv.bom_len(data) }
 
 /// Loads nodes and links from a JSON lines file. Empty lines are skipped.
-pub fn Graph.load_json(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+pub fn Graph.load_json(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_lines(mut g, path, PIECE)? }
+
+priv fn load_lines(mut g: Graph, path: str, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
     let l = Loader {}
     let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
     defer std.sys.Fs.close_quiet(move fd)
     let buf = std.bytes.Bytes.new()
     let line: u64 = 1
+    // Everything before this was already searched for a line break.
+    let searched: u64 = 0
     loop {
-        let got = try { read_more(fd, path, mut buf)? } catch { e => fail l.stop(0, e) }
+        let got = try { read_more(fd, path, mut buf, piece)? } catch { e => fail l.stop(0, e) }
         let from: u64 = if line == 1 { skip_mark(buf.view_of()) } else { 0 }
         loop {
-            let end = std.bytes.find_byte(buf.view_of(), from, buf.len(), '\n')
+            let end = std.bytes.find_byte(buf.view_of(), std.num.max(from, searched), buf.len(), '\n')
             // The last line may have no line break after it.
             if end == buf.len() && (got > 0 || from == end) { break }
-            if end - from > MAX_LINE { fail l.stop(line, .BadRow { why: "the line is too long" }) }
-            let row = try { json_row(buf.view_range(from, end))? } catch { e => fail l.stop(line, e) }
-            if row is .Some(change) { l.add(mut g, change.clone(), line, end - from)? }
+            let row = try { json_row(buf.view_range(from, end))? } catch { e => fail l.refuse(mut g, line, e)? }
+            if row is .Some(change) { add_row(mut l, mut g, change.clone(), line, end - from)? }
             line += 1
             from = if end < buf.len() { end + 1 } else { end }
         }
         if got == 0 { break }
         if line > 1 { buf.consume(from) }
-        if buf.len() > MAX_LINE { fail l.stop(line, .BadRow { why: "the line is too long" }) }
+        searched = buf.len()
+        if searched > MAX_LINE { fail l.refuse(mut g, line, .BadRow { why: "the line is too long" })? }
     }
     l.write(mut g)?
     l.saved
@@ -112,7 +139,7 @@ pub fn Graph.load_json(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } f
 /// The node or link on one line, or `.None` for an empty line.
 priv fn json_row(text: [u8]) -> Option<Change> fails { Error } {
     try { json_change(text)? } catch {
-        std.json.Bad { at, expected, .. } => fail .BadRow { why: "expected $expected at byte $at of the line" }
+        std.json.Bad { at, expected, .. } => fail .BadRow { why: "expected $expected at byte ${at + 1} of the line" }
         e => fail e
     }
 }
@@ -129,14 +156,16 @@ priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } 
         let key = f.key_str()?
         if !seen.insert(key.clone()) { fail Error.Repeated { name: key } }
         match key {
-            "id" | "from" | "kind" | "to" => names.insert(key.clone(), f.value.as_str()?)
+            "id" | "from" | "kind" | "to" => names.insert(key.clone(), json_text(f.value, key)?)
             "labels" => {
                 has_labels = true
                 let list = f.value
-                while list.next_elem()? is .Some(label) { labels.push(label.as_str()?) }
+                if !(list.kind()? is .Array) { fail Error.BadRow { why: "\"labels\" has to be a list of texts" } }
+                while list.next_elem()? is .Some(label) { labels.push(json_text(label, "labels")?) }
             }
             "props" => {
                 let object = f.value
+                if !(object.kind()? is .Object) { fail Error.BadRow { why: "\"props\" has to be an object" } }
                 while object.next_field()? is .Some(p) { props.push(Prop { name: p.key_str()?, value: json_value(p.value)? }) }
             }
             _ => fail Error.BadRow { why: "unknown field \"$key\"" }
@@ -148,6 +177,11 @@ priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } 
         return .Some(.Connect(Link { from, kind, to, props }))
     }
     fail Error.BadRow { why: "a node has \"id\", and a link has \"from\", \"kind\" and \"to\"" }
+}
+
+priv fn json_text(c: std.json.Cursor, field: str) -> str fails { Error, std.json.Bad } {
+    if !(c.kind()? is .Str) { fail Error.BadRow { why: "\"$field\" has to be text" } }
+    c.as_str()?
 }
 
 priv fn json_value(c: std.json.Cursor) -> Value fails { Error, std.json.Bad } {
@@ -168,40 +202,40 @@ priv enum Column { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind } }
 /// Loads nodes from a CSV file with an `id` column, and optionally `labels`, separated by `;`.
 ///
 /// An empty cell means the node doesn't have that property. Write `""` for an empty text.
-pub fn Graph.load_nodes(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true)? }
+pub fn Graph.load_nodes(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true, PIECE)? }
 
 /// Loads links from a CSV file with the columns `from`, `kind` and `to`.
-pub fn Graph.load_links(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false)? }
+pub fn Graph.load_links(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false, PIECE)? }
 
-priv fn load_csv(mut g: Graph, path: str, nodes: bool) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+priv fn load_csv(mut g: Graph, path: str, nodes: bool, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
     let l = Loader {}
     let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
     defer std.sys.Fs.close_quiet(move fd)
-    let rows = csv.StreamReader.new(csv.Options { strict_quotes: true })
+    let rows = csv.StreamReader.new(csv.Options { strict_quotes: true, max_field_bytes: MAX_LINE, max_fields_per_row: MAX_RECORD })
     let spans: Vec<csv.FieldSpan> = []
     let columns: Vec<Column> = []
-    let piece = std.bytes.Bytes.new()
+    let fresh = std.bytes.Bytes.new()
     let started: bool = false
     loop {
-        let got = try { read_more(fd, path, mut piece)? } catch { e => fail l.stop(0, e) }
+        let got = try { read_more(fd, path, mut fresh, piece)? } catch { e => fail l.stop(0, e) }
         // The mark at the start is three bytes, and the first read could stop inside it.
-        if !started && piece.len() < 3 && got > 0 { continue }
-        rows.feed(piece.view_of()[(if started { 0 } else { skip_mark(piece.view_of()) })..piece.len()])
+        if !started && fresh.len() < 3 && got > 0 { continue }
+        rows.feed(fresh.view_of()[(if started { 0 } else { skip_mark(fresh.view_of()) })..fresh.len()])
         started = true
-        piece.clear()
+        fresh.clear()
         if got == 0 { rows.finish() }
         loop {
             let line = rows.line()
             let before = rows.consumed_bytes()
-            let step = try { rows.next_row(mut spans)? } catch { e => fail l.stop(csv_line(e), .BadRow { why: csv_why(e) }) }
+            let step = try { rows.next_row(mut spans)? } catch { e => fail l.refuse(mut g, csv_line(e), .BadRow { why: csv_why(e) })? }
             if !(step is .Row { .. }) { break }
             if spans.is_empty() { continue }
             if columns.is_empty() {
                 columns = try { read_header(rows.buffer(), spans, nodes)? } catch { e => fail l.stop(line, e) }
                 continue
             }
-            let change = try { csv_change(rows.buffer(), spans, columns, nodes)? } catch { e => fail l.stop(line, e) }
-            l.add(mut g, move change, line, rows.consumed_bytes() - before)?
+            let change = try { csv_change(rows.buffer(), spans, columns, nodes)? } catch { e => fail l.refuse(mut g, line, e)? }
+            add_row(mut l, mut g, move change, line, rows.consumed_bytes() - before)?
         }
         if got == 0 { break }
     }
@@ -238,6 +272,7 @@ priv fn cell(data: [u8], span: csv.FieldSpan) -> str fails { Error } {
 
 priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<Column> fails { Error } {
     let out: Vec<Column> = []
+    let seen: Set<str> = Set.new()
     for span in spans {
         let name = cell(data, span)?
         let column: Column = match name {
@@ -248,7 +283,7 @@ priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<Colu
             "to" if !nodes => .To
             _ => prop_column(name)
         }
-        if out.contains(column) { fail .Repeated { name } }
+        if !seen.insert(column_name(column)) { fail .Repeated { name } }
         out.push(move column)
     }
     let needed: Vec<Column> = if nodes { [.Id] } else { [.From, .Kind, .To] }
