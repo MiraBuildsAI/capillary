@@ -1,19 +1,29 @@
 /// The id of every node, kept in memory, so that an answer doesn't have to look up each id in the
 /// store, and a link can find the numbers of its ends.
 ///
-/// The ids of 1024 numbers in a row share one page of text. A page without nodes takes almost nothing,
-/// so numbers that are no longer used don't fill the memory.
+/// The ids of 1024 numbers in a row share one page. A page without nodes takes almost nothing, so
+/// numbers that are no longer used don't fill the memory.
 namespace capillary
 
 priv const PAGE_IDS: u64 = 1024
 
+/// A page starts with this many bytes for each number:
+///
+/// ```text
+/// 0            there's no such node
+/// n id         an id of n bytes, at most 15
+/// 255          a longer id. Its length is in bytes 4 to 8, and its place in the page in bytes 8 to 12
+/// ```
+///
+/// Most ids are short, and then finding one takes a single look at memory outside the processor.
+priv const ENTRY: u64 = 16
+priv const LONG_ID: u8 = 255
+
 priv struct IdPage {
-    /// Where the id of each number starts in `text`, or 0 when there's no such node.
-    priv starts: Vec<u32> = []
-    /// The ids, each after its length. The first byte isn't used.
-    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The entries, and then the long ids.
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     priv nodes: u64 = 0
-    /// How much of `text` belongs to nodes that were removed.
+    /// How many bytes belong to long ids of nodes that were removed.
     priv unused: u64 = 0
 }
 
@@ -27,18 +37,19 @@ priv struct Ids {
 
 /// The id of a node, or nothing when there's no such node.
 priv fn id_bytes(ids: Ids, node: NodeRef) -> [u8] from { ids } {
-    let n = node.number.to_u64()
-    let at = n / PAGE_IDS
-    if at >= ids.pages.len() || ids.pages[at].nodes == 0 { return b"" }
-    let page: view IdPage = ids.pages[at]
-    let from = page.starts[n % PAGE_IDS].to_u64()
-    if from == 0 { return b"" }
-    let text = page.text.view_of()
-    // An id is at most 1024 bytes long, so its length takes one or two bytes.
-    let first = text[from].to_u64()
-    if first < 128 { return text[from + 1..from + 1 + first] }
-    let len = (first & 127) | (text[from + 1].to_u64() << 7)
-    text[from + 2..from + 2 + len]
+    let at = node.number.to_u64() / PAGE_IDS
+    if at >= ids.pages.len() { return b"" }
+    let page = ids.pages[at].bytes.view_of()
+    if page.len == 0 { b"" } else { page_id(page, node.number.to_u64() % PAGE_IDS) }
+}
+
+@inline
+priv fn page_id(page: [u8], at: u64) -> [u8] from { page } {
+    let from = at * ENTRY
+    let len = page[from].to_u64()
+    if len < ENTRY { return page[from + 1..from + 1 + len] }
+    let start = std.bytes.load_u32_le(page, from + 8).to_u64()
+    page[start..start + std.bytes.load_u32_le(page, from + 4).to_u64()]
 }
 
 priv fn hash_of(id: [u8]) -> u64 { std.hash.wyhash(id, 0) >> 32 }
@@ -70,13 +81,20 @@ priv fn add_id(mut ids: Ids, node: NodeRef, id: [u8]) {
 }
 
 priv fn write_id(mut page: IdPage, at: u64, id: [u8]) {
-    if page.nodes == 0 {
-        page.starts = Vec.filled(PAGE_IDS, 0)
-        page.text.push_byte(0)
-    }
+    if page.nodes == 0 { page.bytes = std.bytes.Bytes.zeroed(PAGE_IDS * ENTRY) }
     page.nodes += 1
-    let _ = try page.starts.set(at, page.text.len().to_u32())
-    push_sized(mut page.text, id)
+    let from = at * ENTRY
+    if id.len < ENTRY {
+        page.bytes.set(from, id.len.to_u8())
+        page.bytes.copy_from_slice(from + 1, id, 0, id.len)
+        return
+    }
+    let place: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut place, 0, id.len.to_u32())
+    std.bytes.store_u32_le_slice(mut place, 4, page.bytes.len().to_u32())
+    page.bytes.set(from, LONG_ID)
+    page.bytes.copy_from_slice(from + 4, place, 0, 8)
+    page.bytes.push_bytes(id)
 }
 
 priv fn put_slot(mut slots: Vec<u64>, slot: u64) {
@@ -94,7 +112,7 @@ priv fn widen_slots(mut ids: Ids) {
 /// Drops a node that is there.
 priv fn drop_id(mut ids: Ids, node: NodeRef) {
     let id = id_bytes(ids, node)
-    let bytes = id.len + (if id.len < 128 { 1 } else { 2 })
+    let len = id.len
     let mask = ids.slots.len() - 1
     let hole = hash_of(id) & mask
     while ids.slots[hole].to_u32() != node.number { hole = (hole + 1) & mask }
@@ -111,21 +129,19 @@ priv fn drop_id(mut ids: Ids, node: NodeRef) {
     ids.slots.items.set(hole, 0)
     ids.nodes -= 1
     let n = node.number.to_u64()
-    drop_text(mut ids.pages[n / PAGE_IDS], n % PAGE_IDS, bytes)
+    clear_entry(mut ids.pages[n / PAGE_IDS], n % PAGE_IDS, len)
 }
 
-priv fn drop_text(mut page: IdPage, at: u64, bytes: u64) {
-    let _ = try page.starts.set(at, 0)
+/// Takes out an id of `len` bytes.
+priv fn clear_entry(mut page: IdPage, at: u64, len: u64) {
+    page.bytes.set(at * ENTRY, 0)
     page.nodes -= 1
-    page.unused += bytes
+    if len >= ENTRY { page.unused += len }
     if page.nodes == 0 {
         page = IdPage {}
-    } else if page.unused * 2 > page.text.len() {
+    } else if page.unused * 2 > page.bytes.len() {
         let old = std.mem.replace(mut page, IdPage {})
-        for i in 0..PAGE_IDS {
-            let from = old.starts[i].to_u64()
-            if from > 0 { write_id(mut page, i, read_sized(old.text.view_of(), mut from) ?? b"") }
-        }
+        for i in 0..PAGE_IDS { if old.bytes.view_of()[i * ENTRY] != 0 { write_id(mut page, i, page_id(old.bytes.view_of(), i)) } }
     }
 }
 

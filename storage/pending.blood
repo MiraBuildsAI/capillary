@@ -13,16 +13,19 @@ priv struct NodeEdit {
     priv to: u64
 }
 
-/// A link to add, or to remove when `len` is [[GONE]].
+/// A link to add or to remove.
 @derive(Copy)
 priv struct LinkEdit {
     priv from: NodeRef
     priv kind: KindRef
     priv to: NodeRef
-    /// Where its properties are in `Pending.props`.
-    priv len: u32
-    priv start: u64
+    /// Where `Pending.props` says what becomes of it.
+    priv at: u32
 }
+
+/// The most bytes that the properties of waiting links may take, so that a place among them always fits
+/// in 32 bits, also after one more.
+priv const MAX_WAITING: u64 = 4_000_000_000
 
 /// Everything here is about the numbers that nodes and kinds will have after the write, so a node that
 /// is removed and added again counts as two. The graph itself doesn't change before the write.
@@ -33,7 +36,10 @@ priv struct Pending {
     priv removed: Set<u32> = Set.new()
     /// In the order they came.
     priv links: Vec<LinkEdit> = []
+    /// For each of them a 0 when it's removed, or else one more than the length of its properties, and
+    /// then those.
     priv props: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv one: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Kinds of link that aren't in the store yet.
     priv kinds: Map<str, u32> = Map.new()
     priv next_node: u32
@@ -45,7 +51,7 @@ priv struct Pending {
 priv fn nothing_pending(g: Graph) -> Pending { Pending { next_node: g.next_node, next_kind: g.next_kind } }
 
 /// About how much memory the waiting changes take, and the bytes it takes to write them.
-priv fn waiting_bytes(p: Pending) -> u64 { p.records.len() + p.props.len() + p.nodes.len() * 128 + p.links.len() * 24 }
+priv fn waiting_bytes(p: Pending) -> u64 { p.records.len() + p.props.len() + p.nodes.len() * 128 + p.links.len() * 16 }
 
 /// The node as it will be, if it will be there.
 priv fn node_after(g: Graph, p: Pending, id: str) -> Option<NodeRef> {
@@ -62,6 +68,7 @@ priv fn take_number(mut next: u32, what: str) -> u32 fails { Error } {
 
 /// Checks one change and adds it to those that wait. A change that is refused adds nothing.
 priv fn stage(g: Graph, mut p: Pending, change: Change) fails { Error } {
+    if p.props.len() > MAX_WAITING { fail .TooBig { bytes: p.props.len() } }
     match change {
         .Put(n) => {
             check_node(n)?
@@ -87,14 +94,17 @@ priv fn stage(g: Graph, mut p: Pending, change: Change) fails { Error } {
                 p.kinds.insert(l.kind.clone(), number)
                 KindRef { number }
             }
-            let start = p.props.len()
-            push_props(mut p.props, l.props)
-            p.links.push(LinkEdit { from, kind, to, len: (p.props.len() - start).to_u32(), start })
+            p.links.push(LinkEdit { from, kind, to, at: p.props.len().to_u32() })
+            p.one.clear()
+            push_props(mut p.one, l.props)
+            push_count(mut p.props, p.one.len() + 1)
+            p.props.push_bytes(p.one.view_of())
         }
         .Disconnect { from, kind, to } => {
             check_link(from, kind, to)?
             if node_after(g, p, from) is .Some(a) && node_after(g, p, to) is .Some(b) && kind_after(g, p, kind) is .Some(k) {
-                p.links.push(LinkEdit { from: a, kind: k, to: b, len: GONE, start: 0 })
+                p.links.push(LinkEdit { from: a, kind: k, to: b, at: p.props.len().to_u32() })
+                p.props.push_byte(0)
             }
         }
     }

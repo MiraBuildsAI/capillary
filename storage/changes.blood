@@ -12,15 +12,15 @@ namespace capillary
 priv struct Edit {
     /// The node and the kind.
     priv list: u64
-    /// The other end, and which of the waiting links it is, or [[GONE]] to take the link out.
+    /// The other end, and where the properties of the waiting link are, or [[GONE]] to take the link out.
     priv link: u64
 }
 
-/// In place of a link or of its length: there's no such link anymore.
+/// In place of where the properties are: there's no such link anymore.
 priv const GONE: u32 = 0xffff_ffff
 
-priv fn edit_of(node: NodeRef, kind: KindRef, other: NodeRef, row: u32) -> Edit {
-    Edit { list: (node.number.to_u64() << 32) | kind.number.to_u64(), link: (other.number.to_u64() << 32) | row.to_u64() }
+priv fn edit_of(node: NodeRef, kind: KindRef, other: NodeRef, at: u32) -> Edit {
+    Edit { list: (node.number.to_u64() << 32) | kind.number.to_u64(), link: (other.number.to_u64() << 32) | at.to_u64() }
 }
 
 priv fn Edit.other(e: Edit) -> u32 { (e.link >> 32).to_u32() }
@@ -93,7 +93,7 @@ priv fn change_list(mut g: Graph, mut b: Builder, p: Pending, tag: u8, node: Nod
     let earlier = head / 2
     if earlier == 0 {
         read_before(mut g, mut b.work, tag, node, kind, LAST_PIECE)?
-        merge(mut b.work, p, tag, edits, g.sizes.far_props)
+        merge(mut b.work, p, tag, edits, g.sizes.far_props)?
         let _ = put_items(mut b, p, g.sizes, tag, node, kind, LAST_PIECE, 0, head & 1 == 1)?
         return
     }
@@ -109,7 +109,7 @@ priv fn change_list(mut g: Graph, mut b: Builder, p: Pending, tag: u8, node: Nod
         let to = i
         while to < edits.len && edits[to].other() <= highest { to += 1 }
         read_before(mut g, mut b.work, tag, node, kind, highest)?
-        merge(mut b.work, p, tag, edits[i..to], g.sizes.far_props)
+        merge(mut b.work, p, tag, edits[i..to], g.sizes.far_props)?
         i = to
         if highest == LAST_PIECE {
             let _ = put_items(mut b, p, g.sizes, tag, node, kind, LAST_PIECE, earlier, had_props)?
@@ -165,7 +165,7 @@ priv fn read_before(mut g: Graph, mut w: ListWork, tag: u8, node: NodeRef, kind:
 }
 
 /// Adds the links of the piece to `w.items`, with the changes made to them.
-priv fn merge(mut w: ListWork, p: Pending, tag: u8, edits: [Edit], far_props: u64) {
+priv fn merge(mut w: ListWork, p: Pending, tag: u8, edits: [Edit], far_props: u64) fails { Error } {
     let i: u64 = 0
     let j: u64 = 0
     while i < w.before.len() || j < edits.len {
@@ -179,15 +179,16 @@ priv fn merge(mut w: ListWork, p: Pending, tag: u8, edits: [Edit], far_props: u6
         while j + 1 < edits.len && edits[j + 1].other() == other { j += 1 }
         let was = i < w.before.len() && w.before[i].other == other
         if was { i += 1 }
-        let row = edits[j].link.to_u32()
+        let start = edits[j].link & 0xffff_ffff
         j += 1
-        if row == GONE || p.links[row.to_u64()].len == GONE {
+        // One more than the length of the properties, or 0 when the link goes.
+        let size = if start == GONE.to_u64() { 0 } else { read_count(p.props.view_of(), mut start)? }
+        if size == 0 {
             if was { w.removed += 1 }
             continue
         }
-        let l = p.links[row.to_u64()]
-        let is_far = tag == 'i' && l.len.to_u64() > far_props
-        w.items.push(Item { other, len: if is_far { FAR_LEN } else { l.len }, start: l.start, old: false })
+        let is_far = tag == 'i' && size - 1 > far_props
+        w.items.push(Item { other, len: if is_far { FAR_LEN } else { (size - 1).to_u32() }, start, old: false })
         if !was { w.added += 1 }
     }
 }

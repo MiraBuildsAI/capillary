@@ -77,6 +77,9 @@ priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { Load
 
 /// Adds the row on this line. If it's refused, the rows before it are still written.
 priv fn add_row(mut l: Loader, mut g: Graph, change: Change, line: u64) needs { std.sys.Fs } fails { LoadError } {
+    // Finding a node among those that wait is slower than among those in the graph, so it pays to write
+    // many of them before the links that need them.
+    if l.p.links.is_empty() && change is .Connect(_) && waiting_bytes(l.p) >= l.most / 8 { l.write(mut g)? }
     try { stage(g, mut l.p, change)? } catch { e => fail l.refuse(mut g, line, e)? }
     if waiting_bytes(l.p) >= l.most { l.write(mut g)? }
 }
@@ -142,6 +145,14 @@ priv fn load_lines(mut g: Graph, path: str, options: LoadOptions, piece: u64) ->
     l.saved
 }
 
+// The fields that a JSON row can have, a bit for each.
+priv const ID: u64 = 1
+priv const LABELS: u64 = 2
+priv const FROM: u64 = 4
+priv const KIND: u64 = 8
+priv const TO: u64 = 16
+priv const PROPS: u64 = 32
+
 /// The node or link on one line, or `.None` for an empty line.
 priv fn json_row(text: [u8]) -> Option<Change> fails { Error } {
     try { json_change(text)? } catch {
@@ -153,34 +164,49 @@ priv fn json_row(text: [u8]) -> Option<Change> fails { Error } {
 priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } {
     let row = std.json.Cursor.new(text)
     if row.at_end() { return .None }
-    let names: Map<str, str> = Map.new()
-    let labels: Vec<str> = []
+    let node = Node { id: "" }
+    let link = Link { from: "", kind: "", to: "" }
     let props: Vec<Prop> = []
-    let has_labels: bool = false
-    let seen: Set<str> = Set.new()
+    // Which fields were there.
+    let seen: u64 = 0
     while row.next_field()? is .Some(f) {
         let key = f.key_str()?
-        if !seen.insert(key.clone()) { fail Error.Repeated { name: key } }
-        match key {
-            "id" | "from" | "kind" | "to" => names.insert(key.clone(), json_text(f.value, key)?)
-            "labels" => {
-                has_labels = true
+        let field: u64 = match key {
+            "id" => ID
+            "labels" => LABELS
+            "from" => FROM
+            "kind" => KIND
+            "to" => TO
+            "props" => PROPS
+            _ => fail Error.BadRow { why: "unknown field \"$key\"" }
+        }
+        if seen & field != 0 { fail Error.Repeated { name: key } }
+        seen |= field
+        match field {
+            ID => node.id = json_text(f.value, key)?
+            FROM => link.from = json_text(f.value, key)?
+            KIND => link.kind = json_text(f.value, key)?
+            TO => link.to = json_text(f.value, key)?
+            LABELS => {
                 let list = f.value
                 if !(list.kind()? is .Array) { fail Error.BadRow { why: "\"labels\" has to be a list of texts" } }
-                while list.next_elem()? is .Some(label) { labels.push(json_text(label, "labels")?) }
+                while list.next_elem()? is .Some(label) { node.labels.push(json_text(label, "labels")?) }
             }
-            "props" => {
+            _ => {
                 let object = f.value
                 if !(object.kind()? is .Object) { fail Error.BadRow { why: "\"props\" has to be an object" } }
                 while object.next_field()? is .Some(p) { props.push(Prop { name: p.key_str()?, value: read_json(p.value)? }) }
             }
-            _ => fail Error.BadRow { why: "unknown field \"$key\"" }
         }
     }
     if !row.at_end() { fail Error.BadRow { why: "something follows the closing brace" } }
-    if names.len() == 1 && names.lookup("id") is .Some(id) { return .Some(.Put(Node { id, labels, props })) }
-    if names.len() == 3 && !has_labels && names.lookup("from") is .Some(from) && names.lookup("kind") is .Some(kind) && names.lookup("to") is .Some(to) {
-        return .Some(.Connect(Link { from, kind, to, props }))
+    if seen & ~(LABELS | PROPS) == ID {
+        node.props = move props
+        return .Some(.Put(move node))
+    }
+    if seen & ~PROPS == FROM | KIND | TO {
+        link.props = move props
+        return .Some(.Connect(move link))
     }
     fail Error.BadRow { why: "a node has \"id\", and a link has \"from\", \"kind\" and \"to\"" }
 }
