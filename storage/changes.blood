@@ -93,32 +93,32 @@ priv fn change_list(mut g: Graph, mut b: Builder, p: Pending, tag: u8, node: Nod
     b.work.items.clear()
     b.work.moved.clear()
     b.work.piece.clear()
+    let earlier: u64 = 0
     // A node or kind that is new in this write has no lists yet.
     if node.number < g.next_node && kind.number < g.next_kind {
         set_list_key(mut b.work.key, tag, node, kind, LAST_PIECE)
-        let _ = fetch(mut g, b.work.key, mut b.work.piece)?
+        if fetch(mut g, b.work.key, mut b.work.piece)? {
+            let at: u64 = 0
+            let (pieces, _) = read_head(b.work.piece.view_of(), mut at, LAST_PIECE)?
+            earlier = pieces
+        }
     }
-    let at: u64 = 0
-    let head = if b.work.piece.is_empty() { 0 } else { read_count(b.work.piece.view_of(), mut at)? }
-    let earlier = head / 2
     if earlier == 0 {
-        read_before(mut g, mut b.work, tag, node, kind, LAST_PIECE)?
+        let had_props = read_before(mut g, mut b.work, tag, node, kind, 1, LAST_PIECE)?
         merge(mut b.work, p, tag, edits, g.sizes.far_props)?
-        let _ = put_items(mut b, p, g.sizes, tag, node, kind, LAST_PIECE, 0, head & 1 == 1)?
+        let _ = put_items(mut b, p, g.sizes, tag, node, kind, LAST_PIECE, 0, had_props)?
         return
     }
     let was = earlier
     let i: u64 = 0
     // The lowest number that the next piece may hold.
-    let low: u32 = 0
+    let low: u32 = 1
     while i < edits.len || !b.work.items.is_empty() {
         let next = if b.work.items.is_empty() { edits[i].other() } else { low }
         let highest = seek_piece(g, mut b.work, tag, node, kind, next)?
-        let first: u64 = 0
-        let had_props = read_count(b.work.piece.view_of(), mut first)? & 1 == 1
         let to = i
         while to < edits.len && edits[to].other() <= highest { to += 1 }
-        read_before(mut g, mut b.work, tag, node, kind, highest)?
+        let had_props = read_before(mut g, mut b.work, tag, node, kind, low, highest)?
         merge(mut b.work, p, tag, edits[i..to], g.sizes.far_props)?
         i = to
         if highest == LAST_PIECE {
@@ -127,8 +127,9 @@ priv fn change_list(mut g: Graph, mut b: Builder, p: Pending, tag: u8, node: Nod
         }
         low = highest + 1
         if is_small(b.work.items, g.sizes) {
-            delete_piece(mut b, tag, node, kind, highest, had_props)
+            if earlier == 0 { fail damaged("list of links") }
             earlier -= 1
+            delete_piece(mut b, tag, node, kind, highest, had_props)
             move_items(mut b.work)?
             continue
         }
@@ -144,36 +145,42 @@ priv fn seek_piece(g: Graph, mut w: ListWork, tag: u8, node: NodeRef, kind: Kind
     let range = pieces_of(tag, node, kind)
     range.from.push_u32_be(number)
     let highest: u32 = 0
-    let _ = scan(g, mut range, 1, { k, v =>
-        highest = node_at_end(k).number
+    let _ = scan(g, mut range, 1, { k, v => try {
+        highest = piece_key(k)?.highest
         w.piece.clear()
         w.piece.push_bytes(v)
         false
-    })?
+    } })?
     if highest == 0 { fail damaged("list of links") }
     highest
 }
 
-/// Makes `w.before` out of `w.piece`.
-priv fn read_before(mut g: Graph, mut w: ListWork, tag: u8, node: NodeRef, kind: KindRef, highest: u32) needs { std.sys.Fs } fails { Error } {
+/// Makes `w.before` out of `w.piece`, which holds numbers from `low` up to `highest`, or nothing when the
+/// list is new. Returns whether there's a record with their properties.
+priv fn read_before(mut g: Graph, mut w: ListWork, tag: u8, node: NodeRef, kind: KindRef, low: u32, highest: u32) -> bool needs { std.sys.Fs } fails { Error } {
     w.numbers.clear()
     w.before.clear()
     w.props.bytes.clear()
-    let at: u64 = 0
-    let head = if w.piece.is_empty() { 0 } else { read_count(w.piece.view_of(), mut at)? }
-    if !unpack(w.piece.view_of(), at, mut w.numbers) { fail damaged("list of links") }
-    if head & 1 == 1 {
+    let has_props: bool = false
+    if !w.piece.is_empty() {
+        let at: u64 = 0
+        let (_, has) = read_head(w.piece.view_of(), mut at, highest)?
+        unpack(w.piece.view_of(), at, low, std.num.min(highest, g.next_node - 1), mut w.numbers)?
+        has_props = has
+    }
+    if has_props {
         set_list_key(mut w.key, props_tag(tag), node, kind, highest)
         if !fetch(mut g, w.key, mut w.props.bytes)? { fail damaged("links") }
     }
     start_props(mut w.props)?
     for other in w.numbers {
         let start = w.props.at
-        let len = if w.props.bytes.is_empty() { 0 } else { read_count(w.props.bytes.view_of(), mut w.props.at)? }
-        if len > 1 { w.props.at += len }
+        let len = if has_props { props_len(mut w.props)? } else { 0 }
+        if len != FAR { w.props.at += len }
         w.before.push(Item { other: other.number, len: if len == 0 { 0 } else if len == FAR { FAR_LEN } else { (w.props.at - start).to_u32() }, start, source: .Packed })
     }
-    if w.props.at > w.props.bytes.len() { fail damaged("links") }
+    if w.props.at != w.props.bytes.len() { fail damaged("links") }
+    has_props
 }
 
 /// Keeps the properties of the waiting items, because the record they are in is about to be replaced.
@@ -240,23 +247,21 @@ priv fn put_items(mut b: Builder, p: Pending, s: Sizes, tag: u8, node: NodeRef, 
         if !b.work.piece.is_empty() { delete_piece(mut b, tag, node, kind, highest, had_props) }
         return 0
     }
-    let each = n
-    let bytes = total_bytes(b.work.items)
     let each_bytes = std.u64.MAX
-    if n > s.piece || bytes > s.piece_bytes {
-        if highest == LAST_PIECE {
-            each = s.piece
-            each_bytes = s.piece_bytes
-        } else {
+    // How many parts of the same length are still to come, when it's cut in the middle of a list.
+    let parts: u64 = 1
+    if n > s.piece || total_bytes(b.work.items) > s.piece_bytes {
+        if highest == LAST_PIECE { each_bytes = s.piece_bytes } else {
             let most = std.num.max(s.piece * 3 / 4, 1)
-            let parts = (n + most - 1) / most
-            each = (n + parts - 1) / parts
+            parts = (n + most - 1) / most
             each_bytes = s.piece_bytes * 3 / 4
         }
     }
     let pieces = earlier
     let from: u64 = 0
     loop {
+        let each = std.num.min((n - from + parts - 1) / parts, s.piece)
+        if parts > 1 { parts -= 1 }
         let to = from
         let size: u64 = 0
         while to < n && (to == from || (to - from < each && size + b.work.items[to].bytes() <= each_bytes)) {
@@ -291,11 +296,31 @@ priv fn put_piece(mut b: Builder, p: Pending, tag: u8, node: NodeRef, kind: Kind
 }
 
 /// Makes the record with the properties of these links in `w.out`.
+///
+/// It tries to start with the names that the record had, because then the links that didn't change can
+/// be copied as they are. Names that no link uses anymore stay there too, so it starts afresh once names
+/// take up more than a quarter of the record.
 priv fn pack_props(mut w: ListWork, p: Pending, from: u64, to: u64) fails { Error } {
+    let old: u64 = 0
+    for (start, end) in w.props.names { old += end - start }
+    if old > 0 && old * 4 <= w.props.bytes.len() {
+        pack_links(mut w, p, from, to, true)?
+        if w.name_text.len() * 4 <= w.out.len() { return }
+    }
+    pack_links(mut w, p, from, to, false)?
+}
+
+priv fn pack_links(mut w: ListWork, p: Pending, from: u64, to: u64, keep: bool) fails { Error } {
     w.names.clear()
     w.name_text.clear()
     w.links.clear()
-    let keep = keep_names(mut w)
+    if keep {
+        for (start, end) in w.props.names {
+            let at = w.name_text.len()
+            w.name_text.push_bytes(w.props.bytes.view_range(start, end))
+            w.names.push((at, w.name_text.len()))
+        }
+    }
     let i = from
     while i < to {
         let item = w.items[i]
@@ -328,21 +353,6 @@ priv fn pack_props(mut w: ListWork, p: Pending, from: u64, to: u64) fails { Erro
     push_count(mut w.out, w.names.len())
     for (start, end) in w.names { push_sized(mut w.out, w.name_text.view_range(start, end)) }
     w.out.push_bytes(w.links.view_of())
-}
-
-/// Starts with the names that the record had, so that links which didn't change can be copied as they
-/// are. Names that no link uses anymore stay there too, so it starts afresh once names take up more than
-/// a quarter of the record.
-priv fn keep_names(mut w: ListWork) -> bool {
-    let bytes: u64 = 0
-    for (start, end) in w.props.names { bytes += end - start }
-    if bytes == 0 || bytes * 4 > w.props.bytes.len() { return false }
-    for (start, end) in w.props.names {
-        let at = w.name_text.len()
-        w.name_text.push_bytes(w.props.bytes.view_range(start, end))
-        w.names.push((at, w.name_text.len()))
-    }
-    true
 }
 
 /// Writes the properties of one link, with the place of each name instead of the name.
@@ -380,13 +390,13 @@ priv fn recount(mut g: Graph, mut b: Builder, tag: u8, node: NodeRef, kind: Kind
     set_list_key(mut b.work.key, tag, node, kind, LAST_PIECE)
     if !fetch(mut g, b.work.key, mut b.work.piece)? { fail damaged("list of links") }
     let at: u64 = 0
-    let head = read_count(b.work.piece.view_of(), mut at)?
+    let (_, has_props) = read_head(b.work.piece.view_of(), mut at, LAST_PIECE)?
     if earlier == 0 && at == b.work.piece.len() {
         b.batch.delete(b.work.key.view_of())
         return
     }
     b.work.out.clear()
-    push_count(mut b.work.out, earlier * 2 + (head & 1))
+    push_count(mut b.work.out, earlier * 2 + (if has_props { 1 } else { 0 }))
     b.work.out.push_bytes(b.work.piece.view_range(at, b.work.piece.len()))
     b.batch.put(b.work.key.view_of(), b.work.out.view_of())
 }
@@ -396,25 +406,20 @@ priv fn recount(mut g: Graph, mut b: Builder, tag: u8, node: NodeRef, kind: Kind
 priv fn drop_lists(g: Graph, mut b: Builder, p: Pending, node: NodeRef) needs { std.sys.Fs } fails { Error } {
     let tags: [u8; 2] = b"oi"
     for tag in tags {
-        let wrong: Option<Error> = .None
         let numbers: Vec<NodeRef> = []
-        each_record(g, lists_of(tag, node), { k, v =>
+        let order = PieceOrder {}
+        each_record(g, lists_of(tag, node), { k, v => try {
             numbers.clear()
-            try {
-                let kind = kind_in(k)?
-                let at: u64 = 0
-                let head = read_count(v, mut at)?
-                if !unpack(v, at, mut numbers) { fail damaged("list of links") }
-                delete_piece(mut b, tag, node, kind, node_at_end(k).number, head & 1 == 1)
-                if tag == 'o' { count_links(mut b, kind, 0, numbers.len()) }
-                for other in numbers {
-                    // Its lists are dropped as a whole.
-                    if p.removed.contains(other.number) { continue }
-                    if tag == 'o' { b.arriving.push(edit_of(other, kind, node, GONE)) } else { b.leaving.push(edit_of(other, kind, node, GONE)) }
-                }
-            } catch { e => wrong = .Some(e) }
-            wrong.clone()
-        })?
+            let (key, has_props) = read_piece(g, mut order, k, v, mut numbers)?
+            delete_piece(mut b, tag, node, key.kind, key.highest, has_props)
+            if tag == 'o' { count_links(mut b, key.kind, 0, numbers.len()) }
+            for other in numbers {
+                // Its lists are dropped as a whole.
+                if p.removed.contains(other.number) { continue }
+                if tag == 'o' { b.arriving.push(edit_of(other, key.kind, node, GONE)) } else { b.leaving.push(edit_of(other, key.kind, node, GONE)) }
+            }
+        } })?
+        end_pieces(order)?
     }
 }
 

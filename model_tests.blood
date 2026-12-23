@@ -39,8 +39,9 @@ priv fn edit_model(mut m: Model, changes: [Change]) -> bool {
 }
 
 priv fn ids() -> Vec<str> {
-    let out: Vec<str> = ["a", "b", "ab", "c", "an id that is much longer than the others"]
-    for i in 0..15 { out.push("n$i") }
+    // The first eight bytes don't tell the long ones apart.
+    let out: Vec<str> = ["a", "b", "ab", "c", "an id that is much longer than the others", "an id that is longer", "an id that isn't short"]
+    for i in 0..13 { out.push("n$i") }
     out
 }
 priv fn kinds() -> Vec<str> { ["k", "kk"] }
@@ -103,9 +104,10 @@ priv fn draw_changes(mut t: std.Tape) -> Vec<Change> {
     out
 }
 
-/// So small that lists are cut and joined all the time.
+/// So small that lists are cut and joined all the time, and sometimes only because of how many links they
+/// have.
 priv fn tiny_sizes(mut t: std.Tape) -> Sizes {
-    Sizes { batch: 1 + t.pick(4), first_batch: 1 + t.pick(3), links: 1 + t.pick(3), look: 1 + t.pick(3), long_look: t.pick(6), sweep: 1 + t.pick(3), spare: t.pick(3), bytes: 1 + t.pick(200), piece: 1 + t.pick(16), piece_bytes: 1 + t.pick(200), far_props: t.pick(20) }
+    Sizes { batch: 1 + t.pick(4), first_batch: 1 + t.pick(3), links: 1 + t.pick(3), look: 1 + t.pick(3), long_look: t.pick(6), sweep: 1 + t.pick(3), spare: t.pick(3), bytes: 1 + t.pick(200), piece: 1 + t.pick(16), piece_bytes: if t.pick(3) == 0 { MANY_BYTES } else { 1 + t.pick(200) }, far_props: t.pick(20), waiting: 1 + t.pick(30) }
 }
 
 /// Every answer the graph gives, compared with the model's.
@@ -146,13 +148,14 @@ priv fn trouble(mut g: Graph, m: Model) -> str needs { std.sys.Fs } fails { Erro
     let got = picture_of(g)?
     let want = picture(m)
     if got != want { return "the graph holds\n$got\nand not\n$want" }
+    if !is_mapped(g) { return "new files aren't mapped" }
     if agrees(mut g, m)? { "" } else { "an answer is wrong" }
 }
 
-priv fn random_run(mut t: std.Tape, mut m: Model) -> str needs { std.sys.Fs } fails { Error } {
-    let g = Graph.open("/g")?
+priv fn random_run(mut t: std.Tape, mut m: Model, sizes: Sizes, config: kv.Config) -> str needs { std.sys.Fs } fails { Error } {
+    let g = open_graph("/g", config)?
     defer g.close_quiet()
-    g.sizes = tiny_sizes(mut t)
+    g.sizes = sizes.clone()
     let wrong = trouble(mut g, m)?
     if !wrong.is_empty() { return "after opening: $wrong" }
     for _ in 0..12 {
@@ -171,13 +174,17 @@ priv fn random_run(mut t: std.Tape, mut m: Model) -> str needs { std.sys.Fs } fa
 /// version and the counters.
 priv fn random_life(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error } {
     let m = Model { nodes: Map.new(), links: [] }
+    let sizes = tiny_sizes(mut t)
+    let config = store_config()
+    // Now and then `kv` starts a new file after every few writes.
+    if t.pick(4) == 0 { config.memtable_bytes = 2000 }
     for _ in 0..2 {
-        let wrong = random_run(mut t, mut m)?
+        let wrong = random_run(mut t, mut m, sizes, config)?
         if !wrong.is_empty() { return wrong }
     }
     let g = Graph.open("/g")?
     defer g.close_quiet()
-    g.sizes = tiny_sizes(mut t)
+    g.sizes = move sizes
     if t.bool() {
         for id in m.nodes.keys_view() { g.apply(.Remove { id: id.clone() })? }
     } else {

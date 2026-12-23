@@ -85,8 +85,17 @@ priv fn set_kind_key(mut key: std.bytes.Bytes, name: str) {
     key.push_str(name)
 }
 
-/// The number at the end of a key.
-priv fn node_at_end(key: [u8]) -> NodeRef { NodeRef { number: std.bytes.load_u32_be(key, key.len - 4) } }
+/// The node that the key of a node is about.
+priv fn node_in(key: [u8]) -> NodeRef fails { Error } {
+    if key.len != 5 { fail damaged("node") }
+    NodeRef { number: std.bytes.load_u32_be(key, 1) }
+}
+
+/// The node that a key of the label or property index leads to.
+priv fn node_found(key: [u8]) -> NodeRef fails { Error } {
+    if key.len <= AFTER_VALUE || key[key.len - AFTER_VALUE] != 0 { fail damaged("index") }
+    NodeRef { number: std.bytes.load_u32_be(key, key.len - 4) }
+}
 
 /// Every key that starts with this one. The last byte of it has to be below 255.
 priv fn range_under(move key: std.bytes.Bytes) -> Range {
@@ -182,14 +191,21 @@ priv fn narrow(mut r: Range, other: Range) {
 priv fn is_done(r: Range) -> bool { !(std.bytes.cmp(r.from, r.to) is .Less) }
 
 /// Visits up to `max` records and returns how many. A visit that returns false is the last one.
-priv fn scan(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> bool) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn scan(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> Result<bool, Error>) -> u64 needs { std.sys.Fs } fails { Error } {
     if max == 0 || is_done(r) { return 0 }
     let n: u64 = 0
     let next = std.bytes.Bytes.new()
+    let wrong: Option<Error> = .None
     let _ = try {
         g.db.scan_each_while(.Some(r.from.view_of()), .Some(r.to.view_of()), { k, v =>
             n += 1
-            let more = visit(k, v) && n < max
+            let more = match visit(k, v) {
+                .Ok(more) => more && n < max
+                .Err(e) => {
+                    wrong = .Some(e)
+                    false
+                }
+            }
             if !more {
                 next.push_bytes(k)
                 next.push_byte(0)
@@ -197,21 +213,14 @@ priv fn scan(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> bool) -> u
             more
         })?
     } catch { e => fail .Storage { cause: e } }
+    if wrong is .Some(e) { fail e }
     r.from = if next.is_empty() { r.to.clone() } else { move next }
     n
 }
 
-/// Visits every record in the range, until a visit returns a failure.
-priv fn each_record(g: Graph, r: Range, visit: ([u8], [u8]) -> Option<Error>) needs { std.sys.Fs } fails { Error } {
-    let wrong: Option<Error> = .None
-    let _ = try {
-        g.db.scan_each_while(.Some(r.from.view_of()), .Some(r.to.view_of()), { k, v =>
-            let e: Option<Error> = visit(k, v)
-            wrong = e.clone()
-            wrong is .None
-        })?
-    } catch { e => fail .Storage { cause: e } }
-    if wrong is .Some(e) { fail e }
+/// Visits every record in the range, until a visit fails.
+priv fn each_record(g: Graph, move r: Range, visit: ([u8], [u8]) -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    let _ = scan(g, mut r, std.u64.MAX, { k, v => visit(k, v)?; .Ok(true) })?
 }
 
 /// Reads one record into `out` and says whether it was there.

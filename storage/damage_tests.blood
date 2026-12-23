@@ -1,0 +1,359 @@
+/// Changes one record at random, and then opens the graph, asks, edits and saves. There may be an error,
+/// but never a crash.
+///
+/// An answer is right when it's the one from before, or when a new graph that is loaded from this one's
+/// file gives it too, because the record may just say something else now. Some damage can't be seen from
+/// one question:
+///
+/// - When a whole id, kind or piece of a list is gone, a question doesn't find it. Saving looks at
+///   everything, and has to fail then.
+/// - The index and the links backwards say again what other records say. Whether they agree takes a check
+///   of the whole store, which there isn't yet.
+namespace capillary
+
+/// Which records an answer is made from.
+@derive(Copy, Eq, Show)
+priv enum Needs {
+    /// Only nodes, ids, kinds, and links forwards. Saving reads the same ones.
+    Saved
+    Backwards
+    Index
+}
+
+/// An answer as text, or nothing when it was `Damaged`.
+priv struct Said { priv needs: Needs, priv text: Option<str> }
+
+priv fn damage_ids() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..9 { out.push(if i % 3 == 0 { "an id that is longer than most, $i" } else { "n$i" }) }
+    out
+}
+
+/// Every kind of value, long and short properties of links, and lists of several pieces. A node that
+/// came first is gone, so number 1 belongs to nobody.
+priv fn whole_graph() -> Vec<Change> {
+    let out: Vec<Change> = [.Put(Node { id: "gone" }), .Remove { id: "gone" }]
+    let all = damage_ids()
+    for i in 0..all.len() {
+        let age = i.to_i64() * 100
+        out.push(.Put(Node { id: all[i].clone(), labels: ["T", "U${i % 2}"], props: [Prop { name: "age", value: .Int(age) }, Prop { name: "tags", value: .List([.Text("x"), .Int(3)]) }, Prop { name: "w", value: .Float(1.5) }, Prop { name: "d", value: .Date(Date { year: 2020, month: 1, day: 2 }) }] }))
+    }
+    for i in 0..all.len() {
+        for j in 0..all.len() {
+            if i > 1 && (i * j) % 5 != 1 { continue }
+            let props: Vec<Prop> = if j % 4 == 0 { [] } else { [Prop { name: "since", value: .Int((i * j).to_i64()) }, Prop { name: "note", value: .Text("x".repeat(j * 5)) }] }
+            out.push(.Connect(Link { from: all[i].clone(), kind: "k${j % 2}", to: all[j].clone(), props }))
+        }
+    }
+    out
+}
+
+/// Another value for a record, or another key: a byte or a bit that changed, too short, too long, or with a
+/// very big count in it.
+priv fn damage(mut t: std.Tape, bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    let at = t.pick(bytes.len + 1)
+    match t.pick(6) {
+        0 => if at < out.len() { out[at] = t.pick(256).to_u8() }
+        1 => if at < out.len() { out[at] = out[at] ^ (1u8 << t.pick(8).to_u8()) }
+        2 => out.truncate(at)
+        3 => for _ in 0..=t.pick(5) { out.push(t.pick(256).to_u8()) }
+        4 => {
+            out.truncate(at)
+            for _ in 0..=t.pick(10) { out.push(255) }
+            out.push(1)
+            out.append_copy(bytes[at..].to_vec())
+        }
+        _ => {
+            out.truncate(at)
+            out.push(t.pick(256).to_u8())
+            out.append_copy(bytes[at..].to_vec())
+        }
+    }
+    out
+}
+
+priv fn note<T: Show>(mut all: Vec<Said>, needs: Needs, move got: Result<T, Error>) {
+    let text: Option<str> = match got {
+        .Ok(answer) => .Some(std.text.show(answer))
+        .Err(e) => if e is .Damaged { .. } { .None } else { .Some("failed with ${std.text.show(e)}") }
+    }
+    all.push(Said { needs, text })
+}
+
+/// Asks everything there is to ask.
+priv fn ask_all(mut g: Graph) -> Vec<Said> needs { std.sys.Fs } {
+    let all: Vec<Said> = []
+    note(mut all, .Saved, try picture_of(g))
+    for id in damage_ids() {
+        note(mut all, .Saved, try g.node(id))
+        for kind in ["k0", "k1"] {
+            note(mut all, .Saved, try g.targets(id, kind))
+            note(mut all, .Saved, try g.link("n1", kind, id))
+            note(mut all, .Backwards, try g.sources(id, kind))
+        }
+        note(mut all, .Saved, try g.rows(Query.at(id).follow(Follow { keep: .Has("note"), name: .Some("l") }).show([.id(), Column { of: "l", field: .Kind }, Column { of: "l", field: .Prop("since") }])))
+        note(mut all, .Backwards, try g.rows(Query.at(id).follow(Follow { way: .Back, keep: .AtLeast("since", .Int(3)), name: .Some("l") }).show([.id(), Column { of: "l", field: .Prop("note") }])))
+        note(mut all, .Saved, try g.path("n1", "k1", id, 5))
+        note(mut all, .Backwards, try g.path("n1", "k0", id, 5, .Both))
+    }
+    let every = Query.everything()
+    note(mut all, .Saved, try g.rows(every.clone().show([.id(), .prop("age"), .prop("tags"), .prop("d"), Column { field: .Labels }]).sort_down("w")))
+    note(mut all, .Saved, try g.rows(every.clone().keep(.Not(.Includes("tags", .Int(3)))).show([.count()])))
+    note(mut all, .Saved, try g.rows(every.clone().follow(Follow {}).show([.count()])))
+    note(mut all, .Saved, try g.ask(Query.at("n1").reach("k0", 4)))
+    for i in 0..9 { note(mut all, .Index, try g.find("age", .Int(i.to_i64() * 100))) }
+    for label in ["T", "U0", "U1"] { note(mut all, .Index, try g.labelled(label)) }
+    note(mut all, .Index, try g.rows(every.clone().keep(.More("age", .Int(300))).show([.id(), .prop("age")])))
+    note(mut all, .Index, try g.rows(Query.all("T").out("k0").show([.prop("w"), .count()])))
+    all
+}
+
+/// Changes everything in turn. A change may be refused, but only for a reason that makes sense here.
+priv fn edit_all(mut g: Graph) -> str needs { std.sys.Fs } {
+    let changes: Vec<Change> = []
+    for id in damage_ids() {
+        changes.push(.Connect(Link { from: "n1", kind: "k0", to: id.clone(), props: since(1) }))
+        changes.push(.Connect(Link { from: id.clone(), kind: "k1", to: "n2" }))
+        changes.push(.Disconnect { from: "n1", kind: "k0", to: id.clone() })
+        changes.push(.Put(Node { id: id.clone() }))
+    }
+    for i in 0..5 { changes.push(.Put(Node { id: "new$i", labels: ["T"] })) }
+    for id in damage_ids() { changes.push(.Remove { id: id.clone() }) }
+    for change in changes {
+        if (try g.apply(change)) is .Err(e) && !(e is .Damaged { .. } | .NoSuchNode { .. } | .OutOfNumbers { .. }) { return "${std.text.show(change)} failed with ${std.text.show(e)}" }
+    }
+    ""
+}
+
+/// What a new graph says that was loaded from this one's file, or nothing when it can't be saved.
+priv fn copy_says(g: Graph) -> Option<Vec<Said>> needs { std.sys.Fs } fails { Error, LoadError } {
+    if (try g.save_json("/copy.jsonl")).is_err() { return .None }
+    let h = Graph.open("/copy")?
+    defer h.close_quiet()
+    let _ = h.load_json("/copy.jsonl")?
+    .Some(ask_all(mut h))
+}
+
+/// Fills a graph and changes one of its records. Returns what was done.
+priv fn make_damaged(mut t: std.Tape, sizes: Sizes) -> str needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    g.sizes = sizes.clone()
+    g.apply_all(whole_graph())?
+    // Every sort of record gets a turn.
+    let tag = b"vctnlpkoOiI"[t.pick(11)]
+    let some: Vec<kv.Entry> = []
+    for r in every_record(g)? { if r.key[0] == tag { some.push(r.clone()) } }
+    if some.is_empty() { return "" }
+    let r = some[t.pick(some.len())].clone()
+    let what = t.pick(8)
+    let key = if what == 0 { damage(mut t, r.key) } else { r.key.clone() }
+    let value = match what {
+        0 | 1 => r.value.clone()
+        2 => some[t.pick(some.len())].value.clone()
+        _ => damage(mut t, r.value)
+    }
+    if what < 2 { let _ = try g.db.delete(r.key) }
+    if what != 1 && !key.is_empty() { let _ = try g.db.put(key, value) }
+    let now = if what == 1 { "nothing" } else { "${std.text.show(key)} ${std.text.show(value)}" }
+    "${std.text.show(r.key)} ${std.text.show(r.value)} became $now"
+}
+
+/// What the graph says before anything is damaged.
+priv fn healthy_says() -> Vec<Said> needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    g.apply_all(whole_graph())?
+    ask_all(mut g)
+}
+
+/// Returns what was wrong, or nothing. Counts the graphs that said that they're damaged.
+priv fn damaged_life(mut t: std.Tape, before: Vec<Said>, mut noticed: u64) -> str needs { std.sys.Fs } fails { Error, LoadError } {
+    let sizes = tiny_sizes(mut t)
+    let damaged = make_damaged(mut t, sizes)?
+    let opened = try Graph.open("/g")
+    let g = match move opened {
+        .Ok(g) => move g
+        .Err(e) => {
+            noticed += 1
+            return if e is .Damaged { .. } | .OtherVersion { .. } { "" } else { "opening failed with ${std.text.show(e)} after $damaged" }
+        }
+    }
+    defer g.close_quiet()
+    g.sizes = move sizes
+    let after = ask_all(mut g)
+    let copy = copy_says(g)?
+    if copy is .None || after.any({ said => said.text is .None }) { noticed += 1 }
+    for i in 0..after.len() {
+        let now = after[i].text.clone()
+        if now is .None || now == before[i].text { continue }
+        let is_same: bool = if copy is .Some(says) { now == says[i].text } else { true }
+        if is_same || !(after[i].needs is .Saved) { continue }
+        return "answer $i is ${std.text.show(now)} and not ${std.text.show(before[i].text)} after $damaged"
+    }
+    let wrong = edit_all(mut g)
+    let _ = try g.save_json("/edited.jsonl")
+    if wrong.is_empty() { "" } else { "$wrong after $damaged" }
+}
+
+test "a damaged record gives an error, and never a crash or a wrong answer" {
+    let noticed: u64 = 0
+    let trials: u64 = 500
+    let before = provide { std.sys.MemFs } { healthy_says()? }
+    let proof = verify.check(name: "damage", seed: 20261223, trials: trials, shrink_replays: 100) { mut t =>
+        provide { std.sys.MemFs } {
+            is_fine(.Ok(try { damaged_life(mut t, before, mut noticed)? } catch {
+                LoadError { line, cause, .. } => "line $line of the copy: ${std.text.show(cause)}"
+                e => std.text.show(e)
+            }))
+        }
+    }
+    proof.assert_ok()
+    assert noticed > trials / 3
+}
+
+/// A small graph with nodes 1 to 3 and kinds 1 and 2, with one record written over.
+priv fn small_with(key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    for id in ["a", "b", "c"] { g.put(id, "T")? }
+    for to in ["a", "b", "c"] { g.connect("a", "k", to)? }
+    g.connect("a", "kk", "b")?
+    try { g.db.put(key, value)? } catch { e => fail .Storage { cause: e } }
+}
+
+test "a number that wasn't given out, or twice, is found when the graph is opened" {
+    let wrong: Vec<(str, Vec<u8>)> = [
+        // The next number for a node, and for a kind of link.
+        ("c", [0, 0, 0, 3, 0, 0, 0, 3])
+        ("c", [0, 0, 0, 4, 0, 0, 0, 2])
+        ("c", [0, 0, 0, 0, 0, 0, 0, 0])
+        ("c", [0, 0, 0, 4])
+        ("tb", [0, 0, 0, 0])
+        ("tb", [0, 0, 0, 1])
+        ("tb", [0, 0, 0, 4])
+        ("tb", [255, 255, 255, 254])
+        ("tb", [255, 255, 255, 255])
+        ("tb", [0, 0, 2])
+        ("td", [0, 0, 0, 2])
+        // The number of a kind, and how many links there are.
+        ("kkk", [0, 1])
+        ("kkk", [1, 1])
+        ("kkk", [3, 1])
+        ("kkk", [2, 0])
+        ("kkk", [2, 1, 0])
+        ("kkk", [130, 128, 128, 128, 16, 1])
+        ("kl", [2, 1])
+        // Names that can't be.
+        ("t", [0, 0, 0, 2])
+        ("td\0", [0, 0, 0, 2])
+        ("k", [2, 1])
+    ]
+    for (key, value) in wrong {
+        provide { std.sys.MemFs } {
+            small_with(key, value)?
+            assert open_error("/g") is .Some(.Damaged { .. })
+        }
+    }
+    provide { std.sys.MemFs } {
+        small_with("tb", [0, 0, 0, 2])?
+        assert open_error("/g") is .None
+    }
+}
+
+/// Writes over one piece of a list, or deletes it when `value` is empty. Node 1 links to 2, 3, 5, 6 and 7,
+/// two in a piece. Number 4 was given out, but that node is gone.
+priv fn with_piece(highest: u32, value: [u8]) -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    g.sizes.piece = 2
+    for i in 1..=7 { g.put("p$i", "T")? }
+    for to in ["p2", "p3", "p5", "p6", "p7"] { g.connect("p1", "k", to)? }
+    g.apply(.Remove { id: "p4" })?
+    let key = std.bytes.Bytes.new()
+    set_list_key(mut key, 'o', NodeRef { number: 1 }, KindRef { number: 1 }, highest)
+    try { if value.is_empty() { g.db.delete(key.view_of())? } else { g.db.put(key.view_of(), value)? } } catch { e => fail .Storage { cause: e } }
+    g
+}
+
+test "a list of links that can't be right is an error for every question that reads it" {
+    provide { std.sys.MemFs } {
+        let g = with_piece(3, [0, 2, 1])?
+        defer g.close_quiet()
+        assert g.targets("p1", "k")? == ["p2", "p3", "p5", "p6", "p7"] && faults_in(g)? == ""
+    }
+    let wrong: Vec<(u32, Vec<u8>)> = [
+        // The last piece: how many come before it, twice, and then the steps from number to number.
+        (LAST_PIECE, [2, 7])
+        (LAST_PIECE, [6, 7])
+        (LAST_PIECE, [4, 7, 0])
+        (LAST_PIECE, [4, 6])
+        (LAST_PIECE, [4, 7, 1])
+        (LAST_PIECE, [4, 135])
+        // The first one, which holds numbers up to 3.
+        (3, [0, 2, 0])
+        (3, [0, 2, 2])
+        (3, [2, 2, 1])
+        // The second one, which goes on from there up to 6.
+        (6, [0, 3, 3])
+        (6, [0, 4, 2])
+        // One more between the others, and one that's gone.
+        (5, [0, 5])
+        (6, [])
+    ]
+    for (highest, value) in wrong {
+        provide { std.sys.MemFs } {
+            let g = with_piece(highest, value)?
+            defer g.close_quiet()
+            assert (try g.targets("p1", "k")).err() is .Some(.Damaged { .. })
+            assert (try g.ask(Query.at("p1").out("k"))).err() is .Some(.Damaged { .. })
+            assert (try g.ask(Query.at("p1").reach("k", 2))).err() is .Some(.Damaged { .. })
+            assert (try g.rows(Query.at("p1").follow(Follow {}).show([.count()]))).err() is .Some(.Damaged { .. })
+            assert (try g.save_json("/out.jsonl")).err() is .Some(.Damaged { .. })
+        }
+    }
+    // The last piece alone says whether there are more, and only its record of properties whether they
+    // are there. So this shows once everything is read.
+    let quiet: Vec<Vec<u8>> = [[], [0, 7], [5, 7]]
+    for value in quiet {
+        provide { std.sys.MemFs } {
+            let g = with_piece(LAST_PIECE, value)?
+            defer g.close_quiet()
+            assert (try g.save_json("/out.jsonl")).err() is .Some(.Damaged { .. })
+        }
+    }
+}
+
+test "a wrong count of links stops saving and removing, and nothing is lost" {
+    provide { std.sys.MemFs } {
+        // There are three links of this kind.
+        small_with("kk", [1, 2])?
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        assert error_of(try g.apply(.Remove { id: "a" })) is .Some(.Damaged { .. })
+        assert (try g.save_json("/out.jsonl")).err() is .Some(.Damaged { .. })
+        assert g.targets("a", "k")? == ["a", "b", "c"]
+    }
+}
+
+test "a list in a list is refused before it can go deep" {
+    provide { std.sys.MemFs } {
+        // The property "p" of a node is a list that holds a list, a million times.
+        let props = std.bytes.Bytes.new()
+        push_sized(mut props, "p")
+        for _ in 0..1_000_000 { props.push_bytes([LIST, 1]) }
+        props.push_bytes([INT, 2])
+        let record = std.bytes.Bytes.new()
+        push_sized(mut record, props.view_of())
+        small_with([110, 0, 0, 0, 1], record.view_of())?
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        assert (try g.node("a")).err() is .Some(.Damaged { .. })
+        assert (try g.rows(Query.at("a").show([.prop("p")]))).err() is .Some(.Damaged { .. })
+        assert (try g.rows(Query.at("a").keep(.Is("p", .Int(1))))).err() is .Some(.Damaged { .. })
+        assert (try g.save_json("/out.jsonl")).err() is .Some(.Damaged { .. })
+        assert error_of(try g.put("a", "T")) is .Some(.Damaged { .. })
+        assert g.node("b")?.is_some()
+    }
+}

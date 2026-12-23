@@ -1,5 +1,8 @@
 /// Goes through everything in the store and says which rule of the layout is broken, and compares a
 /// graph with a simple model of it.
+///
+/// Some rules depend on the sizes that a graph works with, so a test has to keep the same ones for as
+/// long as the graph exists.
 namespace capillary
 
 priv fn every_record(g: Graph) -> Vec<kv.Entry> needs { std.sys.Fs } fails { Error } {
@@ -19,11 +22,15 @@ priv fn check_ids_kept(g: Graph, all: [kv.Entry], mut wrong: str) -> Set<u32> fa
     for r in all {
         if r.key[0] != 't' { continue }
         let id = text_of(r.key.view_of()[1..r.key.len()])?
+        if r.value.len() != 4 {
+            wrong.push("$id has no number\n")
+            continue
+        }
         let node = NodeRef { number: std.bytes.load_u32_be(r.value.view_of(), 0) }
         if !numbers.insert(node.number) { wrong.push("two ids share number ${node.number}\n") }
         if node.number == 0 || node.number >= g.next_node { wrong.push("$id has a number that wasn't given out\n") }
         if find_node(g, id) != .Some(node) { wrong.push("$id isn't found in memory\n") }
-        if id_of(g, node) != id { wrong.push("number ${node.number} is ${id_of(g, node)} in memory, not $id\n") }
+        if !has_id(g, node, id) { wrong.push("number ${node.number} isn't $id in memory\n") }
     }
     if g.ids.nodes != numbers.len() { wrong.push("${g.ids.nodes} ids in memory, ${numbers.len()} in the store\n") }
     numbers
@@ -37,8 +44,8 @@ priv fn check_records(numbers: Set<u32>, all: [kv.Entry], mut wrong: str) fails 
     for r in all {
         if r.key[0] != 'n' { continue }
         nodes += 1
-        let node = node_at_end(r.key.view_of())
-        if r.key.len() != 5 || !numbers.contains(node.number) { wrong.push("a node without an id\n") }
+        let node = node_in(r.key.view_of())?
+        if !numbers.contains(node.number) { wrong.push("a node without an id\n") }
         for label in read_labels(r.value.view_of())? {
             set_label_key(mut key, label, node)
             let _ = wanted.insert(std.slice.to_vec(key.view_of()))
@@ -62,11 +69,11 @@ priv fn check_records(numbers: Set<u32>, all: [kv.Entry], mut wrong: str) fails 
 }
 
 /// The links that the lists of one direction hold, as the numbers of from, kind and to. Each has its
-/// properties, or nothing when it says that the other end has them.
-priv fn check_lists(numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str) -> Map<str, Option<str>> fails { Error } {
+/// properties and their length, or nothing when it says that the other end has them.
+priv fn check_lists(s: Sizes, numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str) -> Map<str, Option<(str, u64)>> fails { Error } {
     let props: Map<Vec<u8>, Vec<u8>> = Map.new()
     for r in all { if r.key[0] == props_tag(tag) { props.insert(r.key.clone(), r.value.clone()) } }
-    let out: Map<str, Option<str>> = Map.new()
+    let out: Map<str, Option<(str, u64)>> = Map.new()
     // The list that isn't over yet, how many of its pieces came by, and the highest number so far.
     let list: Vec<u8> = []
     let pieces: u64 = 0
@@ -80,13 +87,14 @@ priv fn check_lists(numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str)
             before = 0
             list = move this
         }
-        let node = std.bytes.load_u32_be(r.key.view_of(), 1)
-        let kind = kind_in(r.key.view_of())?.number
-        let highest = node_at_end(r.key.view_of()).number
+        let says = piece_key(r.key.view_of())?
+        let node = says.node.number
+        let kind = says.kind.number
+        let highest = says.highest
         let at: u64 = 0
         let head = read_count(r.value.view_of(), mut at)?
         let others: Vec<NodeRef> = []
-        if !unpack(r.value.view_of(), at, mut others) { wrong.push("a piece that can't be read\n") }
+        unpack(r.value.view_of(), at, 1, LAST_PIECE - 1, mut others)?
         if !numbers.contains(node) { wrong.push("links of node $node, which is gone\n") }
         if others.is_empty() && (highest != LAST_PIECE || pieces == 0) { wrong.push("an empty piece\n") }
         if head / 2 != (if highest == LAST_PIECE { pieces } else { 0 }) { wrong.push("a piece that says ${head / 2} come before it, not $pieces\n") }
@@ -98,6 +106,8 @@ priv fn check_lists(numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str)
         if record is .Some(bytes) { p.bytes.push_bytes(bytes) }
         start_props(mut p)?
         let any: bool = false
+        let used: Set<str> = Set.new()
+        let start = p.at
         for other in others {
             if other.number <= before || other.number > highest { wrong.push("number ${other.number} after $before in a piece up to $highest\n") }
             before = other.number
@@ -105,10 +115,25 @@ priv fn check_lists(numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str)
             let bytes = std.bytes.Bytes.new()
             let here = next_props(mut p, mut bytes)?
             any = any || !here || !bytes.is_empty()
-            let name = if tag == 'o' { "$node $kind ${other.number}" } else { "${other.number} $kind $node" }
-            out.insert(name, if here { .Some(std.text.show(read_props(bytes.view_of())?)) } else { .None })
+            let link = if tag == 'o' { "$node $kind ${other.number}" } else { "${other.number} $kind $node" }
+            let props = read_props(bytes.view_of())?
+            for prop in props { let _ = used.insert(prop.name.clone()) }
+            if tag == 'i' && bytes.len() > s.far_props { wrong.push("$link has long properties at both ends\n") }
+            out.insert(link, if here { .Some((std.text.show(props), bytes.len())) } else { .None })
         }
         if head & 1 == 1 && (!any || p.at != p.bytes.len()) { wrong.push("a record with properties that doesn't fit its piece\n") }
+        if others.len() > s.piece { wrong.push("a piece with ${others.len()} links\n") }
+        // Packed, the properties of a link can take a few bytes more than they were counted for.
+        if others.len() > 1 && p.at - start > s.piece_bytes + others.len() * 6 { wrong.push("a piece with ${p.at - start} bytes of properties\n") }
+        // When only the number of links decides where a list is cut, no piece but the last one is small.
+        if s.piece_bytes >= MANY_BYTES && highest != LAST_PIECE && others.len() < s.piece / 4 { wrong.push("a small piece with ${others.len()} links that wasn't joined\n") }
+        let names: u64 = 0
+        let unused: bool = false
+        for (from, to) in p.names {
+            names += to - from
+            unused = unused || !used.contains(text_of(p.bytes.view_range(from, to))?)
+        }
+        if unused && names * 4 > p.bytes.len() { wrong.push("names that no link uses take $names of ${p.bytes.len()} bytes\n") }
         before = highest
         pieces += 1
         if highest == LAST_PIECE { pieces = 0 }
@@ -118,22 +143,26 @@ priv fn check_lists(numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str)
     out
 }
 
+/// So many bytes of properties that none of the small tests ever cuts a piece because of them.
+priv const MANY_BYTES: u64 = 1_000_000
+
 /// What is wrong with the store, or with what is in memory. Empty when all is well.
 priv fn faults_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let wrong: str = ""
     let all = every_record(g)?
     let numbers = check_ids_kept(g, all, mut wrong)?
     check_records(numbers, all, mut wrong)?
-    let out = check_lists(numbers, all, 'o', mut wrong)?
-    let back = check_lists(numbers, all, 'i', mut wrong)?
+    let out = check_lists(g.sizes, numbers, all, 'o', mut wrong)?
+    let back = check_lists(g.sizes, numbers, all, 'i', mut wrong)?
     if out.len() != back.len() { wrong.push("${out.len()} links, but ${back.len()} backwards\n") }
     let counts: Map<u32, u64> = Map.new()
     for name in out.keys_view() {
         let here = out.lookup(name) ?? .None
-        let there: Option<str> = back.lookup(name) ?? .None
+        let there = back.lookup(name) ?? .None
         if here is .None { wrong.push("$name starts at a node that doesn't have its properties\n") }
         if !back.contains(name) { wrong.push("$name isn't there backwards\n") }
         if there is .Some(_) && there != here { wrong.push("$name has other properties backwards\n") }
+        if there is .None && here is .Some((_, len)) && len <= g.sizes.far_props { wrong.push("$name has short properties at only one end\n") }
         let kind = std.num.parse_u64(name.split(" ")[1]) ?? 0
         counts.insert(kind.to_u32(), (counts.lookup(kind.to_u32()) ?? 0) + 1)
     }
@@ -149,12 +178,15 @@ priv fn faults_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
             let name = text_of(key[1..key.len])?
             if counts.lookup(number) != .Some(links) { wrong.push("$name should have $links links\n") }
             if number == 0 || number >= g.next_kind { wrong.push("$name has a number that wasn't given out\n") }
-            if find_kind(g, name) != .Some(KindRef { number }) || kind_name(g, KindRef { number }) != name { wrong.push("$name isn't known in memory\n") }
+            if find_kind(g, name) != .Some(KindRef { number }) || kind_name(g, KindRef { number })? != name { wrong.push("$name isn't known in memory\n") }
         }
     }
     if kinds != counts.len() || g.kinds.by_name.len() != kinds || g.kinds.names.len() != kinds { wrong.push("$kinds kinds of link, but ${counts.len()} with links\n") }
     wrong
 }
+
+/// Whether the files that `kv` made since the graph was opened are mapped. It starts a new log with each.
+priv fn is_mapped(g: Graph) -> bool { g.log == g.db.stats().wal_id }
 
 /// Everything in a model as text, whatever order it was added in.
 priv fn picture(m: Model) -> str {
@@ -167,7 +199,7 @@ priv fn picture(m: Model) -> str {
 /// Everything in a graph, in the same form.
 priv fn picture_of(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let m = Model { nodes: Map.new(), links: [] }
-    each_node(g) { n => m.nodes.insert(n.id.clone(), n.clone()); .None }?
-    each_link(g) { l => m.links.push(l.clone()); .None }?
+    each_node(g) { n => m.nodes.insert(n.id.clone(), n.clone()); .Ok(()) }?
+    each_link(g) { l => m.links.push(l.clone()); .Ok(()) }?
     picture(m)
 }

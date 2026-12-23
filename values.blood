@@ -57,6 +57,8 @@ priv fn read_long_count(src: [u8], mut at: u64) -> u64 fails { Error } {
     loop {
         if at >= src.len || shift > 63 { fail damaged("count") }
         let b = src[at].to_u64()
+        // Only the lowest bit of a tenth byte fits.
+        if shift == 63 && b > 1 { fail damaged("count") }
         at += 1
         n = n | ((b & 127) << shift)
         if b < 128 { return n }
@@ -112,7 +114,8 @@ priv fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
     push_sized(mut out, text)
 }
 
-/// Moves `at` past the stored value that starts there.
+/// Moves `at` past the stored value that starts there. A list in a list is never stored, so a damaged
+/// record can't make this go deep.
 priv fn skip_value(src: [u8], mut at: u64) fails { Error } {
     if at >= src.len { fail damaged("value") }
     let tag = src[at]
@@ -123,7 +126,10 @@ priv fn skip_value(src: [u8], mut at: u64) fails { Error } {
         FLOAT => at += 8
         DATE => at += 4
         FALSE | TRUE => {}
-        LIST => for _ in 0..read_count(src, mut at)? { skip_value(src, mut at)? }
+        LIST => for _ in 0..read_count(src, mut at)? {
+            if at < src.len && src[at] == LIST { fail damaged("value") }
+            skip_value(src, mut at)?
+        }
         _ => fail damaged("value")
     }
     if at > src.len { fail damaged("value") }
@@ -146,6 +152,7 @@ priv fn read_value(src: [u8], mut at: u64) -> Value fails { Error } {
         FLOAT => .Float(stored_float(src, inside)?)
         DATE => {
             let d = std.bytes.load_u32_be(src, inside)
+            if d >> 9 > 9999 { fail damaged("date") }
             .Date(Date { year: (d >> 9).to_u16(), month: ((d >> 5) & 15).to_u8(), day: (d & 31).to_u8() })
         }
         LIST => {
@@ -159,7 +166,10 @@ priv fn read_value(src: [u8], mut at: u64) -> Value fails { Error } {
 
 priv fn value_of(stored: [u8]) -> Value fails { Error } {
     let at: u64 = 0
-    read_value(stored, mut at)?
+    let value = read_value(stored, mut at)?
+    // Nothing was stored that breaks these rules.
+    try { check_value(value)? } catch { _ => fail damaged("value") }
+    value
 }
 
 /// Adds the sorted form of the stored value that starts at `at`.
@@ -253,6 +263,13 @@ priv fn find_prop(props: [u8], name: str) -> Option<[u8]> from { props } fails {
         if found { return .Some(props[from..at]) }
     }
     .None
+}
+
+/// The properties of a link that were stored like this. Those of a node go through [[to_node]].
+priv fn link_props(props: [u8]) -> Vec<Prop> fails { Error } {
+    let out = read_props(props)?
+    try { let _ = check_props(out)? } catch { _ => fail damaged("link") }
+    out
 }
 
 priv fn read_props(props: [u8]) -> Vec<Prop> fails { Error } {

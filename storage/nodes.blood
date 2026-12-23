@@ -9,10 +9,12 @@ priv struct Hit { priv node: NodeRef, priv sure: bool }
 /// Adds the next nodes in the range, at most `max`, and returns how many.
 priv fn next_nodes(g: Graph, mut r: Range, max: u64, mut into: Vec<Hit>) -> u64 needs { std.sys.Fs } fails { Error } {
     let head = r.value_at
-    scan(g, mut r, max, { k, _ =>
-        into.push(Hit { node: node_at_end(k), sure: head == 0 || k.len - AFTER_VALUE - head < MAX_INDEXED })
+    scan(g, mut r, max, { k, _ => try {
+        let node = node_found(k)?
+        if k.len < head + AFTER_VALUE || !is_node(g.ids, node) { fail damaged("index") }
+        into.push(Hit { node, sure: head == 0 || k.len - AFTER_VALUE - head < MAX_INDEXED })
         true
-    })?
+    } })?
 }
 
 /// Records of nodes or links, one after the other.
@@ -39,11 +41,13 @@ priv fn clear_records(mut r: Records) {
 /// Adds the record of the next nodes in a range from [[all_nodes]], at most `max`, and returns how
 /// many. It stops early once the records take a lot of memory.
 priv fn next_records(g: Graph, mut r: Range, max: u64, mut into: Vec<Hit>, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
-    scan(g, mut r, max, { k, v =>
-        into.push(Hit { node: node_at_end(k), sure: true })
+    scan(g, mut r, max, { k, v => try {
+        let node = node_in(k)?
+        if !is_node(g.ids, node) { fail damaged("node") }
+        into.push(Hit { node, sure: true })
         add_record(mut records, v)
         records.bytes.len() < g.sizes.bytes
-    })?
+    } })?
 }
 
 /// Reads the record of a node into `out`.
@@ -89,15 +93,16 @@ priv fn sweep(g: Graph, nodes: [NodeRef], mut into: Records) -> u64 needs { std.
     let passed: u64 = 0
     let range = all_nodes()
     set_node_key(mut range.from, nodes[0])
-    let _ = scan(g, mut range, std.u64.MAX, { k, v =>
+    let _ = scan(g, mut range, std.u64.MAX, { k, v => try {
         passed += 1
-        while done < nodes.len && node_at_end(k) == nodes[done] && into.bytes.len() < g.sizes.bytes {
+        let node = node_in(k)?
+        while done < nodes.len && node == nodes[done] && into.bytes.len() < g.sizes.bytes {
             add_record(mut into, v)
             done += 1
             passed = 0
         }
         done < nodes.len && passed <= MAX_PASSED && into.bytes.len() < g.sizes.bytes
-    })?
+    } })?
     done
 }
 
@@ -123,7 +128,10 @@ priv fn read_labels(record: [u8]) -> Vec<str> fails { Error } {
 }
 
 priv fn to_node(id: str, record: [u8]) -> Node fails { Error } {
-    Node { id: id.clone(), labels: read_labels(record)?, props: read_props(node_props(record)?)? }
+    let n = Node { id: id.clone(), labels: read_labels(record)?, props: read_props(node_props(record)?)? }
+    // Nothing was stored that breaks these rules.
+    try { check_node(n)? } catch { _ => fail damaged("node") }
+    n
 }
 
 /// Adds the record of a node.

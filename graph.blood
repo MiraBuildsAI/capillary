@@ -37,6 +37,8 @@ priv struct Sizes {
     priv spare: u64 = 512
     /// Records that are read together stop when they hold this many bytes, although one can be bigger.
     priv bytes: u64 = 4_194_304
+    /// How many links are read before their properties are, when all of them are read.
+    priv waiting: u64 = 65_536
     /// The most links in one piece of a list, and about how many bytes of properties.
     priv piece: u64 = 256
     priv piece_bytes: u64 = 4096
@@ -48,9 +50,11 @@ priv struct Sizes {
 /// version of capillary made it.
 ///
 /// This reads the id of every node, and keeps them in memory.
-pub fn Graph.open(dir: str) -> Graph needs { std.sys.Fs } fails { Error } {
+pub fn Graph.open(dir: str) -> Graph needs { std.sys.Fs } fails { Error } { open_graph(dir, store_config())? }
+
+priv fn open_graph(dir: str, config: kv.Config) -> Graph needs { std.sys.Fs } fails { Error } {
     // Mapped files make looking up one record several times faster. They never change once written.
-    let db = try { kv.KvDb.open_mapped(dir, store_config())? } catch { e => fail .Storage { cause: e } }
+    let db = try { kv.KvDb.open_mapped(dir, config)? } catch { e => fail .Storage { cause: e } }
     let g = Graph { db: move db }
     g.log = g.db.stats().wal_id
     try {
@@ -90,7 +94,7 @@ pub fn Graph.link(mut g: Graph, from: str, kind: str, to: str) -> Option<Link> n
     let .Some(k) = find_kind(g, kind) else { return .None }
     let found = std.bytes.Bytes.new()
     if !read_link(mut g, a, k, b, mut found)? { return .None }
-    .Some(Link { from: from.clone(), kind: kind.clone(), to: to.clone(), props: read_props(found.view_of())? })
+    .Some(Link { from: from.clone(), kind: kind.clone(), to: to.clone(), props: link_props(found.view_of())? })
 }
 
 /// The ids of every node with this label, sorted.
@@ -99,7 +103,7 @@ pub fn Graph.labelled(g: Graph, label: str) -> Vec<str> needs { std.sys.Fs } fai
     let hits: Vec<Hit> = []
     let _ = next_nodes(g, mut range, std.u64.MAX, mut hits)?
     let nodes: Vec<NodeRef> = [hit.node for hit in hits]
-    sorted_ids(g, nodes)
+    sorted_ids(g, nodes)?
 }
 
 /// The ids of every node whose property `name` equals this value, sorted. `Int(1)` also finds
@@ -113,7 +117,7 @@ pub fn Graph.find(mut g: Graph, name: str, value: Value) -> Vec<str> needs { std
     let _ = next_nodes(g, mut range, std.u64.MAX, mut hits)?
     let out: Vec<NodeRef> = []
     for hit in hits { if hit.sure || holds_value(mut g, hit.node, name, want)? { out.push(hit.node) } }
-    sorted_ids(g, out)
+    sorted_ids(g, out)?
 }
 
 priv fn holds_value(mut g: Graph, node: NodeRef, name: str, want: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
@@ -138,7 +142,7 @@ priv fn other_ends(mut g: Graph, id: str, kind: str, back: bool) -> Vec<str> nee
     let range = links_at(node, .Some(k), back)
     let links = Links {}
     let _ = next_links(mut g, mut range, std.u64.MAX, false, false, mut links)?
-    sorted_ids(g, links.others)
+    sorted_ids(g, links.others)?
 }
 
 /// Writes one change, completely or not at all. Removing something that isn't there does nothing.

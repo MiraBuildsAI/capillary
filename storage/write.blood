@@ -11,6 +11,8 @@ priv struct Builder {
     priv arriving: Vec<Edit> = []
     /// How many links of each kind are added and removed.
     priv counts: Map<u32, (u64, u64)> = Map.new()
+    /// Every kind that will have more or fewer links than before.
+    priv changed: Vec<(str, LinkKind)> = []
     priv work: ListWork = ListWork {}
 }
 
@@ -19,7 +21,7 @@ priv fn write(mut g: Graph, p: Pending) needs { std.sys.Fs } fails { Error } {
     let b = Builder {}
     add_nodes(mut g, mut b, p)?
     add_links(mut g, mut b, p, 0, p.links.len(), std.u64.MAX)?
-    add_counters(mut b, g, p)
+    add_counters(mut b, g, p)?
     commit(mut g, p, b, true)?
 }
 
@@ -31,7 +33,7 @@ priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u
     if !p.nodes.is_empty() {
         let b = Builder {}
         add_nodes(mut g, mut b, p)?
-        add_counters(mut b, g, p)
+        add_counters(mut b, g, p)?
         commit(mut g, p, b, true)?
         written += b.batch.byte_len()
         saved.nodes += p.puts
@@ -47,7 +49,7 @@ priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u
             size = (to - from + 1) / 2
             continue
         }
-        add_counters(mut b, g, p)
+        add_counters(mut b, g, p)?
         commit(mut g, p, b, false)?
         written += b.batch.byte_len()
         saved.links += to - from
@@ -130,8 +132,9 @@ priv fn add_links(mut g: Graph, mut b: Builder, p: Pending, from: u64, to: u64, 
 }
 
 /// Adds how many links of each kind there will be, and the next numbers.
-priv fn add_counters(mut b: Builder, g: Graph, p: Pending) {
-    for (name, kind) in changed_kinds(b, g, p) {
+priv fn add_counters(mut b: Builder, g: Graph, p: Pending) fails { Error } {
+    b.changed = changed_kinds(b, g, p)?
+    for (name, kind) in b.changed {
         set_kind_key(mut b.key, name)
         if kind.links == 0 { b.batch.delete(b.key.view_of()) } else { b.batch.put(b.key.view_of(), kind_record(kind)) }
     }
@@ -142,17 +145,18 @@ priv fn add_counters(mut b: Builder, g: Graph, p: Pending) {
     b.batch.put(b"c", next.view_of())
 }
 
-/// Every kind that will have more or fewer links than before.
-priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> {
+priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> fails { Error } {
+    let names: Map<u32, str> = Map.new()
+    p.kinds.for_each { name, number => names.insert(number, name.clone()) }
     let out: Vec<(str, LinkKind)> = []
-    b.counts.for_each { number, n =>
-        let (added, removed) = n
-        if added != removed {
-            let name = kind_name(g, KindRef { number })
-            if name.is_empty() { p.kinds.for_each { new, given => if given == number { name = new.clone() } } }
-            let links: u64 = if g.kinds.by_name.get_view_str(name) is .Some(kind) { kind.links } else { 0 }
-            out.push((name, LinkKind { number, links: links + added - removed }))
-        }
+    for number in b.counts.keys_view() {
+        let (added, removed) = b.counts.lookup(number) ?? (0, 0)
+        if added == removed { continue }
+        let name = names.lookup(number) ?? kind_name(g, KindRef { number })?
+        let before: u64 = if g.kinds.by_name.get_view_str(name) is .Some(kind) { kind.links } else { 0 }
+        let links = before.saturating_add(added)
+        if removed > links { fail damaged("kind of link") }
+        out.push((name, LinkKind { number, links: links - removed }))
     }
     out
 }
@@ -168,7 +172,7 @@ priv fn commit(mut g: Graph, p: Pending, b: Builder, with_nodes: bool) needs { s
         for e in edits { if e.stored != 0 && e.number != e.stored { drop_id(mut g.ids, NodeRef { number: e.stored }) } }
         for i in 0..edits.len { if edits[i].number != 0 && edits[i].number != edits[i].stored { add_id(mut g.ids, NodeRef { number: edits[i].number }, ids[i]) } }
     }
-    for (name, kind) in changed_kinds(b, g, p) { set_kind(mut g.kinds, name, kind) }
+    for (name, kind) in b.changed { set_kind(mut g.kinds, name, kind) }
     g.next_node = p.next_node
     g.next_kind = p.next_kind
     map_new_tables(mut g)

@@ -14,14 +14,14 @@ pub fn Graph.save_json(g: Graph, path: str) needs { std.sys.Fs } fails { Error }
     let file = create(path)?
     let out = std.bytes.Bytes.new()
     try {
-        each_node(g, { n =>
+        each_node(g, { n => try {
             json_node(mut out, n)
-            write_ready(file, path, mut out)
-        })?
-        each_link(g, { l =>
+            write_ready(file, path, mut out)?
+        } })?
+        each_link(g, { l => try {
             json_link(mut out, l)
-            write_ready(file, path, mut out)
-        })?
+            write_ready(file, path, mut out)?
+        } })?
     } catch { e => {
         file.abort()
         fail e
@@ -35,24 +35,23 @@ pub fn Graph.save_json(g: Graph, path: str) needs { std.sys.Fs } fails { Error }
 /// `Graph.save_json` can save those.
 pub fn Graph.save_nodes(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
     let names: Set<str> = Set.new()
-    each_node(g, { n =>
+    each_node(g, { n => try {
         note_columns(mut names, n.props)
-        for label in n.labels { if label.contains(";") { return .Some(.BadName { name: label.clone() }) } }
-        .None
-    })?
+        for label in n.labels { if label.contains(";") { fail .BadName { name: label.clone() } } }
+    } })?
     let columns = Columns.new(names)
     let file = create(path)?
     let out = std.bytes.Bytes.new()
     out.push_str("id,labels")
     columns.write_names(mut out)
     try {
-        each_node(g, { n =>
+        each_node(g, { n => try {
             csv_cell(mut out, n.id)
             out.push_byte(',')
             if !n.labels.is_empty() { csv_cell(mut out, std.text.join(n.labels, ";")) }
             columns.write_row(mut out, n.props)
-            write_ready(file, path, mut out)
-        })?
+            write_ready(file, path, mut out)?
+        } })?
     } catch { e => {
         file.abort()
         fail e
@@ -63,25 +62,22 @@ pub fn Graph.save_nodes(g: Graph, path: str) needs { std.sys.Fs } fails { Error 
 /// Saves the links to a CSV file, with one column for each property.
 pub fn Graph.save_links(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
     let names: Set<str> = Set.new()
-    each_link(g, { l =>
-        note_columns(mut names, l.props)
-        .None
-    })?
+    each_link(g, { l => note_columns(mut names, l.props); .Ok(()) })?
     let columns = Columns.new(names)
     let file = create(path)?
     let out = std.bytes.Bytes.new()
     out.push_str("from,kind,to")
     columns.write_names(mut out)
     try {
-        each_link(g, { l =>
+        each_link(g, { l => try {
             csv_cell(mut out, l.from)
             out.push_byte(',')
             csv_cell(mut out, l.kind)
             out.push_byte(',')
             csv_cell(mut out, l.to)
             columns.write_row(mut out, l.props)
-            write_ready(file, path, mut out)
-        })?
+            write_ready(file, path, mut out)?
+        } })?
     } catch { e => {
         file.abort()
         fail e
@@ -89,29 +85,29 @@ pub fn Graph.save_links(g: Graph, path: str) needs { std.sys.Fs } fails { Error 
     finish_file(move file, path, out)?
 }
 
-/// Visits every node. The visitor stops the walk by returning a failure.
-priv fn each_node(g: Graph, visit: Node -> Option<Error>) needs { std.sys.Fs } fails { Error } {
-    each_record(g, all_nodes(), { k, v => try { visit(to_node(id_of(g, node_at_end(k)), v)?) } catch { e => .Some(e) } })?
+/// Visits every node, until a visit fails.
+priv fn each_node(g: Graph, visit: Node -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    each_record(g, all_nodes(), { k, v => try {
+        visit(to_node(id_of(g, node_in(k)?)?, v)?)?
+        n += 1
+    } })?
+    if n != g.ids.nodes { fail damaged("node") }
 }
 
-/// Visits every link, in order of where it starts.
-priv fn each_link(g: Graph, visit: Link -> Option<Error>) needs { std.sys.Fs } fails { Error } {
-    each_piece(g) { from, kind, others, props =>
-        let l = Link { from: id_of(g, from), kind: kind_name(g, kind), to: "" }
-        let wrong: Option<Error> = .None
-        let bytes = std.bytes.Bytes.new()
+/// Visits every link, in order of where it starts, until a visit fails.
+priv fn each_link(g: Graph, visit: Link -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    each_piece(g) { from, kind, others, props => try {
+        let l = Link { from: id_of(g, from)?, kind: kind_name(g, kind)?, to: "" }
         for to in others {
             bytes.clear()
-            l.to = id_of(g, to)
-            try {
-                if !next_props(mut props, mut bytes)? { fail damaged("link") }
-                l.props = read_props(bytes.view_of())?
-                wrong = visit(l)
-            } catch { e => wrong = .Some(e) }
-            if wrong is .Some(_) { break }
+            l.to = id_of(g, to)?
+            if !next_props(mut props, mut bytes)? { fail damaged("link") }
+            l.props = link_props(bytes.view_of())?
+            visit(l)?
         }
-        wrong
-    }?
+    } }?
 }
 
 priv fn create(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Error } {
@@ -125,24 +121,20 @@ priv fn create(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Err
     } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
 }
 
-priv fn write_out(file: std.sys.AtomicFile, path: str, mut out: std.bytes.Bytes) -> Option<Error> needs { std.sys.Fs } {
-    let done: Result<(), std.sys.IoError> = try file.write_all(out.view_of())
+priv fn write_out(file: std.sys.AtomicFile, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    try { file.write_all(out.view_of())? } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
     out.clear()
-    match done {
-        .Ok(_) => .None
-        .Err(e) => .Some(.File { path: path.clone(), kind: e.kind })
-    }
 }
 
-priv fn write_ready(file: std.sys.AtomicFile, path: str, mut out: std.bytes.Bytes) -> Option<Error> needs { std.sys.Fs } {
-    if out.len() < SAVE_BYTES { .None } else { write_out(file, path, mut out) }
+priv fn write_ready(file: std.sys.AtomicFile, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if out.len() >= SAVE_BYTES { write_out(file, path, mut out)? }
 }
 
 priv fn finish_file(move file: std.sys.AtomicFile, path: str, move out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
-    if write_out(file, path, mut out) is .Some(e) {
+    try { write_out(file, path, mut out)? } catch { e => {
         file.abort()
         fail e
-    }
+    } }
     try { file.commit_durable_staged(.Stable)? } catch { e => {
         if e.is_published() { fail .Unconfirmed { path: path.clone() } }
         fail .File { path: path.clone(), kind: std.sys.AtomicCommitError.into_io_error(move e).kind }

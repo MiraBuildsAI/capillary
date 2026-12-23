@@ -16,6 +16,7 @@ priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     if fetch(mut g, key, mut found)? {
         let at: u64 = 0
         let version = read_count(found.view_of(), mut at)?
+        if at != found.len() { fail damaged("version") }
         if version != VERSION { fail .OtherVersion { found: version, needed: VERSION } }
         return
     }
@@ -29,7 +30,9 @@ priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     try { g.db.write_batch(batch)? } catch { e => fail .Storage { cause: e } }
 }
 
-/// Reads the next numbers, the kinds of link, and the id of every node.
+/// Reads the next numbers, the kinds of link, and the id of every node. Each number has to be one that
+/// was given out, and only once. Or else two nodes would become one, or a new node would get the links
+/// of an older one.
 priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     let key = std.bytes.Bytes.new()
     key.push_byte('c')
@@ -38,22 +41,32 @@ priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
         if found.len() != 8 { fail damaged("counters") }
         g.next_node = std.bytes.load_u32_be(found.view_of(), 0)
         g.next_kind = std.bytes.load_u32_be(found.view_of(), 4)
+        if g.next_node == 0 || g.next_kind == 0 { fail damaged("counters") }
     }
     let kinds = Kinds {}
-    each_record(g, everything_in('k'), { k, v =>
-        try {
-            let at: u64 = 0
-            let number = read_count(v, mut at)?.to_u32()
-            set_kind(mut kinds, text_of(k[1..k.len])?, LinkKind { number, links: read_count(v, mut at)? })
-            .None
-        } catch { e => .Some(e) }
-    })?
+    each_record(g, everything_in('k'), { k, v => try {
+        let at: u64 = 0
+        let number = read_count(v, mut at)?
+        let links = read_count(v, mut at)?
+        let name = stored_name(k[1..k.len])?
+        if at != v.len || links == 0 || number == 0 || number >= g.next_kind.to_u64() || kinds.names.contains(number.to_u32()) { fail damaged("kind of link") }
+        set_kind(mut kinds, name, LinkKind { number: number.to_u32(), links })
+    } })?
     g.kinds = move kinds
     let ids = Ids {}
-    each_record(g, all_ids(), { k, v =>
-        if v.len != 4 { return .Some(damaged("id")) }
-        add_id(mut ids, NodeRef { number: std.bytes.load_u32_be(v, 0) }, k[1..k.len])
-        .None
-    })?
+    each_record(g, all_ids(), { k, v => try {
+        if v.len != 4 { fail damaged("id") }
+        let node = NodeRef { number: std.bytes.load_u32_be(v, 0) }
+        if node.number == 0 || node.number >= g.next_node || is_node(ids, node) { fail damaged("id") }
+        let _ = stored_name(k[1..k.len])?
+        add_id(mut ids, node, k[1..k.len])
+    } })?
     g.ids = move ids
+}
+
+/// An id or the name of a kind, as it's in a key.
+priv fn stored_name(bytes: [u8]) -> str fails { Error } {
+    let name = text_of(bytes)?
+    try { check_name(name)? } catch { _ => fail damaged("name") }
+    name
 }
