@@ -176,7 +176,7 @@ priv fn last_part(key: [u8]) -> u64 { if std.bytes.rfind_byte(key, 0) is .Some(a
 
 /// A node that a range led to. When it isn't `sure`, the value was too long for its key and the node
 /// has to be read.
-priv struct Hit { node: NodeRef, sure: bool }
+priv struct Hit { priv node: NodeRef, priv sure: bool }
 
 /// Adds the next nodes in the range, at most `max`, and returns how many.
 priv fn next_nodes(g: Graph, mut r: Range, max: u64, mut into: Vec<Hit>) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -244,11 +244,19 @@ priv fn find_node(mut g: Graph, id: str) -> Option<NodeRef> needs { std.sys.Fs }
 
 /// Adds the record of each of these nodes, in the same order.
 priv fn read_nodes(mut g: Graph, nodes: [NodeRef], mut into: Records) needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    // Reading on is about ten times faster than looking up the next one, but starting costs as much as
+    // ten lookups. So it goes on for as long as that pays off.
+    while nodes.len - done >= SWEEP {
+        let n = sweep(g, nodes[done..nodes.len], mut into)?
+        done += n
+        if n < SWEEP { break }
+    }
     let key = std.bytes.Bytes.new()
     let found = std.bytes.Bytes.new()
-    for i in 0..nodes.len {
+    for i in done..nodes.len {
         // Many links to one node often come one after the other.
-        if i == 0 || nodes[i] != nodes[i - 1] {
+        if i == done || nodes[i] != nodes[i - 1] {
             key.clear()
             key.push_str("n\0")
             push_id(mut key, nodes[i])
@@ -256,6 +264,33 @@ priv fn read_nodes(mut g: Graph, nodes: [NodeRef], mut into: Records) needs { st
         }
         add_record(mut into, found.view_of())
     }
+}
+
+/// How many nodes a sweep has to find to be worth its start.
+priv const SWEEP: u64 = 32
+
+/// How many nodes in a row that nobody asked for a sweep passes before it gives up.
+priv const MAX_PASSED: u64 = 8
+
+/// Reads on from the first of these nodes, and adds the records of those that come next. Returns how
+/// many of them it found, which is fewer when they aren't in order or far apart.
+priv fn sweep(g: Graph, nodes: [NodeRef], mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    let passed: u64 = 0
+    let from = key_of("n", nodes[0].id)
+    let end = all_nodes()
+    let _ = try {
+        g.db.scan_each_while(.Some(from.view_of()), .Some(end.to.view_of()), { k, v =>
+            passed += 1
+            while done < nodes.len && std.bytes.eq(k[2..k.len], nodes[done].id) {
+                add_record(mut into, v)
+                done += 1
+                passed = 0
+            }
+            done < nodes.len && passed <= MAX_PASSED
+        })?
+    } catch { e => fail .Storage { cause: e } }
+    done
 }
 
 /// The part of a node's record that holds its properties.
@@ -312,9 +347,9 @@ priv fn links_at(node: NodeRef, kind: Option<str>, back: bool) -> LinkRange {
 
 /// Some links of one node, with what was asked for about each of them.
 priv struct Links {
-    others: Vec<NodeRef> = []
-    kinds: Vec<str> = []
-    props: Records = Records {}
+    priv others: Vec<NodeRef> = []
+    priv kinds: Vec<str> = []
+    priv props: Records = Records {}
 }
 
 /// Replaces `into` with the next links in the range, at most `max`, and returns how many. Leaves out
@@ -473,6 +508,6 @@ priv fn remove_links_of(mut g: Graph, mut e: Edits, id: str) needs { std.sys.Fs 
     }
 }
 
-priv fn write(mut g: Graph, e: Edits) needs { std.sys.Fs } fails { Error } {
-    try { g.db.write_batch(e.batch)? } catch { e => fail .Storage { cause: e } }
+priv fn write(mut g: Graph, edits: Edits) needs { std.sys.Fs } fails { Error } {
+    try { g.db.write_batch(edits.batch)? } catch { e => fail .Storage { cause: e } }
 }

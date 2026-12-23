@@ -1,23 +1,23 @@
 /// Collects what a walk ends at, and turns it into ids, rows or groups.
 namespace capillary
 
-/// One answer. `key` holds the values to sort by in their sorted form.
-priv struct Kept { key: Vec<u8>, id: str, cells: Vec<Option<Value>>, ways: u64 }
+/// One answer. `key` holds the values to sort by in their sorted form, and then what decides a tie.
+priv struct Kept { priv key: Vec<u8>, priv id: str, priv cells: Vec<Option<Value>>, priv ways: u64 }
 
 /// Rows with the same values, and what was added up so far for the other columns.
-priv struct Group { cells: Vec<Vec<u8>>, totals: Vec<Total> }
+priv struct Group { priv cells: Vec<Vec<u8>>, priv totals: Vec<Total> }
 
 priv struct Answer {
-    kept: Vec<Kept> = []
+    priv kept: Vec<Kept> = []
     /// How many answers `kept` stands for, counting each way.
-    len: u64 = 0
+    priv len: u64 = 0
     /// Nothing that sorts after this can still be among the first answers.
-    worst: Option<(Vec<u8>, str)> = .None
+    priv worst: Option<Vec<u8>> = .None
     /// The ids that were already given, when the walk may come across them again.
-    seen: Set<NodeRef> = Set.new()
+    priv seen: Set<NodeRef> = Set.new()
     /// Where to find each group, by the sorted form of its values.
-    index: Map<Vec<u8>, u64> = Map.new()
-    groups: Vec<Group> = []
+    priv index: Map<Vec<u8>, u64> = Map.new()
+    priv groups: Vec<Group> = []
 }
 
 /// Adds the places in `passed` to the answer. Returns false when there are enough.
@@ -125,13 +125,14 @@ priv fn add_kept(plan: Plan, mut a: Answer, cells: Records, mut key: std.bytes.B
     let out: view Output = plan.output
     if out.shape is .Ids && plan.early && !a.seen.insert(place.at.clone()) { return }
     key.clear()
-    push_order(mut key, out.order, cells)?
-    if !place.marks.is_empty() {
+    // What stops early isn't sorted.
+    if !plan.early {
+        push_order(mut key, out.order, cells)?
         // Ties go by the id of the node, and then by everything that has a name.
         push_id(mut key, place.at)
         for mark in place.marks { push_mark(mut key, mark) }
+        if a.worst is .Some(worst) && !(std.bytes.cmp(key.view_of(), worst) is .Less) { return }
     }
-    if a.worst is .Some(w) && !(compare_keys(key.view_of(), id_of(place.at), w.0, w.1) is .Less) { return }
     let values: Vec<Option<Value>> = []
     if out.shape is .Rows { for i in 0..out.shown { values.push(cell_value(record(cells, i))?) } }
     let times: u64 = if plan.counts { ways } else { 1 }
@@ -154,12 +155,27 @@ priv fn push_mark(mut key: std.bytes.Bytes, mark: Mark) {
     }
 }
 
-priv fn compare_keys(a: [u8], a_id: str, b: [u8], b_id: str) -> Ordering {
-    let order = std.bytes.cmp(a, b)
-    if order is .Equal { a_id.cmp(b_id) } else { order }
+/// Sorts the beginnings of the keys, with the place of each answer, because following every key to where
+/// it's stored takes much longer. The first 16 bytes usually say enough.
+priv fn sort_kept(mut kept: Vec<Kept>) {
+    let places = Vec.with_capacity<SortStart>(kept.len())
+    for i in 0..kept.len() { places.push(SortStart { first: eight_bytes(kept[i].key, 0), second: eight_bytes(kept[i].key, 8), at: i }) }
+    places.sort_by { a, b => if a.first != b.first { a.first.cmp(b.first) } else if a.second != b.second { a.second.cmp(b.second) } else { std.bytes.cmp(kept[a.at].key, kept[b.at].key) } }
+    let out = Vec.with_capacity<Kept>(kept.len())
+    for p in places { out.push(std.mem.replace(mut kept[p.at], Kept { key: [], id: "", cells: [], ways: 0 })) }
+    kept = move out
 }
 
-priv fn sort_kept(mut kept: Vec<Kept>) { kept.sort_by { a, b => compare_keys(a.key.view_of(), a.id, b.key.view_of(), b.id) } }
+@derive(Copy)
+priv struct SortStart { priv first: u64, priv second: u64, priv at: u64 }
+
+/// Eight bytes as a number, with zeros after a key that is shorter.
+priv fn eight_bytes(key: [u8], from: u64) -> u64 {
+    if key.len >= from + 8 { return std.bytes.load_u64_be(key, from) }
+    let n: u64 = 0
+    for i in from..from + 8 { n = (n << 8) | (if i < key.len { key[i].to_u64() } else { 0 }) }
+    n
+}
 
 /// Keeps only the first `end` answers, so that sorting a big graph takes little memory when only a few
 /// answers are asked for.
@@ -173,7 +189,7 @@ priv fn drop_worst(mut a: Answer, end: u64) {
     }
     a.kept.truncate(n)
     a.len = len
-    if n > 0 { a.worst = .Some((a.kept[n - 1].key.clone(), a.kept[n - 1].id.clone())) }
+    if n > 0 { a.worst = .Some(a.kept[n - 1].key.clone()) }
 }
 
 priv fn add_to_group(out: Output, mut a: Answer, cells: Records, mut key: std.bytes.Bytes, ways: u64) fails { Error } {

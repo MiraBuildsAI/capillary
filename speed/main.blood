@@ -1,11 +1,13 @@
 /// `speed FOLDER NODES LINKS` makes a graph of people who know each other, loads it into a new
 /// database in FOLDER, and times that and a few questions. The same numbers always make the same graph.
+/// Run it again with the same three, and it asks only the questions.
 ///
 /// Ten people are known by thousands, as in real networks.
 namespace speed
 
 /// A small, repeatable source of random numbers (splitmix64).
-priv struct Dice { state: u64 }
+@derive(Copy)
+priv struct Dice { priv state: u64 }
 
 @overflow(wrap)
 priv fn Dice.roll(mut d: Dice, below: u64) -> u64 {
@@ -59,18 +61,21 @@ priv fn peak_memory() -> str needs { std.sys.Fs } {
     "unknown"
 }
 
-priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.LoadError, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dir)?
-    let db = "$dir/graph"
-    if std.sys.Fs.exists(db)? {
-        say("$db is already there. Give an empty folder.")?
-        return
-    }
+/// How long each of `n` steps took.
+priv fn each(from: u64, n: u64) -> str {
+    let ns = std.perf.now_ns() - from
+    "${ns / std.num.max(n, 1)} ns each"
+}
+
+/// The number in a table with one count.
+priv fn count(rows: [Vec<Option<capillary.Value>>]) -> i64 { if rows[0][0] is .Some(.Int(n)) { n } else { 0 } }
+
+priv fn load(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.LoadError, std.sys.IoError } {
     let file = "$dir/graph.jsonl"
     write_graph(file, nodes, links)?
     say("file          ${std.sys.Fs.stat(file)?.len / 1_000_000} MB")?
 
-    let g = capillary.Graph.open(db)?
+    let g = capillary.Graph.open("$dir/graph")?
     defer g.close_quiet()
     let t = std.perf.now_ns()
     let loaded = g.load_json(file)?
@@ -81,11 +86,18 @@ priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio 
     t = std.perf.now_ns()
     g.save_json("$dir/saved.jsonl")?
     say("save          ${ms(t)}")?
+}
+
+priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.LoadError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    if !std.sys.Fs.exists("$dir/graph")? { load(dir, nodes, links)? }
+    let g = capillary.Graph.open("$dir/graph")?
+    defer g.close_quiet()
 
     // Many different people for each question, so one lucky answer doesn't decide the time.
     let d = Dice { state: 2 }
     let found: u64 = 0
-    t = std.perf.now_ns()
+    let t = std.perf.now_ns()
     for _ in 0..1000 { found += g.targets("p${d.roll(nodes)}", "knows")?.len() }
     say("1000 x who does X know             ${ms(t)}, $found found")?
 
@@ -107,6 +119,43 @@ priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio 
     t = std.perf.now_ns()
     for _ in 0..10 { if g.path("p${d.roll(nodes)}", "knows", "p${d.roll(nodes)}", 6)? is .Some(way) { found += way.len() - 1 } }
     say("10 x shortest way, up to 6 links   ${ms(t)}, $found steps in all")?
+
+    found = 0
+    t = std.perf.now_ns()
+    for _ in 0..100 { found += g.ask(capillary.Query.at("p${d.roll(nodes)}").follow(capillary.Follow.out("knows").keep(.AtLeast("since", .Int(2015)))).out("knows").limit(10))?.len() }
+    say("100 x ten friends of new friends   ${ms(t)}, $found found")?
+
+    let people = capillary.Query.all("Person")
+    found = 0
+    t = std.perf.now_ns()
+    for i in 0..100 { found += g.ask(people.clone().keep(.All([.Is("city", .Text("c$i")), .More("age", .Int(80))])))?.len() }
+    say("100 x who is over 80 in city X     ${ms(t)}, $found found")?
+
+    t = std.perf.now_ns()
+    let old = g.ask(people.clone().keep(.More("age", .Int(88))))?.len()
+    say("who is over 88, with the index     ${ms(t)}, $old found")?
+
+    t = std.perf.now_ns()
+    let oldest = g.rows(people.clone().show([.id(), .prop("age")]).sort_down("age").limit(10))?.len()
+    say("the 10 oldest of everyone          ${ms(t)}, $oldest found")?
+
+    t = std.perf.now_ns()
+    let cities = g.rows(people.clone().show([.prop("city"), .count(), .average("age")]))?.len()
+    say("people and average age, by city    ${ms(t)}, $cities cities, ${each(t, nodes)}")?
+
+    // `Not` can't use the index, so this reads every node.
+    t = std.perf.now_ns()
+    let read = count(g.rows(people.clone().keep(.Not(.AtMost("age", .Int(88)))).show([.count()]))?)
+    say("checking every person              ${ms(t)}, $read found, ${each(t, nodes)}")?
+
+    let all_links = std.num.max(links, 1)
+    t = std.perf.now_ns()
+    let ways = count(g.rows(people.clone().out("knows").show([.count()]))?)
+    say("following every link               ${ms(t)}, $ways found, ${each(t, all_links)}")?
+
+    t = std.perf.now_ns()
+    let new = count(g.rows(people.clone().follow(capillary.Follow.out("knows").keep(.AtLeast("since", .Int(2015)))).show([.count()]))?)
+    say("checking every link                ${ms(t)}, $new found, ${each(t, all_links)}")?
     say("most memory   ${peak_memory()}")?
 }
 
