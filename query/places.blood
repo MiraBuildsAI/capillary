@@ -1,0 +1,111 @@
+/// The places where a walk ends, and what the columns find there.
+namespace capillary
+
+/// Where the walk ended once, with the records that the columns need. `here` is the one of the node itself, with
+/// its properties in `props`, and the others are at `at` in the records of their source.
+priv struct Place { priv node: NodeRef, priv marks: [Mark], priv here: [u8], priv props: [u8], priv sources: [Records], priv at: u64, priv ways: u64 }
+
+priv fn mark_of(p: Place, source: u64) -> Mark { if source == 0 { .Node(p.node) } else { p.marks[source - 1] } }
+
+/// The properties of the node or link that a column is about.
+@inline
+priv fn props_of(p: Place, source: u64) -> [u8] from { p } fails { Error } { if source == 0 { p.props } else { props_there(p, source)? } }
+
+priv fn props_there(p: Place, source: u64) -> [u8] from { p } fails { Error } {
+    let found = record(p.sources[source], p.at)
+    if p.marks[source - 1] is .Link { .. } { found } else { node_props(found)? }
+}
+
+/// The node that a column names by its id, if that's what it does.
+priv fn node_for(p: Place, part: Part) -> Option<NodeRef> {
+    match mark_of(p, part.source) {
+        .Node(node) => if part.field is .Id { .Some(node) } else { .None }
+        .Link { from, to, .. } => if part.field is .From { .Some(from) } else if part.field is .To { .Some(to) } else { .None }
+    }
+}
+
+/// The node behind a source. `plan_for` made sure that nobody asks for the id of a link.
+priv fn node_of(p: Place, source: u64) -> NodeRef {
+    match mark_of(p, source) {
+        .Node(node) => node
+        .Link { from, .. } => from
+    }
+}
+
+/// Adds the stored form of a column that isn't a property.
+priv fn push_cell(g: Graph, mut into: std.bytes.Bytes, out: Output, i: u64, p: Place) fails { Error } {
+    let part: view Part = out.parts[i]
+    if node_for(p, part) is .Some(node) { return push_id_cell(g, mut into, node)? }
+    match mark_of(p, part.source) {
+        .Link { kind, .. } => push_text(mut into, kind_name(g, kind)?)
+        .Node(_) => {
+            let labels = read_labels(if part.source == 0 { p.here } else { record(p.sources[part.source], p.at) })?
+            push_value(mut into, .List([.Text(label.clone()) for label in labels]))
+        }
+    }
+}
+
+priv fn push_id_cell(g: Graph, mut into: std.bytes.Bytes, node: NodeRef) fails { Error } {
+    let id = id_bytes(g.ids, node)
+    if id.len == 0 { fail damaged("node") }
+    push_text(mut into, id)
+}
+
+/// Finds where the stored values of all properties are that the columns need. Each part gets a span.
+priv fn find_cells(mut work: Work, out: Output, p: Place, mut spans: Vec<Span>) needs { Patience } fails { Error } {
+    if spans.len() == 0 { for _ in 0..out.parts.len() { spans.push(Span {}) } }
+    for w in out.wanted { spans.items.set(w.part, Span {}) }
+    for asked in out.asked {
+        let props = props_of(p, asked.source)?
+        let at: u64 = 0
+        let read: u64 = 0
+        let left = asked.to - asked.from
+        while left > 0 && at < props.len {
+            let start = at
+            let name = read_sized(props, mut at)?
+            let value = at
+            step_over(props, mut at)?
+            for i in asked.from..asked.to {
+                let w: view WantedProp = out.wanted[i]
+                // Only a damaged record has the same name twice.
+                if name.len != w.name.len() || !std.bytes.eq(name, w.name) || spans[w.part].to > 0 { continue }
+                spans.items.set(w.part, Span { from: value, to: at })
+                left -= 1
+            }
+            // It jumps over the inside of a long text.
+            read += if props[value] == TEXT { std.num.min(at - start, 64) } else { at - start }
+        }
+        busy(mut work, read * (asked.to - asked.from))?
+    }
+}
+
+/// The stored value of a property that [[find_cells]] found, or nothing when it's missing.
+@inline
+priv fn stored_at(p: Place, source: u64, span: Span) -> [u8] from { p } fails { Error } { if span.to == 0 { b"" } else { props_of(p, source)?[span.from..span.to] } }
+
+/// Adds the stored value of a column, or nothing at all when it has none.
+priv fn add_cell(g: Graph, mut work: Work, mut row: OpenRow, out: Output, i: u64, p: Place) needs { Patience } fails { Error } {
+    let before = row_len(row)
+    if out.parts[i].field is .Prop(_) { add_record(mut row.cells, stored_at(p, out.parts[i].source, row.spans[i])?) } else {
+        push_cell(g, mut row.cells.bytes, out, i, p)?
+        row.cells.ends.push(row.cells.bytes.len())
+    }
+    row_grew(mut work, mut row, before)?
+}
+
+priv fn add_value(mut cells: Records, value: Value) {
+    let bytes = std.bytes.Bytes.new()
+    push_value(mut bytes, value)
+    add_record(mut cells, bytes.view_of())
+}
+
+priv fn cell_value(stored: [u8]) -> Option<Value> fails { Error } { if stored.len == 0 { .None } else { .Some(value_of(stored)?) } }
+
+priv fn push_sorted_cell(mut key: std.bytes.Bytes, stored: [u8]) fails { Error } {
+    if stored.len == 0 {
+        key.push_byte(MISSING)
+        return
+    }
+    let at: u64 = 0
+    push_sorted(mut key, stored, mut at)?
+}

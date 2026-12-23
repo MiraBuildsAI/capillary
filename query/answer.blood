@@ -1,10 +1,6 @@
 /// Collects what a walk ends at, and turns it into ids, rows or groups.
 namespace capillary
 
-/// One answer. `key` holds the values to sort by in their sorted form, and then what decides a tie.
-/// `held` says how much memory was counted for it.
-priv struct Kept { priv key: Vec<u8>, priv id: str, priv cells: Vec<Option<Value>>, priv ways: u64, priv held: u64 }
-
 /// The stored cells of one row, or where to find them, and its key, before it's clear that the row is kept.
 /// The next row uses the same memory again.
 priv struct OpenRow { priv spans: Vec<Span> = [], priv cells: Records = Records {}, priv key: std.bytes.Bytes = std.bytes.Bytes.new(), priv held: u64 = 0 }
@@ -37,30 +33,35 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
     let is_once = batch.width == 0 && !plan.early
     let row = OpenRow {}
     defer free(mut w.work, row.held)
+    let has_here = batch.has_records && needs_source(out, 0)
     let done: u64 = 0
     let want = passed.len
     while done < passed.len {
         let (sources, n) = read_sources(mut g, plan, mut w.work, batch, passed[done..std.num.min(done.saturating_add(want), passed.len)])?
         defer free(mut w.work, bytes_of(sources))
-        for p in 0..n {
-            let j = passed[done + p]
-            if is_grouped {
-                let marks: [Mark] = batch.marks.view_of()[j * batch.width..(j + 1) * batch.width]
-                let here: [u8] = if needs_source(out, 0) { record(sources[0], p) } else { b"" }
-                add_to_group(g, out, mut w.work, mut w.answer.groups, Place { node: batch.nodes[j], marks, here, sources, at: p, ways: batch.ways[j] }, is_once, mut row)?
-            } else {
-                clear_records(mut row.cells)
-                row.key.clear()
-                for part in out.parts { add_cell(mut w.work, mut row, g, part, batch, j, sources, p)? }
-                add_kept(g, plan, mut w.work, mut w.answer, mut row, batch, j)?
-            }
-            if plan.early && (if is_grouped { w.answer.groups.len } else { w.answer.len }) >= out.end { return false }
+        for at in 0..n {
+            let j = passed[done + at]
+            let marks: [Mark] = batch.marks.view_of()[j * batch.width..(j + 1) * batch.width]
+            let here: [u8] = if has_here { node_record(batch, j) } else if needs_source(out, 0) { record(sources[0], at) } else { b"" }
+            let p = Place { node: batch.nodes[j], marks, here, props: if here.len == 0 { here } else { node_props(here)? }, sources, at, ways: batch.ways[j] }
+            if !add_place(g, plan, mut w.work, mut w.answer, p, is_once, mut row)? { return false }
         }
         done += n
         // Records that are read for one source are of no use when another one can't keep up.
         want = n * 2
     }
     true
+}
+
+/// Adds one place to the answer. Returns false when there are enough. `is_once` says that the walk never ends
+/// twice at the same node.
+priv fn add_place(g: Graph, plan: Plan, mut work: Work, mut a: Answer, p: Place, is_once: bool, mut row: OpenRow) -> bool needs { Patience } fails { Error } {
+    if plan.output.shape is .Groups {
+        add_to_group(g, plan.output, mut work, mut a.groups, p, is_once, mut row)?
+        return !plan.early || a.groups.len < plan.output.end
+    }
+    add_kept(g, plan, mut work, mut a, p, mut row)?
+    !plan.early || a.len < plan.output.end
 }
 
 priv fn row_len(row: OpenRow) -> u64 { row.cells.bytes.len() + row.key.len() }
@@ -85,13 +86,9 @@ priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, pas
     let charged: u64 = 0
     for source in 0..plan.output.sources {
         let records = Records {}
-        if needs_source(plan.output, source) {
-            if source == 0 && batch.has_records {
-                for j in passed[..n] { add_record(mut records, node_record(batch, j)) }
-            } else {
-                if source > 0 || !batch.is_counted { charged += 1 }
-                n = read_source(mut g, batch, passed[..n], source, read_ahead(work), mut records)?
-            }
+        if needs_source(plan.output, source) && !(source == 0 && batch.has_records) {
+            if source > 0 || !batch.is_counted { charged += 1 }
+            n = read_source(mut g, batch, passed[..n], source, read_ahead(work), mut records)?
         }
         hold(mut work, records.bytes.len())?
         out.push(move records)
@@ -107,7 +104,7 @@ priv fn read_source(mut g: Graph, batch: Batch, passed: [u64], source: u64, most
     let nodes: Vec<NodeRef> = []
     let props = std.bytes.Bytes.new()
     for j in passed {
-        match mark_at(batch, j, source) {
+        match if source == 0 { Mark.Node(batch.nodes[j]) } else { batch.marks[j * batch.width + source - 1] } {
             .Node(node) => nodes.push(node)
             .Link { from, kind, to } => {
                 if records.bytes.len() >= most { break }
@@ -117,173 +114,6 @@ priv fn read_source(mut g: Graph, batch: Batch, passed: [u64], source: u64, most
         }
     }
     if nodes.is_empty() { records.ends.len() } else { read_nodes(mut g, nodes, most, mut records)? }
-}
-
-/// What a source stands for at a place: something that got a mark on the way, or the node where the walk
-/// is. That node may have a name too, which would be its last mark.
-priv fn mark_at(batch: Batch, j: u64, source: u64) -> Mark { if source == 0 || source > batch.width { .Node(batch.nodes[j]) } else { batch.marks[j * batch.width + source - 1] } }
-
-/// The node behind a source. `plan_for` made sure that nobody asks for the id of a link.
-priv fn node_at(batch: Batch, j: u64, source: u64) -> NodeRef {
-    match mark_at(batch, j, source) {
-        .Node(node) => node
-        .Link { from, .. } => from
-    }
-}
-
-/// Adds the stored value of one cell, or nothing at all when it has none.
-priv fn add_cell(mut work: Work, mut row: OpenRow, g: Graph, part: Part, batch: Batch, j: u64, sources: [Records], p: u64) needs { Patience } fails { Error } {
-    let before = row_len(row)
-    let mark = mark_at(batch, j, part.source)
-    match part.field {
-        .Id => add_value(mut row.cells, .Text(id_of(g, node_at(batch, j, part.source))?))
-        .Kind => if mark is .Link { kind, .. } { add_value(mut row.cells, .Text(kind_name(g, kind)?)) }
-        .From => if mark is .Link { from, .. } { add_value(mut row.cells, .Text(id_of(g, from)?)) }
-        .To => if mark is .Link { to, .. } { add_value(mut row.cells, .Text(id_of(g, to)?)) }
-        .Labels => add_value(mut row.cells, .List([.Text(label.clone()) for label in read_labels(record(sources[part.source], p))?]))
-        .Prop(name) => {
-            let bytes = record(sources[part.source], p)
-            let read: u64 = 0
-            let found = find_prop(if mark is .Link { .. } { bytes } else { node_props(bytes)? }, name, mut read)?
-            if found is .Some(value) { add_record(mut row.cells, value) } else { add_record(mut row.cells, b"") }
-            busy(mut work, read)?
-        }
-    }
-    row_grew(mut work, mut row, before)?
-}
-
-priv fn add_value(mut cells: Records, value: Value) {
-    let bytes = std.bytes.Bytes.new()
-    push_value(mut bytes, value)
-    add_record(mut cells, bytes.view_of())
-}
-
-priv fn cell_value(stored: [u8]) -> Option<Value> fails { Error } { if stored.len == 0 { .None } else { .Some(value_of(stored)?) } }
-
-priv fn push_sorted_cell(mut key: std.bytes.Bytes, stored: [u8]) fails { Error } {
-    if stored.len == 0 {
-        key.push_byte(MISSING)
-        return
-    }
-    let at: u64 = 0
-    push_sorted(mut key, stored, mut at)?
-}
-
-/// Adds the values to sort by to the key. Turning every bit around turns the order around.
-priv fn push_order(mut work: Work, order: [SortKey], mut row: OpenRow) needs { Patience } fails { Error } {
-    for o in order {
-        let before = row_len(row)
-        let from = row.key.len()
-        push_sorted_cell(mut row.key, record(row.cells, o.part))?
-        if o.down { for i in from..row.key.len() { row.key.set(i, ~row.key.view_of()[i]) } }
-        row_grew(mut work, mut row, before)?
-    }
-}
-
-priv fn add_kept(g: Graph, plan: Plan, mut work: Work, mut a: Answer, mut row: OpenRow, batch: Batch, j: u64) needs { Patience } fails { Error } {
-    let out: view Output = plan.output
-    // Each id comes once. Only a walk that starts at the end can get to the same one in several ways.
-    if out.shape is .Ids && (plan.early || plan.is_turned) {
-        if !add_node(mut a.seen, node_at(batch, j, out.ties[0]), g.next_node) { return }
-        hold(mut work, NODE_ROOM)?
-    }
-    // What stops early isn't sorted.
-    if !plan.early {
-        push_order(mut work, out.order, mut row)?
-        // Ties go by the id of the node, and then by everything that has a name.
-        push_id(mut row.key, g, node_at(batch, j, out.ties[0]))?
-        for source in out.ties.view_of()[1..] { push_mark(mut row.key, g, mark_at(batch, j, source))? }
-        if a.worst is .Some(worst) && !(std.bytes.cmp(row.key.view_of(), worst) is .Less) { return }
-    }
-    let id = if out.shape is .Ids { id_of(g, node_at(batch, j, out.ties[0]))? } else { "" }
-    keep(out, mut work, mut a, row, move id, if plan.counts { batch.ways[j] } else { 1 })?
-    if !plan.early && a.len / 2 > out.end.saturating_add(work.sizes.spare) { drop_worst(mut work, mut a, out.end)? }
-}
-
-/// Keeps an answer, once there's room for it. If need be, the worst ones make room, unless too few came
-/// since that was done last.
-priv fn keep(out: Output, mut work: Work, mut a: Answer, row: OpenRow, move id: str, ways: u64) needs { Patience } fails { Error } {
-    let shown: u64 = if out.shape is .Ids { 0 } else { out.shown }
-    let held = KEPT_ROOM + row.key.len() + id.len()
-    for i in 0..shown { held = held.saturating_add(cell_room(record(row.cells, i))?) }
-    if held > work.bytes_left && a.len > out.end && a.fresh > a.kept.len() / 16 { drop_worst(mut work, mut a, out.end)? }
-    hold(mut work, held)?
-    let cells = Vec.with_capacity<Option<Value>>(shown)
-    for i in 0..shown {
-        let cell = record(row.cells, i)
-        cells.push(cell_value(cell)?)
-        busy(mut work, cell.len)?
-    }
-    a.kept.push(Kept { key: row.key.view_of().to_vec(), id: move id, cells: move cells, ways, held })
-    a.len = a.len.saturating_add(ways)
-    a.fresh += 1
-}
-
-priv fn push_mark(mut key: std.bytes.Bytes, g: Graph, mark: Mark) fails { Error } {
-    key.push_byte(0)
-    match mark {
-        .Node(node) => push_id(mut key, g, node)?
-        .Link { from, kind, to } => {
-            push_id(mut key, g, from)?
-            key.push_byte(0)
-            key.push_str(kind_name(g, kind)?)
-            key.push_byte(0)
-            push_id(mut key, g, to)?
-        }
-    }
-}
-
-/// Sorts the beginnings of the keys, with the place of each answer, because following every key to where
-/// it's stored takes much longer. The first 16 bytes usually say enough. Those that start the same are sorted
-/// by the whole key after that.
-priv fn sort_kept(mut work: Work, mut kept: Vec<Kept>) needs { Patience } fails { Error } {
-    let places = Vec.with_capacity<SortStart>(kept.len())
-    for i in 0..kept.len() { places.push(SortStart { first: eight_bytes(kept[i].key, 0), second: eight_bytes(kept[i].key, 8), at: i }) }
-    places.sort_by { a, b => if a.first != b.first { a.first.cmp(b.first) } else { a.second.cmp(b.second) } }
-    let from: u64 = 0
-    while from < places.len() {
-        let to = from + 1
-        while to < places.len() && places[to].first == places[from].first && places[to].second == places[from].second { to += 1 }
-        if to - from > 1 {
-            std.slice.sort_by(mut places.items.slice_mut(from, to), { a, b =>
-                let (x, y): ([u8], [u8]) = (kept[a.at].key, kept[b.at].key)
-                busy(mut work, std.num.min(x.len, y.len))?
-                std.bytes.cmp(x, y)
-            })?
-        }
-        from = to
-    }
-    let out = Vec.with_capacity<Kept>(kept.len())
-    for p in places { out.push(std.mem.replace(mut kept[p.at], Kept { key: [], id: "", cells: [], ways: 0, held: 0 })) }
-    kept = move out
-}
-
-@derive(Copy)
-priv struct SortStart { priv first: u64, priv second: u64, priv at: u64 }
-
-/// Eight bytes as a number, with zeros after a key that is shorter.
-priv fn eight_bytes(key: [u8], from: u64) -> u64 {
-    if key.len >= from + 8 { return std.bytes.load_u64_be(key, from) }
-    let n: u64 = 0
-    for i in from..from + 8 { n = (n << 8) | (if i < key.len { key[i].to_u64() } else { 0 }) }
-    n
-}
-
-/// Keeps only the first `end` answers, so that sorting a big graph takes little memory when only a few
-/// answers are asked for.
-priv fn drop_worst(mut work: Work, mut a: Answer, end: u64) needs { Patience } fails { Error } {
-    sort_kept(mut work, mut a.kept)?
-    let len: u64 = 0
-    let n: u64 = 0
-    while len < end && n < a.kept.len() {
-        len = len.saturating_add(a.kept[n].ways)
-        n += 1
-    }
-    for i in n..a.kept.len() { free(mut work, a.kept[i].held) }
-    a.kept.truncate(n)
-    a.len = len
-    a.fresh = 0
-    if n > 0 { a.worst = .Some(a.kept[n - 1].key.clone()) }
 }
 
 /// The answers in their final order, with the first `skip` left out.

@@ -53,8 +53,9 @@ priv struct Output {
     priv shape: Shape
     /// The columns, and then what else is needed to sort.
     priv parts: Vec<Part>
-    /// The property that each part reads, or an empty name when it's about something else.
-    priv names: Vec<str>
+    /// The parts that read a property, in the order of their sources, and which of them each source has.
+    priv asked: Vec<AskedSource>
+    priv wanted: Vec<WantedProp>
     /// How many parts say which group a row belongs to, because they aren't added up.
     priv keyed: u64
     priv shown: u64
@@ -67,6 +68,13 @@ priv struct Output {
     /// Where the last answer ends, counted before leaving out the first `skip`.
     priv end: u64
 }
+
+/// A property that a part reads.
+priv struct WantedProp { priv part: u64, priv name: Vec<u8> }
+
+/// The properties from `from` up to `to` are about the same source.
+@derive(Copy)
+priv struct AskedSource { priv source: u64, priv from: u64, priv to: u64 }
 
 @derive(Copy)
 priv struct SortKey { priv part: u64, priv down: bool }
@@ -214,16 +222,23 @@ priv fn output_for(q: Query, called: [Name], wanted: Shape, marks: u64) -> Outpu
         order.push(SortKey { part: at, down: o.down })
     }
     let end: u64 = if q.limit is .Some(n) { q.skip.saturating_add(n) } else { std.u64.MAX }
-    let sources = sources_of(parts)
-    let names: Vec<str> = [if p.field is .Prop(name) { name.clone() } else { "" } for p in parts]
     let keyed = parts.count({ p => p.tally is .None })
-    Output { shape, parts, names, keyed, shown, sources, ties: [source for source in 0..=marks], order, skip: q.skip, end }
+    let out = Output { shape, parts, asked: [], wanted: [], keyed, shown, sources: 0, ties: [source for source in 0..=marks], order, skip: q.skip, end }
+    note_sources(mut out)
+    out
 }
 
-priv fn sources_of(parts: [Part]) -> u64 {
-    let n: u64 = 0
-    for p in parts { n = std.num.max(n, p.source + 1) }
-    n
+/// Notes what the parts need of each source. This has to happen again whenever a source changes.
+priv fn note_sources(mut out: Output) {
+    out.sources = 0
+    for p in out.parts { out.sources = std.num.max(out.sources, p.source + 1) }
+    out.asked.clear()
+    out.wanted.clear()
+    for source in 0..out.sources {
+        let from = out.wanted.len()
+        for i in 0..out.parts.len() { if out.parts[i].source == source && out.parts[i].field is .Prop(name) { out.wanted.push(WantedProp { part: i, name: std.bytes.of_str(name) }) } }
+        if out.wanted.len() > from { out.asked.push(AskedSource { source, from, to: out.wanted.len() }) }
+    }
 }
 
 priv fn part_for(c: Column, names: [Name]) -> Part fails { Error } {

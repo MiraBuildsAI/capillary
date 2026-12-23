@@ -1,0 +1,144 @@
+/// Rows that are kept as they are, and sorted in the end.
+namespace capillary
+
+/// One answer. `key` holds the values to sort by in their sorted form, and then what decides a tie.
+/// `held` says how much memory was counted for it.
+priv struct Kept { priv key: Vec<u8>, priv id: str, priv cells: Vec<Option<Value>>, priv ways: u64, priv held: u64 }
+
+/// Adds the values to sort by to the key, from cells that are there already.
+priv fn push_order(mut work: Work, order: [SortKey], mut row: OpenRow) needs { Patience } fails { Error } {
+    for o in order {
+        let before = row_len(row)
+        let from = row.key.len()
+        push_sorted_cell(mut row.key, record(row.cells, o.part))?
+        if o.down { turn_order(mut row.key, from) }
+        row_grew(mut work, mut row, before)?
+    }
+}
+
+/// Turning every bit around turns the order around.
+priv fn turn_order(mut key: std.bytes.Bytes, from: u64) { for i in from..key.len() { key.set(i, ~key.view_of()[i]) } }
+
+/// Adds a value to sort by to the key, from where it's stored.
+priv fn push_sort_key(g: Graph, mut work: Work, mut row: OpenRow, out: Output, o: SortKey, p: Place) needs { Patience } fails { Error } {
+    let before = row_len(row)
+    let from = row.key.len()
+    let part: view Part = out.parts[o.part]
+    if part.field is .Prop(_) { push_sorted_cell(mut row.key, stored_at(p, part.source, row.spans[o.part])?)? } else {
+        let cell = std.bytes.Bytes.new()
+        push_cell(g, mut cell, out, o.part, p)?
+        push_sorted_cell(mut row.key, cell.view_of())?
+    }
+    if o.down { turn_order(mut row.key, from) }
+    row_grew(mut work, mut row, before)?
+}
+
+priv fn add_kept(g: Graph, plan: Plan, mut work: Work, mut a: Answer, p: Place, mut row: OpenRow) needs { Patience } fails { Error } {
+    let out: view Output = plan.output
+    clear_records(mut row.cells)
+    row.key.clear()
+    // Each id comes once. Only a walk that starts at the end can get to the same one in several ways.
+    if out.shape is .Ids && (plan.early || plan.is_turned) {
+        if !add_node(mut a.seen, node_of(p, out.ties[0]), g.next_node) { return }
+        hold(mut work, NODE_ROOM)?
+    }
+    find_cells(mut work, out, p, mut row.spans)?
+    // What stops early isn't sorted.
+    if !plan.early {
+        for o in out.order { push_sort_key(g, mut work, mut row, out, o, p)? }
+        // Ties go by the id of the node, and then by everything that has a name.
+        push_id(mut row.key, g, node_of(p, out.ties[0]))?
+        for source in out.ties.view_of()[1..] { push_mark(mut row.key, g, mark_of(p, source))? }
+        if a.worst is .Some(worst) && !(std.bytes.cmp(row.key.view_of(), worst) is .Less) { return }
+    }
+    let id = if out.shape is .Ids { id_of(g, node_of(p, out.ties[0]))? } else { "" }
+    if out.shape is .Rows { for i in 0..out.shown { add_cell(g, mut work, mut row, out, i, p)? } }
+    keep(out, mut work, mut a, row, move id, if plan.counts { p.ways } else { 1 })?
+    if !plan.early && a.len / 2 > out.end.saturating_add(work.sizes.spare) { drop_worst(mut work, mut a, out.end)? }
+}
+
+/// Keeps an answer, once there's room for it. If need be, the worst ones make room, unless too few came
+/// since that was done last.
+priv fn keep(out: Output, mut work: Work, mut a: Answer, row: OpenRow, move id: str, ways: u64) needs { Patience } fails { Error } {
+    let shown: u64 = if out.shape is .Ids { 0 } else { out.shown }
+    let held = KEPT_ROOM + row.key.len() + id.len()
+    for i in 0..shown { held = held.saturating_add(cell_room(record(row.cells, i))?) }
+    if held > work.bytes_left && a.len > out.end && a.fresh > a.kept.len() / 16 { drop_worst(mut work, mut a, out.end)? }
+    hold(mut work, held)?
+    let cells = Vec.with_capacity<Option<Value>>(shown)
+    for i in 0..shown {
+        let cell = record(row.cells, i)
+        cells.push(cell_value(cell)?)
+        busy(mut work, cell.len)?
+    }
+    a.kept.push(Kept { key: row.key.view_of().to_vec(), id: move id, cells: move cells, ways, held })
+    a.len = a.len.saturating_add(ways)
+    a.fresh += 1
+}
+
+priv fn push_mark(mut key: std.bytes.Bytes, g: Graph, mark: Mark) fails { Error } {
+    key.push_byte(0)
+    match mark {
+        .Node(node) => push_id(mut key, g, node)?
+        .Link { from, kind, to } => {
+            push_id(mut key, g, from)?
+            key.push_byte(0)
+            key.push_str(kind_name(g, kind)?)
+            key.push_byte(0)
+            push_id(mut key, g, to)?
+        }
+    }
+}
+
+/// Sorts the beginnings of the keys, with the place of each answer, because following every key to where
+/// it's stored takes much longer. The first 16 bytes usually say enough. Those that start the same are sorted
+/// by the whole key after that.
+priv fn sort_kept(mut work: Work, mut kept: Vec<Kept>) needs { Patience } fails { Error } {
+    let places = Vec.with_capacity<SortStart>(kept.len())
+    for i in 0..kept.len() { places.push(SortStart { first: eight_bytes(kept[i].key, 0), second: eight_bytes(kept[i].key, 8), at: i }) }
+    places.sort_by { a, b => if a.first != b.first { a.first.cmp(b.first) } else { a.second.cmp(b.second) } }
+    let from: u64 = 0
+    while from < places.len() {
+        let to = from + 1
+        while to < places.len() && places[to].first == places[from].first && places[to].second == places[from].second { to += 1 }
+        if to - from > 1 {
+            std.slice.sort_by(mut places.items.slice_mut(from, to), { a, b =>
+                let (x, y): ([u8], [u8]) = (kept[a.at].key, kept[b.at].key)
+                busy(mut work, std.num.min(x.len, y.len))?
+                std.bytes.cmp(x, y)
+            })?
+        }
+        from = to
+    }
+    let out = Vec.with_capacity<Kept>(kept.len())
+    for p in places { out.push(std.mem.replace(mut kept[p.at], Kept { key: [], id: "", cells: [], ways: 0, held: 0 })) }
+    kept = move out
+}
+
+@derive(Copy)
+priv struct SortStart { priv first: u64, priv second: u64, priv at: u64 }
+
+/// Eight bytes as a number, with zeros after a key that is shorter.
+priv fn eight_bytes(key: [u8], from: u64) -> u64 {
+    if key.len >= from + 8 { return std.bytes.load_u64_be(key, from) }
+    let n: u64 = 0
+    for i in from..from + 8 { n = (n << 8) | (if i < key.len { key[i].to_u64() } else { 0 }) }
+    n
+}
+
+/// Keeps only the first `end` answers, so that sorting a big graph takes little memory when only a few
+/// answers are asked for.
+priv fn drop_worst(mut work: Work, mut a: Answer, end: u64) needs { Patience } fails { Error } {
+    sort_kept(mut work, mut a.kept)?
+    let len: u64 = 0
+    let n: u64 = 0
+    while len < end && n < a.kept.len() {
+        len = len.saturating_add(a.kept[n].ways)
+        n += 1
+    }
+    for i in n..a.kept.len() { free(mut work, a.kept[i].held) }
+    a.kept.truncate(n)
+    a.len = len
+    a.fresh = 0
+    if n > 0 { a.worst = .Some(a.kept[n - 1].key.clone()) }
+}

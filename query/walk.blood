@@ -86,6 +86,7 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
     }
     let best = best_finder(g, entry.finders, plan.early, mut w.work)?
     let all = best == entry.finders.len()
+    if all && g.sizes.at_once && works_at_once(plan) { return start_at_once(mut g, plan, mut w)? }
     // The numbers of all nodes are in memory, so their records are only read here when a test needs them.
     let reads = all && plan.stages[0].reads
     let finder = if all { Finder { range: all_nodes(), known: if reads { .Nothing } else { .Everyone } } } else { entry.finders[best].clone() }
@@ -105,6 +106,65 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
     }
     if all && seen != g.ids.nodes { fail damaged("node") }
     search(mut g, plan, mut w, 0)?
+}
+
+/// Whether all nodes can be tested while they are read, without a copy of their records. Then those that go on
+/// are only a number, or a part of the answer already.
+priv fn works_at_once(plan: Plan) -> bool {
+    let first: view Stage = plan.stages[0]
+    plan.ahead is .None && !first.links && (first.reads || plan.stages.len() == 1 && plan.after is .None && needs_source(plan.output, 0))
+}
+
+priv fn start_at_once(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let answered: Vec<u64> = [t for t in 0..plan.stages[0].tests.len()]
+    let ends_here = plan.stages.len() == 1 && plan.after is .None
+    let most = if ends_here { g.sizes.entries } else { g.sizes.batch }
+    let size = if plan.early { g.sizes.first_batch } else { most }
+    let range = all_nodes()
+    let cut = std.bytes.Bytes.new()
+    let row = OpenRow {}
+    defer free(mut w.work, row.held)
+    let seen: u64 = 0
+    while !is_done(range) {
+        let batch = Batch { is_counted: true }
+        let want = allowed(w.work, size)
+        if after_nodes(g.ids, node_from(range), want) is .Some(node) { set_cut(mut cut, range, node) } else {
+            cut.clear()
+            cut.push_bytes(range.to.view_of())
+        }
+        let is_enough: bool = false
+        let n = sweep(g, mut range, cut.view_of(), want, { k, v => try {
+            let node = node_in(k)?
+            if !is_node(g.ids, node) { fail damaged("node") }
+            if is_wanted(g, mut w.work, plan.stages[0].tests, node, v)? {
+                if ends_here {
+                    is_enough = !add_place(g, plan, mut w.work, mut w.answer, Place { node, marks: [], here: v, props: node_props(v)?, sources: [], at: 0, ways: 1 }, true, mut row)?
+                } else {
+                    batch.nodes.push(node)
+                    batch.ways.push(1)
+                }
+            }
+            !is_enough
+        } })?
+        note_looks(mut g, mut w.work)
+        spend(mut w.work, n)?
+        if is_enough { return false }
+        if !batch.nodes.is_empty() && !pass(mut g, plan, mut w, 0, answered, move batch)? { return false }
+        if plan.early && !search(mut g, plan, mut w, 0)? { return false }
+        size = std.num.min(size * 2, most)
+        seen += n
+    }
+    if seen != g.ids.nodes { fail damaged("node") }
+    search(mut g, plan, mut w, 0)?
+}
+
+/// Whether a node with this record passes all tests, none of which looks at links.
+priv fn is_wanted(g: Graph, mut work: Work, tests: [Test], node: NodeRef, record: [u8]) -> bool needs { Patience } fails { Error } {
+    if tests.len == 0 { return true }
+    let s = subject_of(record)?
+    work.read = 0
+    for t in tests { if look(g, mut work, t, node, s)? != .Some(true) { return false } }
+    true
 }
 
 /// The nodes that an entry names by their ids, each one once.

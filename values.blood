@@ -66,13 +66,27 @@ priv fn read_long_count(src: [u8], mut at: u64) -> u64 fails { Error } {
     }
 }
 
+/// Something shorter than this has a length of one byte.
+priv const SHORT: u8 = 128
+
 /// A count, and then that many bytes.
 priv fn push_sized(mut out: std.bytes.Bytes, bytes: [u8]) {
     push_count(mut out, bytes.len)
     out.push_bytes(bytes)
 }
 
+@inline
 priv fn read_sized(src: [u8], mut at: u64) -> [u8] fails { Error } {
+    // Most of these are short.
+    if at < src.len && src[at] < SHORT && src[at].to_u64() < src.len - at {
+        let from = at + 1
+        at = from + src[at].to_u64()
+        return src[from..at]
+    }
+    read_long(src, mut at)?
+}
+
+priv fn read_long(src: [u8], mut at: u64) -> [u8] fails { Error } {
     let n = read_count(src, mut at)?
     if n > src.len - at { fail damaged("text") }
     let from = at
@@ -273,7 +287,7 @@ priv fn find_span(props: [u8], name: str, mut read: u64) -> Span fails { Error }
     while at < props.len {
         let found = std.bytes.eq(read_sized(props, mut at)?, name)
         let from = at
-        skip_value(props, mut at)?
+        step_over(props, mut at)?
         if found {
             read += from - jumped
             return Span { from, to: at }
@@ -282,6 +296,24 @@ priv fn find_span(props: [u8], name: str, mut read: u64) -> Span fails { Error }
     }
     read += at - jumped
     Span {}
+}
+
+/// Moves `at` past a stored value. This is [[skip_value]] for the values that most properties have.
+@inline
+priv fn step_over(src: [u8], mut at: u64) fails { Error } {
+    if at + 1 < src.len {
+        let tag = src[at]
+        let first = src[at + 1]
+        if tag == TEXT && first < SHORT && first.to_u64() <= src.len - at - 2 {
+            at += 2 + first.to_u64()
+            return
+        }
+        if tag == INT && first < SHORT {
+            at += 2
+            return
+        }
+    }
+    skip_value(src, mut at)?
 }
 
 /// The properties of a link that were stored like this. Those of a node go through [[to_node]].
