@@ -284,7 +284,7 @@ MATCH (p:Person) RETURN count(p.city), count(DISTINCT p.city), sum(p.age)
 |---|---|---|
 | 3 | 2 | 105 |
 
-`ORDER BY` sorts, by columns or by anything else that `RETURN` could show. `null` comes last, or first with `DESC`. `SKIP` and `LIMIT` cut a piece out of the answer.
+`ORDER BY` sorts, by columns or by anything else that `RETURN` could show. After `RETURN DISTINCT`, only what it shows can be sorted by. `null` comes last, or first with `DESC`. `SKIP` and `LIMIT` cut a piece out of the answer.
 
 ```cypher
 MATCH (p:Person) RETURN p.name AS who ORDER BY p.age DESC, who SKIP 1 LIMIT 2
