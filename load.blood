@@ -46,15 +46,22 @@ pub struct Loaded { pub nodes: u64 = 0, pub links: u64 = 0 }
 /// is, so fix the line and load the file again.
 ///
 /// `line` is 0 when the disk failed instead. The rows counted in `saved` are in the graph for sure.
+///
+/// Loading a lot ends with putting everything in the store in order again, so that questions stay fast.
+/// When that fails, loading still succeeds, because every row was written before. But later writes may
+/// then fail with `Storage` until the graph is closed and opened again.
 @derive(Eq, Show)
 pub struct LoadError { pub line: u64, pub cause: Error, pub saved: Loaded }
 
 /// Choices for loading.
 @derive(Copy, Eq, Show)
 pub struct LoadOptions {
-    /// About how many bytes of memory to use for rows that wait, and for writing them. More is faster,
-    /// above all when the graph is much bigger than this. The key/value store needs up to 60 MB besides,
-    /// and the ids of the graph stay in memory too. A row that doesn't fit is still loaded.
+    /// About how many bytes of memory to use for rows that wait, and for writing them. The key/value store
+    /// needs up to 60 MB besides, and the ids of the graph stay in memory too. A row that doesn't fit is
+    /// still loaded.
+    ///
+    /// Loading far more than this gets slower as the graph grows, because the lists of links that are there
+    /// already are read and written again for every part. More memory means fewer parts.
     pub memory: u64 = 128_000_000
 }
 
@@ -71,7 +78,7 @@ priv struct Loader {
 priv fn loader_for(g: Graph, options: LoadOptions) -> Loader {
     // Measured: writing takes three to four times as much as the rows that wait. They're put in order,
     // and then `kv` holds them as they were given, for its log, and in its table in memory.
-    Loader { p: nothing_pending(g), most: std.num.max(options.memory / 9 * 2, 1) }
+    Loader { p: nothing_pending(g), most: std.num.clamp(options.memory / 9 * 2, 1, MAX_WAITING) }
 }
 
 priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { LoadError { line, cause: move cause, saved: l.saved } }
@@ -114,7 +121,8 @@ priv fn read_more(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes, piece: u6
 /// Some editors put these three bytes at the start of a text file. They aren't part of the text.
 priv fn skip_mark(data: [u8]) -> u64 { csv.bom_len(data) }
 
-/// Loads nodes and links from a JSON lines file. Empty lines are skipped.
+/// Loads nodes and links from a JSON lines file. Empty lines are skipped. [[LoadError]] says what is in
+/// the graph when it fails, and what can go wrong afterwards.
 pub fn Graph.load_json(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_lines(mut g, path, options, PIECE)? }
 
 priv fn load_lines(mut g: Graph, path: str, options: LoadOptions, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
@@ -259,10 +267,12 @@ priv enum CsvColumn { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind }
 
 /// Loads nodes from a CSV file with an `id` column, and optionally `labels`, separated by `;`.
 ///
-/// An empty cell means the node doesn't have that property. Write `""` for an empty text.
+/// An empty cell means the node doesn't have that property. Write `""` for an empty text. When it fails,
+/// it's as with `Graph.load_json`.
 pub fn Graph.load_nodes(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true, options, PIECE)? }
 
-/// Loads links from a CSV file with the columns `from`, `kind` and `to`.
+/// Loads links from a CSV file with the columns `from`, `kind` and `to`. When it fails, it's as with
+/// `Graph.load_json`.
 pub fn Graph.load_links(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false, options, PIECE)? }
 
 priv fn load_csv(mut g: Graph, path: str, nodes: bool, options: LoadOptions, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {

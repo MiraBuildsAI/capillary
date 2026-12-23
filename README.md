@@ -70,7 +70,7 @@ g.save_json("copy.jsonl")?
 - A question can be given a limit on how much it may look at, or on time. It then fails with an error that says which limit it was.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
-- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. When the graph is much bigger than that, more memory makes loading a lot faster.
+- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
 - The ids of all things are kept in memory while a graph is open. With a million short ids that takes 38 MB, and opening the graph takes 0.2 s.
@@ -90,6 +90,7 @@ g.save_json("copy.jsonl")?
 - Open a graph that another version of capillary made.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files.
+- Check a whole graph for damage. A record that can't be right gives an error when it's read, and saving also notices when things or links are missing. Nothing notices yet when an entry of the index is missing, or when a link is there in only one direction.
 - Run in a browser. Blood's `std.sys.MemFs` uses a lock that isn't available there.
 
 ## Speed
@@ -132,6 +133,8 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `storage/check_tests.blood` goes through everything in the store and checks every rule of the layout.
 
 `storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, merging and loading, and checks that nothing is left half done.
+
+`storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that nothing notices yet.
 
 `storage/store_tests.blood` has the big cases: a thing with 100,000 links, links with a megabyte each, hundreds of kinds, and graphs of other versions.
 
