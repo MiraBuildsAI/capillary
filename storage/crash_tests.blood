@@ -55,9 +55,10 @@ priv fn seed_star() needs { std.sys.Fs } fails { Error } {
     g.apply_all(star())?
 }
 
-/// Makes the changes on a disk that is about to fail, or merges the store when there are none. Returns
-/// what went wrong with a graph that stayed open, and whether the changes were reported as written.
-priv fn edit_star(changes: [Change], before: str) -> (bool, str) needs { std.sys.Fs } {
+/// Makes the changes on a disk that is about to fail, or merges the store when there are none. With a
+/// `text`, that makes them. Returns whether the changes were reported as written, and what went wrong with
+/// a graph that stayed open.
+priv fn edit_star(changes: [Change], text: str, before: str) -> (bool, str) needs { std.sys.Fs } {
     let opened = try Graph.open("/g")
     let g = match move opened {
         .Ok(g) => move g
@@ -65,7 +66,7 @@ priv fn edit_star(changes: [Change], before: str) -> (bool, str) needs { std.sys
     }
     defer g.close_quiet()
     g.sizes = few_links()
-    let done = if changes.len == 0 {
+    let done = if !text.is_empty() { try { let _ = g.write(text)?; true } catch { _ => false } } else if changes.len == 0 {
         tidy(mut g, std.u64.MAX)
         let s = g.db.stats()
         s.mem_entries == 0 && s.level_counts[0] == 0
@@ -88,36 +89,61 @@ priv fn left_behind() -> str needs { std.sys.Fs } fails { Error } {
     if wrong.is_empty() { picture_of(g)? } else { wrong }
 }
 
+/// Cuts the power at every disk write while these changes are made. Returns what is wrong when only a part
+/// of them is left. When there's a `text`, that has to make the same changes.
+priv fn fault_after_crash(changes: [Change], text: str, seed: u64) -> str fails { Error } {
+    let m = empty_model()
+    if !edit_model(mut m, star()) { return "the model refuses the star" }
+    let before = picture(m)
+    if !edit_model(mut m, changes) { return "the model refuses the changes" }
+    let after = picture(m)
+    let whole: u64 = 0
+    let undone: u64 = 0
+    let finished: u64 = 0
+    // Filling the graph takes about 20 disk writes, an edit 3, and a merge about 15.
+    for at in 16..=45 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            seed_star()?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let (done, wrong) = edit_star(changes, text, before)
+            if !wrong.is_empty() { return "write $at: $wrong" }
+            std.sim.Disk.crash(seed * 100 + at)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let left = left_behind()?
+            if left != after && (done || left != before) { return "write $at: $left" }
+            if done { finished += 1 } else if left == after { whole += 1 } else { undone += 1 }
+        }
+    }
+    // Some were stopped, and in the end the disk failed too late to matter.
+    if finished > 0 && whole + undone > 0 { "" } else { "stopped ${whole + undone} times, finished $finished times" }
+}
+
 test "power loss at any disk write leaves every kind of edit whole or undone" (seed: u64) {
     let all = edits()
     // A merge, which changes nothing that anyone can see.
     all.push([])
-    for changes in all {
-        let m = empty_model()
-        assert edit_model(mut m, star())
-        let before = picture(m)
-        assert edit_model(mut m, changes)
-        let after = picture(m)
-        let whole: u64 = 0
-        let undone: u64 = 0
-        let finished: u64 = 0
-        // Filling the graph takes about 20 disk writes, an edit 3, and a merge about 15.
-        for at in 16..=45 {
-            provide { std.sim.SimDisk, std.sys.SimFs } {
-                seed_star()?
-                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-                let (done, wrong) = edit_star(changes, before)
-                assert wrong == ""
-                std.sim.Disk.crash(seed * 100 + at)
-                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-                let left = left_behind()?
-                assert left == before || left == after
-                assert !done || left == after
-                if done { finished += 1 } else if left == after { whole += 1 } else { undone += 1 }
-            }
+    for changes in all { assert fault_after_crash(changes, "", seed)? == "" }
+}
+
+/// Texts that change every kind of record, with several changes in each.
+priv fn edit_texts() -> Vec<str> {
+    [
+        "MATCH (h:Star)-[r:k]->(p) WHERE p.n > 1 SET r.since = null, r.note = 'longer than what is kept twice', p.n = -1, p:Seen REMOVE p:Person"
+        "MATCH (h {id: 'hub'})-[r:k]->(p) DELETE r MERGE (h)-[:near {since: 3}]->(p) MERGE (:Person {id: 'p7'}) ON MATCH SET h.n = 7"
+        "MATCH (h {id: 'hub'}) DETACH DELETE h CREATE (a:Star {id: 'new'})-[:k]->(b {id: 'other'})<-[:k]-(c {id: 'last', n: 1})"
+    ]
+}
+
+test "power loss while a text changes the graph leaves all of it or nothing" (seed: u64) {
+    for text in edit_texts() {
+        let changes = provide { std.sys.MemFs } {
+            seed_star()?
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            WriteText.parse(text)?.to_changes(mut g)?
         }
-        // Some were stopped, and in the end the disk failed too late to matter.
-        assert finished > 0 && whole + undone > 0
+        assert changes.len() >= 5
+        assert fault_after_crash(changes, text, seed)? == ""
     }
 }
 
