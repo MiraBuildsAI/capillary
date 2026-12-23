@@ -9,17 +9,19 @@
 /// g.rows(Query.all("Person").show([.prop("city"), .count(), .average("age")]).sort_down_by(.count()))?
 /// ```
 ///
-/// Values compare the way they do in Cypher:
+/// Values compare the way they do in Cypher, except inside lists:
 ///
 /// - `1` and `1.0` are equal. Any other two types never are.
 /// - `<` works within one type. Text goes by its Unicode code points, false comes before true, and
 ///   lists go item by item.
+///   Items of different types compare in the order below, where Cypher would say unknown.
 /// - Comparing a property that isn't there, or `<` between two types, is neither true nor false but
 ///   unknown, and so is `Not` of it. Only what is true stays.
 /// - Sorting goes across types: lists, dates, text, false, true, numbers, and then what is missing.
 namespace capillary
 
-/// A question about a graph.
+/// A question about a graph. It can have up to 100 steps, and 1,000 conditions, kinds, columns and
+/// things to sort by.
 @derive(Eq, Show, std.Json)
 pub struct Query {
     pub start: Start
@@ -180,8 +182,9 @@ pub struct Order {
 /// Choices for one question.
 @derive(Copy, Eq, Show)
 pub struct Options {
-    /// The most index entries, nodes and links to look at before giving up. The same question on the
-    /// same graph always looks at the same number.
+    /// The most index entries, nodes and links to look at before giving up. When there are more rows
+    /// than that, because many ways lead to one node, those count too. The same question on the same
+    /// graph always counts the same.
     pub max_visits: u64 = std.u64.MAX
 }
 
@@ -348,9 +351,15 @@ pub fn Graph.ask_within(mut g: Graph, q: Query, time: std.time.Duration, options
 /// The table that a question describes, one list of cells for each row, with `.None` for a cell that
 /// has no value.
 ///
-/// There is one row for each way of getting to a node, as in Cypher: a friend of two friends is in it
-/// twice. `Query.once` and `Column.once` leave out repeats. Following links for several `hops` counts
-/// each node once.
+/// There is one row for each way of getting to a node: a friend of two friends is in it twice.
+/// `Query.once` and `Column.once` leave out repeats. Following links for several `hops` counts each
+/// node once.
+///
+/// A way may use the same link again, so following friends `both` ways twice also leads back to where
+/// it began. LadybugDB does the same, but Neo4j leaves those ways out.
+///
+/// Every step can multiply the number of rows. A `limit` or one of the limits on the question keeps
+/// that from filling the memory.
 ///
 /// Without an order, rows come sorted by the ids of their nodes, and groups by their values.
 pub fn Graph.rows(mut g: Graph, q: Query, options: Options = Options {}) -> Vec<Vec<Option<Value>>> needs { std.sys.Fs } fails { Error } {

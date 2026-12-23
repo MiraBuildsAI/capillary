@@ -72,12 +72,14 @@ g.save_json("copy.jsonl")?
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
-- Long walks visit each thing once, so loops can't make them explode.
+- Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 
 ## What it doesn't do yet
 
 - Text queries, like Cypher.
+- Leave out ways that use the same link twice. Neo4j does, LadybugDB doesn't, and neither do we.
+- Questions with more than 100 steps, or more than 1,000 conditions and columns.
 - Compare two things in one question with each other, like "friends who are older than Sara".
 - Go on from a thing that an earlier step named, so a question is always one line of steps.
 - Dates with a time of day, and lists inside lists.
@@ -118,6 +120,8 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. It also cuts the power at each disk write of a removal, and checks that nothing is left half done.
 
 `query/model_tests.blood` asks random questions about random graphs, and compares each answer with one worked out the slow way, by following every link one after the other.
+
+`query/index_tests.blood` compares what the index finds with what reading every node finds.
 
 `query_tests.blood` has questions next to the Cypher they stand for.
 

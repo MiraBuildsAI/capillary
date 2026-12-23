@@ -222,19 +222,25 @@ priv fn new_group(out: Output) -> Group {
 }
 
 /// The answers in their final order, with the first `skip` left out.
-priv fn finish(plan: Plan, move a: Answer) -> Vec<Kept> fails { Error } {
+priv fn finish(plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { Patience } fails { Error } {
     let out: view Output = plan.output
     if out.shape is .Groups { groups_to_rows(out, mut a)? }
     if !plan.early { sort_kept(mut a.kept) }
+    // One answer stands for a row for each way, and there can be far more ways than things to look at.
+    // So the limits count those rows too, before there is any memory for them.
+    let rows = std.num.min(a.kept.fold(0u64) { n, kept => n.saturating_add(kept.ways) }, out.end).saturating_sub(out.skip)
+    spend(mut work, rows.saturating_sub(a.kept.len()))?
     let all: Vec<Kept> = []
     let at: u64 = 0
     for kept in move a.kept {
-        // One answer stands for a row for each way.
         let from = std.num.max(at, out.skip)
         at = at.saturating_add(kept.ways)
         let to = std.num.min(at, out.end)
         if from < to {
-            for _ in from + 1..to { all.push(kept.clone()) }
+            for _ in from + 1..to {
+                if all.len() % 4096 == 0 { Patience.check()? }
+                all.push(kept.clone())
+            }
             all.push(move kept)
         }
         if at >= out.end { break }

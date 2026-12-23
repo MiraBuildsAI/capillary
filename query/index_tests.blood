@@ -1,0 +1,87 @@
+/// Checks what the index says against reading every node, with texts around the length where the index
+/// cuts them off.
+namespace capillary
+
+/// Text whose sorted form ends close to where the index cuts it, with zero bytes and neighbours.
+priv fn edge_text(mut t: std.Tape) -> str {
+    let out = ""
+    let len = choose(mut t, [0u64, 1, 2, 126, 127, 128, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 300])
+    let zeros = t.pick(3) == 0
+    for _ in 0..len { out.push(if zeros { "\0" } else { "x" }) }
+    for _ in 0..t.pick(4) { out.push(choose(mut t, ["\0", "\u{1}", "x", "é", "\u{FFFF}", "y"])) }
+    out
+}
+
+priv fn edge_value(mut t: std.Tape) -> Value {
+    match t.pick(10) {
+        0 => .Int(choose(mut t, [0i64, -1, 1, 9007199254740992, 9007199254740993, -9007199254740993, std.i64.MAX, -std.i64.MAX]))
+        1 => .Float(choose(mut t, [0.0, -0.0, 1.0, -1.0, 9007199254740992.0, 9223372036854775808.0, -9223372036854775808.0, 5e-324, 1e300]))
+        2 => .Bool(t.bool())
+        3 => .Date(Date { year: choose(mut t, [0u16, 255, 256, 2019, 9999]), month: 1 + t.pick(12).to_u8(), day: 1 + t.pick(28).to_u8() })
+        4 => .List([.Text(edge_text(mut t)), .Int(t.pick(3).to_i64())])
+        _ => .Text(edge_text(mut t))
+    }
+}
+
+priv fn edge_filter(mut t: std.Tape, pool: [Value]) -> Filter {
+    let v = choose(mut t, pool)
+    match t.pick(8) {
+        0 => .Is("p", v)
+        1 => .Less("p", v)
+        2 => .AtMost("p", v)
+        3 => .More("p", v)
+        4 => .AtLeast("p", v)
+        5 => .Has("p")
+        6 => .StartsWith("p", if v is .Text(s) { s.clone() } else { "" })
+        _ => .StartsWith("p", edge_text(mut t))
+    }
+}
+
+/// Returns a question whose answers differ, if there is one.
+priv fn index_mistake(mut t: std.Tape) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    let pool = [edge_value(mut t) for _ in 0..12]
+    let near: Vec<Value> = []
+    for v in pool {
+        if v is .Text(s) {
+            near.push(.Text("$s\0"))
+            near.push(.Text("${s}x"))
+        }
+    }
+    pool.append_move(move near)
+    let changes: Vec<Change> = []
+    for i in 10..40 {
+        let n = Node { id: "n$i", labels: if t.bool() { ["T"] } else { [] } }
+        if t.pick(6) > 0 { n.props.push(prop("p", choose(mut t, pool))) }
+        changes.push(.Put(move n))
+    }
+    g.apply_all(changes)?
+    for _ in 0..40 {
+        let filters = [edge_filter(mut t, pool) for _ in 0..1 + t.pick(3)]
+        let start = if t.pick(3) == 0 { Query.all("T") } else { Query.everything() }
+        // The opposite of the opposite can't use an index, so it reads every node.
+        let read = g.ask(start.clone().keep(.Not(.Not(.All(filters.clone())))))?
+        let quick = start.clone().keep(.All(filters.clone()))
+        if g.ask(quick)? != read { return .Some(std.text.show(quick)) }
+        let most = t.pick(6)
+        let few = g.ask(quick.clone().limit(most))?
+        if few.len() != std.num.min(most, read.len()) || !few.all({ id => read.contains(id) }) { return .Some("with the limit $most: ${std.text.show(quick)}") }
+        let v = choose(mut t, pool)
+        if g.find("p", v)? != g.ask(Query.everything().keep(.Not(.Not(.Is("p", v.clone())))))? { return .Some("find ${std.text.show(v)}") }
+    }
+    .None
+}
+
+test "the index finds what reading every node finds" {
+    let proof = verify.check(name: "index", seed: 77, trials: 60, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs } {
+            match (try index_mistake(mut t)) {
+                .Ok(.None) => true
+                .Ok(.Some(question)) => { dbg(question); false }
+                .Err(e) => { dbg(std.text.show(e)); false }
+            }
+        }
+    }
+    proof.assert_ok()
+}

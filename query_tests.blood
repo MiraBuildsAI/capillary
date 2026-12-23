@@ -54,8 +54,8 @@ test "answers the questions that Cypher is used for" {
         let cities = Query.all("Person").show([.prop("city"), .count()])
         assert g.rows(cities)? == [[.Some(.Text("Leeds")), .Some(.Int(2))], [.Some(.Text("York")), .Some(.Int(1))], [.None, .Some(.Int(1))]]
 
-        // MATCH ({id: 'sara'})-[:knows*1..3]-(b) RETURN DISTINCT b.city ORDER BY b.city
-        let near = Query.at("sara").follow(Follow.both("knows").up_to(3)).show([.prop("city")]).once().sort("city")
+        // MATCH ({id: 'sara'})-[:knows*1..3]->(b) RETURN DISTINCT b.city ORDER BY b.city
+        let near = Query.at("sara").follow(Follow.out("knows").up_to(3)).show([.prop("city")]).once().sort("city")
         assert g.rows(near)? == [[.Some(.Text("Leeds"))], [.Some(.Text("York"))], [.None]]
 
         // MATCH (p:Person) WHERE NOT p.city STARTS WITH 'L' OR p.member = true RETURN count(p)
@@ -95,6 +95,48 @@ test "there is a row for each way to a node, but each id only once" {
     }
 }
 
+test "a way may use the same link again" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        // Neo4j would leave out Sara, because both steps follow the same link.
+        assert g.rows(Query.at("sara").both("knows").both("knows"))? == [[.Some(.Text("omar"))], [.Some(.Text("sara"))], [.Some(.Text("sara"))]]
+    }
+}
+
+test "of 1 and 1.0 in one group, the whole number is shown" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([person("a", [prop("x", .Float(1.0))]), person("b", [prop("x", .Int(1))]), person("c", [prop("x", .Float(1.0))])])?
+        assert g.rows(Query.all("Person").show([.prop("x"), .count()]))? == [[.Some(.Int(1)), .Some(.Int(3))]]
+    }
+}
+
+/// Goes this many links along "k".
+priv fn many_steps(n: u64) -> Query {
+    let q = Query.at("a")
+    for _ in 0..n { q = (move q).out("k") }
+    q
+}
+
+test "a question with very many answers is stopped before it fills the memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([person("a", []), person("b", []), link("a", "k", "a", []), link("a", "k", "b", []), link("b", "k", "a", []), link("b", "k", "b", [])])?
+        // Each step doubles the number of ways.
+        assert g.rows(many_steps(10))?.len() == 1024
+        assert (try g.rows(many_steps(10), Options { max_visits: 1000 })).err() == .Some(.TooManyVisits { max: 1000 })
+        assert (try g.rows(many_steps(40), Options { max_visits: 1_000_000 })).err() == .Some(.TooManyVisits { max: 1_000_000 })
+        assert g.rows(many_steps(40).show([.count()]))? == [[.Some(.Int(1 << 40))]]
+        assert g.rows(many_steps(100).limit(3))?.len() == 3
+        assert g.rows(many_steps(100).sort("x").skip(5).limit(3), Options { max_visits: 1000 })?.len() == 3
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        assert (try g.rows_within(many_steps(40), std.time.millis(400))).err() == .Some(.OutOfTime { millis: 400 })
+    }
+}
+
 priv fn why(mut g: Graph, q: Query) -> str needs { std.sys.Fs } {
     match (try g.rows(q)).err() {
         .Some(.BadQuery { why }) => why.clone()
@@ -127,6 +169,9 @@ test "a question that makes no sense is refused, and says why" {
             (all.clone().show([Column { field: .Id, tally: .Some(.Sum) }]), "only a property can be added up")
             (all.clone().show([Column.sum("name")]), "only numbers can be added up")
             (all.clone().show([.count()]).sort("age"), "sorted by a tally or by one of the columns")
+            (many_steps(101), "more than 100 steps")
+            (all.clone().keep(.Any([.Not(.Is("x", .Int(i.to_i64()))) for i in 0..600])), "more than 1000 conditions")
+            (all.clone().show([.prop("p$i") for i in 0..1001]), "more than 1000 conditions")
         ]
         let wrong: Vec<str> = []
         for (q, want) in bad {
@@ -152,6 +197,26 @@ test "a limit on visits stops a question, and says which limit it was" {
         assert (try g.rows(q, Options { max_visits: 2 })).err() == .Some(.TooManyVisits { max: 2 })
         assert (try g.path("sara", "knows", "omar", 5, .Out, Options { max_visits: 2 })).err() == .Some(.TooManyVisits { max: 2 })
         assert g.path("sara", "knows", "omar", 5, .Out, Options { max_visits: 100 })? == .Some(["sara", "ali", "omar"])
+    }
+}
+
+/// The lowest limit with which this question is still answered.
+priv fn visits(mut g: Graph, q: Query) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    while (try g.rows(q, Options { max_visits: n })).err() is .Some(.TooManyVisits { .. }) { n += 1 }
+    n
+}
+
+test "reading properties counts as a visit too" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let friends = Query.at("sara").out("knows")
+        assert visits(mut g, friends) == 3
+        // One more for each of the two friends, once for a filter and a column together.
+        assert visits(mut g, friends.clone().keep(.Has("age"))) == 5
+        assert visits(mut g, friends.clone().show([.prop("age")])) == 5
+        assert visits(mut g, friends.clone().keep(.Has("age")).show([.prop("age")])) == 5
     }
 }
 
