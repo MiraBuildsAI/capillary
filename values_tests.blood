@@ -1,0 +1,69 @@
+namespace capillary
+
+priv fn sorted_bytes(value: Value) -> Vec<u8> fails { Error } { sorted_value(value)?.view_of().to_vec() }
+
+test "sorted bytes are in the order of the values, and none begins another" {
+    let steps = ladder()
+    let keys: Vec<Vec<u8>> = []
+    for step in steps {
+        let first = sorted_bytes(step[0])?
+        for value in step { assert sorted_bytes(value)? == first }
+        if keys.len() > 0 { assert std.bytes.cmp(keys[keys.len() - 1], first) is .Less }
+        for key in keys { assert !std.bytes.starts_with(first, key) && !std.bytes.starts_with(key, first) }
+        keys.push(move first)
+    }
+}
+
+test "every value comes back from its stored bytes, also after another one" {
+    for step in ladder() {
+        for value in step {
+            let out = std.bytes.Bytes.new()
+            push_value(mut out, .Text("before"))
+            push_value(mut out, value)
+            push_value(mut out, .Int(-3))
+            let at: u64 = 0
+            assert read_value(out.view_of(), mut at)? == .Text("before")
+            let back = read_value(out.view_of(), mut at)?
+            assert back == value
+            // `==` thinks that 0.0 and -0.0 are the same.
+            if value is .Float(x) && back is .Float(y) { assert std.f64.to_bits(x) == std.f64.to_bits(y) }
+            assert read_value(out.view_of(), mut at)? == .Int(-3) && at == out.len()
+            // A record that was cut off is refused, and never read past its end.
+            for end in 0..at { assert !reads_whole(out.view_range(0, end), at) }
+        }
+        if step[0] is .Text(s) && s.len() > 9 { break }
+    }
+}
+
+priv fn reads_whole(bytes: [u8], end: u64) -> bool {
+    let at: u64 = 0
+    try {
+        for _ in 0..3 { let _ = read_value(bytes, mut at)? }
+        at == end
+    } catch { _ => false }
+}
+
+/// Compares a whole number with a decimal one without rounding either.
+priv fn exact_order(n: i64, x: f64) -> Ordering {
+    if x >= 9223372036854775808.0 { return .Less }
+    if x < -9223372036854775808.0 { return .Greater }
+    let whole = x.floor()
+    if n != whole.to_i64() { return n.cmp(whole.to_i64()) }
+    if x > whole { .Less } else { .Equal }
+}
+
+test "whole numbers and decimals compare exactly, also where decimals skip whole numbers" {
+    let proof = verify.check(name: "numbers", seed: 20261223, trials: 3000, shrink_replays: 300) { mut t =>
+        // Two numbers close to the same power of two, where rounding goes wrong first.
+        let power = t.pick(63)
+        let base = (1u64 << power).to_i64()
+        let n = base - 1 + (t.pick(1500).to_i64() - 700)
+        if t.bool() { n = 0 - n }
+        let x = base.to_f64() * (1.0 + (t.pick(9).to_f64() - 4.0) * 1.1102230246251565e-16)
+        if t.bool() { x = -x }
+        if t.pick(4) == 0 { x += 0.5 }
+        let ints = std.bytes.cmp(sorted_bytes(.Int(n)) ?? [], sorted_bytes(.Int(base)) ?? [])
+        std.bytes.cmp(sorted_bytes(.Int(n)) ?? [], sorted_bytes(.Float(x)) ?? []) == exact_order(n, x) && ints == n.cmp(base)
+    }
+    proof.assert_ok()
+}

@@ -1,0 +1,194 @@
+/// Questions beside the Cypher that they stand for, and what is refused.
+namespace capillary
+
+priv fn prop(name: str, move value: Value) -> Prop { Prop { name: name.clone(), value: move value } }
+
+priv fn person(id: str, move props: Vec<Prop>) -> Change { .Put(Node { id: id.clone(), labels: ["Person"], props: move props }) }
+
+priv fn link(from: str, kind: str, to: str, move props: Vec<Prop>) -> Change {
+    .Connect(Link { from: from.clone(), kind: kind.clone(), to: to.clone(), props: move props })
+}
+
+/// Four people, two companies, and nothing known about Omar but the name.
+priv fn town() -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    g.apply_all([
+        person("sara", [prop("name", .Text("Sara")), prop("age", .Int(41)), prop("city", .Text("Leeds"))])
+        person("ali", [prop("name", .Text("Ali")), prop("age", .Int(83)), prop("city", .Text("York")), prop("member", .Bool(true))])
+        person("mina", [prop("name", .Text("Mina")), prop("age", .Float(90.5)), prop("city", .Text("Leeds"))])
+        person("omar", [prop("name", .Text("Omar"))])
+        .Put(Node { id: "acme", labels: ["Company"], props: [prop("name", .Text("Acme"))] })
+        .Put(Node { id: "globex", labels: ["Company"], props: [prop("name", .Text("Globex"))] })
+        link("sara", "knows", "ali", [prop("since", .Int(2019))])
+        link("sara", "knows", "mina", [prop("since", .Int(2010))])
+        link("ali", "knows", "omar", [])
+        link("ali", "works_at", "acme", [])
+        link("mina", "works_at", "acme", [])
+        link("omar", "works_at", "globex", [])
+    ])?
+    g
+}
+
+test "answers the questions that Cypher is used for" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+
+        // MATCH (p:Person) WHERE p.age > 80 RETURN p.name, p.age ORDER BY p.age DESC LIMIT 10
+        let old = Query.all("Person").keep(.More("age", .Int(80))).show([.prop("name"), .prop("age")]).sort_down("age").limit(10)
+        assert g.rows(old)? == [[.Some(.Text("Mina")), .Some(.Float(90.5))], [.Some(.Text("Ali")), .Some(.Int(83))]]
+
+        // MATCH (:Person {id: 'sara'})-[k:knows]->(f)-[:works_at]->({id: 'acme'}) WHERE k.since >= 2019 RETURN f.id
+        let recent = Query.at("sara").follow(Follow.out("knows").keep(.AtLeast("since", .Int(2019)))).linked("works_at", "acme")
+        assert g.ask(recent)? == ["ali"]
+
+        // MATCH (p:Person)-[:works_at]->(c:Company) RETURN c.name, count(p), avg(p.age) ORDER BY count(p) DESC
+        let companies = Query.all("Person").named("p").out("works_at").labelled("Company").show([.prop("name"), .count(), Column.average("age").of("p")]).sort_down_by(.count())
+        assert g.rows(companies)? == [
+            [.Some(.Text("Acme")), .Some(.Int(2)), .Some(.Float(86.75))]
+            [.Some(.Text("Globex")), .Some(.Int(1)), .None]
+        ]
+
+        // MATCH (p:Person) RETURN p.city, count(*)
+        let cities = Query.all("Person").show([.prop("city"), .count()])
+        assert g.rows(cities)? == [[.Some(.Text("Leeds")), .Some(.Int(2))], [.Some(.Text("York")), .Some(.Int(1))], [.None, .Some(.Int(1))]]
+
+        // MATCH ({id: 'sara'})-[:knows*1..3]-(b) RETURN DISTINCT b.city ORDER BY b.city
+        let near = Query.at("sara").follow(Follow.both("knows").up_to(3)).show([.prop("city")]).once().sort("city")
+        assert g.rows(near)? == [[.Some(.Text("Leeds"))], [.Some(.Text("York"))], [.None]]
+
+        // MATCH (p:Person) WHERE NOT p.city STARTS WITH 'L' OR p.member = true RETURN count(p)
+        let either = Query.all("Person").keep(.Any([.Not(.StartsWith("city", "L")), .Is("member", .Bool(true))])).show([.count()])
+        assert g.rows(either)? == [[.Some(.Int(1))]]
+
+        // MATCH ()-[r]->() RETURN type(r), count(*), min(r.since)
+        let kinds = Query.everything().follow(Follow { name: .Some("r") }).show([Column { of: "r", field: .Kind }, .count(), Column.smallest("since").of("r")])
+        assert g.rows(kinds)? == [
+            [.Some(.Text("knows")), .Some(.Int(3)), .Some(.Int(2010))]
+            [.Some(.Text("works_at")), .Some(.Int(3)), .None]
+        ]
+    }
+}
+
+test "a missing property is unknown, and so is the opposite" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        assert g.ask(Query.all("Person").with("city", .Text("Leeds")))? == ["mina", "sara"]
+        assert g.ask(Query.all("Person").keep(.Not(.Is("city", .Text("Leeds")))))? == ["ali"]
+        assert g.ask(Query.all("Person").keep(.Not(.Has("city"))))? == ["omar"]
+        // A text is never equal to a number, and never less or more than one.
+        assert g.ask(Query.all("Person").keep(.Not(.Is("city", .Int(1)))))? == ["ali", "mina", "sara"]
+        assert g.ask(Query.all("Person").keep(.Any([.Less("city", .Int(1)), .AtLeast("city", .Int(1))])))?.is_empty()
+    }
+}
+
+test "there is a row for each way to a node, but each id only once" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let colleagues = Query.at("sara").out("knows").out("works_at")
+        assert g.ask(colleagues)? == ["acme"]
+        assert g.rows(colleagues)? == [[.Some(.Text("acme"))], [.Some(.Text("acme"))]]
+        assert g.rows(colleagues.once())? == [[.Some(.Text("acme"))]]
+    }
+}
+
+priv fn why(mut g: Graph, q: Query) -> str needs { std.sys.Fs } {
+    match (try g.rows(q)).err() {
+        .Some(.BadQuery { why }) => why.clone()
+        .Some(e) => std.text.show(e)
+        .None => "accepted"
+    }
+}
+
+test "a question that makes no sense is refused, and says why" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let all = Query.all("Person")
+        let deep: Filter = .Has("x")
+        for _ in 0..100 { deep = .Not(move deep) }
+        let bad: Vec<(Query, str)> = [
+            (all.clone().show([Column.prop("age").of("p")]), "nothing is called \"p\"")
+            (all.clone().named("p").named("p"), "used twice")
+            (all.clone().named(""), "BadName")
+            (all.clone().keep(.Is("", .Int(1))), "BadName")
+            (all.clone().keep(move deep), "nested more than")
+            (all.clone().keep(.Is("x", .Float(std.f64.NAN))), "finite")
+            (all.clone().keep(.Is("x", .List([.List([])]))), "can't hold another list")
+            (all.clone().keep(.Is("x", .Date(Date { year: 2019, month: 2, day: 29 }))), "isn't a day")
+            (all.clone().follow(Follow.out("knows").keep(.Labelled("T"))), "only look at its properties")
+            (all.clone().follow(Follow.out("knows").named("k").up_to(2)), "several hops")
+            (all.clone().follow(Follow { kinds: ["knows", "knows"] }), "Repeated")
+            (all.clone().show([Column { field: .Kind }]), "only a link has a kind")
+            (all.clone().follow(Follow.out("knows").named("k")).show([Column.id().of("k")]), "no id or labels")
+            (all.clone().show([Column { field: .Id, tally: .Some(.Sum) }]), "only a property can be added up")
+            (all.clone().show([Column.sum("name")]), "only numbers can be added up")
+            (all.clone().show([.count()]).sort("age"), "sorted by a tally or by one of the columns")
+        ]
+        let wrong: Vec<str> = []
+        for (q, want) in bad {
+            let said = why(mut g, q)
+            if !said.contains(want) { wrong.push("$want: $said") }
+        }
+        assert wrong == []
+        // These have a table, so they aren't about ids.
+        for q in [all.clone().once(), all.clone().show([.prop("age")]), all.clone().sort_by(.count()), all.clone().named("p").sort_by(Column.prop("age").of("p"))] {
+            assert (try g.ask(q)).err() is .Some(.BadQuery { .. })
+        }
+    }
+}
+
+test "a limit on visits stops a question, and says which limit it was" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        // Sara, and then the two links to Ali and Mina.
+        let q = Query.at("sara").out("knows")
+        assert g.ask(q, Options { max_visits: 3 })? == ["ali", "mina"]
+        assert (try g.ask(q, Options { max_visits: 2 })).err() == .Some(.TooManyVisits { max: 2 })
+        assert (try g.rows(q, Options { max_visits: 2 })).err() == .Some(.TooManyVisits { max: 2 })
+        assert (try g.path("sara", "knows", "omar", 5, .Out, Options { max_visits: 2 })).err() == .Some(.TooManyVisits { max: 2 })
+        assert g.path("sara", "knows", "omar", 5, .Out, Options { max_visits: 100 })? == .Some(["sara", "ali", "omar"])
+    }
+}
+
+test "a limit on time stops a question, and says which limit it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = town()?
+        defer g.close_quiet()
+        let q = Query.all("Person")
+        // This clock stands still, and then moves one millisecond each time that somebody looks at it.
+        assert g.ask_within(q, std.time.millis(1))?.len() == 4
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        assert g.ask_within(q, std.time.millis(100))?.len() == 4
+        assert g.rows_within(q, std.time.millis(100))?.len() == 4
+        assert g.path_within("sara", "knows", "omar", 5, std.time.millis(100))? is .Some(_)
+        assert (try g.ask_within(q, std.time.millis(1))).err() == .Some(.OutOfTime { millis: 1 })
+        assert (try g.rows_within(q, std.time.millis(1))).err() == .Some(.OutOfTime { millis: 1 })
+        // It gets as far as Ali before the time is up.
+        assert (try g.path_within("sara", "knows", "omar", 5, std.time.millis(3))).err() == .Some(.OutOfTime { millis: 3 })
+    }
+}
+
+test "a question with a limit stops as soon as it has enough" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = []
+        for i in 1_000..4_000 { changes.push(person("p$i", [prop("age", .Int((i % 100).to_i64()))])) }
+        for i in 1_000..4_000 { changes.push(link("p1000", "knows", "p$i", [])) }
+        g.apply_all(changes)?
+        let few = Options { max_visits: 100 }
+        assert g.ask(Query.all("Person").limit(5), few)?.len() == 5
+        assert g.ask(Query.at("p1000").out("knows").limit(5), few)?.len() == 5
+        assert g.rows(Query.all("Person").out("knows").named("f").limit(5), few)?.len() == 5
+        // Only the index is read here, although every node has an age.
+        let range = Query.all("Person").keep(.More("age", .Int(98)))
+        assert g.ask(range, Options { max_visits: 400 })?.len() == 30
+        // With an order, everything has to be looked at first.
+        assert (try g.ask(Query.all("Person").sort("age").limit(5), few)).err() is .Some(.TooManyVisits { .. })
+    }
+}
