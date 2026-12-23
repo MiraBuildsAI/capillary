@@ -103,22 +103,45 @@ priv struct Subject { priv record: [u8], priv props: [u8] }
 /// and SQL do.
 priv fn eval(mut g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
     match t {
-        .Compare { name, op, value } => compare(mut w.scratch, s.props, name, op, value.view_of())?
+        .Compare { name, op, value } => {
+            let read: u64 = 0
+            let found = find_prop(s.props, name, mut read)?
+            count_read(mut w, read + len_of(found))?
+            let .Some(stored) = found else { return .None }
+            compare(mut w.scratch, stored, op, value.view_of())?
+        }
         .Text { name, op, text } => {
-            let .Some(stored) = find_prop(s.props, name)? else { return .None }
+            let read: u64 = 0
+            let found = find_prop(s.props, name, mut read)?
+            count_read(mut w, read + (if op is .Contains { len_of(found) } else { std.num.min(len_of(found), text.len()) }))?
+            let .Some(stored) = found else { return .None }
             if stored[0] != TEXT { return .None }
             let at: u64 = 1
             let have = read_sized(stored, mut at)?
             .Some(match op {
                 .StartsWith => std.bytes.starts_with(have, text)
                 .EndsWith => std.bytes.ends_with(have, text)
-                .Contains => text.is_empty() || std.bytes.find(have, 0, have.len, text) < have.len
+                .Contains => has_part(mut w, have, text)?
             })
         }
-        .Includes { name, value } => includes(mut w.scratch, s.props, name, value.view_of())?
-        .Has(name) => .Some(find_prop(s.props, name)? is .Some(_))
+        .Includes { name, value } => {
+            let read: u64 = 0
+            let found = find_prop(s.props, name, mut read)?
+            count_read(mut w, read + len_of(found))?
+            let .Some(stored) = found else { return .None }
+            includes(mut w.scratch, stored, value.view_of())?
+        }
+        .Has(name) => {
+            let read: u64 = 0
+            let found = find_prop(s.props, name, mut read)?
+            count_read(mut w, read)?
+            .Some(found is .Some(_))
+        }
         .Id(id) => .Some(has_id(g, node, id))
-        .Labelled(label) => .Some(has_label(s.record, label)?)
+        .Labelled(label) => {
+            count_read(mut w, s.record.len - s.props.len)?
+            .Some(has_label(s.record, label)?)
+        }
         .Linked { kind, to } => {
             spend(mut w, 1)?
             let .Some(k) = find_kind(g, kind) else { return .Some(false) }
@@ -143,8 +166,56 @@ priv fn eval_all(mut g: Graph, mut w: Work, ts: [Test], node: NodeRef, s: Subjec
     if unknown { .None } else { .Some(!decisive) }
 }
 
-priv fn compare(mut have: std.bytes.Bytes, props: [u8], name: str, op: Op, value: [u8]) -> Option<bool> fails { Error } {
-    let .Some(stored) = find_prop(props, name)? else { return .None }
+/// Longer parts than this are looked for in another way, and this many places go by between two looks at
+/// the clock.
+priv const LONG_PART: u64 = 1024
+priv const PLACES: u64 = 65_536
+
+/// Whether a text has another one in it.
+priv fn has_part(mut w: Work, have: [u8], part: [u8]) -> bool needs { Patience } fails { Error } {
+    if part.len > have.len { return false }
+    if part.len > LONG_PART { return has_long_part(mut w, have, part)? }
+    let at: u64 = 0
+    while at + part.len < have.len {
+        let end = std.num.min(at + PLACES + part.len, have.len)
+        if std.bytes.find(have, at, end, part) < end { return true }
+        busy(mut w, PLACES)?
+        at = end - part.len
+    }
+    std.bytes.ends_with(have, part)
+}
+
+/// The usual search compares a part with every place where it might be. When it almost fits everywhere,
+/// that takes as long as both lengths multiplied. This one never looks at a byte of `have` twice (Knuth,
+/// Morris and Pratt).
+priv fn has_long_part(mut w: Work, have: [u8], part: [u8]) -> bool needs { Patience } fails { Error } {
+    let held = part.len * 4
+    hold(mut w, held)?
+    defer free(mut w, held)
+    // For each beginning of `part`: how much of its end is a shorter beginning too. When the next byte is
+    // wrong, that much still fits.
+    let fits = Vec.with_capacity<u32>(part.len)
+    fits.push(0)
+    let n: u64 = 0
+    for i in 1..part.len {
+        if i % PLACES == 0 { busy(mut w, PLACES)? }
+        while n > 0 && part[i] != part[n] { n = fits[n - 1].to_u64() }
+        if part[i] == part[n] { n += 1 }
+        fits.push(n.to_u32())
+    }
+    n = 0
+    for i in 0..have.len {
+        if i % PLACES == 0 { busy(mut w, PLACES)? }
+        while n > 0 && have[i] != part[n] { n = fits[n - 1].to_u64() }
+        if have[i] == part[n] { n += 1 }
+        if n == part.len { return true }
+    }
+    false
+}
+
+priv fn len_of(found: Option<[u8]>) -> u64 { if found is .Some(stored) { stored.len } else { 0 } }
+
+priv fn compare(mut have: std.bytes.Bytes, stored: [u8], op: Op, value: [u8]) -> Option<bool> fails { Error } {
     have.clear()
     let at: u64 = 0
     push_sorted(mut have, stored, mut at)?
@@ -159,8 +230,7 @@ priv fn compare(mut have: std.bytes.Bytes, props: [u8], name: str, op: Op, value
     })
 }
 
-priv fn includes(mut item: std.bytes.Bytes, props: [u8], name: str, value: [u8]) -> Option<bool> fails { Error } {
-    let .Some(stored) = find_prop(props, name)? else { return .None }
+priv fn includes(mut item: std.bytes.Bytes, stored: [u8], value: [u8]) -> Option<bool> fails { Error } {
     if stored[0] != LIST { return .None }
     let at: u64 = 1
     for _ in 0..read_count(stored, mut at)? {

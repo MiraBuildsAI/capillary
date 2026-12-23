@@ -8,6 +8,11 @@ priv struct Work {
     priv max: u64
     priv bytes_left: u64
     priv max_bytes: u64
+    /// How many bytes the filters read of the node or link that they look at now, less those that already
+    /// count as visits.
+    priv read: u64 = 0
+    /// How many bytes were handled since the last look at the clock.
+    priv quiet: u64 = 0
     /// Room for a value while a filter looks at it, so that it isn't allocated again for each node.
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
     priv sizes: Sizes
@@ -30,6 +35,33 @@ priv fn spend(mut w: Work, visits: u64) needs { Patience } fails { Error } {
 priv fn count_work(mut w: Work, visits: u64) fails { Error } {
     if visits > w.left { fail .TooManyVisits { max: w.max } }
     w.left -= visits
+}
+
+/// When filters read this many bytes of one node or link, that's one more visit.
+priv const VISIT_BYTES: u64 = 4096
+/// The clock is looked at after about this many bytes, which take a millisecond or two.
+priv const QUIET_BYTES: u64 = 262_144
+/// Handling a value takes some time however short it is, about as much as this many bytes.
+priv const VALUE_BYTES: u64 = 64
+
+/// Counts bytes that a filter reads. Those of one node or link count together.
+@inline
+priv fn count_read(mut w: Work, bytes: u64) needs { Patience } fails { Error } {
+    w.read += bytes
+    if w.read >= VISIT_BYTES {
+        count_work(mut w, w.read / VISIT_BYTES)?
+        w.read %= VISIT_BYTES
+    }
+    busy(mut w, bytes)?
+}
+
+/// Looks at the clock now and then while something reads, copies or compares values.
+@inline
+priv fn busy(mut w: Work, bytes: u64) needs { Patience } fails { Error } {
+    w.quiet += bytes + VALUE_BYTES
+    if w.quiet < QUIET_BYTES { return }
+    w.quiet = 0
+    Patience.check()?
 }
 
 /// Counts memory that is about to be used.

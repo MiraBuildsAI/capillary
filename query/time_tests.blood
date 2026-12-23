@@ -1,0 +1,149 @@
+/// How often a question looks at the clock, and what filters that read a lot count.
+namespace capillary
+
+/// How often this looks at the clock, which moves by one second each time.
+priv fn looks(mut g: Graph, q: Query) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let _ = g.rows_within(q, std.time.millis(1_000_000_000))?
+    (std.sys.Clock.now() - start) / 1_000_000_000 - 1
+}
+
+/// One node with a long list, then a long text and then short values, and three links to itself.
+priv fn heavy() -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    let text = "0123456789".repeat(10_000)
+    g.apply(person("p", [prop("list", .List([.Int((i % 50).to_i64()) for i in 0..50_000])), prop("text", .Text(text)), prop("after", .Int(1)), prop("short", .Int(1))]))?
+    g.apply_all([link("p", "knows", "p", []), link("p", "likes", "p", []), link("p", "helps", "p", [])])?
+    g
+}
+
+test "work with long values looks at the clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = heavy()?
+        defer g.close_quiet()
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let all = Query.all("Person")
+        let kinds: Vec<str> = ["knows", "likes", "helps"]
+        let ways = all.clone()
+        for _ in 0..5 { ways = ways.follow(Follow { kinds: kinds.clone() }) }
+        let different = Column { field: .Prop("text"), tally: .Some(.Count), distinct: true }
+        let sorted = all.clone()
+        for i in 0..100 { sorted = if i % 2 == 0 { sorted.sort("text") } else { sorted.sort_down("text") } }
+        // Each handles about ten million bytes, or two or three times as many, and looks at least this often.
+        let questions: Vec<(str, Query, u64)> = [
+            ("a list", all.clone().keep(.Any([.Includes("list", .Int(60 + i)) for i in 0..100i64])), 35)
+            ("a comparison", all.clone().keep(.Any([.More("text", .Text("1$i")) for i in 0..100])), 50)
+            ("a part of a text", all.clone().keep(.Any([.Contains("text", "x$i") for i in 0..100])), 50)
+            ("a long part of a text", all.clone().keep(.Any([.Contains("text", "${"0123456789".repeat(500)}x$i") for i in 0..100])), 90)
+            ("behind a list", all.clone().keep(.Any([.Is("short", .Int(60 + i)) for i in 0..100i64])), 35)
+            ("cells", all.clone().show([.prop("text") for _ in 0..100]), 100)
+            ("cells behind a list", all.clone().show([.prop("short") for _ in 0..100]), 35)
+            ("sorting", sorted, 35)
+            ("groups", all.clone().show([.prop("text") for _ in 0..50]).once(), 100)
+            ("different values", all.clone().show([different.clone() for _ in 0..100]), 100)
+            ("rows for each way", ways.show([.prop("text")]), 90)
+        ]
+        let rare: Vec<str> = []
+        for (what, q, least) in questions {
+            let n = looks(mut g, q)?
+            if n < least { rare.push("$what: $n") }
+        }
+        assert rare == []
+        assert looks(mut g, all)? < 6
+    }
+}
+
+test "a part of a text is found wherever it is" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let text = "ab".repeat(100_000)
+        g.apply(person("p", [prop("text", .Text("$text!$text"))]))?
+        // Around the places where one search ends and the next begins, and around the mark.
+        for from in [0u64, 1, 65_535, 65_536, 66_559, 66_560, 131_073, 198_976, 199_999, 200_000, 200_001, 399_999] {
+            for len in [1u64, 2, 1_023, 1_024, 1_025, 70_000] {
+                if from + len > 400_001 { continue }
+                let whole = "$text!$text"
+                let part: str = whole[from..from + len].clone()
+                assert g.ask(Query.everything().keep(.Contains("text", part.clone())))? == ["p"]
+                assert g.ask(Query.everything().keep(.Contains("text", "$part?")))? == []
+                assert g.ask(Query.everything().keep(.Contains("text", "?$part")))? == []
+            }
+        }
+        assert g.ask(Query.everything().keep(.Contains("text", "")))? == ["p"]
+        assert g.ask(Query.everything().keep(.Contains("text", "$text!${text}a")))? == []
+        assert g.ask(Query.everything().keep(.Contains("text", "$text!$text")))? == ["p"]
+    }
+}
+
+/// Letters that repeat after `period`, except the one at `wrong`.
+priv fn repeating(period: u64, len: u64, wrong: u64) -> str {
+    let out = ""
+    for i in 0..len { out.push(if (i % period * 7 % 5 < 2) == (i != wrong) { "a" } else { "b" }) }
+    out
+}
+
+test "a long part of a text is found like a short one" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let hits: u64 = 0
+        for period in 1..24u64 {
+            let whole = repeating(period, 3_000, 1_700)
+            g.apply(person("p", [prop("text", .Text(whole.clone()))]))?
+            for (from, wrong) in [(0u64, 9_999u64), (3, 9_999), (600, 1_100), (601, 1_100), (1_600, 100), (1_880, 9_999), (1_890, 1_109)] {
+                let part = repeating(period, 3_000, from + wrong)[from..from + 1_110].clone()
+                let is_there = std.bytes.find(whole, 0, whole.len(), part) < whole.len()
+                if is_there { hits += 1 }
+                assert g.ask(Query.everything().keep(.Contains("text", part)))?.is_empty() == !is_there
+            }
+        }
+        // Some parts are there, and some are not.
+        assert hits == 118
+    }
+}
+
+test "sorting and adding up look at the clock too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let start = "the same start for all ".repeat(100)
+        let changes: Vec<Change> = []
+        for i in 0..1000 { changes.push(person("p$i", [prop("text", .Text("$start${i * 7919 % 1000}")), prop("half", .Float(i.to_f64() + 0.5))])) }
+        g.apply_all(changes)?
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let all = Query.all("Person")
+        let read = looks(mut g, all.clone().show([.prop("text")]))?
+        assert looks(mut g, all.clone().sort("text"))? > read + 50
+        // Decimal numbers are sorted before they are added up.
+        let count = Column { field: .Prop("half"), tally: .Some(.Count) }
+        let counted = looks(mut g, all.clone().show([count.clone() for _ in 0..50]))?
+        assert looks(mut g, all.show([.sum("half") for _ in 0..50]))? > counted + 5
+    }
+}
+
+test "filters that read a lot count as more visits" {
+    provide { std.sys.MemFs } {
+        let g = heavy()?
+        defer g.close_quiet()
+        let all = Query.all("Person")
+        // The entry of the label, the node, and one for every 4 KB. A text only counts when it's read.
+        assert visits(mut g, all.clone().keep(.Not(.Has("none")))) == 2 + 24
+        assert visits(mut g, all.clone().keep(.Includes("list", .Int(99)))) == 2 + 24
+        assert visits(mut g, all.clone().keep(.Contains("text", "x"))) == 2 + 48
+        assert visits(mut g, all.clone().keep(.All([.Includes("list", .Int(1)), .Contains("text", "x")]))) == 2 + 73
+
+        // Labels count when a filter looks at them.
+        g.apply(.Put(Node { id: "many", labels: ["label $i" for i in 0..1000], props: [prop("i", .Int(1))] }))?
+        assert visits(mut g, Query.at("many").keep(.Labelled("other"))) == 2 + 2
+
+        // Each node and each link starts again.
+        let note = prop("note", .Text("x".repeat(3_000)))
+        for id in ["a", "b", "c"] { g.apply(.Put(Node { id: id.clone(), labels: ["Note"], props: [note.clone()] }))? }
+        for id in ["a", "b", "c"] { g.apply(link("a", "sees", id, [note.clone()]))? }
+        assert visits(mut g, Query.all("Note").keep(.Contains("note", "y"))) == 6
+        assert visits(mut g, Query.all("Note").keep(.Any([.Contains("note", "y"), .Contains("note", "z")]))) == 9
+        assert visits(mut g, Query.at("a").follow(Follow.out("sees").keep(.Contains("note", "y")))) == 4
+    }
+}

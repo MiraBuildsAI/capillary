@@ -42,10 +42,7 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
             let j = passed[done + p]
             clear_records(mut row.cells)
             row.key.clear()
-            for part in out.parts {
-                add_cell(mut row.cells, g, part, batch.places[j], sources, p)?
-                hold_row(mut w.work, mut row)?
-            }
+            for part in out.parts { add_cell(mut w.work, mut row, g, part, batch.places[j], sources, p)? }
             match out.shape {
                 .Groups => add_to_group(out, mut w.work, mut w.answer, mut row, batch.ways[j])?
                 _ => add_kept(g, plan, mut w.work, mut w.answer, mut row, batch.places[j], batch.ways[j])?
@@ -59,7 +56,14 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
     true
 }
 
-priv fn hold_row(mut work: Work, mut row: OpenRow) fails { Error } { hold_most(mut work, mut row.held, row.cells.bytes.len() + row.key.len())? }
+priv fn row_len(row: OpenRow) -> u64 { row.cells.bytes.len() + row.key.len() }
+
+/// Counts what a row got since it had `before` bytes.
+priv fn row_grew(mut work: Work, mut row: OpenRow, before: u64) needs { Patience } fails { Error } {
+    let len = row_len(row)
+    hold_most(mut work, mut row.held, len)?
+    busy(mut work, len - before)?
+}
 
 priv fn bytes_of(sources: Vec<Records>) -> u64 { sources.fold(0u64) { n, records => n + records.bytes.len() } }
 
@@ -116,20 +120,24 @@ priv fn node_at(place: Place, source: u64) -> NodeRef {
 }
 
 /// Adds the stored value of one cell, or nothing at all when it has none.
-priv fn add_cell(mut cells: Records, g: Graph, part: Part, place: Place, sources: [Records], p: u64) fails { Error } {
+priv fn add_cell(mut work: Work, mut row: OpenRow, g: Graph, part: Part, place: Place, sources: [Records], p: u64) needs { Patience } fails { Error } {
+    let before = row_len(row)
     let is_link = part.source > 0 && place.marks[part.source - 1] is .Link { .. }
     match part.field {
-        .Id => add_value(mut cells, .Text(id_of(g, node_at(place, part.source))?))
-        .Kind => if place.marks[part.source - 1] is .Link { kind, .. } { add_value(mut cells, .Text(kind_name(g, kind)?)) }
-        .From => if place.marks[part.source - 1] is .Link { from, .. } { add_value(mut cells, .Text(id_of(g, from)?)) }
-        .To => if place.marks[part.source - 1] is .Link { to, .. } { add_value(mut cells, .Text(id_of(g, to)?)) }
-        .Labels => add_value(mut cells, .List([.Text(label.clone()) for label in read_labels(record(sources[part.source], p))?]))
+        .Id => add_value(mut row.cells, .Text(id_of(g, node_at(place, part.source))?))
+        .Kind => if place.marks[part.source - 1] is .Link { kind, .. } { add_value(mut row.cells, .Text(kind_name(g, kind)?)) }
+        .From => if place.marks[part.source - 1] is .Link { from, .. } { add_value(mut row.cells, .Text(id_of(g, from)?)) }
+        .To => if place.marks[part.source - 1] is .Link { to, .. } { add_value(mut row.cells, .Text(id_of(g, to)?)) }
+        .Labels => add_value(mut row.cells, .List([.Text(label.clone()) for label in read_labels(record(sources[part.source], p))?]))
         .Prop(name) => {
             let bytes = record(sources[part.source], p)
-            let found = find_prop(if is_link { bytes } else { node_props(bytes)? }, name)?
-            if found is .Some(value) { add_record(mut cells, value) } else { add_record(mut cells, b"") }
+            let read: u64 = 0
+            let found = find_prop(if is_link { bytes } else { node_props(bytes)? }, name, mut read)?
+            if found is .Some(value) { add_record(mut row.cells, value) } else { add_record(mut row.cells, b"") }
+            busy(mut work, read)?
         }
     }
+    row_grew(mut work, mut row, before)?
 }
 
 priv fn add_value(mut cells: Records, value: Value) {
@@ -150,16 +158,17 @@ priv fn push_sorted_cell(mut key: std.bytes.Bytes, stored: [u8]) fails { Error }
 }
 
 /// Adds the values to sort by to the key. Turning every bit around turns the order around.
-priv fn push_order(mut work: Work, order: [SortKey], mut row: OpenRow) fails { Error } {
+priv fn push_order(mut work: Work, order: [SortKey], mut row: OpenRow) needs { Patience } fails { Error } {
     for o in order {
+        let before = row_len(row)
         let from = row.key.len()
         push_sorted_cell(mut row.key, record(row.cells, o.part))?
         if o.down { for i in from..row.key.len() { row.key.set(i, ~row.key.view_of()[i]) } }
-        hold_row(mut work, mut row)?
+        row_grew(mut work, mut row, before)?
     }
 }
 
-priv fn add_kept(g: Graph, plan: Plan, mut work: Work, mut a: Answer, mut row: OpenRow, place: Place, ways: u64) fails { Error } {
+priv fn add_kept(g: Graph, plan: Plan, mut work: Work, mut a: Answer, mut row: OpenRow, place: Place, ways: u64) needs { Patience } fails { Error } {
     let out: view Output = plan.output
     // Each id comes once. Only a walk that starts at the end can get to the same one in several ways.
     if out.shape is .Ids && (plan.early || plan.is_turned) {
@@ -176,19 +185,23 @@ priv fn add_kept(g: Graph, plan: Plan, mut work: Work, mut a: Answer, mut row: O
     }
     let id = if out.shape is .Ids { id_of(g, node_at(place, out.ties[0]))? } else { "" }
     keep(out, mut work, mut a, row, move id, if plan.counts { ways } else { 1 })?
-    if !plan.early && a.len / 2 > out.end.saturating_add(work.sizes.spare) { drop_worst(mut work, mut a, out.end) }
+    if !plan.early && a.len / 2 > out.end.saturating_add(work.sizes.spare) { drop_worst(mut work, mut a, out.end)? }
 }
 
 /// Keeps an answer, once there's room for it. If need be, the worst ones make room, unless too few came
 /// since that was done last.
-priv fn keep(out: Output, mut work: Work, mut a: Answer, row: OpenRow, move id: str, ways: u64) fails { Error } {
+priv fn keep(out: Output, mut work: Work, mut a: Answer, row: OpenRow, move id: str, ways: u64) needs { Patience } fails { Error } {
     let shown: u64 = if out.shape is .Ids { 0 } else { out.shown }
     let held = KEPT_ROOM + row.key.len() + id.len()
     for i in 0..shown { held = held.saturating_add(cell_room(record(row.cells, i))?) }
-    if held > work.bytes_left && a.len > out.end && a.fresh > a.kept.len() / 16 { drop_worst(mut work, mut a, out.end) }
+    if held > work.bytes_left && a.len > out.end && a.fresh > a.kept.len() / 16 { drop_worst(mut work, mut a, out.end)? }
     hold(mut work, held)?
     let cells = Vec.with_capacity<Option<Value>>(shown)
-    for i in 0..shown { cells.push(cell_value(record(row.cells, i))?) }
+    for i in 0..shown {
+        let cell = record(row.cells, i)
+        cells.push(cell_value(cell)?)
+        busy(mut work, cell.len)?
+    }
     a.kept.push(Kept { key: row.key.view_of().to_vec(), id: move id, cells: move cells, ways, held })
     a.len = a.len.saturating_add(ways)
     a.fresh += 1
@@ -209,11 +222,25 @@ priv fn push_mark(mut key: std.bytes.Bytes, g: Graph, mark: Mark) fails { Error 
 }
 
 /// Sorts the beginnings of the keys, with the place of each answer, because following every key to where
-/// it's stored takes much longer. The first 16 bytes usually say enough.
-priv fn sort_kept(mut kept: Vec<Kept>) {
+/// it's stored takes much longer. The first 16 bytes usually say enough. Those that start the same are sorted
+/// by the whole key after that.
+priv fn sort_kept(mut work: Work, mut kept: Vec<Kept>) needs { Patience } fails { Error } {
     let places = Vec.with_capacity<SortStart>(kept.len())
     for i in 0..kept.len() { places.push(SortStart { first: eight_bytes(kept[i].key, 0), second: eight_bytes(kept[i].key, 8), at: i }) }
-    places.sort_by { a, b => if a.first != b.first { a.first.cmp(b.first) } else if a.second != b.second { a.second.cmp(b.second) } else { std.bytes.cmp(kept[a.at].key, kept[b.at].key) } }
+    places.sort_by { a, b => if a.first != b.first { a.first.cmp(b.first) } else { a.second.cmp(b.second) } }
+    let from: u64 = 0
+    while from < places.len() {
+        let to = from + 1
+        while to < places.len() && places[to].first == places[from].first && places[to].second == places[from].second { to += 1 }
+        if to - from > 1 {
+            std.slice.sort_by(mut places.items.slice_mut(from, to), { a, b =>
+                let (x, y): ([u8], [u8]) = (kept[a.at].key, kept[b.at].key)
+                busy(mut work, std.num.min(x.len, y.len))?
+                std.bytes.cmp(x, y)
+            })?
+        }
+        from = to
+    }
     let out = Vec.with_capacity<Kept>(kept.len())
     for p in places { out.push(std.mem.replace(mut kept[p.at], Kept { key: [], id: "", cells: [], ways: 0, held: 0 })) }
     kept = move out
@@ -232,8 +259,8 @@ priv fn eight_bytes(key: [u8], from: u64) -> u64 {
 
 /// Keeps only the first `end` answers, so that sorting a big graph takes little memory when only a few
 /// answers are asked for.
-priv fn drop_worst(mut work: Work, mut a: Answer, end: u64) {
-    sort_kept(mut a.kept)
+priv fn drop_worst(mut work: Work, mut a: Answer, end: u64) needs { Patience } fails { Error } {
+    sort_kept(mut work, mut a.kept)?
     let len: u64 = 0
     let n: u64 = 0
     while len < end && n < a.kept.len() {
@@ -247,9 +274,13 @@ priv fn drop_worst(mut work: Work, mut a: Answer, end: u64) {
     if n > 0 { a.worst = .Some(a.kept[n - 1].key.clone()) }
 }
 
-priv fn add_to_group(out: Output, mut work: Work, mut a: Answer, mut row: OpenRow, ways: u64) fails { Error } {
-    for i in 0..out.parts.len() { if out.parts[i].tally is .None { push_sorted_cell(mut row.key, record(row.cells, i))? } }
-    hold_row(mut work, mut row)?
+priv fn add_to_group(out: Output, mut work: Work, mut a: Answer, mut row: OpenRow, ways: u64) needs { Patience } fails { Error } {
+    for i in 0..out.parts.len() {
+        if out.parts[i].tally is .Some(_) { continue }
+        let before = row_len(row)
+        push_sorted_cell(mut row.key, record(row.cells, i))?
+        row_grew(mut work, mut row, before)?
+    }
     let before = work.bytes_left
     let at = a.index.index_of_slice_opt(row.key.view_of()) ?? a.groups.len()
     if at == a.groups.len() {
@@ -266,6 +297,7 @@ priv fn add_to_group(out: Output, mut work: Work, mut a: Answer, mut row: OpenRo
     let (cells, totals): (u64, u64) = (0, 0)
     for i in 0..out.parts.len() {
         let cell = record(row.cells, i)
+        busy(mut work, cell.len)?
         if out.parts[i].tally is .Some(tally) {
             add_total(mut work, mut a.groups[at].totals[totals], tally, out.parts[i], cell, ways)?
             totals += 1
@@ -298,7 +330,7 @@ priv fn new_group(mut work: Work, out: Output) -> Group fails { Error } {
 priv fn finish(plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { Patience } fails { Error } {
     let out: view Output = plan.output
     if out.shape is .Groups { groups_to_rows(out, mut work, mut a)? }
-    if !plan.early { sort_kept(mut a.kept) }
+    if !plan.early { sort_kept(mut work, mut a.kept)? }
     // One answer stands for a row for each way, and there can be far more ways than things to look at.
     // So the limits count those rows too, before there is any memory for them.
     let rows = std.num.min(a.kept.fold(0u64) { n, kept => n.saturating_add(kept.ways) }, out.end).saturating_sub(out.skip)
@@ -315,8 +347,8 @@ priv fn finish(plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { 
         let to = std.num.min(at, out.end)
         if from < to {
             for _ in from + 1..to {
-                if all.len() % 4096 == 0 { Patience.check()? }
                 hold(mut work, kept.held)?
+                busy(mut work, kept.held)?
                 all.push(kept.clone())
             }
             all.push(move kept)
@@ -326,7 +358,7 @@ priv fn finish(plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { 
     all
 }
 
-priv fn groups_to_rows(out: Output, mut work: Work, mut a: Answer) fails { Error } {
+priv fn groups_to_rows(out: Output, mut work: Work, mut a: Answer) needs { Patience } fails { Error } {
     // Counting nothing at all still gives a row, which says 0.
     if a.groups.is_empty() && out.end > 0 && out.parts.all({ p => p.tally is .Some(_) }) {
         a.groups.push(new_group(mut work, out)?)
@@ -340,18 +372,22 @@ priv fn groups_to_rows(out: Output, mut work: Work, mut a: Answer) fails { Error
         row.key.clear()
         let (cells, totals): (u64, u64) = (0, 0)
         for part in out.parts {
+            let before = row_len(row)
             if part.tally is .Some(tally) {
+                // Decimal numbers are sorted before they are added up.
+                busy(mut work, group.totals[totals].floats.len() * VALUE_BYTES)?
                 if total(group.totals[totals], tally)? is .Some(value) { add_value(mut row.cells, value) } else { add_record(mut row.cells, b"") }
                 totals += 1
             } else {
                 add_record(mut row.cells, group.cells[cells].view_of())
                 cells += 1
             }
-            hold_row(mut work, mut row)?
+            row_grew(mut work, mut row, before)?
         }
         push_order(mut work, out.order, mut row)?
+        let before = row_len(row)
         row.key.push_bytes(group_key.view_of())
-        hold_row(mut work, mut row)?
+        row_grew(mut work, mut row, before)?
         keep(out, mut work, mut a, row, "", 1)?
         free(mut work, group.held)
     }
