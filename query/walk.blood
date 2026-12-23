@@ -27,6 +27,8 @@ priv struct Batch {
     /// take a lot of memory.
     priv records: Records = Records {}
     priv has_records: bool = false
+    /// Looking at these nodes was counted already.
+    priv is_counted: bool = false
     priv from: u64 = 0
     priv to: u64 = 0
 }
@@ -56,7 +58,9 @@ priv fn answer_rows(mut g: Graph, q: Query, options: Options) -> Vec<Vec<Option<
 
 priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
     let work = work_for(g, options)
-    let plan = choose_end(mut g, plan_for(g, q, shape)?, mut work)?
+    let plan = plan_for(g, q, shape)?
+    know_labels(mut g, mut plan)?
+    plan = choose_end(mut g, move plan, mut work)?
     let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
     for _ in plan.stages {
         w.waiting.push(Map.new())
@@ -78,24 +82,25 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
         spend(mut w.work, entry.ids.len())?
         let hits: Vec<Hit> = []
         for node in nodes_named(g, entry) { hits.push(Hit { node, sure: true }) }
-        return hits.is_empty() || send(mut g, plan, mut w, [by], move hits, Records {}, false)? && search(mut g, plan, mut w, 0)?
+        return hits.is_empty() || send(mut g, plan, mut w, [by], move hits, Batch {})? && search(mut g, plan, mut w, 0)?
     }
     let best = best_finder(g, entry.finders, plan.early, mut w.work)?
     let all = best == entry.finders.len()
-    let range = if all { all_nodes() } else { entry.finders[best].range.clone() }
-    let answered: Vec<u64> = if all { [] } else { entry.finders[best].answers.clone() }
+    // The numbers of all nodes are in memory, so their records are only read here when a test needs them.
+    let reads = all && plan.stages[0].reads
+    let finder = if all { Finder { range: all_nodes(), known: if reads { .Nothing } else { .Everyone } } } else { entry.finders[best].clone() }
     let size = if plan.early { g.sizes.first_batch } else { g.sizes.batch }
     let seen: u64 = 0
-    while !is_done(range) {
+    while !is_used_up(finder) {
         let hits: Vec<Hit> = []
-        let records = Records {}
+        let batch = Batch { has_records: reads, is_counted: all }
         let want = allowed(w.work, size)
-        let n = if all { next_records(g, mut range, want, read_ahead(w.work), mut hits, mut records)? } else { next_nodes(g, mut range, want, mut hits)? }
+        let n = if reads { next_records(g, mut finder.range, want, read_ahead(w.work), mut hits, mut batch.records)? } else { next_found(g, mut finder, want, mut hits)? }
         spend(mut w.work, n)?
-        if !send(mut g, plan, mut w, answered, move hits, move records, all)? { return false }
+        if !send(mut g, plan, mut w, finder.answers, move hits, move batch)? { return false }
         if plan.early && !search(mut g, plan, mut w, 0)? { return false }
         // Big records that didn't fit would go by unread each time, so it asks for fewer of them.
-        size = std.num.min((if all && n < want { std.num.max(n, 1) } else { size }) * 2, g.sizes.batch)
+        size = std.num.min((if reads && n < want { std.num.max(n, 1) } else { size }) * 2, g.sizes.batch)
         seen += n
     }
     if all && seen != g.ids.nodes { fail damaged("node") }
@@ -109,34 +114,7 @@ priv fn nodes_named(g: Graph, entry: Entry) -> Vec<NodeRef> {
     out
 }
 
-/// Which finder leads to the fewest nodes. It looks at a few entries of each, and then at more, so
-/// that finding out never costs much more than the best one does.
-priv fn best_finder(g: Graph, finders: [Finder], early: bool, mut work: Work) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
-    if finders.len < 2 { return 0 }
-    let look = g.sizes.look
-    while !early || look <= g.sizes.long_look {
-        for i in 0..finders.len {
-            let range = finders[i].range.clone()
-            if count_entries(g, mut work, mut range, look)? < look { return i }
-        }
-        look *= 4
-    }
-    0
-}
-
-/// Goes past the next entries of a range, at most `max`, and returns how many.
-priv fn count_entries(g: Graph, mut work: Work, mut range: Range, max: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
-    let n: u64 = 0
-    while n < max && !is_done(range) {
-        let more = next_entries(g, mut range, allowed(work, std.num.min(max - n, g.sizes.entries)), { _, _ => .Ok(true) })?
-        spend(mut work, more)?
-        n += more
-    }
-    n
-}
-
-priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], move hits: Vec<Hit>, move records: Records, has_records: bool) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let batch = Batch { records: move records, has_records }
+priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], move hits: Vec<Hit>, move batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     for hit in move hits {
         batch.unsure.push(!hit.sure)
         batch.places.push(Place { at: hit.node, marks: [] })
@@ -172,6 +150,12 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
     for t in 0..todo.len() { reads = reads || todo[t] && needs_record(plan.stages[i].tests[t]) }
     reads = reads && !batch.has_records
     let nodes: Vec<NodeRef> = if reads { [p.at for p in batch.places] } else { [] }
+    let looks = plan.stages[i].looks && batch.unsure.contains(true)
+    for t in 0..todo.len() { looks = looks || todo[t] && needs_look(plan.stages[i].tests[t]) }
+    if looks && !batch.is_counted && !reads {
+        spend(mut w.work, batch.places.len())?
+        batch.is_counted = true
+    }
     batch.has_records = batch.has_records || reads
     while batch.to < batch.places.len() {
         batch.from = batch.to
@@ -199,9 +183,7 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
 priv fn node_record(batch: Batch, j: u64) -> [u8] { record(batch.records, j - batch.from) }
 
 priv fn passes(mut g: Graph, tests: [Test], todo: [bool], mut work: Work, batch: Batch, j: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let bytes: [u8] = if batch.has_records { node_record(batch, j) } else { b"" }
-    let props: [u8] = if batch.has_records { node_props(bytes)? } else { b"" }
-    let s = Subject { record: bytes, props }
+    let s = if batch.has_records { subject_of(node_record(batch, j))? } else { Subject { record: b"", props: b"" } }
     work.read = 0
     for t in 0..tests.len {
         if (todo[t] || batch.unsure[j]) && eval(mut g, mut work, tests[t], batch.places[j].at, s)? != .Some(true) { return false }

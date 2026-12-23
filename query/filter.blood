@@ -14,7 +14,7 @@ priv enum Test {
     Includes { name: str, value: std.bytes.Bytes }
     Has(str)
     Id(str)
-    Labelled(str)
+    Labelled { label: str, known: Known }
     Linked { kind: str, to: str }
     All(Vec<Test>)
     Any(Vec<Test>)
@@ -65,7 +65,7 @@ priv fn compile(f: Filter, on_link: bool, depth: u64) -> Test fails { Error } {
 
 priv fn compile_label(label: str) -> Test fails { Error } {
     check_name(label)?
-    .Labelled(label.clone())
+    .Labelled { label: label.clone(), known: .Nothing }
 }
 
 priv fn compile_all(fs: [Filter], on_link: bool, depth: u64) -> Vec<Test> fails { Error } {
@@ -85,12 +85,23 @@ priv fn compile_text(name: str, op: TextOp, text: str) -> Test fails { Error } {
     .Text { name: name.clone(), op, text: text.clone() }
 }
 
-/// Whether the test looks at the node's record, or only at its id and links.
+/// Whether the test looks at the node's record, or only at its id, its links and what is in memory.
 priv fn needs_record(t: Test) -> bool {
     match t {
         .Id(_) | .Linked { .. } => false
+        .Labelled { known, .. } => known is .Nothing
         .All(ts) | .Any(ts) => ts.any({ inner => needs_record(inner) })
         .Not(inner) => needs_record(inner)
+        _ => true
+    }
+}
+
+/// Whether the test looks at the node itself. That's one visit, wherever its labels are found.
+priv fn needs_look(t: Test) -> bool {
+    match t {
+        .Id(_) | .Linked { .. } => false
+        .All(ts) | .Any(ts) => ts.any({ inner => needs_look(inner) })
+        .Not(inner) => needs_look(inner)
         _ => true
     }
 }
@@ -98,6 +109,9 @@ priv fn needs_record(t: Test) -> bool {
 /// What is stored about the node or link that a test is asked about. A link has only properties.
 @derive(Copy)
 priv struct Subject { priv record: [u8], priv props: [u8] }
+
+/// What the tests see of a node with this record.
+priv fn subject_of(record: [u8]) -> Subject from { record } fails { Error } { Subject { record, props: node_props(record)? } }
 
 /// True, false, or `.None` when it can't be known. `Not`, `All` and `Any` treat unknown the way Cypher
 /// and SQL do.
@@ -138,8 +152,10 @@ priv fn eval(mut g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> O
             .Some(found is .Some(_))
         }
         .Id(id) => .Some(has_id(g, node, id))
-        .Labelled(label) => {
-            count_read(mut w, s.record.len - s.props.len)?
+        .Labelled { label, known } => {
+            if known != .Nothing { return .Some(is_labelled(g, known, node)) }
+            busy(mut w, s.record.len - s.props.len)?
+            g.labels.looked += 1
             .Some(has_label(s.record, label)?)
         }
         .Linked { kind, to } => {

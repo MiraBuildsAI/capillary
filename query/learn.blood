@@ -1,0 +1,47 @@
+/// Gets the labels that a question asks about into memory, before it runs.
+namespace capillary
+
+/// Learns what a question needs to know about its labels, and leaves out every test for a label that all
+/// nodes have.
+///
+/// In a big graph that takes a while the first time. So there it's only done for a question that goes
+/// through all nodes with a label anyway, and once questions have looked up many labels in records. A
+/// test is only left out for a reason that doesn't depend on what was asked before, because that saves
+/// visits.
+priv fn know_labels(mut g: Graph, mut plan: Plan) needs { std.sys.Fs, Patience } fails { Error } {
+    let drops = g.ids.nodes <= g.sizes.easy || goes_through_all(plan)
+    let learns = drops || g.labels.looked > g.ids.nodes / g.sizes.few_looks
+    for i in 0..plan.stages.len() {
+        let tests = know_all(mut g, std.mem.take(mut plan.stages[i].tests), learns)?
+        if drops { tests.retain { t => !(t is .Labelled { label, .. } && is_everywhere(g, known_label(g, label))) } }
+        plan.stages[i].tests = move tests
+        set_needs(mut plan.stages[i])
+    }
+    plan.entry = entry_for(plan.stages[0].tests)
+}
+
+/// Whether nothing at either end says where to start, except labels.
+priv fn goes_through_all(plan: Plan) -> bool {
+    if plan.early { return false }
+    let far = entry_for(plan.stages[plan.stages.len() - 1].tests)
+    plan.entry.named_by is .None && far.named_by is .None && !plan.entry.finders.any({ f => !f.name.is_empty() }) && !far.finders.any({ f => !f.name.is_empty() })
+}
+
+priv fn know_all(mut g: Graph, move tests: Vec<Test>, learns: bool) -> Vec<Test> needs { std.sys.Fs, Patience } fails { Error } {
+    let out = Vec.with_capacity<Test>(tests.len())
+    for t in move tests { out.push(know_label(mut g, move t, learns)?) }
+    out
+}
+
+priv fn know_label(mut g: Graph, move t: Test, learns: bool) -> Test needs { std.sys.Fs, Patience } fails { Error } {
+    match move t {
+        .Labelled { label, .. } => {
+            let known = if learns { learn_label(mut g, label)? } else { known_label(g, label) }
+            .Labelled { label, known: if has_bits(g, known) { known } else { .Nothing } }
+        }
+        .All(ts) => .All(know_all(mut g, move ts, learns)?)
+        .Any(ts) => .Any(know_all(mut g, move ts, learns)?)
+        .Not(inner) => .Not(know_label(mut g, move inner, learns)?)
+        other => other
+    }
+}

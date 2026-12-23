@@ -1,0 +1,106 @@
+/// Checks what is kept in memory about labels. That it never changes an answer or the number of visits is
+/// up to the random tests.
+namespace capillary
+
+/// 3000 nodes with the label `All`, and every third with `Some`.
+priv fn labelled_nodes() -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    let changes: Vec<Change> = []
+    for i in 0..3000 { changes.push(.Put(Node { id: "n$i", labels: if i % 3 == 0 { ["All", "Some"] } else { ["All"] } })) }
+    g.apply_all(changes)?
+    g
+}
+
+test "only labels that nodes have are kept, once somebody asks for them" {
+    provide { std.sys.MemFs } {
+        let g = labelled_nodes()?
+        defer g.close_quiet()
+        assert g.labels.by_name.is_empty()
+        for i in 0..100 { assert g.rows(Query.all("none $i"))? == [] }
+        assert g.labels.by_name.is_empty()
+        assert g.rows(Query.all("Some").show([.count()]))? == [[.Some(.Int(1000))]]
+        assert g.labels.by_name.len() == 1 && g.labels.words == 47
+        assert faults_in(g)? == ""
+    }
+}
+
+test "nobody looks for a label that all nodes have" {
+    provide { std.sys.MemFs } {
+        let g = labelled_nodes()?
+        defer g.close_quiet()
+        let q = Query.all("Some").keep(.Labelled("All"))
+        assert g.explain(q)?[..2] == ["Finds 1000 or more nodes by their label.", "Gives a row for each way to get there."]
+        g.apply(.Put(Node { id: "other", labels: ["Some"] }))?
+        assert g.explain(q)?[1] == "Checks the label \"All\"."
+        assert g.rows(q)?.len() == 1000
+        g.apply(.Remove { id: "other" })?
+        assert g.explain(q)?[1] != "Checks the label \"All\"."
+        assert faults_in(g)? == ""
+    }
+}
+
+test "reading a label goes on where the time ran out" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = labelled_nodes()?
+        defer g.close_quiet()
+        g.sizes.entries = 500
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let q = Query.all("Some").show([.count()])
+        let tries: u64 = 0
+        while (try g.rows_within(q, std.time.millis(2))) is .Err(e) {
+            assert e is .OutOfTime { .. }
+            tries += 1
+            assert tries < 10
+            if g.labels.by_name.index_of_slice_opt("Some") is .Some(i) && g.labels.by_name.values_view()[i].next == LAST_PIECE { break }
+            // What a write does to the part that wasn't read yet is found when that's read.
+            g.apply(.Put(Node { id: "n${tries * 30}", labels: ["All"] }))?
+            g.apply(.Put(Node { id: "n${2999 - tries * 30}", labels: ["All"] }))?
+            assert faults_in(g)? == ""
+        }
+        assert tries > 2
+        assert faults_in(g)? == ""
+    }
+}
+
+test "labels take only so much memory" {
+    provide { std.sys.MemFs } {
+        let g = labelled_nodes()?
+        defer g.close_quiet()
+        g.sizes.label_words = 60
+        let some = Query.all("Some").show([.count()])
+        let both = Query.everything().keep(.All([.Labelled("Some"), .Labelled("All")])).show([.count()])
+        assert g.rows(some)? == [[.Some(.Int(1000))]]
+        // The second label doesn't fit anymore, but it's still known that all nodes have it.
+        assert g.rows(both)? == [[.Some(.Int(1000))]]
+        assert g.labels.words == 47 && g.labels.by_name.len() == 2
+        g.apply(.Put(Node { id: "other", labels: ["Some"] }))?
+        assert g.rows(some)? == [[.Some(.Int(1001))]]
+        assert g.rows(both)? == [[.Some(.Int(1000))]]
+        // More nodes than there is room for.
+        let more: Vec<Change> = []
+        for i in 0..2000 { more.push(.Put(Node { id: "m$i", labels: ["Some"] })) }
+        g.apply_all(more)?
+        assert g.labels.words == 0
+        assert g.rows(some)? == [[.Some(.Int(3001))]]
+        assert g.rows(both)? == [[.Some(.Int(1000))]]
+        assert faults_in(g)? == ""
+    }
+}
+
+test "labels in a big graph are kept once they are asked for often" {
+    provide { std.sys.MemFs } {
+        let g = labelled_nodes()?
+        defer g.close_quiet()
+        g.sizes.easy = 100
+        let q = Query.at("n3").keep(.Labelled("Some"))
+        let looks: u64 = 0
+        while g.labels.by_name.is_empty() {
+            assert g.ask(q)? == ["n3"]
+            looks += 1
+            assert looks < 1000
+        }
+        assert looks == 3000 / 16 + 2
+        assert g.ask(q)? == ["n3"]
+    }
+}

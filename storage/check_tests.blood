@@ -68,6 +68,30 @@ priv fn check_records(numbers: Set<u32>, all: [kv.Entry], mut wrong: str) fails 
     if entries != wanted.len() { wrong.push("$entries index entries instead of ${wanted.len()}\n") }
 }
 
+/// The labels in memory know the same nodes as the index, as far as that was read.
+priv fn check_labels(g: Graph, all: [kv.Entry], mut wrong: str) fails { Error } {
+    let words: u64 = 0
+    for i in 0..g.labels.by_name.len() {
+        let name = text_of(g.labels.by_name.keys_view()[i])?
+        let label: view Label = g.labels.by_name.values_view()[i]
+        words += label.bits.len()
+        let bits: u64 = 0
+        for word in label.bits { bits += word.popcount() }
+        if label.has_bits && bits != label.nodes { wrong.push("$bits bits for ${label.nodes} nodes with $name\n") }
+        let range = label_range(name)
+        let nodes: u64 = 0
+        for r in all {
+            if !r.key.view_of().starts_with(range.from) { continue }
+            let node = node_found(r.key.view_of())?
+            if node.number >= label.next { continue }
+            nodes += 1
+            if label.has_bits && !has_bit(label, node) { wrong.push("${node.number} has $name, but not in memory\n") }
+        }
+        if nodes != label.nodes { wrong.push("${label.nodes} nodes with $name in memory, $nodes in the store\n") }
+    }
+    if words != g.labels.words || words > g.sizes.label_words { wrong.push("$words words of labels, and not ${g.labels.words} of at most ${g.sizes.label_words}\n") }
+}
+
 /// The links that the lists of one direction hold, as the numbers of from, kind and to. Each has its
 /// properties and their length, or nothing when it says that the other end has them.
 priv fn check_lists(s: Sizes, numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str) -> Map<str, Option<(str, u64)>> fails { Error } {
@@ -152,6 +176,7 @@ priv fn faults_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let all = every_record(g)?
     let numbers = check_ids_kept(g, all, mut wrong)?
     check_records(numbers, all, mut wrong)?
+    check_labels(g, all, mut wrong)?
     let out = check_lists(g.sizes, numbers, all, 'o', mut wrong)?
     let back = check_lists(g.sizes, numbers, all, 'i', mut wrong)?
     if out.len() != back.len() { wrong.push("${out.len()} links, but ${back.len()} backwards\n") }

@@ -65,8 +65,8 @@ priv fn compare_ends(mut g: Graph, plan: Plan, mut near: End, mut far: End, most
 /// One end of a question: how to find its nodes, and which links to follow from there.
 priv struct End {
     priv entry: Entry
-    /// The range of each finder. Those in `entry` get shorter while they're counted.
-    priv whole: Vec<Range>
+    /// Every finder. Those in `entry` get shorter while they're counted.
+    priv whole: Vec<Finder>
     /// How many entries each finder has so far.
     priv found: Vec<u64> = []
     /// The finder with the fewest nodes and how many those are, once that's known.
@@ -101,7 +101,7 @@ priv struct Count {
 
 priv fn end_of(g: Graph, plan: Plan, entry: Entry, is_far: bool) -> End {
     let last = plan.stages.len() - 1
-    let e = End { entry: entry.clone(), whole: [f.range.clone() for f in entry.finders], first: if is_far { last - 1 } else { 0 } }
+    let e = End { entry: entry.clone(), whole: entry.finders.clone(), first: if is_far { last - 1 } else { 0 } }
     for i in 0..std.num.min(last, 2) {
         let at = if is_far { last - 1 - i } else { i }
         let .Some(hop) = plan.stages[at].hop else { break }
@@ -126,9 +126,9 @@ priv fn is_within(mut g: Graph, plan: Plan, mut e: End, most: u64, links: u64, e
         hold(mut work, nodes * NODE_ROOM)?
         held += nodes * NODE_ROOM
         let hits: Vec<Hit> = []
-        let range = e.whole[at].clone()
-        while hits.len() < nodes && !is_done(range) {
-            let _ = next_nodes(g, mut range, nodes - hits.len(), mut hits)?
+        let finder = e.whole[at].clone()
+        while hits.len() < nodes && !is_used_up(finder) {
+            let _ = next_found(g, mut finder, nodes - hits.len(), mut hits)?
             Patience.check()?
         }
         start_count(mut e, [hit.node for hit in hits], false)
@@ -163,7 +163,7 @@ priv fn find_best(g: Graph, mut e: End, many: u64, mut work: Work) needs { std.s
     if finders == 0 { e.best = .Some((0, g.ids.nodes)) }
     for i in 0..finders {
         if e.found.len() == i { e.found.push(0) }
-        e.found[i] += count_entries(g, mut work, mut e.entry.finders[i].range, many.saturating_sub(e.found[i]))?
+        e.found[i] = count_found(g, mut work, mut e.entry.finders[i], e.found[i], many)?
         if e.found[i] < many {
             e.best = .Some((i, e.found[i]))
             return
@@ -224,17 +224,18 @@ priv fn has_filter(plan: Plan, e: End) -> bool {
 
 /// Leaves out the nodes that don't pass all these tests.
 priv fn keep_passing(mut g: Graph, tests: [Test], mut nodes: Vec<NodeRef>, mut work: Work) needs { std.sys.Fs, Patience } fails { Error } {
+    if tests.is_empty() { return }
+    let reads = tests.any({ t => needs_record(t) })
     let kept: u64 = 0
     let from: u64 = 0
     while from < nodes.len() {
         let records = Records {}
-        let n = read_nodes(mut g, nodes[from..], read_ahead(work), mut records)?
+        let n = if reads { read_nodes(mut g, nodes[from..], read_ahead(work), mut records)? } else { nodes.len() - from }
         spend(mut work, n)?
         let bytes = records.bytes.len()
         hold(mut work, bytes)?
         for i in 0..n {
-            let r = record(records, i)
-            let s = Subject { record: r, props: node_props(r)? }
+            let s = if reads { subject_of(record(records, i))? } else { Subject { record: b"", props: b"" } }
             work.read = 0
             let passes: bool = true
             for t in tests { passes = passes && eval(mut g, mut work, t, nodes[from + i], s)? == .Some(true) }

@@ -1,0 +1,86 @@
+/// Finds the nodes that a question can start from, with an index or with the labels in memory.
+namespace capillary
+
+/// Part of an index, and which of the first stage's tests it answers.
+priv struct Finder {
+    priv range: Range
+    /// The property, or nothing when it finds nodes by a label.
+    priv name: str = ""
+    priv answers: Vec<u64> = []
+    /// The label, when that's in memory. Then `next` is the next number to look at, and not the range.
+    priv known: Known = .Nothing
+    priv next: u64 = 0
+}
+
+/// Every index that can find the nodes for which all these tests are true, or a few more than those.
+/// The ones for properties come first, because a label only says which nodes to read.
+priv fn finders_for(tests: [Test]) -> Vec<Finder> {
+    let out: Vec<Finder> = []
+    for i in 0..tests.len {
+        match tests[i] {
+            .Compare { name, op, value } => add_finder(mut out, name, value_range(name, op, value.view_of()), i)
+            .Text { name, op: .StartsWith, text } => add_finder(mut out, name, text_range(name, text), i)
+            .Has(name) => add_finder(mut out, name, prop_range(name), i)
+            _ => {}
+        }
+    }
+    for i in 0..tests.len {
+        if tests[i] is .Labelled { label, known } { out.push(Finder { range: label_range(label), name: "", answers: [i], known }) }
+    }
+    out
+}
+
+priv fn add_finder(mut finders: Vec<Finder>, name: str, move range: Range, checked: u64) {
+    for f in mut finders {
+        if f.name == name {
+            narrow(mut f.range, range)
+            f.answers.push(checked)
+            return
+        }
+    }
+    finders.push(Finder { range: move range, name: name.clone(), answers: [checked] })
+}
+
+/// Whether a finder has nothing left.
+priv fn is_used_up(f: Finder) -> bool { if f.known is .Nothing { is_done(f.range) } else { f.next == std.u64.MAX } }
+
+/// Adds the next nodes, at most `max`, and returns how many. There may be none although the finder still
+/// has more.
+priv fn next_found(g: Graph, mut f: Finder, max: u64, mut into: Vec<Hit>) -> u64 needs { std.sys.Fs } fails { Error } {
+    if f.known is .Nothing { next_nodes(g, mut f.range, max, mut into)? } else { next_labelled(g, f.known, mut f.next, max, mut into) }
+}
+
+/// Goes on counting what a finder has, from `n` up to `most`, and returns the new count. It takes as many
+/// visits for a label in memory, so that nobody has to know what's there.
+priv fn count_found(g: Graph, mut work: Work, mut f: Finder, n: u64, most: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    if f.known is .Nothing { return n + count_entries(g, mut work, mut f.range, most.saturating_sub(n))? }
+    let all = std.num.max(std.num.min(count_labelled(g, f.known), most), n)
+    spend(mut work, all - n)?
+    all
+}
+
+/// Which finder leads to the fewest nodes. It looks at a few entries of each, and then at more, so
+/// that finding out never costs much more than the best one does.
+priv fn best_finder(g: Graph, finders: [Finder], early: bool, mut work: Work) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    if finders.len < 2 { return 0 }
+    let look = g.sizes.look
+    while !early || look <= g.sizes.long_look {
+        for i in 0..finders.len {
+            let finder = finders[i].clone()
+            if count_found(g, mut work, mut finder, 0, look)? < look { return i }
+        }
+        look *= 4
+    }
+    0
+}
+
+/// Goes past the next entries of a range, at most `max`, and returns how many.
+priv fn count_entries(g: Graph, mut work: Work, mut range: Range, max: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let n: u64 = 0
+    while n < max && !is_done(range) {
+        let more = next_entries(g, mut range, allowed(work, std.num.min(max - n, g.sizes.entries)), { _, _ => .Ok(true) })?
+        spend(mut work, more)?
+        n += more
+    }
+    n
+}
