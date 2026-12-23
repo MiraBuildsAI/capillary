@@ -1,0 +1,116 @@
+/// A text can come from a stranger, so everything about it has a limit.
+namespace capillary
+
+/// What a text is refused with, or nothing when it's fine.
+priv fn said_no(mut g: Graph, text: str, params: Vec<Param> = []) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = g.read(text, params)?
+        ""
+    } catch {
+        TextError { why, line, column, .. } => "$line:$column $why"
+        e => std.text.show(e)
+    }
+}
+
+/// The same part this many times, with something in between.
+priv fn again(part: str, n: u64, between: str = "") -> str {
+    let out = ""
+    for i in 0..n {
+        if i > 0 { out.push(between) }
+        out.push(part)
+    }
+    out
+}
+
+test "a text can be as long as the limit and not longer" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let text = "MATCH (p:Person) RETURN count(*) //"
+        let most = "$text${again("x", MAX_TEXT - text.len())}"
+        assert most.len() == 100_000 && said_no(mut g, most)? == ""
+        assert said_no(mut g, "${most}x")? == "1:1 a text can't be longer than 100000 bytes, but its values can be passed as parameters"
+    }
+}
+
+test "brackets can be nested as deep as the limit and not deeper" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        // The deepest filter that a text can stand for: OR, AND and NOT around every bracket.
+        let part = "p.age = 1 OR p.age = 2 AND NOT "
+        for (n, said) in [(20u64, ""), (21u64, "1:689 brackets can't be nested more than 20 deep")] {
+            assert said_no(mut g, "MATCH (p) WHERE ${again("$part(", n)}${part}p.age = 3${again(")", n)} RETURN p.name")? == said
+        }
+        assert said_no(mut g, "MATCH (p) WHERE ${again("(", 20)}p.age = 1${again(")", 20)} RETURN p.name")? == ""
+        assert said_no(mut g, "MATCH (p) WHERE p.age IN ${again("[", 20)}1${again("]", 20)} RETURN p.name")? == "1:44 a list can't hold another list"
+        assert said_no(mut g, "MATCH (p) WHERE p.age IN ${again("[", 21)}1${again("]", 21)} RETURN p.name")? == "1:47 brackets can't be nested more than 20 deep"
+        let walk = "MATCH (p)-[r*1..2]->() WHERE all(x IN r WHERE "
+        assert said_no(mut g, "$walk${again("(", 19)}x.since = 1${again(")", 20)} RETURN p.name")? == ""
+        assert said_no(mut g, "$walk${again("(", 20)}x.since = 1${again(")", 21)} RETURN p.name")? == "1:67 brackets can't be nested more than 20 deep"
+    }
+}
+
+test "a question can only have so many parts" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let parts = "a question can't have more than 1000 conditions, kinds, columns and things to sort by, and each value in a list after IN is one"
+        // The OR counts as one too, and so does the column.
+        assert said_no(mut g, "MATCH (p) WHERE ${again("p.age = 1", 998, " OR ")} RETURN count(*)")? == ""
+        assert said_no(mut g, "MATCH (p) WHERE ${again("p.age = 1", 1000, " OR ")} RETURN count(*)")? == "1:17 $parts"
+        // The mark goes to what has the most.
+        assert said_no(mut g, "MATCH (p) WHERE p.name = 'x' AND p.age IN [${again("1", 1000, ",")}] RETURN count(*)")? == "1:43 $parts"
+        assert said_no(mut g, "MATCH (p) WHERE p.name = 'x' AND p.age IN $$ages RETURN count(*)", [.new("ages", .List([.Int(1) for _ in 0..1000]))])? == "1:43 $parts"
+        let columns = std.text.join(["p.a$i" for i in 0..1001], ",")
+        assert said_no(mut g, "MATCH (p) RETURN $columns")? == "1:${11 + columns.len()} $parts"
+        assert said_no(mut g, "MATCH (p) RETURN p.a ORDER BY ${again("p.a", 1001, ",")}")? == "1:4031 $parts"
+        assert said_no(mut g, "MATCH (p)-[:${std.text.join(["k$i" for i in 0..1001], "|")}]->() RETURN p.a")? == "1:4908 a link can't have more than 1000 kinds in a text"
+
+        let steps = "a question can't have more than 100 steps, and each link, each node with conditions and each name that is used later is one"
+        assert said_no(mut g, "MATCH ()${again("-->()", 100)} RETURN count(*)")? == ""
+        assert said_no(mut g, "MATCH ()${again("-->()", 101)} RETURN count(*)")? == "1:512 $steps"
+        assert said_no(mut g, "MATCH ()${again("-->()", 1000)} RETURN count(*)")? == "1:2507 a text can't have more than 1000 nodes and links"
+        let named = std.text.join(["p.a <> $$x$i" for i in 0..1001], " AND ")
+        assert said_no(mut g, "MATCH (p) WHERE $named RETURN count(*)")?.ends_with(" a text can't have more than 1000 parameters")
+    }
+}
+
+test "the values of a text can't take more memory than the limit" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let params: Vec<Param> = [.new("x", .Text(again("0123456789abcdef", 65_536)))]
+        let one = "p.name = $$x"
+        assert said_no(mut g, "MATCH (p) WHERE ${again(one, 60, " OR ")} RETURN count(*)", params)? == ""
+        assert said_no(mut g, "MATCH (p) WHERE ${again(one, 70, " OR ")} RETURN count(*)", params)?.ends_with(" the values of one text can't take more than 67108864 bytes together")
+    }
+}
+
+test "lists in a text have a limit too" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let props = std.text.join(["p$i: 1" for i in 0..1001], ", ")
+        assert said_no(mut g, "MATCH (p {$props}) RETURN p.name")? == "1:${12 + props.len() - 9} a node or link can't have more than 1000 properties in a text"
+        let labels = std.text.join(["L$i" for i in 0..1001], ":")
+        assert said_no(mut g, "MATCH (p:$labels) RETURN p.name")? == "1:${10 + labels.len()} a node can't have more than 1000 labels in a text"
+    }
+}
+
+test "a change counts its work" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let long = again("x", 6400)
+        // Six nodes, and each time one for the node, one for the property and one for every 64 bytes.
+        let text = "MATCH (p) SET p.bio = $$long"
+        let params: Vec<Param> = [.new("long", .Text(long))]
+        let stopped = try { g.write(text, params, Options { max_visits: 6 * 102 - 1 })?.len() } catch { 
+            Error.TooManyVisits { .. } => 100
+            _ => ?
+        }
+        assert stopped == 100 && g.read("MATCH (p) WHERE p.bio IS NOT NULL RETURN count(*)")?.rows == [[.Some(.Int(0))]]
+        assert g.write(text, params, Options { max_visits: 6 * 102 })?.len() == 6
+    }
+}

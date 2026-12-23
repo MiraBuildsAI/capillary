@@ -13,14 +13,13 @@ priv struct Scribe {
     priv ids: Vec<str>
     /// For each thing that `MATCH` finds, where its cells are in a row.
     priv cells: Vec<u64>
-    priv max: u64
 }
 
 /// Everything that this text would change, without changing it.
 priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Options) -> Vec<Change> needs { std.sys.Fs } fails { Error, TextError } {
     check_dot_id(mut g, w.text, w.dot_id)?
     let given = given_for(w.text, w.slots, params)?
-    let scribe = Scribe { text: w.text.clone(), things: w.things.clone(), ids: ["" for _ in w.things], cells: [0 for _ in w.things], max: options.max_visits }
+    let scribe = Scribe { text: w.text.clone(), things: w.things.clone(), ids: ["" for _ in w.things], cells: [0 for _ in w.things] }
     let acts = acts_for(mut given, w.clauses, w.things)?
     for act in acts {
         match act {
@@ -31,15 +30,10 @@ priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Option
     }
     let rows: Vec<Vec<Option<Value>>> = [[]]
     if w.route is .Some(route) { rows = g.rows(found_question(mut given, route, w.things, mut scribe.cells)?, options)? }
-    let d = Draft {}
-    let done: u64 = 0
+    let d = Draft { max_work: options.max_visits }
     for act in acts {
         for row in rows {
-            for _ in 0..times_of(row) {
-                done += work_in(act)
-                if done > options.max_visits { fail .TooManyVisits { max: options.max_visits } }
-                apply_act(mut g, mut d, scribe, act, row)?
-            }
+            for _ in 0..times_of(row) { apply_act(mut g, mut d, scribe, act, row)? }
         }
     }
     check_doomed(mut g, d, w.text)?
@@ -47,16 +41,6 @@ priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Option
 }
 
 priv fn note_ids(mut ids: Vec<str>, line: Made) { for node in line.nodes { if node.is_new { ids[node.thing] = node.node.id.clone() } } }
-
-/// How many nodes and links an act looks at in each row.
-priv fn work_in(act: Act) -> u64 {
-    match act {
-        .Create(lines) => lines.fold(0u64) { n, line => n + line.nodes.len() + line.links.len() }
-        .Merge { line, made, found } => line.nodes.len() + line.links.len() + made.len() + found.len()
-        .Set(patches) => patches.len()
-        .Delete { things, .. } => things.len()
-    }
-}
 
 /// How often to go through the changes for a row. The last cell says how many ways lead to it, and that's 0
 /// when `MATCH` found nothing and nobody uses what it looked for. More than twice changes nothing new.
@@ -97,14 +81,15 @@ priv fn cell_id(row: [Option<Value>], at: u64) -> str { if row[at] is .Some(.Tex
 
 priv fn apply_act(mut g: Graph, mut d: Draft, s: Scribe, act: Act, row: [Option<Value>]) needs { std.sys.Fs } fails { Error, TextError } {
     match act {
-        .Create(lines) => for line in lines { create_line(mut g, mut d, s, line, row)? }
+        .Create(lines) => for line in lines { create_line(mut g, mut d, s, line, row, false)? }
         .Merge { line, made, found } => {
             let is_found = finds_line(mut g, mut d, s, line, row)?
-            if !is_found { create_line(mut g, mut d, s, line, row)? }
+            if !is_found { create_line(mut g, mut d, s, line, row, true)? }
             for patch in (if is_found { found } else { made }) { apply_patch(mut g, mut d, s, patch, row)? }
         }
         .Set(patches) => for patch in patches { apply_patch(mut g, mut d, s, patch, row)? }
         .Delete { things, detach } => for doomed in things {
+            count_work(mut d, 1)?
             match held(s, row, doomed.thing) {
                 .Node(id) => {
                     let i = draft_node(mut g, mut d, id)?
@@ -120,7 +105,8 @@ priv fn apply_act(mut g: Graph, mut d: Draft, s: Scribe, act: Act, row: [Option<
 }
 
 /// Makes everything that is new in a line. Fails when some of it is there already.
-priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Option<Value>]) needs { std.sys.Fs } fails { Error, TextError } {
+priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Option<Value>], is_merge: bool) needs { std.sys.Fs } fails { Error, TextError } {
+    count_work(mut d, line.work)?
     for part in line.nodes {
         let id = held_id(s, row, part.thing)
         let i = draft_node(mut g, mut d, id)?
@@ -129,7 +115,7 @@ priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Opt
             continue
         }
         if d.nodes[i].now is .Some(_) {
-            fail wrong_at(s.text, part.at, if d.nodes[i].was is .Some(_) { "there's already a node with the id ${quoted(id)}. MERGE finds it when it has these labels and properties, and SET changes it" } else { "this makes the node ${quoted(id)} a second time. CREATE runs once for each row that MATCH finds" })
+            fail wrong_at(s.text, part.at, if is_merge { "there's already a node with the id ${quoted(id)}, but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first" } else if d.nodes[i].was is .Some(_) { "there's already a node with the id ${quoted(id)}. MERGE finds it when it has these labels and properties, and SET changes it" } else { "this makes the node ${quoted(id)} a second time. CREATE runs once for each row that MATCH finds" })
         }
         if d.nodes[i].gone { fail wrong_at(s.text, part.at, "the node ${quoted(id)} is deleted in the same text, so make the new one in a text of its own") }
         d.nodes[i].now = .Some(part.node.clone())
@@ -138,7 +124,7 @@ priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Opt
     for part in line.links {
         let .Link { from, kind, to } = held(s, row, part.thing) else { continue }
         let i = draft_link(mut g, mut d, from, kind, to)?
-        if d.links[i].now is .Some(_) { fail wrong_at(s.text, part.at, "${quoted(from)} already has a ${quoted(kind)} link to ${quoted(to)}, and there can be only one. MERGE finds it when it has these properties, and SET changes it") }
+        if d.links[i].now is .Some(_) { fail wrong_at(s.text, part.at, "${quoted(from)} already has a ${quoted(kind)} link to ${quoted(to)}, and there can be only one. ${if is_merge { "Its properties are different, and SET changes those" } else { "MERGE finds it when it has these properties, and SET changes it" }}") }
         d.links[i].now = .Some(Link { from, kind, to, props: part.props.clone() })
         d.links[i].at = part.at
     }
@@ -149,12 +135,14 @@ priv fn finds_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Opti
     for part in line.nodes {
         let i = draft_node(mut g, mut d, held_id(s, row, part.thing))?
         let .Some(now) = d.nodes[i].now else { return false }
+        count_work(mut d, (1 + part.node.labels.len() + part.node.props.len()) * work_for_each(now.labels.len() + now.props.len()))?
         if !part.node.labels.all({ label => now.labels.contains(label) }) || !has_props(now.props, part.node.props)? { return false }
     }
     for part in line.links {
         let .Link { from, kind, to } = held(s, row, part.thing) else { continue }
         let i = draft_link(mut g, mut d, from, kind, to)?
         let .Some(now) = d.links[i].now else { return false }
+        count_work(mut d, (1 + part.props.len()) * work_for_each(now.props.len()))?
         if !has_props(now.props, part.props)? { return false }
     }
     true
@@ -175,6 +163,7 @@ priv fn apply_patch(mut g: Graph, mut d: Draft, s: Scribe, patch: Patch, row: [O
         .Node(id) => {
             let i = draft_node(mut g, mut d, id)?
             let .Some(node) = std.mem.replace(mut d.nodes[i].now, .None) else { fail wrong_at(s.text, patch.at, deleted(s, patch.thing)) }
+            count_work(mut d, patch.work * work_for_each(node.labels.len() + node.props.len()))?
             patch_props(mut node.props, patch)
             for label in patch.add_labels { if !node.labels.contains(label) { node.labels.push(label.clone()) } }
             node.labels = [label.clone() for label in node.labels if !patch.remove_labels.contains(label)]
@@ -184,6 +173,7 @@ priv fn apply_patch(mut g: Graph, mut d: Draft, s: Scribe, patch: Patch, row: [O
         .Link { from, kind, to } => {
             let i = draft_link(mut g, mut d, from, kind, to)?
             let .Some(link) = std.mem.replace(mut d.links[i].now, .None) else { fail wrong_at(s.text, patch.at, deleted(s, patch.thing)) }
+            count_work(mut d, patch.work * work_for_each(link.props.len()))?
             patch_props(mut link.props, patch)
             d.links[i].now = .Some(move link)
             d.links[i].at = patch.at

@@ -11,7 +11,12 @@ priv enum Act {
 }
 
 /// A line of nodes and links to make or to find.
-priv struct Made { priv nodes: Vec<MadeNode> = [], priv links: Vec<MadeLink> = [] }
+priv struct Made {
+    priv nodes: Vec<MadeNode> = []
+    priv links: Vec<MadeLink> = []
+    /// What it takes to make all of it, which is at least one for each node and link.
+    priv work: u64 = 0
+}
 
 priv struct MadeNode {
     priv at: u64
@@ -33,7 +38,14 @@ priv struct Patch {
     priv props: Vec<(str, Option<Value>)> = []
     priv add_labels: Vec<str> = []
     priv remove_labels: Vec<str> = []
+    /// What it takes to change one node or link like this.
+    priv work: u64 = 1
 }
+
+/// The work of copying a property: one, and one more for every 64 bytes.
+priv fn work_to_copy(value: Value) -> u64 { 1 + value_bytes(value) / 64 }
+
+priv fn work_to_make(labels: Vec<str>, props: Vec<Prop>) -> u64 { props.fold(1 + labels.len()) { n, prop => n + work_to_copy(prop.value) } }
 
 /// Fills in the values of everything that the text changes.
 priv fn acts_for(mut given: Given, clauses: [Clause], things: [Thing]) -> Vec<Act> fails { TextError } {
@@ -64,11 +76,13 @@ priv fn made_line(mut given: Given, line: Line, things: [Thing], is_merge: bool)
             node.props = props_for(mut given, part.props, true, is_merge)?
             try { check_node(node)? } catch { e => fail wrong_at(given.text, part.at, refusal_of(e)) }
         }
+        out.work += work_to_make(node.labels, node.props)
         out.nodes.push(MadeNode { at: part.at, thing: part.thing, is_new: part.is_new, node })
     }
     for part in line.links {
         let props = props_for(mut given, part.props, false, is_merge)?
         try { let _ = check_props(props)? } catch { e => fail wrong_at(given.text, part.at, refusal_of(e)) }
+        out.work += work_to_make([], props)
         out.links.push(MadeLink { at: part.at, thing: part.thing, props })
     }
     out
@@ -96,6 +110,8 @@ priv fn patches_for(mut given: Given, settings: [Setting]) -> Vec<Patch> fails {
             }
             .Labels { labels, add } => if add { patch.add_labels = labels.clone() } else { patch.remove_labels = labels.clone() }
         }
+        patch.work += patch.add_labels.len() + patch.remove_labels.len()
+        for (_, value) in patch.props { patch.work += if value is .Some(v) { work_to_copy(v) } else { 1 } }
         out.push(move patch)
     }
     out
