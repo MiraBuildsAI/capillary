@@ -12,7 +12,8 @@ priv fn know_labels(mut g: Graph, mut plan: Plan) needs { std.sys.Fs, Patience }
     let drops = g.ids.nodes <= g.sizes.easy || goes_through_all(plan)
     let learns = drops || g.labels.looked > g.ids.nodes / g.sizes.few_looks || sorts_first(plan) is .Some(_)
     for i in 0..plan.stages.len() {
-        let tests = know_all(mut g, std.mem.take(mut plan.stages[i].tests), learns)?
+        let tests = std.mem.take(mut plan.stages[i].tests)
+        know_all(mut g, mut tests, learns)?
         if drops { tests.retain { t => !(t is .Labelled { label, .. } && is_everywhere(g, known_label(g, label))) } }
         plan.stages[i].tests = move tests
         set_needs(mut plan.stages[i])
@@ -29,14 +30,23 @@ priv fn note_looks(mut g: Graph, mut work: Work) {
 /// Whether nothing at either end says where to start, except labels.
 priv fn goes_through_all(plan: Plan) -> bool {
     if plan.early { return false }
-    let far = entry_for(plan.stages[plan.stages.len() - 1].tests)
-    plan.entry.named_by is .None && far.named_by is .None && !plan.entry.finders.any({ f => !f.name.is_empty() }) && !far.finders.any({ f => !f.name.is_empty() })
+    !says_where(plan.stages[0].tests) && !says_where(plan.stages[plan.stages.len() - 1].tests)
 }
 
-priv fn know_all(mut g: Graph, move tests: Vec<Test>, learns: bool) -> Vec<Test> needs { std.sys.Fs, Patience } fails { Error } {
-    let out = Vec.with_capacity<Test>(tests.len())
-    for t in move tests { out.push(know_label(mut g, move t, learns)?) }
-    out
+/// Whether one of these tests names the nodes, or a property with an index that finds them.
+priv fn says_where(tests: [Test]) -> bool { tests.any({ t => t is .Compare { .. } | .Has(_) | .Text { op: .StartsWith, .. } || !ids_in(t).is_empty() }) }
+
+priv fn know_all(mut g: Graph, mut tests: Vec<Test>, learns: bool) needs { std.sys.Fs, Patience } fails { Error } {
+    for i in 0..tests.len() { if is_about_labels(tests[i]) { tests[i] = know_label(mut g, std.mem.replace(mut tests[i], .All([])), learns)? } }
+}
+
+priv fn is_about_labels(t: Test) -> bool {
+    match t {
+        .Labelled { .. } => true
+        .All(ts) | .Any(ts) => ts.any({ inner => is_about_labels(inner) })
+        .Not(inner) => is_about_labels(inner)
+        _ => false
+    }
 }
 
 priv fn know_label(mut g: Graph, move t: Test, learns: bool) -> Test needs { std.sys.Fs, Patience } fails { Error } {
@@ -45,8 +55,14 @@ priv fn know_label(mut g: Graph, move t: Test, learns: bool) -> Test needs { std
             let known = if learns { learn_label(mut g, label)? } else { known_label(g, label) }
             .Labelled { label, known: if has_bits(g, known) { known } else { .Nothing } }
         }
-        .All(ts) => .All(know_all(mut g, move ts, learns)?)
-        .Any(ts) => .Any(know_all(mut g, move ts, learns)?)
+        .All(ts) => {
+            know_all(mut g, mut ts, learns)?
+            .All(move ts)
+        }
+        .Any(ts) => {
+            know_all(mut g, mut ts, learns)?
+            .Any(move ts)
+        }
         .Not(inner) => .Not(know_label(mut g, move inner, learns)?)
         other => other
     }
