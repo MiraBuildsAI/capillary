@@ -41,15 +41,15 @@ priv fn next_token(text: str, from: u64) -> Token fails { TextError } {
     if at == b.len { return Token { sign: .End, from, to: from } }
     let c = b[at]
     if std.text.is_ascii_digit(c) { return number_token(text, at)? }
-    if is_name_byte(c) || c >= 128 { return Token { sign: .Word, from: at, to: name_end(text, at)? } }
+    if is_name_byte(c) || c >= 128 { return name_token(text, at, at, name_end(text, at)?)? }
     let next: u8 = if at + 1 < b.len { b[at + 1] } else { 0 }
     match c {
         '\'' | '"' => Token { sign: .Text, from: at, to: text_end(text, at)? }
-        '`' => Token { sign: .Name, from: at, to: quoted_end(text, at)? }
+        '`' => name_token(text, at, at, quoted_end(text, at)?)?
         '$' => {
-            if next == '`' { return Token { sign: .Param, from: at, to: quoted_end(text, at + 1)? } }
+            if next == '`' { return name_token(text, at, at + 1, quoted_end(text, at + 1)?)? }
             if next < 128 && !is_name_byte(next) { fail wrong_at(text, at, "a parameter needs a name, like $$name") }
-            Token { sign: .Param, from: at, to: name_end(text, at + 1)? }
+            name_token(text, at, at + 1, name_end(text, at + 1)?)?
         }
         '.' if std.text.is_ascii_digit(next) => number_token(text, at)?
         '.' if next == '.' => Token { sign: .Span, from: at, to: at + 2 }
@@ -65,6 +65,26 @@ priv fn next_token(text: str, from: u64) -> Token fails { TextError } {
         '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':' | '.' | '|' | '-' | '<' | '>' | '=' | '*' | ';' | '+' | '/' | '%' | '^' | '&' | '!' => Token { sign: .Mark(c), from: at, to: at + 1 }
         _ => fail wrong_at(text, at, "${quoted(text[at..at + 1])} doesn't mean anything here")
     }
+}
+
+/// A word, a name or a parameter whose name goes from `start` up to `to`. Every name in a text is checked
+/// here, so that nothing that uses one has to: nodes without a name have an empty one, and `` must not
+/// mean the first of those.
+priv fn name_token(text: str, from: u64, start: u64, to: u64) -> Token fails { TextError } {
+    let is_fine = if text.byte(start) == '`' { can_name(name_in(text[start..to])) } else { can_name(text[start..to]) }
+    if !is_fine { fail wrong_at(text, from, "a name has to have 1 to $MAX_NAME bytes, and none of them can be zero") }
+    Token { sign: if start > from { .Param } else if text.byte(from) == '`' { .Name } else { .Word }, from, to }
+}
+
+/// The name that a token stands for, without its backticks.
+priv fn name_in(token: str) -> str {
+    let name = ""
+    if !token.starts_with("`") {
+        name.push(token)
+        return name
+    }
+    name.push(token[1..token.len() - 1])
+    if name.contains("``") { name.replace("``", "`") } else { name }
 }
 
 /// Moves past spaces, line breaks and comments.
