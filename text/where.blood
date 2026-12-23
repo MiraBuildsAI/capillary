@@ -130,7 +130,7 @@ priv fn read_words(mut p: Parser, move left: Operand) -> Cond fails { TextError 
     match left.what {
         .Value(Term { what: .Fixed(.Bool(yes)), .. }) => Cond { at, what: .Known(.Some(yes)) }
         .Value(Term { what: .Null, .. }) => Cond { at, what: .Known(.None) }
-        .Spot(Spot { name: .Some(_), .. }) => fail wrong(p, p.now.from, "expected a comparison, not ${now_shown(p)}. To ask whether something is true, write = true")
+        .Spot(Spot { name: .Some(_), .. }) if p.now.sign is .End | .Mark(_) || is_keyword(p) => fail wrong(p, p.now.from, "expected a comparison, not ${now_shown(p)}. To ask whether something is true, write = true")
         _ => fail expected(p, "a comparison, like = or IN")
     }
 }
@@ -198,7 +198,7 @@ priv fn read_operand(mut p: Parser) -> Operand fails { TextError } {
         return Operand { at, what: .Value(need_term(mut p)?) }
     }
     let what: OperandKind = if is_before(p, '(')? { read_function(mut p)? } else {
-        let thing = need_thing(mut p)?
+        let thing = need_thing(mut p, "a value or a property")?
         .Spot(need_spot(mut p, thing)?)
     }
     no_math(p)?
@@ -208,9 +208,12 @@ priv fn read_operand(mut p: Parser) -> Operand fails { TextError } {
 /// Reads `id(p)`, `labels(p)` or `type(r)`.
 priv fn read_function(mut p: Parser) -> OperandKind fails { TextError } {
     let at = p.now.from
-    if is_word(p, "startNode") || is_word(p, "endNode") { fail wrong(p, at, "startNode and endNode only work after RETURN. Here, ask about the node in the pattern") }
+    if is_word(p, "startNode") || is_word(p, "endNode") { fail wrong(p, at, ends_are_columns()) }
     if ["count", "sum", "avg", "min", "max"].any({ word => is_word(p, word) }) { fail wrong(p, at, "WHERE looks at one row at a time, so it can't use ${now_text(p)}(...)") }
-    if is_word(p, "id") { return .Spot(Spot { thing: need_node_in(mut p)?, name: .None }) }
+    if is_word(p, "id") {
+        if is_id_of_end(p)? { fail wrong(p, at, ends_are_columns()) }
+        return .Spot(Spot { thing: need_node_in(mut p)?, name: .None })
+    }
     if is_word(p, "labels") { return .Labels(need_node_in(mut p)?) }
     if is_word(p, "type") {
         let _ = need_link_in(mut p)?
@@ -218,6 +221,8 @@ priv fn read_function(mut p: Parser) -> OperandKind fails { TextError } {
     }
     fail wrong(p, at, unsupported_function(now_text(p)))
 }
+
+priv fn ends_are_columns() -> str { "startNode and endNode only work after RETURN. Here, ask about the node in the pattern" }
 
 /// Moves past a function that takes one node, and returns which node it is.
 priv fn need_node_in(mut p: Parser) -> u64 fails { TextError } {
@@ -263,7 +268,7 @@ priv fn need_spot(mut p: Parser, thing: u64) -> Spot fails { TextError } {
 priv fn read_labelled(mut p: Parser) -> Cond fails { TextError } {
     let at = p.now.from
     let thing = need_thing(mut p)?
-    if !(p.things[thing].sort is .Node) { fail wrong(p, at, "a link has no labels. ${kind_goes_first()}") }
+    if !(p.things[thing].sort is .Node) { fail wrong(p, at, "a link has no labels, so ${kind_goes_first()}") }
     let all: Vec<Cond> = [Cond { at, what: .Labelled { thing, label: Term { at, what: .Fixed(.Text(label.clone())) } } } for label in read_labels_part(mut p)?]
     every_one(at, move all)
 }
@@ -278,7 +283,7 @@ priv fn read_each(mut p: Parser) -> Cond fails { TextError } {
     need_word(mut p, "IN")?
     let place = p.now.from
     if !is_name(p) { fail expected(p, "the name of a walk") }
-    let .Some(links) = find_thing(p, name_in(now_text(p))) else { fail unknown_name(p, []) }
+    let .Some(links) = find_thing(p, name_in(now_text(p))) else { fail unknown_name(p, [], "the name of a walk") }
     if !(p.things[links].sort is .Walk) { fail wrong(p, place, "${now_shown(p)} isn't a walk of several links, so ask about it directly") }
     advance(mut p)?
     need_word(mut p, "WHERE")?

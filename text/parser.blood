@@ -96,7 +96,9 @@ priv fn need_mark(mut p: Parser, mark: u8, wanted: str) fails { TextError } { if
 priv fn need_word(mut p: Parser, word: str) fails { TextError } { if !take_word(mut p, word)? { fail expected(p, word) } }
 
 /// Words with a meaning, for asking whether one of them was meant.
-priv const KEYWORDS: [str; 27] = ["MATCH", "WHERE", "RETURN", "DISTINCT", "ORDER", "SKIP", "LIMIT", "CREATE", "MERGE", "SET", "REMOVE", "DELETE", "DETACH", "EXPLAIN", "AND", "OR", "NOT", "STARTS", "ENDS", "WITH", "CONTAINS", "NULL", "ASC", "DESC", "TRUE", "FALSE", "AS"]
+priv const KEYWORDS: [str; 30] = ["MATCH", "WHERE", "RETURN", "DISTINCT", "ORDER", "SKIP", "LIMIT", "CREATE", "MERGE", "SET", "REMOVE", "DELETE", "DETACH", "EXPLAIN", "AND", "OR", "NOT", "STARTS", "ENDS", "WITH", "CONTAINS", "NULL", "ASC", "DESC", "TRUE", "FALSE", "AS", "IN", "IS", "BY"]
+
+priv fn is_keyword(p: Parser) -> bool { p.now.sign is .Word && KEYWORDS.any({ word => std.text.eq_ignore_ascii_case(now_text(p), word) }) }
 
 /// The error for a token that can't come next.
 @cold
@@ -104,8 +106,7 @@ priv fn expected(p: Parser, wanted: str) -> TextError {
     let guess = ""
     if p.now.sign is .Word {
         if unsupported(now_text(p)) is .Some(why) { return wrong(p, p.now.from, why) }
-        let is_right = KEYWORDS.any({ word => std.text.eq_ignore_ascii_case(now_text(p), word) })
-        if !is_right { guess = meant(name_in(now_text(p)), KEYWORDS) }
+        if !is_keyword(p) { guess = meant(now_text(p), KEYWORDS) }
     }
     wrong(p, p.now.from, "expected $wanted, not ${now_shown(p)}$guess")
 }
@@ -168,14 +169,14 @@ priv fn find_thing(p: Parser, name: str) -> Option<u64> {
     p.things.find_index({ thing => thing.name == name })
 }
 
-/// The node or link that the next token names.
-priv fn need_thing(mut p: Parser) -> u64 fails { TextError } {
-    if !is_name(p) { fail expected(p, "the name of a node or link") }
+/// The node or link that the next token names. `wanted` is for the error when it isn't a name at all.
+priv fn need_thing(mut p: Parser, wanted: str = "the name of a node or link") -> u64 fails { TextError } {
+    if !is_name(p) { fail expected(p, wanted) }
     let at = p.now.from
     if p.each is .Some((each, _)) && name_in(now_text(p)) != each { fail wrong(p, at, "only ${quoted(each)} can be used inside this all(...)") }
-    let .Some(i) = find_thing(p, name_in(now_text(p))) else { fail unknown_name(p, []) }
+    let .Some(i) = find_thing(p, name_in(now_text(p))) else { fail unknown_name(p, [], wanted) }
     if p.things[i].sort is .Walk && !(p.each is .Some((_, links)) && links == i) {
-        fail wrong(p, at, "${quoted(p.things[i].name)} stands for several links, so ask about each of them, like all(x IN ${now_text(p)} WHERE x.since > 2015)")
+        fail wrong(p, at, "${quoted(p.things[i].name)} stands for several links, so it can't be used here. WHERE can ask about each of them, like all(x IN ${now_text(p)} WHERE x.since > 2015)")
     }
     advance(mut p)?
     i
@@ -183,8 +184,8 @@ priv fn need_thing(mut p: Parser) -> u64 fails { TextError } {
 
 /// The error for a name that nothing in the text has. `more` are names that would do too.
 @cold
-priv fn unknown_name(p: Parser, more: [str]) -> TextError {
-    if unsupported(now_text(p)) is .Some(why) { return wrong(p, p.now.from, why) }
+priv fn unknown_name(p: Parser, more: [str], wanted: str) -> TextError {
+    if is_keyword(p) || (p.now.sign is .Word && unsupported(now_text(p)) is .Some(_)) { return expected(p, wanted) }
     let names: Vec<str> = more.to_vec()
     for thing in p.things { if !thing.name.is_empty() { names.push(thing.name.clone()) } }
     wrong(p, p.now.from, "nothing here is called ${now_shown(p)}${meant(name_in(now_text(p)), names)}")
