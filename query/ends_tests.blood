@@ -140,6 +140,64 @@ test "looks one link further before it starts at the end" {
         assert starts_well(mut g, Query.everything().out("to").out("to").keep(.Id("u")).show([.id()]), true, 200)?
         // Only one of the nodes in between counts, or one of the links to them.
         assert starts_well(mut g, Query.everything().out("to").labelled("Nothing").out("to").keep(.Id("t")), true, 20)?
+        // The twenty nodes in between are read once to choose the end, and once more to answer.
+        assert visits(mut g, Query.everything().out("to").labelled("Nothing").out("to").keep(.Id("u"))) == 97
         assert starts_well(mut g, Query.everything().out("to").follow(Follow.out("to").keep(.Is("main", .Bool(false)))).keep(.Id("t")), true, 20)?
+    }
+}
+
+test "looking for the better end has limits of its own" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let kind = prop("kind", .Text("k"))
+        let changes: Vec<Change> = [.Put(Node { id: "big", props: [kind.clone()] })]
+        for id in ["hub", "half"] { changes.push(.Put(Node { id: id.clone() })) }
+        changes.push(.Put(Node { id: "leaf", props: [kind.clone(), prop("code", .Int(7))] }))
+        for id in ["big", "half", "leaf"] { changes.push(link(id, "to", "hub", [])) }
+        for i in 0..3000 {
+            changes.push(.Put(Node { id: "x$i", labels: ["Many"], props: [kind.clone()] }))
+            changes.push(link("x$i", "to", "hub", []))
+            changes.push(link("big", "to", "x$i", []))
+            if i < 1600 { changes.push(link("half", "to", "x$i", [])) }
+            if i < 300 { changes.push(link("x$i", "via", "leaf", [])) }
+        }
+        for i in 0..200 {
+            changes.push(.Put(Node { id: "t$i", props: [prop("code", .Int(if i < 10 { 8 } else { 9 }))] }))
+            changes.push(link("leaf", "via", "t$i", []))
+        }
+        g.apply_all(changes)?
+        let to_hub = Query.at("hub").back("to")
+        let half = to_hub.clone().keep(.Id("half")).show([.id()])
+        // About half as much isn't clearly less. Looking at both ends counts as visits.
+        assert explains(mut g, half, "Starts at the node \"hub\".")?
+        let n = visits(mut g, half)
+        assert n > 6000 && n < 7000
+        g.sizes.from_end = .Some(false)
+        assert visits(mut g, half) == 3004
+        g.sizes.from_end = .None
+        // With a limit it doesn't look for as long.
+        assert explains(mut g, half.clone().limit(1), "Starts at the node \"hub\".")?
+        assert visits(mut g, half.clone().limit(1)) < 2000
+        let any = Query.everything().out("to").keep(.Id("hub")).show([.id()]).limit(1)
+        assert explains(mut g, any, "turned: Starts at the node \"hub\".")?
+        assert visits(mut g, any) < 1000
+        // Many nodes have this kind, and the first of them has many links. Only one has this code.
+        let leaf = to_hub.clone().keep(.All([.Is("kind", .Text("k")), .Is("code", .Int(7))])).show([.id()])
+        assert explains(mut g, leaf, "turned: Finds 1 node with the index of \"code\".")?
+        assert visits(mut g, leaf) < 100
+        // Each of these nodes has links, so it doesn't take all of them to see that they are more.
+        let from_many = Query.all("Many").both("to").keep(.Id("half")).show([.id()])
+        assert explains(mut g, from_many, "turned: Starts at the node \"half\".")?
+        assert visits(mut g, from_many) < 7500
+        // All ten links from the end lead to the same node, which counts once.
+        let from_ten = Query.all("Many").out("via").out("via").with("code", .Int(8)).show([.id()])
+        assert explains(mut g, from_ten, "turned: Finds 10 nodes with the index of \"code\".")?
+        // What's found while looking takes memory. The walk itself stops at the first answer.
+        let first = Query.all("Many").out("via").out("via").with("code", .Int(9)).show([.id()]).limit(1)
+        // 200 nodes at the end, and 57 of their links, when it has seen enough.
+        assert is_about(enough_for(mut g, first)?, 257 * NODE_ROOM)
+        g.sizes.from_end = .Some(true)
+        assert enough_for(mut g, first)? < 5000
     }
 }

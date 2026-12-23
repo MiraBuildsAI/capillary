@@ -281,3 +281,62 @@ test "a change counts the memory that it needs" {
         assert wrong == []
     }
 }
+
+test "looking for what MERGE wants and changing it counts" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let texts: Vec<(str, u64)> = [
+            // The node, its label and its property.
+            ("MERGE (:Person {id: 'sara'})", 2)
+            ("MERGE (:Person {id: 'sara', age: 41})", 3)
+            ("MERGE (:Person {id: 'sara', age: 41, city: 'Leeds', name: 'Sara'})", 5)
+            // Two rows, each with both nodes, the link and its property.
+            ("MATCH (s {id: 'sara'})-[:knows]->() MERGE (s)-[:knows {since: 2019}]->({id: 'ali'})", 8)
+            // The link or the node each time, and what changes.
+            ("MATCH ({id: 'sara'})-[r:knows]->({id: 'ali'}) SET r.a = 1, r.b = 1, r.c = 1, r.d = 1, r.e = 1, r.f = 1", 12)
+            ("MATCH (s {id: 'sara'}) SET s.a = 1, s.b = 1, s.c = 1, s:New", 8)
+        ]
+        for (text, want) in texts {
+            let n = work_of(mut g, text)?
+            if n != want { let _ = dbg((text.clone(), n)) }
+            assert n == want
+        }
+    }
+}
+
+test "EXPLAIN keeps to the limits too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = town()?
+        defer g.close_quiet()
+        let text = "EXPLAIN MATCH (p:Person) WHERE p.age > 30 RETURN p.name"
+        let limits = Options { max_visits: 1 }
+        for with_time in [false, true] {
+            let got = try { (if with_time { g.read_within(text, std.time.seconds(9), [], limits)? } else { g.read(text, [], limits)? }).rows.len() } catch {
+                Error.TooManyVisits { .. } => 0
+                _ => ?
+            }
+            assert got == 0
+        }
+        assert g.read(text, [], Options { max_visits: 100 })?.rows.len() > 1
+    }
+}
+
+test "what gets too big says where" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let half = again("x", MAX_RECORD / 2)
+        let texts: Vec<(str, u64)> = [
+            ("MATCH ({id: 'sara'})-[r:knows]->({id: 'ali'}) SET r.a = $$half, r.b = $$half", 64)
+            ("MATCH (s {id: 'sara'}) SET s.a = $$half, s.b = $$half", 41)
+        ]
+        for (text, column) in texts {
+            let said: str = try { "changed ${g.write(text, [.new("half", .Text(half.clone()))])?.len()}" } catch {
+                TextError { why, line, column: at, .. } => "$line:$at $why"
+                e => std.text.show(e)
+            }
+            assert said == "1:$column a node or link can't hold more than 4194304 bytes"
+        }
+    }
+}
