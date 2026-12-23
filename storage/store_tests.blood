@@ -129,6 +129,9 @@ test "a node with 100,000 links can be changed one link at a time, in lists, and
         }
         g.apply_all(changes)?
         assert g.sources("hub", "k")?.len() == n && g.targets("hub", "k")?.len() == n / 3 * 2
+        // Saving reads so many links at a time that these take two turns.
+        g.save_links("/links")?
+        assert std.sys.Fs.read_text("/links")?.lines().len() == 1 + n + n / 3 * 2 && n + n / 3 * 2 > g.sizes.waiting
         // One at a time: the first, the last, and some around the ends of pieces.
         let gone: Vec<u64> = [0, 1, 254, 255, 256, 257, 30_000, n - 2, n - 1]
         for i in gone { g.apply(.Disconnect { from: "p$i", kind: "k", to: "hub" })? }
@@ -146,6 +149,54 @@ test "a node with 100,000 links can be changed one link at a time, in lists, and
         g.apply(.Remove { id: "hub" })?
         assert g.targets("p1", "k")?.is_empty() && g.sources("p1", "k")?.is_empty()
         assert tags_in(g)? == "cntv" && faults_in(g)? == ""
+    }
+}
+
+/// The records of this sort that belong to the node with number 1.
+priv fn records_of_first(g: Graph, tag: u8) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    each_record(g, lists_of(tag, NodeRef { number: 1 }), { _, v => out.push(v.to_vec()); .Ok(()) })?
+    out
+}
+
+test "a list is cut by how many links and how many bytes it has, and joined again when links go" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "p$i" }) for i in 0..1000]
+        for i in 0..1000 { changes.push(.Connect(Link { from: "p0", kind: "k", to: "p$i" })) }
+        g.apply_all(changes)?
+        // 256 links each, and then the rest.
+        assert records_of_first(g, 'o')?.len() == 4 && records_of_first(g, 'O')?.is_empty()
+        for i in 0..1000 { changes.push(.Connect(Link { from: "p0", kind: "k", to: "p$i", props: noted("x".repeat(50)) })) }
+        g.apply_all(changes)?
+        // About 4096 bytes each.
+        let long = records_of_first(g, 'O')?
+        assert records_of_first(g, 'o')?.len() == long.len() && long.len() >= 13 && long.len() <= 20
+        assert long.all({ record => record.len() < 4200 })
+        assert faults_in(g)? == ""
+        let less: Vec<Change> = []
+        for i in 0..1000 { if i % 100 > 0 { less.push(.Disconnect { from: "p0", kind: "k", to: "p$i" }) } }
+        g.apply_all(less)?
+        assert records_of_first(g, 'o')?.len() == 1 && g.targets("p0", "k")?.len() == 10
+        assert faults_in(g)? == ""
+    }
+}
+
+test "names of properties that no link uses anymore don't stay" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let long = "x".repeat(100)
+        let changes: Vec<Change> = [.Put(Node { id: "p$i" }) for i in 0..30]
+        for i in 0..30 { changes.push(.Connect(Link { from: "p0", kind: "k", to: "p$i", props: [Prop { name: "$long$i", value: .Bool(true) }] })) }
+        g.apply_all(changes)?
+        assert records_of_first(g, 'O')?[0].len() > 3000
+        for i in 0..30 {
+            g.apply(.Connect(Link { from: "p0", kind: "k", to: "p$i", props: since(i.to_i64()) }))?
+            assert faults_in(g)? == ""
+        }
+        assert records_of_first(g, 'O')?[0].len() < 200
     }
 }
 
@@ -293,5 +344,26 @@ test "nothing stays mapped or locked after closing" {
         }
         assert !linux || uses_of(folder)? == 0
         assert open_error(folder) is .None
+    }
+}
+
+test "a file that a write makes is mapped right away" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("/proc/self/maps")? { return }
+        let dir = std.r#test.TempDir.with_prefix("capillary")?
+        defer dir.close_quiet()
+        let folder = dir.join("graph")?
+        // `kv` starts a new file after every few writes.
+        let g = open_graph(folder, kv.Config { memtable_bytes: 2000, blob_threshold: 0 })?
+        defer g.close_quiet()
+        let most: u64 = 0
+        for i in 0..100 {
+            g.put("p$i", "T")?
+            let files: u64 = 0
+            for entry in std.sys.Fs.list(folder)? { if entry.name.ends_with(".sst") { files += 1 } }
+            assert uses_of(folder)? == files && is_mapped(g)
+            most = std.num.max(most, files)
+        }
+        assert most > 1
     }
 }
