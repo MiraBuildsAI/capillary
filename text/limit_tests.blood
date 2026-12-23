@@ -64,6 +64,7 @@ test "a question can only have so many parts" {
         // The mark goes to what has the most.
         assert said_no(mut g, "MATCH (p) WHERE p.name = 'x' AND p.age IN [${again("1", 1000, ",")}] RETURN count(*)") == "1:43 $parts"
         assert said_no(mut g, "MATCH (p) WHERE p.name = 'x' AND p.age IN $$ages RETURN count(*)", [.new("ages", .List([.Int(1) for _ in 0..1000]))]) == "1:43 $parts"
+        assert said_no(mut g, "MATCH (p) WHERE ${again("p.age = 1", 600, " OR ")} RETURN ${std.text.join(["p.a$i" for i in 0..600], ", ")}") == "1:17 $parts"
         let columns = std.text.join(["p.a$i" for i in 0..1001], ",")
         assert said_no(mut g, "MATCH (p) RETURN $columns") == "1:${11 + columns.len()} $parts"
         assert said_no(mut g, "MATCH (p) RETURN p.a ORDER BY ${again("p.a", 1001, ",")}") == "1:4031 $parts"
@@ -101,6 +102,36 @@ test "lists in a text have a limit too" {
         assert said_no(mut g, "MATCH (p {$props}) RETURN p.name") == "1:${12 + props.len() - 9} a node or link can't have more than 1000 properties in a text"
         let labels = std.text.join(["L$i" for i in 0..1001], ":")
         assert said_no(mut g, "MATCH (p:$labels) RETURN p.name") == "1:${10 + labels.len()} a node can't have more than 1000 labels in a text"
+    }
+}
+
+test "the limit on visits holds for every way to use a text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = town()?
+        defer g.close_quiet()
+        let few = Options { max_visits: 3 }
+        let too_many = "Error.TooManyVisits { max: 3 }"
+        // This has to look at all six nodes, and finds none.
+        let all = "MATCH (p) WHERE NOT p.name <= $$z"
+        let params: Vec<Param> = [.new("z", .Text("z"))]
+        let plain = "MATCH (p) WHERE NOT p.name <= 'z' RETURN p.name"
+        let stopped: Vec<str> = []
+        for way in 0..5 {
+            stopped.push(try {
+                let _ = match way {
+                    0 => g.read(plain, [], few)?.rows.len()
+                    1 => g.read("$all RETURN p.name", params, few)?.rows.len()
+                    2 => g.read_within(plain, std.time.millis(1000), [], few)?.rows.len()
+                    3 => g.read_within("$all RETURN p.name", std.time.millis(1000), params, few)?.rows.len()
+                    _ => g.write("$all SET p.x = 1", params, few)?.len()
+                }
+                "way $way ran"
+            } catch {
+                TextError { why, .. } => why.clone()
+                e => std.text.show(e)
+            })
+        }
+        assert stopped == [too_many.clone() for _ in 0..5]
     }
 }
 

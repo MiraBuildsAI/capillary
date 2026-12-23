@@ -79,6 +79,9 @@ test "texts and names can hold any character" {
         g.write("MATCH (p {id: 'omar'}) SET p.`first name` = 'O', p.`a``b` = 1, p.`MATCH` = 2, p:`New ``Label```")?
         assert g.node("omar")? == .Some(Node { id: "omar", labels: ["Person", "New `Label`"], props: [prop("name", .Text("Omar")), prop("x", .Text("")), prop("first name", .Text("O")), prop("a`b", .Int(1)), prop("MATCH", .Int(2))] })
         let t = g.read("MATCH (`the ``one```:`New ``Label```) WHERE `the ``one```.`a``b` = 1 RETURN `the ``one```.`first name` AS `x``y`, `the ``one```.match")?
+        // Names are told apart by upper and lower case, and words aren't.
+        assert g.read("match (P)-[:knows]->(p) where P.id = 'ali' return P.id, p.id")?.rows == [[.Some(.Text("ali")), .Some(.Text("omar"))]]
+        assert first_cells(g.read("/**/MATCH/* MATCH */(p {id:'omar'})/*\n*/RETURN//x\np.name/***/AS/* / */who//")?) == ["Omar"]
         assert t == Table { columns: ["x`y", "`the ``one```.match"], rows: [[.Some(.Text("O")), .None]] }
     }
 }
@@ -97,6 +100,11 @@ test "changes in one text that touch each other" {
             ("MATCH (a {id: 'ali'})-[r:knows]->(b) SET r.x = 1 DELETE r", "disconnect (ali)-[:knows]->(omar)\n")
             ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r MERGE (a)-[:knows]->(b)", "connect (ali)-[:knows]->(omar)\n")
             ("MATCH (p {id: 'omar'}) SET p.x = 1, p:New REMOVE p.x, p:New", "nothing\n")
+            // The order of properties and labels means nothing, and 41.0 is found as 41 but stored as it is.
+            ("MATCH (p {id: 'sara'}) SET p = {city: 'Leeds', age: 41, name: 'Sara'}", "nothing\n")
+            ("MATCH (p {id: 'mina'}) REMOVE p:Person SET p:Person", "nothing\n")
+            ("MERGE (:Person {id: 'sara', age: 41.0})", "nothing\n")
+            ("MATCH (p {id: 'omar'}) SET p.x = 1.0 MERGE (:Person {id: 'omar', x: 1})", "put (omar:Person {name: Omar, x: 1.0})\n")
         ] { assert changes_text(WriteText.parse(text)?.to_changes(mut g)?) == said }
         for text in ["MATCH (a {id: 'ali'})-[r:knows]->(b) DETACH DELETE b SET r.x = 1", "MATCH (a {id: 'ali'})-[r:knows]->(b) DETACH DELETE a REMOVE r.since"] { assert complaint(mut g, text).contains("\"r\" is deleted before this") }
         // A question for the graph knows about a property called id, and so does one that is turned into data.
