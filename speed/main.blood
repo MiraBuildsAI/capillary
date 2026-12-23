@@ -91,13 +91,15 @@ priv fn load(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio
 priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.LoadError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     if !std.sys.Fs.exists("$dir/graph")? { load(dir, nodes, links)? }
+    let t = std.perf.now_ns()
     let g = capillary.Graph.open("$dir/graph")?
     defer g.close_quiet()
+    say("open                               ${ms(t)}")?
 
     // Many different people for each question, so one lucky answer doesn't decide the time.
     let d = Dice { state: 2 }
     let found: u64 = 0
-    let t = std.perf.now_ns()
+    t = std.perf.now_ns()
     for _ in 0..1000 { found += g.targets("p${d.roll(nodes)}", "knows")?.len() }
     say("1000 x who does X know             ${ms(t)}, $found found")?
 
@@ -156,7 +158,44 @@ priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio 
     t = std.perf.now_ns()
     let new = count(g.rows(people.clone().follow(capillary.Follow.out("knows").keep(.AtLeast("since", .Int(2015)))).show([.count()]))?)
     say("checking every link                ${ms(t)}, $new found, ${each(t, all_links)}")?
+
+    t = std.perf.now_ns()
+    new = count(g.rows(people.clone().follow(capillary.Follow.back("knows").keep(.AtLeast("since", .Int(2015)))).show([.count()]))?)
+    say("the same, following links back     ${ms(t)}, $new found, ${each(t, all_links)}")?
     say("most memory   ${peak_memory()}")?
+
+    edit(mut g, nodes)?
+}
+
+/// Times a few edits. The graph is the same again at the end.
+priv fn edit(mut g: capillary.Graph, nodes: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, std.sys.IoError } {
+    let d = Dice { state: 3 }
+    let t = std.perf.now_ns()
+    for _ in 0..100 { g.connect("p${d.roll(nodes)}", "met", "p${d.roll(nodes)}")? }
+    say("100 x adding a link, safely        ${ms(t)}")?
+    d = Dice { state: 3 }
+    let back: Vec<capillary.Change> = []
+    for _ in 0..100 { back.push(.Disconnect { from: "p${d.roll(nodes)}", kind: "met", to: "p${d.roll(nodes)}" }) }
+    g.apply_all(back)?
+
+    // Someone who knows 50,000 people, and is known by 50,000.
+    let changes: Vec<capillary.Change> = [.Put(capillary.Node { id: "hub", labels: ["Star"] })]
+    for i in 0..std.num.min(nodes, 50_000) {
+        changes.push(.Connect(capillary.Link { from: "hub", kind: "knows", to: "p$i", props: [capillary.Prop { name: "since", value: .Int(2020) }] }))
+        changes.push(.Connect(capillary.Link { from: "p$i", kind: "knows", to: "hub", props: [capillary.Prop { name: "since", value: .Int(2021) }] }))
+    }
+    t = std.perf.now_ns()
+    g.apply_all(changes)?
+    say("adding a star with 100,000 links   ${ms(t)}")?
+
+    t = std.perf.now_ns()
+    for i in 0..50 { g.apply(.Disconnect { from: "hub", kind: "knows", to: "p${i * 997 % nodes}" })? }
+    for i in 0..50 { g.connect("hub", "knows", "p${i * 997 % nodes}")? }
+    say("100 x changing one of its links    ${ms(t)}")?
+
+    t = std.perf.now_ns()
+    g.apply(.Remove { id: "hub" })?
+    say("removing the star                  ${ms(t)}")?
 }
 
 pub fn main() -> u8 {
