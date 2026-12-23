@@ -6,22 +6,14 @@
 /// few nodes wait at first, and more each time, so that it gets to the first answers soon.
 namespace capillary
 
-/// Where a walk is, and the nodes and links on the way that have a name.
-@derive(Eq, Hash)
-priv struct Place { priv at: NodeRef, priv marks: Vec<Mark> }
-
-@derive(Copy, Eq, Hash)
-priv enum Mark {
-    Node(NodeRef)
-    Link { from: NodeRef, kind: KindRef, to: NodeRef }
-}
-
 /// Places that go through a stage together.
 priv struct Batch {
-    priv places: Vec<Place> = []
-    /// How many ways lead to each place.
+    /// Where the walk is at each place, the marks it left on the way there, and how many ways lead there.
+    priv nodes: Vec<NodeRef> = []
+    priv width: u64 = 0
+    priv marks: Vec<Mark> = []
     priv ways: Vec<u64> = []
-    /// Tests that the index left open for some of the places.
+    /// Places for which the index left some tests open, or nothing when there are none.
     priv unsure: Vec<bool> = []
     /// The records of the nodes, for the places from `from` up to `to`. That's all of them, unless they
     /// take a lot of memory.
@@ -34,8 +26,8 @@ priv struct Batch {
 }
 
 priv struct Walk {
-    /// The places in front of each stage, and in how many ways each was reached.
-    priv waiting: Vec<Map<Place, u64>>
+    /// The places in front of each stage.
+    priv waiting: Vec<Waiting>
     /// How many may wait there.
     priv room: Vec<u64>
     /// Nodes from which one search goes several hops. Only when it doesn't matter which one found what.
@@ -63,7 +55,7 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
     plan = choose_end(mut g, move plan, mut work)?
     let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
     for _ in plan.stages {
-        w.waiting.push(Map.new())
+        w.waiting.push(Waiting { width: width_at(plan, w.waiting.len()) })
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
         w.pool.push([])
     }
@@ -72,6 +64,13 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
     }
     let answer = std.mem.replace(mut w.answer, Answer {})
     finish(plan, mut w.work, move answer)?
+}
+
+/// How many marks a walk has left when it comes to stage `i`.
+priv fn width_at(plan: Plan, i: u64) -> u64 {
+    let width: u64 = 0
+    for stage in plan.stages.view_of()[..i] { width += stage.names + (if stage.hop is .Some(hop) && hop.named { 1 } else { 0 }) }
+    width
 }
 
 /// Sends the first nodes on their way. Like everything below that returns a `bool`, it returns false
@@ -115,30 +114,32 @@ priv fn nodes_named(g: Graph, entry: Entry) -> Vec<NodeRef> {
 }
 
 priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], move hits: Vec<Hit>, move batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    for hit in move hits {
-        batch.unsure.push(!hit.sure)
-        batch.places.push(Place { at: hit.node, marks: [] })
+    let all_sure = hits.all({ hit => hit.sure })
+    for hit in hits {
+        batch.nodes.push(hit.node)
         batch.ways.push(1)
+        if !all_sure { batch.unsure.push(!hit.sure) }
     }
     pass(mut g, plan, mut w, 0, answered, move batch)?
 }
 
 /// Sends everything that waits for stage `i` through it.
 priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let places = std.mem.replace(mut w.waiting[i], Map.new()).into_entries()
-    let held: u64 = if places.is_empty() { 0 } else { places.len() * place_room(places[0].0) }
+    let places = std.mem.replace(mut w.waiting[i], Waiting {})
+    let held = places.held
     defer free(mut w.work, held)
-    if plan.early { w.room[i] = std.num.min(w.room[i] * 2, 1 << 32) }
-    let batch = Batch {}
-    for (place, ways) in move places {
-        batch.places.push(move place)
-        batch.ways.push(ways)
-        batch.unsure.push(false)
-        if batch.places.len() == g.sizes.batch {
-            if !pass(mut g, plan, mut w, i, [], std.mem.replace(mut batch, Batch {}))? { return false }
-        }
+    // Without a hurry, records and lists are read in the order in which they are stored.
+    if plan.early { w.room[i] = std.num.min(w.room[i] * 2, 1 << 32) } else { sort_places(mut places) }
+    let from: u64 = 0
+    loop {
+        let batch = Batch {}
+        next_places(mut places, mut from, g.sizes.batch, mut batch)
+        if batch.nodes.is_empty() { break }
+        if !pass(mut g, plan, mut w, i, [], move batch)? { return false }
     }
-    pass(mut g, plan, mut w, i, [], move batch)? && search(mut g, plan, mut w, i)?
+    clear_waiting(mut places)
+    w.waiting[i] = move places
+    search(mut g, plan, mut w, i)?
 }
 
 /// Tests a batch of places at stage `i`, and moves those that pass on to the next stage or to the
@@ -146,32 +147,28 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
 priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], move batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let todo = Vec.with_capacity<bool>(plan.stages[i].tests.len())
     for t in 0..plan.stages[i].tests.len() { todo.push(!answered.any({ a => a == t })) }
-    let reads = plan.stages[i].reads && batch.unsure.contains(true)
+    let reads = plan.stages[i].reads && !batch.unsure.is_empty()
     for t in 0..todo.len() { reads = reads || todo[t] && needs_record(plan.stages[i].tests[t]) }
     reads = reads && !batch.has_records
-    let nodes: Vec<NodeRef> = if reads { [p.at for p in batch.places] } else { [] }
-    let looks = plan.stages[i].looks && batch.unsure.contains(true)
+    let looks = plan.stages[i].looks && !batch.unsure.is_empty()
     for t in 0..todo.len() { looks = looks || todo[t] && needs_look(plan.stages[i].tests[t]) }
     if looks && !batch.is_counted && !reads {
-        spend(mut w.work, batch.places.len())?
+        spend(mut w.work, batch.nodes.len())?
         batch.is_counted = true
     }
     batch.has_records = batch.has_records || reads
-    while batch.to < batch.places.len() {
+    while batch.to < batch.nodes.len() {
         batch.from = batch.to
-        batch.to = batch.places.len()
+        batch.to = batch.nodes.len()
         if reads {
             clear_records(mut batch.records)
-            batch.to = batch.from + read_nodes(mut g, nodes[batch.from..], read_ahead(w.work), mut batch.records)?
+            batch.to = batch.from + read_nodes(mut g, batch.nodes.view_of()[batch.from..], read_ahead(w.work), mut batch.records)?
             spend(mut w.work, batch.to - batch.from)?
         }
         let held = batch.records.bytes.len()
         hold(mut w.work, held)?
         let passed: Vec<u64> = []
         for j in batch.from..batch.to { if passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) } }
-        for j in passed {
-            for _ in 0..plan.stages[i].names { batch.places[j].marks.push(.Node(batch.places[j].at)) }
-        }
         let more = if plan.stages[i].hop is .Some(hop) { leave(mut g, plan, mut w, i, hop, batch, passed)? } else { add_answers(mut g, plan, mut w, batch, passed)? }
         free(mut w.work, held)
         if !more { return false }
@@ -185,8 +182,9 @@ priv fn node_record(batch: Batch, j: u64) -> [u8] { record(batch.records, j - ba
 priv fn passes(mut g: Graph, tests: [Test], todo: [bool], mut work: Work, batch: Batch, j: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let s = if batch.has_records { subject_of(node_record(batch, j))? } else { Subject { record: b"", props: b"" } }
     work.read = 0
+    let is_unsure = !batch.unsure.is_empty() && batch.unsure[j]
     for t in 0..tests.len {
-        if (todo[t] || batch.unsure[j]) && eval(mut g, mut work, tests[t], batch.places[j].at, s)? != .Some(true) { return false }
+        if (todo[t] || is_unsure) && eval(mut g, mut work, tests[t], batch.nodes[j], s)? != .Some(true) { return false }
     }
     true
 }
@@ -196,26 +194,31 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
     let links = Links { most: read_ahead(w.work) }
     let held: u64 = 0
     defer free(mut w.work, held)
+    // Every place comes once, so what a name or one single list leads to is different for each of them.
+    let is_new = !plan.early && (hop.named || plan.stages[i].names > 0 && !(hop.way is .Both) && hop.kinds.len() == 1 && hop.kinds[0] is .Some(_))
+    let marks: Vec<Mark> = []
     for j in passed {
-        let place: view Place = batch.places[j]
+        let at = batch.nodes[j]
+        let ways = if plan.counts { batch.ways[j] } else { 1 }
+        marks.clear()
+        for m in batch.marks.view_of()[j * batch.width..(j + 1) * batch.width] { marks.push(m) }
+        for _ in 0..plan.stages[i].names { marks.push(.Node(at)) }
         if hop.hops is .Some(_) {
-            if plan.counts || !place.marks.is_empty() {
-                if !spread(mut g, plan, mut w, i, hop, [place.at], place.marks, batch.ways[j])? { return false }
+            if plan.counts || !marks.is_empty() {
+                if !spread(mut g, plan, mut w, i, hop, [at], marks, ways)? { return false }
             } else {
                 hold(mut w.work, NODE_ROOM)?
-                w.pool[i].push(place.at)
+                w.pool[i].push(at)
             }
             continue
         }
-        let fan = fan_at(hop.kinds, hop.way, place.at)
+        let fan = fan_at(hop.kinds, hop.way, at)
         while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? is .Some(_) {
             hold_most(mut w.work, mut held, props_read(links))?
-            for k in 0..links.others.len() {
-                let next = Place { at: links.others[k], marks: place.marks.clone() }
-                if hop.named { next.marks.push(mark_link(fan, links, k)) }
-                await_stage(mut w, i + 1, move next, batch.ways[j], plan.counts)?
-            }
-            if w.waiting[i + 1].len() >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
+            if hop.named {
+                for k in 0..links.others.len() { await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(mark_link(fan, links, k)), links.others[k], ways, is_new)? }
+            } else { await_all(mut w.waiting[i + 1], mut w.work, marks, links.others, ways, is_new, g.next_node)? }
+            if w.waiting[i + 1].len >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
         }
     }
     true
@@ -223,16 +226,6 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
 
 /// How many bytes of properties `links` has in memory.
 priv fn props_read(links: Links) -> u64 { links.props.bytes.len() + links.opened.bytes.len() }
-
-priv fn place_room(place: Place) -> u64 { PLACE_ROOM + place.marks.len() * MARK_ROOM }
-
-priv fn await_stage(mut w: Walk, i: u64, move place: Place, ways: u64, counts: bool) fails { Error } {
-    let room = place_room(place)
-    let n = w.waiting[i].len()
-    let at = w.waiting[i].ensure(move place, 0)
-    if at == n { hold(mut w.work, room)? }
-    if counts { w.waiting[i].with_value_mut(at) { mut n => n = n.saturating_add(ways) } }
-}
 
 /// Goes on from the nodes that were pooled at stage `i`.
 priv fn search(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
@@ -247,30 +240,30 @@ priv fn search(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { st
 /// Sends everything that's up to `hop.hops` links away from any of these nodes to the next stage, each
 /// node once.
 priv fn spread(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, move from: Vec<NodeRef>, marks: [Mark], ways: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let seen: Set<NodeRef> = Set.new()
+    let seen = NodeSet {}
+    let next: Vec<NodeRef> = []
     let edge = move from
     let links = Links { most: read_ahead(w.work) }
     let held: u64 = 0
     let nodes: u64 = 0
     defer free(mut w.work, held + nodes)
     for _ in 0..hop.hops ?? 1 {
-        let next: Vec<NodeRef> = []
+        next.clear()
         for at in edge {
             let fan = fan_at(hop.kinds, hop.way, at)
             while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? is .Some(_) {
                 hold_most(mut w.work, mut held, props_read(links))?
-                for other in links.others {
-                    if !seen.insert(other) { continue }
-                    hold(mut w.work, NODE_ROOM)?
-                    nodes += NODE_ROOM
-                    next.push(other)
-                    await_stage(mut w, i + 1, Place { at: other, marks: marks.to_vec() }, ways, plan.counts)?
-                }
-                if w.waiting[i + 1].len() >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
+                let first = next.len()
+                for other in links.others { if add_node(mut seen, other, g.next_node) { next.push(other) } }
+                let room = (next.len() - first) * NODE_ROOM
+                hold(mut w.work, room)?
+                nodes += room
+                await_all(mut w.waiting[i + 1], mut w.work, marks, next.view_of()[first..], ways, false, g.next_node)?
+                if w.waiting[i + 1].len >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
             }
         }
         if next.is_empty() { break }
-        edge = move next
+        std.mem.swap(mut edge, mut next)
     }
     true
 }

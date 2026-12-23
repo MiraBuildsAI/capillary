@@ -1,0 +1,71 @@
+/// A set of nodes for a question that must not come to the same node twice.
+namespace capillary
+
+/// With few nodes it's a small table, and with many of them one bit for each number.
+priv struct NodeSet {
+    /// The numbers in the table, or 0 when a slot is free. A number points at a slot with the highest bits of
+    /// its hash, after shifting by `shift`.
+    priv slots: Vec<u32> = []
+    priv shift: u32 = 0
+    priv bits: Vec<u64> = []
+    priv len: u64 = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn slot_for(s: NodeSet, number: u32) -> u64 { (number * 0x9e37_79b1 >> s.shift).to_u64() }
+
+/// Adds a node, and says whether it's a new one. All numbers have to be below `next_node`, which only a
+/// damaged graph gets wrong. Such a node counts as one that was there already.
+priv fn add_node(mut s: NodeSet, node: NodeRef, next_node: u32) -> bool {
+    if s.bits.is_empty() {
+        if s.len * 2 < s.slots.len() { return add_slot(mut s, node.number) }
+        widen_set(mut s, next_node)
+        return add_node(mut s, node, next_node)
+    }
+    let at = (node.number / 64).to_u64()
+    if at >= s.bits.len() { return false }
+    let bit = 1u64 << (node.number % 64).to_u64()
+    if s.bits[at] & bit != 0 { return false }
+    s.bits.items.set(at, s.bits[at] | bit)
+    s.len += 1
+    true
+}
+
+priv fn add_slot(mut s: NodeSet, number: u32) -> bool {
+    let at = slot_for(s, number)
+    while s.slots[at] != 0 {
+        if s.slots[at] == number { return false }
+        at = (at + 1) & (s.slots.len() - 1)
+    }
+    s.slots.items.set(at, number)
+    s.len += 1
+    true
+}
+
+priv fn has_node(s: NodeSet, node: NodeRef) -> bool {
+    if !s.bits.is_empty() {
+        let at = (node.number / 64).to_u64()
+        return at < s.bits.len() && s.bits[at] >> (node.number % 64).to_u64() & 1 == 1
+    }
+    if s.slots.is_empty() { return false }
+    let at = slot_for(s, node.number)
+    while s.slots[at] != 0 {
+        if s.slots[at] == node.number { return true }
+        at = (at + 1) & (s.slots.len() - 1)
+    }
+    false
+}
+
+/// Makes a bigger table, or changes to bits when those take less memory.
+priv fn widen_set(mut s: NodeSet, next_node: u32) {
+    let old = std.mem.take(mut s.slots)
+    s.len = 0
+    if old.len() * 32 > next_node.to_u64() {
+        s.bits = Vec.filled(next_node.to_u64() / 64 + 1, 0u64)
+    } else {
+        s.slots = Vec.filled(std.num.max(old.len() * 2, 16), 0u32)
+        s.shift = 32 - s.slots.len().trailing_zeros().to_u32()
+    }
+    for number in old { if number != 0 { let _ = add_node(mut s, NodeRef { number }, next_node) } }
+}

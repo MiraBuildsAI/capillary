@@ -1,0 +1,235 @@
+/// The places in front of a stage of a walk, where nodes wait to go on together.
+namespace capillary
+
+/// A node or a link that has a name, on the way to where a walk is now.
+@derive(Copy, Eq)
+priv enum Mark {
+    Node(NodeRef)
+    Link { from: NodeRef, kind: KindRef, to: NodeRef }
+}
+
+/// Places where a walk waits. Each is a node and the marks on the way there, and comes once, with how many
+/// ways lead to it.
+///
+/// All of them have the same number of marks, so everything fits in a few flat lists. The memory is used
+/// again after [[clear_waiting]].
+priv struct Waiting {
+    priv nodes: Vec<NodeRef> = []
+    /// How many marks each place has, and those of one place after the other.
+    priv width: u64 = 0
+    priv marks: Vec<Mark> = []
+    priv ways: Vec<u64> = []
+    /// Finds a place. The upper half of a slot is a hash, and the lower half the place in `nodes` counted from
+    /// 1. A free slot is 0. A hash points at a slot with its highest bits, after shifting by `shift`.
+    priv slots: Vec<u64> = []
+    priv shift: u32 = 0
+    /// The ways to each node by its number, once many wait and nobody needs marks. That takes less memory
+    /// then, and one look for each link. The lists above are empty in that case.
+    priv by_number: Vec<u64> = []
+    priv is_dense: bool = false
+    /// How many places there are, and how much memory was counted for them.
+    priv len: u64 = 0
+    priv held: u64 = 0
+    /// The places in the order of their nodes, each as the number of its node and then its place.
+    priv order: Vec<u64> = []
+}
+
+/// Up to so many places are compared one by one.
+priv const FEW_PLACES: u64 = 8
+
+/// Forgets every place.
+priv fn clear_waiting(mut q: Waiting) {
+    // A big table would have to be emptied again each time, also for a few places.
+    if q.slots.len() > q.nodes.len() * 8 { q.slots = [] } else { for i in 0..q.slots.len() { q.slots.items.set(i, 0) } }
+    q.nodes.clear()
+    q.marks.clear()
+    q.ways.clear()
+    q.order.clear()
+    q.is_dense = false
+    q.len = 0
+    q.held = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let n = (h ^ x) * 0x9e37_79b9_7f4a_7c15
+    n ^ (n >> 32)
+}
+
+priv fn mix_marks(h: u64, marks: [Mark]) -> u64 {
+    let n = h
+    for m in marks {
+        n = match m {
+            .Node(node) => mix(n, node.number.to_u64())
+            .Link { from, kind, to } => mix(mix(n, (from.number.to_u64() << 32) | to.number.to_u64()), kind.number.to_u64())
+        }
+    }
+    n
+}
+
+/// The hash of a place whose marks have the hash `marks`. Without marks no two nodes share one.
+@inline
+@overflow(wrap)
+priv fn place_hash(marks: u64, node: NodeRef) -> u32 { (node.number ^ marks.to_u32()) * 0x9e37_79b1 }
+
+priv fn marks_of(q: Waiting, at: u64) -> [Mark] { q.marks.view_of()[at * q.width..(at + 1) * q.width] }
+
+priv fn hash_at(q: Waiting, at: u64) -> u32 { place_hash(if q.width == 0 { 0 } else { mix_marks(0, marks_of(q, at)) }, q.nodes[at]) }
+
+priv fn is_same_place(q: Waiting, a: u64, b: u64) -> bool {
+    if q.nodes[a] != q.nodes[b] { return false }
+    for i in 0..q.width { if q.marks[a * q.width + i] != q.marks[b * q.width + i] { return false } }
+    true
+}
+
+/// Makes the table big enough for one more place, and puts all others in it.
+priv fn widen_places(mut q: Waiting) {
+    let n = std.num.max(q.slots.len() * 2, 32)
+    q.slots = Vec.filled(n, 0u64)
+    q.shift = 32 - n.trailing_zeros().to_u32()
+    for at in 0..q.nodes.len() - 1 {
+        let hash = hash_at(q, at)
+        let i = (hash >> q.shift).to_u64()
+        while q.slots[i] != 0 { i = (i + 1) & (n - 1) }
+        q.slots.items.set(i, (hash.to_u64() << 32) | (at + 1))
+    }
+}
+
+/// Where the place that was added last is among the others, or its own place when it's new. Adds to
+/// `steps` how many slots were in the way.
+priv fn find_last(mut q: Waiting, hash: u32, mut steps: u64) -> u64 {
+    let last = q.nodes.len() - 1
+    if last < FEW_PLACES && q.slots.is_empty() {
+        for at in 0..last { if is_same_place(q, at, last) { return at } }
+        return last
+    }
+    if q.nodes.len() * 2 > q.slots.len() { widen_places(mut q) }
+    let i = (hash >> q.shift).to_u64()
+    while q.slots[i] != 0 {
+        let at = (q.slots[i] & 0xffff_ffff) - 1
+        if q.slots[i] >> 32 == hash.to_u64() && is_same_place(q, at, last) { return at }
+        i = (i + 1) & (q.slots.len() - 1)
+        steps += 1
+    }
+    q.slots.items.set(i, (hash.to_u64() << 32) | (last + 1))
+    last
+}
+
+/// Adds places with the marks in `before`, and then `link` when that's there. `is_new` says that none of them
+/// can be there already.
+priv fn await_marked(mut q: Waiting, mut work: Work, before: [Mark], link: Option<Mark>, node: NodeRef, ways: u64, is_new: bool) needs { Patience } fails { Error } {
+    q.nodes.push(node)
+    for m in before { q.marks.push(m) }
+    if link is .Some(m) { q.marks.push(m) }
+    let last = q.nodes.len() - 1
+    let steps: u64 = 0
+    if !is_new {
+        let at = find_last(mut q, hash_at(q, last), mut steps)
+        if at < last {
+            q.nodes.truncate(last)
+            q.marks.truncate(last * q.width)
+            q.ways.items.set(at, q.ways[at].saturating_add(ways))
+            return busy(mut work, steps)?
+        }
+    }
+    q.ways.push(ways)
+    q.len += 1
+    let room = PLACE_ROOM + q.width * MARK_ROOM
+    hold(mut work, room)?
+    q.held += room
+    busy(mut work, steps)?
+}
+
+/// Adds a place for each of these nodes, all with the same marks.
+priv fn await_all(mut q: Waiting, mut work: Work, marks: [Mark], nodes: [NodeRef], ways: u64, is_new: bool, next_node: u32) needs { Patience } fails { Error } {
+    if q.width == 0 { return await_nodes(mut q, mut work, nodes, ways, next_node.to_u64())? }
+    for node in nodes { await_marked(mut q, mut work, marks, .None, node, ways, is_new)? }
+}
+
+/// Adds nodes without marks. `numbers` is above the number of every node.
+priv fn await_nodes(mut q: Waiting, mut work: Work, nodes: [NodeRef], ways: u64, numbers: u64) needs { Patience } fails { Error } {
+    let from: u64 = 0
+    let steps: u64 = 0
+    let before = q.len
+    while from < nodes.len && !q.is_dense {
+        q.nodes.push(nodes[from])
+        let last = q.len
+        let at = find_last(mut q, place_hash(0, nodes[from]), mut steps)
+        from += 1
+        if at < last {
+            q.nodes.truncate(last)
+            q.ways.items.set(at, q.ways[at].saturating_add(ways))
+            continue
+        }
+        q.ways.push(ways)
+        q.len += 1
+        if q.len * work.sizes.dense >= numbers {
+            hold(mut work, (q.len - before) * PLACE_ROOM)?
+            q.held += (q.len - before) * PLACE_ROOM
+            go_by_number(mut q, mut work, numbers)?
+        }
+    }
+    if !q.is_dense {
+        hold(mut work, (q.len - before) * PLACE_ROOM)?
+        q.held += (q.len - before) * PLACE_ROOM
+    }
+    let ways_to = q.by_number.items.slice_mut(0, q.by_number.len())
+    for node in nodes[from..] {
+        let at = node.number.to_u64()
+        if at >= ways_to.len { fail damaged("list of links") }
+        if ways_to[at] == 0 { q.len += 1 }
+        ways_to[at] = ways_to[at].saturating_add(ways)
+    }
+    busy(mut work, steps)?
+}
+
+/// Goes on with a list of the ways to every node there could be.
+priv fn go_by_number(mut q: Waiting, mut work: Work, numbers: u64) fails { Error } {
+    hold(mut work, numbers * 8)?
+    if q.by_number.len() != numbers { q.by_number = Vec.filled(numbers, 0u64) }
+    for i in 0..q.nodes.len() {
+        let at = q.nodes[i].number.to_u64()
+        if at >= numbers { fail damaged("list of links") }
+        q.by_number.items.set(at, q.ways[i])
+    }
+    free(mut work, q.held)
+    let len = q.len
+    clear_waiting(mut q)
+    q.len = len
+    q.held = numbers * 8
+    q.is_dense = true
+}
+
+/// Prepares to take the places out in the order of their nodes.
+priv fn sort_places(mut q: Waiting) {
+    if q.is_dense || q.len < 2 { return }
+    q.order.reserve(q.len)
+    for i in 0..q.nodes.len() { q.order.push((q.nodes[i].number.to_u64() << 32) | i) }
+    q.order.sort_u64()
+}
+
+/// Puts the next places into an empty batch, at most `max`. `from` says how far it got.
+priv fn next_places(mut q: Waiting, mut from: u64, max: u64, mut into: Batch) {
+    into.width = q.width
+    if q.is_dense {
+        while from < q.by_number.len() && into.nodes.len() < max {
+            let ways = q.by_number[from]
+            if ways > 0 {
+                into.nodes.push(NodeRef { number: from.to_u32() })
+                into.ways.push(ways)
+                // The list is only zeros when it's used again.
+                q.by_number.items.set(from, 0)
+            }
+            from += 1
+        }
+        return
+    }
+    while from < q.nodes.len() && into.nodes.len() < max {
+        let at = if q.order.is_empty() { from } else { q.order[from] & 0xffff_ffff }
+        into.nodes.push(q.nodes[at])
+        into.ways.push(q.ways[at])
+        for m in marks_of(q, at) { into.marks.push(m) }
+        from += 1
+    }
+}

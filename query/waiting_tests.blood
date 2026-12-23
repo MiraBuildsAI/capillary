@@ -1,0 +1,85 @@
+/// Checks the lists and tables of numbers that a walk uses, against slow ones that are easy to get right.
+namespace capillary
+
+/// Numbers that look random, all below `most`. Many of them come more than once.
+priv fn some_nodes(n: u64, most: u64, seed: u64) -> Vec<NodeRef> {
+    let out: Vec<NodeRef> = []
+    let x = seed
+    for _ in 0..n {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        out.push(NodeRef { number: (1 + (x >> 33) % (most - 1)).to_u32() })
+    }
+    out
+}
+
+test "a set of nodes knows which ones it has" {
+    for most in [40u32, 3_000, 100_000, 4_000_000] {
+        for n in [1u64, 20, 3_000, 20_000] {
+            let set = NodeSet {}
+            let want: Set<u32> = Set.new()
+            for node in some_nodes(n, most.to_u64(), n) { assert add_node(mut set, node, most) == want.insert(node.number) }
+            assert set.len == want.len()
+            for node in some_nodes(1000, most.to_u64(), 7) { assert has_node(set, node) == want.contains(node.number) }
+            for number in want.items_view() { assert has_node(set, NodeRef { number }) }
+        }
+    }
+    assert !has_node(NodeSet {}, NodeRef { number: 1 })
+}
+
+priv layer NoHurry: Patience { fn check() fails { Error } {} }
+
+/// Lets these nodes wait, and takes them out again as `node mark ways`. A mark is one of a few nodes.
+priv fn wait_for(mut q: Waiting, mut work: Work, nodes: [NodeRef], marks: u32, sorted: bool) -> Set<str> needs { Patience } fails { Error } {
+    let from: u64 = 0
+    for i in 0..nodes.len / 7 + 1 {
+        let part = nodes[i * 7..std.num.min(i * 7 + 7, nodes.len)]
+        let mark: Vec<Mark> = if q.width == 0 { [] } else { [.Node(NodeRef { number: (i % marks.to_u64()).to_u32() })] }
+        await_all(mut q, mut work, mark, part, i % 3 + 1, false, 5_000)?
+    }
+    if sorted { sort_places(mut q) }
+    let out: Set<str> = Set.new()
+    let before: u32 = 0
+    loop {
+        let batch = Batch {}
+        next_places(mut q, mut from, 100, mut batch)
+        if batch.nodes.is_empty() { break }
+        for j in 0..batch.nodes.len() {
+            let node = batch.nodes[j].number
+            if sorted && node < before { return Set.new() }
+            before = node
+            let mark: u32 = if q.width > 0 && batch.marks[j] is .Node(m) { m.number } else { 0 }
+            if !out.insert("$node $mark ${batch.ways[j]}") { return Set.new() }
+        }
+    }
+    free(mut work, q.held)
+    clear_waiting(mut q)
+    out
+}
+
+test "places wait once, with all the ways that lead there" {
+    let q = Waiting {}
+    let marked = Waiting { width: 1 }
+    for dense in [0u64, 8] {
+        let work = Work { left: 0, max: 0, bytes_left: 10_000_000, max_bytes: 10_000_000, sizes: Sizes { dense } }
+        // The same lists are used again for fewer and for more places.
+        for n in [3_000u64, 5, 40, 0, 20_000, 60, 700] {
+            for marks in [0u32, 3] {
+                let nodes = some_nodes(n, 5_000, n + 1)
+                let ways: Map<(u32, u32), u64> = Map.new()
+                for i in 0..nodes.len() {
+                    let mark: u32 = if marks == 0 { 0 } else { (i / 7 % marks.to_u64()).to_u32() }
+                    let at = ways.ensure((nodes[i].number, mark), 0)
+                    ways.with_value_mut(at) { mut w => w += i / 7 % 3 + 1 }
+                }
+                let want: Set<str> = Set.new()
+                for ((node, mark), w) in ways.into_entries() { let _ = want.insert("$node $mark $w") }
+                for sorted in [false, true] {
+                    let got = provide { NoHurry } { if marks == 0 { wait_for(mut q, mut work, nodes, 1, sorted)? } else { wait_for(mut marked, mut work, nodes, marks, sorted)? } }
+                    assert got.len() == want.len()
+                    for line in want.items_view() { assert got.contains(line) }
+                    assert work.bytes_left == 10_000_000
+                }
+            }
+        }
+    }
+}
