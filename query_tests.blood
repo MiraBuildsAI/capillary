@@ -186,6 +186,28 @@ test "a question that makes no sense is refused, and says why" {
     }
 }
 
+test "a label that can't be a name is refused, and any other name that isn't there finds nothing" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        for label in ["", "Person\0", "x".repeat(MAX_NAME + 1)] {
+            let refused: Option<Error> = .Some(.BadName { name: label.clone() })
+            for q in [Query.all(label), Query.everything().labelled(label), Query.everything().keep(.Not(.Labelled(label.clone())))] { assert (try g.ask(q)).err() == refused }
+            assert (try g.labelled(label)).err() == refused
+        }
+        for end in ["", "\0", "\0\0"] {
+            let (id, kind) = ("sara$end", "knows$end")
+            if end.is_empty() { assert g.ask(Query.at(id).out(kind))? == ["ali", "mina"]; continue }
+            assert g.node(id)? is .None && g.link("sara", kind, "ali")? is .None && g.link(id, "knows", "ali")? is .None && g.link("sara", "knows", "ali$end")? is .None
+            for q in [Query.at(id), Query.at("sara").out(kind), Query.all("Person").linked(kind, "ali"), Query.all("Person").linked("knows", "ali$end")] { assert g.ask(q)? == [] }
+            assert g.targets(id, "knows")? == [] && g.targets("sara", kind)? == [] && g.sources("ali", kind)? == []
+            assert g.path(id, "knows", "ali", 3)? is .None && g.path("sara", kind, "ali", 3)? is .None && g.path("sara", "knows", "ali$end", 3)? is .None
+            assert (try g.find("name$end", .Text("Sara"))).err() is .Some(.BadName { .. })
+            assert g.find("name", .Text("Sara$end"))? == [] && g.find("name", .Text("Sara"))? == ["sara"]
+        }
+    }
+}
+
 test "a limit on visits stops a question, and says which limit it was" {
     provide { std.sys.MemFs } {
         let g = town()?
