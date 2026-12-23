@@ -1,0 +1,163 @@
+/// Chooses the end of a question from which to walk. The answers are the same either way, but not the
+/// work: "who works at Acme" should start at Acme, and not at every person.
+namespace capillary
+
+/// The walk only starts where the question ends when that's this many times less work, because nothing
+/// here knows for sure what comes after the first links.
+priv const CLEARLY: u64 = 4
+
+/// Turns the plan around when that's clearly less work.
+priv fn choose_end(mut g: Graph, move plan: Plan, mut work: Work) -> Plan needs { std.sys.Fs, Patience } fails { Error } {
+    let last = plan.stages.len() - 1
+    if last == 0 { return plan }
+    if g.sizes.from_end is .Some(from_end) { return if from_end { turn(move plan) } else { plan } }
+    let far = entry_for(plan.stages[last].tests)
+    if far.named_by is .None {
+        // A label alone says little, so it isn't worth a look when the first node is known, or when a
+        // few answers are enough.
+        let says_much = far.finders.any({ f => !f.name.is_empty() })
+        if far.finders.is_empty() || !says_much && (plan.early || plan.entry.named_by is .Some(_)) { return plan }
+    }
+    if is_far_quicker(mut g, plan, far, mut work)? { turn(move plan) } else { plan }
+}
+
+/// Measures how much there is at both ends, first a little and then more, so that this never costs much
+/// more than the better end does. The first look is so short that it isn't counted as a visit.
+priv fn is_far_quicker(mut g: Graph, plan: Plan, far: Entry, mut work: Work) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let .Some(first) = plan.stages[0].hop else { return false }
+    let .Some(last) = plan.stages[plan.stages.len() - 2].hop else { return false }
+    let near_end = end_of(plan.entry, first.kinds, first.way)
+    let far_end = end_of(far, last.kinds, turned(last.way))
+    let most = g.sizes.look
+    loop {
+        let looked: u64 = 0
+        let is_near_small = effort(mut g, mut near_end, most, false, mut looked)? is .Some(_)
+        let is_far_small = !is_near_small && effort(mut g, mut far_end, most / CLEARLY, true, mut looked)? is .Some(_)
+        if most > g.sizes.look { spend(mut work, looked)? }
+        if is_near_small { return false }
+        if is_far_small { return true }
+        if plan.early && most > g.sizes.long_look { return far.named_by is .Some(_) }
+        most = most.saturating_mul(CLEARLY)
+    }
+}
+
+/// One end of a question: how to find its nodes, and which links to follow from there.
+priv struct End {
+    priv entry: Entry
+    priv kinds: Vec<Option<KindRef>>
+    priv way: Way
+    /// The range of each finder. Those in `entry` get shorter while they're counted.
+    priv whole: Vec<Range>
+    /// How many entries each finder has so far.
+    priv found: Vec<u64> = []
+    /// The finder with the fewest nodes and how many those are, once that's known.
+    priv best: Option<(u64, u64)> = .None
+}
+
+priv fn end_of(entry: Entry, kinds: Vec<Option<KindRef>>, way: Way) -> End {
+    End { entry: entry.clone(), kinds: kinds.clone(), way, whole: [f.range.clone() for f in entry.finders] }
+}
+
+/// How many nodes there are at this end together with the links to follow from them, or `.None` when
+/// that's more than `most`. When it isn't `exact`, the links of many nodes are only estimated. Adds how
+/// many entries and links it looked at to `looked`.
+priv fn effort(mut g: Graph, mut e: End, most: u64, exact: bool, mut looked: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if e.entry.named_by is .Some(_) { return links_from(mut g, e, nodes_named(g, e.entry), most, mut looked)? }
+    if e.best is .None { find_best(g, mut e, most, mut looked)? }
+    let .Some((at, nodes)) = e.best else { return .None }
+    if nodes > most { return .None }
+    if exact { return links_from(mut g, e, nodes_at(g, e, at, nodes)?, most, mut looked)? }
+    let links: u64 = 0
+    for kind in g.kinds.by_name.values_view() {
+        if e.kinds.contains(.None) || e.kinds.contains(.Some(KindRef { number: kind.number })) { links = links.saturating_add(kind.links) }
+    }
+    let all = nodes.saturating_add(nodes.saturating_mul(links) / std.num.max(g.ids.nodes, 1))
+    if all > most { .None } else { .Some(all) }
+}
+
+/// Goes on through the entries of each finder, until one of them is over or has more than `most`.
+priv fn find_best(g: Graph, mut e: End, most: u64, mut looked: u64) needs { std.sys.Fs } fails { Error } {
+    let finders = e.entry.finders.len()
+    if finders == 0 { e.best = .Some((0, g.ids.nodes)) }
+    for i in 0..finders {
+        if e.found.len() == i { e.found.push(0) }
+        let n = scan(g, mut e.entry.finders[i].range, most.saturating_add(1) - e.found[i], { _, _ => .Ok(true) })?
+        looked += n
+        e.found[i] += n
+        if e.found[i] <= most {
+            e.best = .Some((i, e.found[i]))
+            return
+        }
+    }
+}
+
+/// The nodes that a finder leads to, or all nodes when there's none.
+priv fn nodes_at(g: Graph, e: End, finder: u64, max: u64) -> Vec<NodeRef> needs { std.sys.Fs } fails { Error } {
+    let hits: Vec<Hit> = []
+    if finder == e.whole.len() {
+        let range = all_nodes()
+        let records = Records {}
+        while hits.len() < max && !is_done(range) { let _ = next_records(g, mut range, max - hits.len(), mut hits, mut records)? }
+    } else {
+        let range = e.whole[finder].clone()
+        let _ = next_nodes(g, mut range, max, mut hits)?
+    }
+    [hit.node for hit in hits]
+}
+
+/// The number of these nodes and of the links to follow from them, or `.None` when it's more than `most`.
+priv fn links_from(mut g: Graph, e: End, nodes: [NodeRef], most: u64, mut looked: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let n = nodes.len
+    let links = Links {}
+    for node in nodes {
+        let fan = fan_at(e.kinds, e.way, node)
+        for range in mut fan.ranges {
+            while n <= most && !is_over(range) {
+                let more = next_links(mut g, mut range, most - n + 1, false, false, mut links)?
+                looked += more
+                n += more
+            }
+        }
+        if n > most { return .None }
+    }
+    .Some(n)
+}
+
+/// The same way, seen from the other end of a link.
+priv fn turned(way: Way) -> Way {
+    match way {
+        .Out => .Back
+        .Back => .Out
+        .Both => .Both
+    }
+}
+
+/// The same question, followed from its end to its beginning.
+///
+/// Whatever has a name gets its mark in the opposite order. The node where the question ends needs a
+/// mark now when anyone asks for it. The first node needs none anymore, because the walk ends there.
+priv fn turn(move plan: Plan) -> Plan {
+    let last = plan.stages.len() - 1
+    let first = plan.stages[0].names
+    let marks = plan.output.ties.len() - 1
+    let shape = plan.output.shape
+    let ends: u64 = if shape is .Ids || (shape is .Rows && !plan.early) || plan.output.parts.any({ p => p.source == 0 }) { 1 } else { 0 }
+    for part in mut plan.output.parts { part.source = turned_source(part.source, first, marks, ends) }
+    for source in mut plan.output.ties { source = turned_source(source, first, marks, ends) }
+    plan.output.sources = sources_of(plan.output.parts)
+    plan.stages.reverse()
+    for i in 0..last {
+        let hop = std.mem.take(mut plan.stages[i + 1].hop)
+        if move hop is .Some(h) { plan.stages[i].hop = .Some(Hop { way: turned(h.way), ..h }) }
+    }
+    plan.stages[0].names += ends
+    plan.stages[last].names = 0
+    plan.entry = entry_for(plan.stages[0].tests)
+    plan.is_turned = true
+    plan
+}
+
+/// Where a source went. The first `first` of the marks belonged to the first node.
+priv fn turned_source(source: u64, first: u64, marks: u64, ends: u64) -> u64 {
+    if source == 0 { ends } else if source <= first { 0 } else { ends + marks + 1 - source }
+}

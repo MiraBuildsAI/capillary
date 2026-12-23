@@ -1,0 +1,135 @@
+/// Says how a question would run, without running it.
+namespace capillary
+
+/// Counting stops here, so that explaining a question stays quick.
+priv const MANY_FOUND: u64 = 1000
+
+priv fn explained(mut g: Graph, q: Query, options: Options) -> Vec<str> needs { std.sys.Fs, Patience } fails { Error } {
+    let work = work_for(g, options)
+    let plan = choose_end(mut g, plan_for(g, q, .Rows)?, mut work)?
+    explain_plan(mut g, plan, mut work)?
+}
+
+priv fn explain_plan(mut g: Graph, plan: Plan, mut work: Work) -> Vec<str> needs { std.sys.Fs, Patience } fails { Error } {
+    let out: Vec<str> = []
+    if plan.is_turned { out.push("Starts where the question ends, because that's less work.") }
+    let entry: view Entry = plan.entry
+    let answered: Vec<u64> = []
+    if entry.named_by is .Some(by) {
+        answered.push(by)
+        out.push(if entry.ids.len() == 1 { "Starts at the node ${quoted(entry.ids[0])}." } else { "Starts at ${entry.ids.len()} nodes, by their ids." })
+    } else if entry.finders.is_empty() {
+        out.push("Reads all ${g.ids.nodes} nodes.")
+    } else {
+        let finder: view Finder = entry.finders[best_finder(g, entry.finders, plan.early, mut work)?]
+        answered = finder.answers.clone()
+        let range = finder.range.clone()
+        let n = scan(g, mut range, MANY_FOUND, { _, _ => .Ok(true) })?
+        spend(mut work, n)?
+        let found = if n == MANY_FOUND { "$n or more nodes" } else { count_of(n, "node") }
+        out.push(if finder.name.is_empty() { "Finds $found by their label." } else { "Finds $found with the index of ${quoted(finder.name)}." })
+    }
+    for i in 0..plan.stages.len() {
+        let stage: view Stage = plan.stages[i]
+        let looks: Vec<str> = []
+        for t in 0..stage.tests.len() { if i > 0 || !answered.contains(t) { looks_at(stage.tests[t], mut looks) } }
+        if !looks.is_empty() { out.push("Checks ${listed(looks)}.") }
+        if stage.hop is .Some(hop) { out.push(explain_hop(g, hop)?) }
+    }
+    out.push(explain_output(plan))
+    out
+}
+
+/// What a test looks at, each thing once.
+priv fn looks_at(t: Test, mut into: Vec<str>) {
+    let what = match t {
+        .Compare { name, .. } | .Text { name, .. } | .Includes { name, .. } => quoted(name)
+        .Has(name) => quoted(name)
+        .Id(_) => "the id"
+        .Labelled(label) => "the label ${quoted(label)}"
+        .Linked { kind, to } => "the ${quoted(kind)} link to ${quoted(to)}"
+        .Not(inner) => return looks_at(inner, mut into)
+        .All(ts) | .Any(ts) => {
+            for inner in ts { looks_at(inner, mut into) }
+            return
+        }
+    }
+    if !into.contains(what) { into.push(move what) }
+}
+
+priv fn explain_hop(g: Graph, hop: Hop) -> str fails { Error } {
+    if hop.kinds.is_empty() { return "Stops, because the graph has no links of that kind." }
+    let kinds: Vec<str> = []
+    for kind in hop.kinds { if kind is .Some(known) { kinds.push(quoted(kind_name(g, known)?)) } }
+    let out = if kinds.is_empty() { "Follows links of any kind" } else { "Follows ${std.text.join(kinds, " or ")} links" }
+    out.push(match hop.way {
+        .Out => " forwards"
+        .Back => " backwards"
+        .Both => " both ways"
+    })
+    if hop.hops is .Some(hops) { out.push(", up to $hops in a row") }
+    if hop.keep is .Some(t) {
+        let looks: Vec<str> = []
+        looks_at(t, mut looks)
+        if !looks.is_empty() { out.push(", and checks ${listed(looks)} of each") }
+    }
+    out.push(".")
+    out
+}
+
+priv fn explain_output(plan: Plan) -> str {
+    let output: view Output = plan.output
+    let is_one_row = output.parts.all({ p => p.tally is .Some(_) })
+    let out = match output.shape {
+        .Groups if is_one_row => "Adds everything up into one row"
+        .Groups => "Puts rows with the same values together"
+        _ => "Gives a row for each way to get there"
+    }
+    if !output.order.is_empty() { out.push(", sorts them") }
+    if output.skip > 0 { out.push(", leaves out the first ${output.skip}") }
+    if output.end < std.u64.MAX { out.push(if plan.early { ", and stops as soon as there are ${output.end - output.skip}" } else { ", and gives at most ${output.end - output.skip}" }) }
+    out.push(".")
+    out
+}
+
+priv fn count_of(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// At most this many are written out.
+priv const MOST_LISTED: u64 = 8
+
+/// Things in a row, like `a, b and c`.
+priv fn listed(things: [str]) -> str {
+    let shown = std.num.min(things.len, MOST_LISTED)
+    let out = ""
+    for i in 0..shown {
+        if i > 0 { out.push(if i + 1 == things.len { " and " } else { ", " }) }
+        out.push(things[i])
+    }
+    if shown < things.len { out.push(" and ${things.len - shown} more") }
+    out
+}
+
+/// The longest name that is written out in full, in characters.
+priv const SHOWN_NAME: u64 = 60
+
+/// A name between quotes. A long one is cut, and whatever could change how a screen shows it is left out.
+priv fn quoted(name: str) -> str {
+    let out = "\""
+    let n: u64 = 0
+    for c in name.chars() {
+        if n == SHOWN_NAME {
+            out.push("…")
+            break
+        }
+        push_shown(mut out, c)
+        n += 1
+    }
+    out.push("\"")
+    out
+}
+
+/// Control characters, and those that turn text around, become a space.
+priv fn push_shown(mut out: str, c: u32) {
+    let is_hidden = c < 32 || (c >= 127 && c < 160) || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x2069) || c == 0xFEFF
+    if is_hidden { out.push(" ") } else { out.push_scalar(c) }
+}

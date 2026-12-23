@@ -43,21 +43,21 @@ priv struct Walk {
 }
 
 priv fn answer_ids(mut g: Graph, q: Query, options: Options) -> Vec<str> needs { std.sys.Fs, Patience } fails { Error } {
-    let plan = plan_for(g, q, .Ids)?
     let out: Vec<str> = []
-    for kept in move walk(mut g, plan, options)? { out.push(std.mem.take(mut kept.id)) }
+    for kept in move walk(mut g, q, .Ids, options)? { out.push(std.mem.take(mut kept.id)) }
     out
 }
 
 priv fn answer_rows(mut g: Graph, q: Query, options: Options) -> Vec<Vec<Option<Value>>> needs { std.sys.Fs, Patience } fails { Error } {
-    let plan = plan_for(g, q, .Rows)?
     let out: Vec<Vec<Option<Value>>> = []
-    for kept in move walk(mut g, plan, options)? { out.push(std.mem.take(mut kept.cells)) }
+    for kept in move walk(mut g, q, .Rows, options)? { out.push(std.mem.take(mut kept.cells)) }
     out
 }
 
-priv fn walk(mut g: Graph, plan: Plan, options: Options) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
-    let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: work_for(g, options) }
+priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
+    let work = work_for(g, options)
+    let plan = choose_end(mut g, plan_for(g, q, shape)?, mut work)?
+    let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
     for _ in plan.stages {
         w.waiting.push(Map.new())
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
@@ -73,15 +73,17 @@ priv fn walk(mut g: Graph, plan: Plan, options: Options) -> Vec<Kept> needs { st
 /// Sends the first nodes on their way. Like everything below that returns a `bool`, it returns false
 /// when there are enough answers.
 priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    if plan.id is .Some(id) {
-        spend(mut w.work, 1)?
-        let .Some(node) = find_node(g, id) else { return true }
-        return send(mut g, plan, mut w, [], [Hit { node, sure: true }], Records {}, false)? && search(mut g, plan, mut w, 0)?
+    let entry: view Entry = plan.entry
+    if entry.named_by is .Some(by) {
+        spend(mut w.work, entry.ids.len())?
+        let hits: Vec<Hit> = []
+        for node in nodes_named(g, entry) { hits.push(Hit { node, sure: true }) }
+        return hits.is_empty() || send(mut g, plan, mut w, [by], move hits, Records {}, false)? && search(mut g, plan, mut w, 0)?
     }
-    let best = best_finder(g, plan, mut w)?
-    let all = best == plan.finders.len()
-    let range = if all { all_nodes() } else { plan.finders[best].range.clone() }
-    let answered: Vec<u64> = if all { [] } else { plan.finders[best].answers.clone() }
+    let best = best_finder(g, entry.finders, plan.early, mut w.work)?
+    let all = best == entry.finders.len()
+    let range = if all { all_nodes() } else { entry.finders[best].range.clone() }
+    let answered: Vec<u64> = if all { [] } else { entry.finders[best].answers.clone() }
     let size = if plan.early { g.sizes.first_batch } else { g.sizes.batch }
     let seen: u64 = 0
     while !is_done(range) {
@@ -99,16 +101,23 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
     search(mut g, plan, mut w, 0)?
 }
 
+/// The nodes that an entry names by their ids, each one once.
+priv fn nodes_named(g: Graph, entry: Entry) -> Vec<NodeRef> {
+    let out: Vec<NodeRef> = []
+    for id in entry.ids { if find_node(g, id) is .Some(node) && !out.contains(node) { out.push(node) } }
+    out
+}
+
 /// Which finder leads to the fewest nodes. It looks at a few entries of each, and then at more, so
 /// that finding out never costs much more than the best one does.
-priv fn best_finder(g: Graph, plan: Plan, mut w: Walk) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
-    if plan.finders.len() < 2 { return 0 }
+priv fn best_finder(g: Graph, finders: [Finder], early: bool, mut work: Work) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    if finders.len < 2 { return 0 }
     let look = g.sizes.look
-    while !plan.early || look <= g.sizes.long_look {
-        for i in 0..plan.finders.len() {
-            let range = plan.finders[i].range.clone()
-            let n = scan(g, mut range, allowed(w.work, look), { _, _ => .Ok(true) })?
-            spend(mut w.work, n)?
+    while !early || look <= g.sizes.long_look {
+        for i in 0..finders.len {
+            let range = finders[i].range.clone()
+            let n = scan(g, mut range, allowed(work, look), { _, _ => .Ok(true) })?
+            spend(mut work, n)?
             if n < look { return i }
         }
         look *= 4
@@ -195,7 +204,7 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
             } else { w.pool[i].push(place.at) }
             continue
         }
-        let fan = fan_at(hop, place.at)
+        let fan = fan_at(hop.kinds, hop.way, place.at)
         while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
             for k in 0..links.others.len() {
                 let next = Place { at: links.others[k], marks: place.marks.clone() }
@@ -230,7 +239,7 @@ priv fn spread(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, move fro
     for _ in 0..hop.hops ?? 1 {
         let next: Vec<NodeRef> = []
         for at in edge {
-            let fan = fan_at(hop, at)
+            let fan = fan_at(hop.kinds, hop.way, at)
             while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
                 for other in links.others {
                     if !seen.insert(other) { continue }
@@ -249,11 +258,11 @@ priv fn spread(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, move fro
 /// The links of one node that a hop follows, one kind and one way after the other.
 priv struct Fan { priv node: NodeRef, priv ranges: Vec<LinkRange>, priv at: u64 = 0, priv was: u64 = 0 }
 
-priv fn fan_at(hop: Hop, node: NodeRef) -> Fan {
+priv fn fan_at(kinds: [Option<KindRef>], way: Way, node: NodeRef) -> Fan {
     let ranges: Vec<LinkRange> = []
-    for kind in hop.kinds {
-        if !(hop.way is .Back) { ranges.push(links_at(node, kind, false)) }
-        if !(hop.way is .Out) { ranges.push(links_at(node, kind, true)) }
+    for kind in kinds {
+        if !(way is .Back) { ranges.push(links_at(node, kind, false)) }
+        if !(way is .Out) { ranges.push(links_at(node, kind, true)) }
     }
     Fan { node, ranges }
 }

@@ -86,9 +86,12 @@ priv fn read_source(mut g: Graph, batch: Batch, passed: [u64], source: u64, mut 
     if nodes.is_empty() { records.ends.len() } else { read_nodes(mut g, nodes, mut records)? }
 }
 
-/// The node behind a name. `plan_for` made sure that nobody asks for the id of a link.
-priv fn marked_node(m: Mark) -> NodeRef {
-    match m {
+/// What a source stands for at this place: the node where the walk is, or something that got a mark.
+priv fn mark_at(place: Place, source: u64) -> Mark { if source == 0 { .Node(place.at) } else { place.marks[source - 1] } }
+
+/// The node behind a source. `plan_for` made sure that nobody asks for the id of a link.
+priv fn node_at(place: Place, source: u64) -> NodeRef {
+    match mark_at(place, source) {
         .Node(node) => node
         .Link { from, .. } => from
     }
@@ -98,11 +101,10 @@ priv fn marked_node(m: Mark) -> NodeRef {
 priv fn add_cell(mut cells: Records, g: Graph, part: Part, place: Place, sources: [Records], p: u64) fails { Error } {
     let is_link = part.source > 0 && place.marks[part.source - 1] is .Link { .. }
     match part.field {
-        .Id => {
-            let node = if part.source == 0 { place.at } else { marked_node(place.marks[part.source - 1]) }
-            add_value(mut cells, .Text(id_of(g, node)?))
-        }
+        .Id => add_value(mut cells, .Text(id_of(g, node_at(place, part.source))?))
         .Kind => if place.marks[part.source - 1] is .Link { kind, .. } { add_value(mut cells, .Text(kind_name(g, kind)?)) }
+        .From => if place.marks[part.source - 1] is .Link { from, .. } { add_value(mut cells, .Text(id_of(g, from)?)) }
+        .To => if place.marks[part.source - 1] is .Link { to, .. } { add_value(mut cells, .Text(id_of(g, to)?)) }
         .Labels => add_value(mut cells, .List([.Text(label.clone()) for label in read_labels(record(sources[part.source], p))?]))
         .Prop(name) => {
             let bytes = record(sources[part.source], p)
@@ -140,20 +142,22 @@ priv fn push_order(mut key: std.bytes.Bytes, order: [SortKey], cells: Records) f
 
 priv fn add_kept(g: Graph, plan: Plan, mut a: Answer, cells: Records, mut key: std.bytes.Bytes, place: Place, ways: u64, spare: u64) fails { Error } {
     let out: view Output = plan.output
-    if out.shape is .Ids && plan.early && !a.seen.insert(place.at) { return }
+    // Each id comes once. Only a walk that starts at the end can get to the same one in several ways.
+    if out.shape is .Ids && (plan.early || plan.is_turned) && !a.seen.insert(node_at(place, out.ties[0])) { return }
     key.clear()
     // What stops early isn't sorted.
     if !plan.early {
         push_order(mut key, out.order, cells)?
         // Ties go by the id of the node, and then by everything that has a name.
-        push_id(mut key, g, place.at)?
-        for mark in place.marks { push_mark(mut key, g, mark)? }
+        push_id(mut key, g, node_at(place, out.ties[0]))?
+        for source in out.ties.view_of()[1..] { push_mark(mut key, g, mark_at(place, source))? }
         if a.worst is .Some(worst) && !(std.bytes.cmp(key.view_of(), worst) is .Less) { return }
     }
     let values: Vec<Option<Value>> = []
     if out.shape is .Rows { for i in 0..out.shown { values.push(cell_value(record(cells, i))?) } }
     let times: u64 = if plan.counts { ways } else { 1 }
-    a.kept.push(Kept { key: key.view_of().to_vec(), id: id_of(g, place.at)?, cells: values, ways: times })
+    let id = if out.shape is .Ids { id_of(g, node_at(place, out.ties[0]))? } else { "" }
+    a.kept.push(Kept { key: key.view_of().to_vec(), id, cells: values, ways: times })
     a.len = a.len.saturating_add(times)
     if !plan.early && a.len / 2 > out.end.saturating_add(spare) { drop_worst(mut a, out.end) }
 }

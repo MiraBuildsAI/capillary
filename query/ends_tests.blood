@@ -1,0 +1,94 @@
+/// Checks which end a question starts from, and what `explain` says about it.
+namespace capillary
+
+/// 300 people with an email and one of ten cities. Most work at Acme, and three at Tiny.
+priv fn workers() -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    let changes: Vec<Change> = []
+    for id in ["acme", "tiny"] { changes.push(.Put(Node { id: id.clone(), labels: ["Company"], props: [prop("name", .Text("The $id company"))] })) }
+    for i in 0..300 {
+        changes.push(person("p$i", [prop("email", .Text("p$i@example.com")), prop("city", .Text("c${i % 10}"))]))
+        changes.push(link("p$i", "works_at", if i % 100 == 0 { "tiny" } else { "acme" }, []))
+    }
+    for i in 0..300 { changes.push(link("p$i", "knows", "p${(i * 7 + 1) % 300}", [])) }
+    g.apply_all(changes)?
+    g
+}
+
+priv fn explains(mut g: Graph, q: Query, start: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let lines = g.explain(q)?
+    let said = if lines[0].starts_with("Starts where the question ends") { "turned: ${lines[1]}" } else { lines[0].clone() }
+    if said != start { dbg(std.text.join(lines, "\n")) }
+    said == start
+}
+
+test "a question starts from the end that is less work" {
+    provide { std.sys.MemFs } {
+        let g = workers()?
+        defer g.close_quiet()
+        let people = Query.all("Person")
+        let mail = Filter.Is("email", .Text("p7@example.com"))
+        // Three links lead to Tiny, and there are 300 people.
+        assert explains(mut g, people.clone().out("works_at").keep(.Id("tiny")), "turned: Starts at the node \"tiny\".")?
+        assert explains(mut g, people.clone().out("works_at").with("name", .Text("The tiny company")), "turned: Finds 1 node with the index of \"name\".")?
+        assert explains(mut g, people.clone().out("works_at").keep(.Id("tiny")).limit(2), "turned: Starts at the node \"tiny\".")?
+        assert explains(mut g, Query.everything().out("knows").out("works_at").keep(.Id("nobody")), "turned: Starts at the node \"nobody\".")?
+        // One person has this address, but 297 work at Acme.
+        assert explains(mut g, people.clone().keep(mail.clone()).out("works_at").keep(.Id("acme")), "Finds 1 node with the index of \"email\".")?
+        assert explains(mut g, Query.at("acme").back("works_at").keep(mail.clone()), "turned: Finds 1 node with the index of \"email\".")?
+        assert explains(mut g, Query.at("tiny").back("works_at").keep(mail.clone()), "Starts at the node \"tiny\".")?
+        // Starting at Acme isn't clearly less work than starting at every person.
+        assert explains(mut g, people.clone().out("works_at").keep(.Id("acme")), "Finds 300 nodes by their label.")?
+        // Nothing is known about the end, or only its label.
+        assert explains(mut g, people.clone().out("works_at"), "Finds 300 nodes by their label.")?
+        assert explains(mut g, Query.at("acme").back("works_at").labelled("Person"), "Starts at the node \"acme\".")?
+        assert explains(mut g, Query.everything().keep(.Any([.Id("p1"), .Id("p2"), .Id("p1")])), "Starts at 3 nodes, by their ids.")?
+    }
+}
+
+test "starting at the better end takes fewer visits" {
+    provide { std.sys.MemFs } {
+        let g = workers()?
+        defer g.close_quiet()
+        let q = Query.all("Person").out("works_at").keep(.Id("tiny")).show([.id()])
+        let few = visits(mut g, q)
+        assert few < 10
+        g.sizes.from_end = .Some(false)
+        assert visits(mut g, q) > 600
+        assert g.rows(q)?.len() == 3
+        assert visits(mut g, Query.everything().keep(.Id("p5"))) == 1
+        assert g.ask(Query.everything().keep(.Any([.Id("p2"), .Id("p1"), .Id("p2"), .Id("no")])))? == ["p1", "p2"]
+    }
+}
+
+test "says how a question will run" {
+    provide { std.sys.MemFs } {
+        let g = workers()?
+        defer g.close_quiet()
+        let q = Query.all("Person").keep(.All([.Is("city", .Text("c3")), .StartsWith("email", "p1")]))
+            .follow(Follow.both("knows").up_to(3).keep(.Not(.Has("since"))))
+            .linked("works_at", "acme")
+            .keep(.Any([.Is("city", .Text("c4")), .Id("p1")]))
+            .show([.prop("city"), .count()]).sort_by(.count()).skip(1).limit(5)
+        let lines = g.explain(q)?
+        assert lines == [
+            "Finds 30 nodes with the index of \"city\"."
+            "Checks the label \"Person\" and \"email\"."
+            "Follows \"knows\" links both ways, up to 3 in a row, and checks \"since\" of each."
+            "Checks the \"works_at\" link to \"acme\", \"city\" and the id."
+            "Puts rows with the same values together, sorts them, leaves out the first 1, and gives at most 5."
+        ]
+        assert g.explain(Query.everything().follow(Follow {}).follow(Follow { kinds: ["knows", "works_at"], way: .Back }).out("likes").show([.count()]))? == [
+            "Reads all 302 nodes."
+            "Follows links of any kind forwards."
+            "Follows \"knows\" or \"works_at\" links backwards."
+            "Stops, because the graph has no links of that kind."
+            "Adds everything up into one row."
+        ]
+        assert g.explain(Query.at("p1\u{1b}[0m").limit(3))? == ["Starts at the node \"p1 [0m\".", "Gives a row for each way to get there, and stops as soon as there are 3."]
+        assert g.explain(Query.at("x".repeat(100)))?[0] == "Starts at the node \"${"x".repeat(60)}…\"."
+        // It says what it would refuse, too.
+        assert (try g.explain(many_steps(101))).err() is .Some(.BadQuery { .. })
+    }
+}

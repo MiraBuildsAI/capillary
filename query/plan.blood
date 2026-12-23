@@ -3,16 +3,26 @@ namespace capillary
 
 /// The work for one question. The walk goes from stage to stage, along links.
 priv struct Plan {
-    /// Finds the first nodes by id, when the question names one.
-    priv id: Option<str> = .None
-    /// Ways to find the first nodes in an index. Without any, all nodes are read.
-    priv finders: Vec<Finder> = []
-    priv stages: Vec<Stage> = []
+    priv entry: Entry
+    priv stages: Vec<Stage>
     priv output: Output
     /// Nothing depends on the order of the answers, so the walk stops when it has enough.
     priv early: bool
     /// How many ways lead to a node matters.
     priv counts: bool
+    /// The walk starts where the question ends, and follows it back to its beginning.
+    priv is_turned: bool = false
+}
+
+/// How to find the nodes for which some tests are true, or a few more than those. When it's empty, all
+/// nodes have to be read.
+priv struct Entry {
+    /// Their ids, when one of the tests names them.
+    priv ids: Vec<str> = []
+    /// Which test that is.
+    priv named_by: Option<u64> = .None
+    /// Parts of an index.
+    priv finders: Vec<Finder> = []
 }
 
 /// What to do with a node once the walk gets there.
@@ -42,6 +52,8 @@ priv struct Output {
     priv shown: u64
     /// How many sources the parts read from, counting the ones in between.
     priv sources: u64
+    /// Which sources decide the order of rows that tie. The first is the node where the question ends.
+    priv ties: Vec<u64>
     priv order: Vec<SortKey>
     priv skip: u64
     /// Where the last answer ends, counted before leaving out the first `skip`.
@@ -52,7 +64,7 @@ priv struct Output {
 priv struct SortKey { priv part: u64, priv down: bool }
 
 /// A [[Column]] whose name was looked up. `source` 0 is the node that the walk ends at, and 1 is the
-/// first name.
+/// first name that the walk comes to.
 @derive(Eq)
 priv struct Part { priv source: u64, priv field: Field, priv tally: Option<Tally>, priv distinct: bool }
 
@@ -81,9 +93,8 @@ priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
     let marks: u64 = 0
     let stages: Vec<Stage> = []
     let stage = Stage {}
-    let id: Option<str> = .None
     match q.start {
-        .Id(text) => id = .Some(text.clone())
+        .Id(id) => stage.tests.push(.Id(id.clone()))
         .Label(label) => stage.tests.push(.Labelled(label.clone()))
         .Everything => {}
     }
@@ -100,7 +111,7 @@ priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
         }
     }
     end_stage(mut stages, move stage)
-    let output = output_for(q, names, shape)?
+    let output = output_for(q, names, shape, marks)?
     let sums = output.parts.any({ p => p.tally is .Some(_) })
     let counts = match output.shape {
         .Ids => false
@@ -108,8 +119,7 @@ priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
         .Groups => output.parts.any({ p => !p.distinct && p.tally is .Some(.Count | .Sum | .Average) })
     }
     let early = q.limit is .Some(_) && output.order.is_empty() && !sums
-    let finders = if id is .None { finders_for(stages[0].tests) } else { [] }
-    Plan { id, finders, stages, output: move output, early, counts }
+    Plan { entry: entry_for(stages[0].tests), stages, output: move output, early, counts }
 }
 
 priv fn end_stage(mut stages: Vec<Stage>, move stage: Stage) {
@@ -151,7 +161,7 @@ priv fn hop_for(g: Graph, f: Follow, named: bool) -> Hop fails { Error } {
     Hop { kinds, way: f.way, keep, named, hops: f.hops }
 }
 
-priv fn output_for(q: Query, names: [Name], wanted: Shape) -> Output fails { Error } {
+priv fn output_for(q: Query, names: [Name], wanted: Shape, marks: u64) -> Output fails { Error } {
     let parts: Vec<Part> = []
     let shape = wanted
     if shape is .Ids {
@@ -174,9 +184,14 @@ priv fn output_for(q: Query, names: [Name], wanted: Shape) -> Output fails { Err
         order.push(SortKey { part: at, down: o.down })
     }
     let end: u64 = if q.limit is .Some(n) { q.skip.saturating_add(n) } else { std.u64.MAX }
-    let sources: u64 = 0
-    for p in parts { sources = std.num.max(sources, p.source + 1) }
-    Output { shape, parts, shown, sources, order, skip: q.skip, end }
+    let sources = sources_of(parts)
+    Output { shape, parts, shown, sources, ties: [source for source in 0..=marks], order, skip: q.skip, end }
+}
+
+priv fn sources_of(parts: [Part]) -> u64 {
+    let n: u64 = 0
+    for p in parts { n = std.num.max(n, p.source + 1) }
+    n
 }
 
 priv fn part_for(c: Column, names: [Name]) -> Part fails { Error } {
@@ -190,10 +205,32 @@ priv fn part_for(c: Column, names: [Name]) -> Part fails { Error } {
     match c.field {
         .Prop(name) => check_name(name)?
         .Id | .Labels => if on_link { fail .BadQuery { why: "a link has a kind and properties, but no id or labels" } }
-        .Kind => if !on_link { fail .BadQuery { why: "only a link has a kind" } }
+        .Kind | .From | .To => if !on_link { fail .BadQuery { why: "only a link has a kind and two ends" } }
     }
     if c.tally is .Some(.Sum | .Average) && !(c.field is .Prop(_)) { fail .BadQuery { why: "only a property can be added up" } }
     Part { source, field: c.field.clone(), tally: c.tally, distinct: c.distinct }
+}
+
+priv fn entry_for(tests: [Test]) -> Entry {
+    for i in 0..tests.len {
+        let ids = ids_in(tests[i])
+        if !ids.is_empty() { return Entry { ids, named_by: .Some(i) } }
+    }
+    Entry { finders: finders_for(tests) }
+}
+
+/// The only ids for which this test can be true, or nothing when it isn't about ids.
+priv fn ids_in(t: Test) -> Vec<str> {
+    let ids: Vec<str> = []
+    match t {
+        .Id(id) => ids.push(id.clone())
+        .Any(ts) => for inner in ts {
+            let .Id(id) = inner else { return [] }
+            ids.push(id.clone())
+        }
+        _ => {}
+    }
+    ids
 }
 
 /// Every index that can find the nodes for which all these tests are true, or a few more than those.
