@@ -21,6 +21,30 @@ g.ask(capillary.Query.at("sara").out("knows").linked("works_at", "acme"))?   // 
 g.path("sara", "knows", "ali", 6)?
 ```
 
+`ask` gives ids. `rows` gives a table, and can filter, sort, count and group:
+
+```blood
+let people = capillary.Query.all("Person")
+
+// The ten oldest people over 80, with their city.
+g.rows(people.clone()
+    .keep(.More("age", .Int(80)))
+    .show([.prop("name"), .prop("age"), .prop("city")])
+    .sort_down("age")
+    .limit(10))?
+
+// How many people live in each city, and how old are they on average? The biggest city first.
+g.rows(people.clone().show([.prop("city"), .count(), .average("age")]).sort_down_by(.count()))?
+
+// Who has Sara met since 2019? Give up after looking at 10,000 things and links.
+g.ask(
+    capillary.Query.at("sara").follow(capillary.Follow.both("knows").keep(.AtLeast("since", .Int(2019))))
+    capillary.Options { max_visits: 10_000 }
+)?
+```
+
+[query.blood](query.blood) lists every filter and column, and says how values of different types compare.
+
 Load a whole graph from a file, or save it to one:
 
 ```blood
@@ -29,7 +53,7 @@ g.save_json("copy.jsonl")?
 ```
 
 ```json
-{"id":"ali","labels":["Person"],"props":{"city":"Leeds","age":41}}
+{"id":"ali","labels":["Person"],"props":{"city":"Leeds","age":41,"height":1.75,"joined":{"date":"2019-05-01"},"speaks":["en","fa"]}}
 {"from":"sara","kind":"knows","to":"ali","props":{"since":2019}}
 ```
 
@@ -38,7 +62,12 @@ g.save_json("copy.jsonl")?
 ## What it does
 
 - Things have any number of labels and properties. You can find them by either, with nothing to set up.
-- Links have a kind and properties, and can be followed both ways.
+- A property is a text, a whole number, a decimal number, yes or no, a date, or a list of those.
+- Links have a kind and properties, and can be followed forwards, backwards or both at once.
+- Questions can filter, sort, skip, limit, count, add up, average and group. Filters work on things and on links.
+- Comparing, like `age > 80`, uses an index, so it doesn't look at everything.
+- A question with a limit and no order stops as soon as it has enough.
+- A question can be given a limit on how much it may look at, or on time. It then fails with an error that says which limit it was.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
@@ -48,8 +77,12 @@ g.save_json("copy.jsonl")?
 
 ## What it doesn't do yet
 
-- Decimals, dates and lists as property values. Loading refuses them.
-- Text queries, sorting, limits, or searching by range.
+- Text queries, like Cypher.
+- Compare two things in one question with each other, like "friends who are older than Sara".
+- Go on from a thing that an earlier step named, so a question is always one line of steps.
+- Dates with a time of day, and lists inside lists.
+- Limit how much memory a question uses. Sorting or grouping a big graph without a `limit` keeps the whole answer in memory.
+- Sort by an index. Sorting looks at everything that matches, also with a `limit`.
 - Run in a browser. Blood's `std.sys.MemFs` uses a lock that isn't available there.
 
 ## Speed
@@ -58,12 +91,18 @@ g.save_json("copy.jsonl")?
 
 | | |
 |---|---|
-| Load | 6.9 s, using 59 MB of memory |
-| Save | 0.6 s |
-| Friends of friends, for 1,000 people | 0.4 s |
-| Shortest way between two people, up to 6 links | 0.5 s each |
+| Load | 3.0 s, using 59 MB of memory |
+| Save | 0.3 s |
+| Friends of friends, for 1,000 people | 0.08 s |
+| Shortest way between two people, up to 6 links | 0.3 ms each |
+| Everyone over 80 in one city | 0.08 ms |
+| The 10 oldest people | 26 ms |
+| People and average age, for each of 1,000 cities | 24 ms |
+| Follow every link and count | 0.4 s |
 
-Measured once on 2026-12-23, on a desktop PC that was busy with other work. The shortest way is slow because the search starts from one end only.
+The middle one of three runs on 2026-12-23, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other work. Other runs were up to twice as fast or slow. A question about the whole graph used up to 135 MB of memory, which includes the parts of the database file that were read.
+
+If your processor has fast and slow cores, keep the program on the fast ones (`taskset -c 0-15` here), or the times jump around.
 
 To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 
@@ -74,6 +113,10 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 
     blood test
 
-`load_tests.blood` saves and loads random graphs with awkward names, and checks that they come back the same.
+`load_tests.blood` saves and loads random graphs with awkward names and values, and checks that they come back the same.
 
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. It also cuts the power at each disk write of a removal, and checks that nothing is left half done.
+
+`query/model_tests.blood` asks random questions about random graphs, and compares each answer with one worked out the slow way, by following every link one after the other.
+
+`query_tests.blood` has questions next to the Cypher they stand for.
