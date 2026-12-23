@@ -92,6 +92,40 @@ priv fn check_labels(g: Graph, all: [kv.Entry], mut wrong: str) fails { Error } 
     if words != g.labels.words || words > g.sizes.label_words { wrong.push("$words words of labels, and not ${g.labels.words} of at most ${g.sizes.label_words}\n") }
 }
 
+/// What is known about the indexes that questions sorted by is right, as far as they were read.
+priv fn check_stretches(g: Graph, all: [kv.Entry], mut wrong: str) fails { Error } {
+    let labels: Set<str> = Set.new()
+    for r in all { if r.key[0] == 'l' { let _ = labels.insert(shown_key(r.key.view_of()[1..])) } }
+    for i in 0..g.sorted.by_name.len() {
+        let name = text_of(g.sorted.by_name.keys_view()[i])?
+        let s: view Stretches = g.sorted.by_name.values_view()[i]
+        let prefix = prop_range(name).from
+        let counts = [0u64 for _ in s.starts]
+        let among = [0u64 for _ in s.among]
+        for r in all {
+            let key = r.key.view_of()
+            if !key.starts_with(prefix) { continue }
+            for j in 0..s.among.len() {
+                if s.among[j].next is .Some(next) && !(std.bytes.cmp(key, next) is .Less) { continue }
+                let label = std.bytes.Bytes.new()
+                set_label_key(mut label, s.among[j].label, node_found(key)?)
+                if labels.contains(shown_key(label.view_of()[1..])) { among[j] += 1 }
+            }
+            if s.next is .Some(next) && !(std.bytes.cmp(key, next) is .Less) { continue }
+            let at = s.starts.len() - 1
+            while at > 0 && std.bytes.cmp(key, s.starts[at]) is .Less { at -= 1 }
+            counts[at] += 1
+        }
+        if counts != s.counts || counts.fold(0u64, { n, count => n + count }) != s.total { wrong.push("${std.text.show(s.counts)} entries for $name in memory, ${std.text.show(counts)} in the store\n") }
+        for j in 0..among.len() { if among[j] != s.among[j].nodes { wrong.push("${s.among[j].nodes} of them with a label, and not ${among[j]}\n") } }
+        for j in 1..s.starts.len() { if !(std.bytes.cmp(s.starts[j - 1], s.starts[j]) is .Less) { wrong.push("stretches of $name in the wrong order\n") } }
+        if !std.bytes.eq(s.starts[0], prefix) { wrong.push("$name starts in the wrong place\n") }
+        if !s.is_uneven && s.counts.any({ n => n > s.every * 2 }) { wrong.push("a long stretch of $name that nobody knows about\n") }
+    }
+}
+
+priv fn shown_key(key: [u8]) -> str { std.text.join([std.text.show(b) for b in key], ",") }
+
 /// The links that the lists of one direction hold, as the numbers of from, kind and to. Each has its
 /// properties and their length, or nothing when it says that the other end has them.
 priv fn check_lists(s: Sizes, numbers: Set<u32>, all: [kv.Entry], tag: u8, mut wrong: str) -> Map<str, Option<(str, u64)>> fails { Error } {
@@ -177,6 +211,7 @@ priv fn faults_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let numbers = check_ids_kept(g, all, mut wrong)?
     check_records(numbers, all, mut wrong)?
     check_labels(g, all, mut wrong)?
+    check_stretches(g, all, mut wrong)?
     let out = check_lists(g.sizes, numbers, all, 'o', mut wrong)?
     let back = check_lists(g.sizes, numbers, all, 'i', mut wrong)?
     if out.len() != back.len() { wrong.push("${out.len()} links, but ${back.len()} backwards\n") }

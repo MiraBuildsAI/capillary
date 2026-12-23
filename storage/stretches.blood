@@ -1,0 +1,313 @@
+/// How the index of a property is spread out, kept in memory for the properties that questions sort by.
+///
+/// `kv` can only read forwards, and it can't say how many entries there are. So the index is cut into stretches,
+/// and it's known where each of them begins and how many entries it has. Then a question can start at either end
+/// and read a little at a time.
+///
+/// The index is read when a question first sorts by the property, and every write keeps this right after that.
+/// Where the cuts are never changes an answer or how many visits a question takes.
+namespace capillary
+
+priv struct Stretches {
+    /// Where each stretch begins. It goes on up to the next one.
+    priv starts: Vec<Vec<u8>>
+    /// How many entries each has, and all of them.
+    priv counts: Vec<u64> = [0]
+    priv total: u64 = 0
+    /// About how many entries a stretch should have. One with more than twice as many is cut again.
+    priv every: u64
+    priv is_uneven: bool = false
+    /// Where to go on reading the index, or nothing once all of it was read.
+    priv next: Option<Vec<u8>> = .None
+    /// How many of these nodes have a label too, for the labels that somebody asked about.
+    priv among: Vec<Among> = []
+}
+
+/// How many nodes have both the property and this label, among the entries before `next`.
+priv struct Among { priv label: Vec<u8>, priv nodes: u64 = 0, priv next: Option<Vec<u8>> }
+
+priv struct Sorted { priv by_name: Map<Vec<u8>, Stretches> = Map.new() }
+
+/// Entries that a write adds to an index or takes out, among those of the properties that are kept here.
+priv struct StretchEdits {
+    priv keys: Records = Records {}
+    /// The place of the property, and whether the entry is added.
+    priv about: Vec<(u64, bool)> = []
+    /// Which of these entries are about a node with a label in `among`, and the place of that.
+    priv labelled: Vec<(u64, u64)> = []
+}
+
+/// How many entries go by between two looks at the clock, when all of them can be read where they are.
+priv fn most_at_once(g: Graph) -> u64 { g.sizes.entries * 4 }
+
+/// Returns the place of a property whose whole index was read, or nothing when no node has it. When the time runs
+/// out, the next question goes on from there, so nobody can make this happen again and again.
+priv fn learn_stretches(mut g: Graph, name: str) -> Option<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let at = g.sorted.by_name.index_of_slice_opt(name)
+    if at is .Some(i) && g.sorted.by_name.values_view()[i].next is .None && !g.sorted.by_name.values_view()[i].is_uneven { return at }
+    let range = prop_range(name)
+    let first = std.bytes.Bytes.into_vec(range.from.clone())
+    let s = Stretches { starts: [first.clone()], every: g.sizes.stretch, next: .Some(first) }
+    if at is .Some(i) { g.sorted.by_name.with_value_mut(i) { mut kept => std.mem.swap(mut kept, mut s) } }
+    let read = try {
+        read_stretches(g, move range, mut s, g.ids.nodes)?
+        even_out(g, name, mut s)?
+    }
+    // A name that no node has isn't kept, because anyone can make those up.
+    if at is .None && s.total > 0 { at = .Some(g.sorted.by_name.ensure(std.bytes.of_str(name), Stretches { starts: [], every: 0 })) }
+    if at is .Some(i) { g.sorted.by_name.with_value_mut(i) { mut kept => std.mem.swap(mut kept, mut s) } }
+    limit_stretches(mut g)
+    if read is .Err(e) { fail e.clone() }
+    at
+}
+
+/// When all of them together take too much memory, each has half as many stretches from then on.
+priv fn limit_stretches(mut g: Graph) {
+    loop {
+        let bytes: u64 = 0
+        let is_least: bool = true
+        for s in g.sorted.by_name.values_view() {
+            bytes += bytes_in(s)
+            is_least = is_least && s.starts.len() <= 1
+        }
+        if is_least || bytes <= g.sizes.stretch_bytes { return }
+        for i in 0..g.sorted.by_name.len() { g.sorted.by_name.with_value_mut(i) { mut s => halve_stretches(mut s) } }
+    }
+}
+
+priv fn bytes_in(s: Stretches) -> u64 { s.starts.fold(0u64) { n, start => n + start.len() + 32 } }
+
+/// Reads on from where it stopped, up to the end of a part of the index that has at most so many entries.
+priv fn read_stretches(g: Graph, move range: Range, mut s: Stretches, most: u64) needs { std.sys.Fs, Patience } fails { Error } {
+    let .Some(from) = s.next.clone() else { return }
+    range.from = std.bytes.Bytes.from_vec(move from)
+    while !is_done(range) {
+        Patience.check()?
+        if most.saturating_sub(s.total) <= most_at_once(g) {
+            let end = range.to.clone()
+            let _ = sweep(g, mut range, end.view_of(), std.u64.MAX, { k, _ =>
+                add_entry(mut s, k)
+                .Ok(true)
+            })?
+        } else {
+            let n = scan(g, mut range, s.every, { _, _ => .Ok(true) })?
+            s.counts[s.counts.len() - 1] += n
+            s.total += n
+            if !is_done(range) {
+                s.starts.push(range.from.view_of().to_vec())
+                s.counts.push(0)
+            }
+        }
+        if s.total > most { fail damaged("index") }
+        s.next = .Some(range.from.view_of().to_vec())
+        join_stretches(g, mut s)
+    }
+    s.next = .None
+}
+
+/// Adds the next entry of the index to the last stretch, or begins a new one with it.
+priv fn add_entry(mut s: Stretches, key: [u8]) {
+    let last = s.counts.len() - 1
+    if s.counts[last] == s.every {
+        s.starts.push(key.to_vec())
+        s.counts.push(1)
+    } else { s.counts.items.set(last, s.counts[last] + 1) }
+    s.total += 1
+}
+
+/// Joins stretches while there are too many of them.
+priv fn join_stretches(g: Graph, mut s: Stretches) { while s.starts.len() > std.num.max(g.sizes.stretches, 1) { halve_stretches(mut s) } }
+
+/// Joins stretches two by two.
+priv fn halve_stretches(mut s: Stretches) {
+    if s.starts.len() <= 1 { return }
+    let n = (s.starts.len() + 1) / 2
+    for i in 0..n {
+        if i > 0 { s.starts.items.swap(i, i * 2) }
+        s.counts.items.set(i, s.counts[i * 2] + (if i * 2 + 1 < s.counts.len() { s.counts[i * 2 + 1] } else { 0 }))
+    }
+    s.starts.truncate(n)
+    s.counts.truncate(n)
+    s.every *= 2
+}
+
+/// Cuts the stretches that got much longer than they should be.
+priv fn even_out(g: Graph, name: str, mut s: Stretches) needs { std.sys.Fs, Patience } fails { Error } {
+    if !s.is_uneven { return }
+    let i: u64 = 0
+    while i < s.starts.len() {
+        if s.counts[i] <= s.every * 2 {
+            i += 1
+            continue
+        }
+        Patience.check()?
+        let range = stretch_range(name, s, i)
+        let count = s.counts[i]
+        // What is cut off, one stretch after the other.
+        let parts = Stretches { starts: [s.starts[i].clone()], every: s.every }
+        if count <= most_at_once(g) {
+            let end = range.to.clone()
+            let _ = sweep(g, mut range, end.view_of(), std.u64.MAX, { k, _ =>
+                add_entry(mut parts, k)
+                .Ok(true)
+            })?
+        } else {
+            let n = scan(g, mut range, s.every, { _, _ => .Ok(true) })?
+            parts.starts.push(range.from.view_of().to_vec())
+            parts.counts = [n, count.saturating_sub(n)]
+            parts.total = count
+        }
+        if parts.total != count { fail damaged("index") }
+        let cut = parts.starts.len()
+        replace_stretch(mut s, i, move parts)
+        i += if count <= most_at_once(g) { cut } else { 1 }
+    }
+    s.is_uneven = false
+    join_stretches(g, mut s)
+}
+
+/// Puts several stretches in the place of one.
+priv fn replace_stretch(mut s: Stretches, i: u64, move parts: Stretches) {
+    let starts = std.mem.take(mut s.starts)
+    let counts = std.mem.take(mut s.counts)
+    for j in 0..starts.len() {
+        if j == i {
+            s.starts.append_move(std.mem.take(mut parts.starts))
+            s.counts.append_copy(parts.counts)
+        } else {
+            s.starts.push(std.mem.take(mut starts[j]))
+            s.counts.push(counts[j])
+        }
+    }
+}
+
+/// The part of the index that a stretch stands for.
+priv fn stretch_range(name: str, s: Stretches, i: u64) -> Range {
+    let range = prop_range(name)
+    range.from.clear()
+    range.from.push_bytes(s.starts[i])
+    if i + 1 < s.starts.len() {
+        range.to.clear()
+        range.to.push_bytes(s.starts[i + 1])
+    }
+    range
+}
+
+/// The parts of the index that a stretch stands for, each with few enough entries to read all of them at once.
+priv fn stretch_ranges(g: Graph, name: str, s: Stretches, i: u64) -> Vec<Range> needs { std.sys.Fs, Patience } fails { Error } {
+    let whole = stretch_range(name, s, i)
+    if s.counts[i] <= g.sizes.entries { return [move whole] }
+    let start = std.bytes.Bytes.into_vec(whole.from.clone())
+    let parts = Stretches { starts: [start.clone()], every: g.sizes.entries, next: .Some(start) }
+    let end = whole.to.clone()
+    read_stretches(g, move whole, mut parts, s.counts[i])?
+    let out: Vec<Range> = []
+    for j in 0..parts.starts.len() {
+        let range = stretch_range(name, parts, j)
+        if j + 1 == parts.starts.len() { range.to = end.clone() }
+        out.push(move range)
+    }
+    out
+}
+
+/// Which stretch a key belongs to.
+priv fn stretch_of(s: Stretches, key: [u8]) -> u64 {
+    let low: u64 = 0
+    let high = s.starts.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if std.bytes.cmp(s.starts[middle], key) is .Greater { high = middle } else { low = middle }
+    }
+    low
+}
+
+/// Notes the entry of a property that a write adds or takes out.
+priv fn note_entry(mut edits: StretchEdits, sorted: Sorted, name: [u8], key: std.bytes.Bytes, record: [u8], put: bool) fails { Error } {
+    let .Some(i) = sorted.by_name.index_of_slice_opt(name) else { return }
+    let s: view Stretches = sorted.by_name.values_view()[i]
+    for j in 0..s.among.len() { if has_label(record, s.among[j].label)? { edits.labelled.push((edits.about.len(), j)) } }
+    edits.about.push((i, put))
+    add_record(mut edits.keys, key.view_of())
+}
+
+/// Brings the numbers up to date after a write.
+priv fn change_stretches(mut g: Graph, edits: StretchEdits) {
+    for e in 0..edits.about.len() {
+        let (i, put) = edits.about[e]
+        let key = record(edits.keys, e)
+        g.sorted.by_name.with_value_mut(i) { mut s =>
+            // What comes after `next` will be read from the index later.
+            let is_read = if s.next is .Some(next) { std.bytes.cmp(key, next) is .Less } else { true }
+            if is_read {
+                let at = stretch_of(s, key)
+                s.counts[at] = if put { s.counts[at] + 1 } else { s.counts[at].saturating_sub(1) }
+                s.total = if put { s.total + 1 } else { s.total.saturating_sub(1) }
+                if s.counts[at] > s.every * 2 { s.is_uneven = true }
+            }
+        }
+    }
+    for (e, j) in edits.labelled {
+        let (i, put) = edits.about[e]
+        let key = record(edits.keys, e)
+        g.sorted.by_name.with_value_mut(i) { mut s =>
+            let is_read = if s.among[j].next is .Some(next) { std.bytes.cmp(key, next) is .Less } else { true }
+            if is_read { s.among[j].nodes = if put { s.among[j].nodes + 1 } else { s.among[j].nodes.saturating_sub(1) } }
+        }
+    }
+}
+
+/// Whether every node with this label has the property at place `i`. Reads the index the first time, and like all of
+/// this it goes on from there when the time runs out. Says no when somebody asked about too many labels already.
+priv fn is_on_all(mut g: Graph, i: u64, name: str, label: str) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let s: view Stretches = g.sorted.by_name.values_view()[i]
+    let j = s.among.find_index({ a => std.bytes.eq(a.label, label) }) ?? s.among.len()
+    let nodes = count_labelled(g, known_label(g, label))
+    // Labels that no node has aren't kept, because anyone can make those up.
+    if nodes == 0 { return true }
+    if j == MOST_AMONG { return false }
+    let a = if j < s.among.len() { s.among[j].clone() } else { Among { label: std.bytes.of_str(label), next: .Some(s.starts[0].clone()) } }
+    if a.next is .None { return a.nodes == nodes }
+    let known = known_label(g, label)
+    // When its bits would take too much memory for good, they are only made for this.
+    let these = NodeSet {}
+    if !has_bits(g, known) {
+        let range = label_range(label)
+        let hits: Vec<Hit> = []
+        while !is_done(range) {
+            Patience.check()?
+            hits.clear()
+            let _ = next_nodes(g, mut range, std.num.min(LABEL_STEP, g.sizes.entries), mut hits)?
+            for hit in hits { let _ = add_node(mut these, hit.node, g.next_node) }
+        }
+    }
+    let read = try {
+        while a.next is .Some(from) {
+            Patience.check()?
+            let at = stretch_of(s, from)
+            let range = stretch_range(name, s, at)
+            range.from.clear()
+            range.from.push_bytes(from)
+            if s.counts[at] <= most_at_once(g) {
+                let end = range.to.clone()
+                let _ = sweep(g, mut range, end.view_of(), std.u64.MAX, { k, _ => try {
+                    if is_either(g, known, these, node_found(k)?) { a.nodes += 1 }
+                    true
+                } })?
+            } else {
+                let _ = scan(g, mut range, g.sizes.entries, { k, _ => try {
+                    if is_either(g, known, these, node_found(k)?) { a.nodes += 1 }
+                    true
+                } })?
+            }
+            a.next = if !is_done(range) { .Some(std.bytes.Bytes.into_vec(range.from.clone())) } else if at + 1 < s.starts.len() { .Some(s.starts[at + 1].clone()) } else { .None }
+        }
+    }
+    g.sorted.by_name.with_value_mut(i) { mut s => if j < s.among.len() { s.among[j] = a.clone() } else { s.among.push(a.clone()) } }
+    if read is .Err(e) { fail e.clone() }
+    a.nodes == nodes
+}
+
+priv fn is_either(g: Graph, known: Known, these: NodeSet, node: NodeRef) -> bool { is_labelled(g, known, node) || has_node(these, node) }
+
+/// How many labels it counts for each property.
+priv const MOST_AMONG: u64 = 64
