@@ -62,7 +62,7 @@ priv fn lists_of(tag: u8, node: NodeRef) -> Range {
 
 /// What the key of a piece says: whose links they are, of which kind, and the highest number that may be
 /// among them.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct PieceKey { priv node: NodeRef, priv kind: KindRef, priv highest: u32 }
 
 priv fn piece_key(key: [u8]) -> PieceKey fails { Error } {
@@ -130,20 +130,24 @@ priv struct PropsPiece {
 /// Goes to the first link. `p.bytes` holds the record.
 priv fn start_props(mut p: PropsPiece) fails { Error } {
     p.names.clear()
-    p.at = 0
-    if p.bytes.is_empty() { return }
+    p.at = if p.bytes.is_empty() { 0 } else { read_names(p.bytes.view_of(), mut p.names)? }
+}
+
+/// Finds the names in a record with properties, and returns where those of the first link are.
+priv fn read_names(piece: [u8], mut names: Vec<(u64, u64)>) -> u64 fails { Error } {
     let at: u64 = 0
-    for _ in 0..read_count(p.bytes.view_of(), mut at)? {
-        let len = read_sized(p.bytes.view_of(), mut at)?.len
-        p.names.push((at - len, at))
+    for _ in 0..read_count(piece, mut at)? {
+        let len = read_sized(piece, mut at)?.len
+        names.push((at - len, at))
     }
-    p.at = at
+    at
 }
 
 /// Reads how many bytes the properties of the next link take, or [[FAR]]. They're all there.
-priv fn props_len(mut p: PropsPiece) -> u64 fails { Error } {
-    let len = read_count(p.bytes.view_of(), mut p.at)?
-    if len != FAR && len > p.bytes.len() - p.at { fail damaged("links") }
+@inline
+priv fn props_len(piece: [u8], mut at: u64) -> u64 fails { Error } {
+    let len = read_count(piece, mut at)?
+    if len != FAR && len > piece.len - at { fail damaged("links") }
     len
 }
 
@@ -151,7 +155,7 @@ priv fn props_len(mut p: PropsPiece) -> u64 fails { Error } {
 /// the other end of the link knows them.
 priv fn next_props(mut p: PropsPiece, mut out: std.bytes.Bytes) -> bool fails { Error } {
     if p.bytes.is_empty() { return true }
-    let len = props_len(mut p)?
+    let len = props_len(p.bytes.view_of(), mut p.at)?
     if len == FAR { return false }
     let end = p.at + len
     let src = p.bytes.view_range(0, end)
@@ -174,8 +178,41 @@ priv fn next_props(mut p: PropsPiece, mut out: std.bytes.Bytes) -> bool fails { 
 /// Moves past the properties of the next link.
 priv fn skip_props(mut p: PropsPiece) fails { Error } {
     if p.bytes.is_empty() { return }
-    let len = props_len(mut p)?
+    let len = props_len(p.bytes.view_of(), mut p.at)?
     if len != FAR { p.at += len }
+}
+
+/// The stored value of a property in `props`, which are those of one link in `piece`. This is [[find_prop]] for
+/// a link that is still packed, and adds as much to `read`. `number` is the place of the name among the names of
+/// the piece, counted from 1, or 0 when it isn't one of them.
+priv fn find_packed(piece: [u8], names: [(u64, u64)], props: [u8], name: str, number: u64, mut read: u64) -> Option<[u8]> from { props } fails { Error } {
+    let at: u64 = 0
+    while at < props.len {
+        let is_named: bool = false
+        let n = read_count(props, mut at)?
+        if n == 0 {
+            let text = read_sized(props, mut at)?
+            is_named = std.bytes.eq(text, name)
+            read += count_len(text.len) + text.len
+        } else {
+            if n > names.len { fail damaged("name") }
+            is_named = n == number
+            let len = names[n - 1].1 - names[n - 1].0
+            read += count_len(len) + len
+        }
+        let from = at
+        step_over(props, mut at)?
+        if is_named { return .Some(props[from..at]) }
+        // It jumps over the inside of a long text.
+        if props[from] != TEXT || at - from <= 64 { read += at - from }
+    }
+    .None
+}
+
+/// The place of a name among those of a piece, counted from 1, or 0 when it isn't there.
+priv fn place_of_name(piece: [u8], names: [(u64, u64)], name: str) -> u64 {
+    for i in 0..names.len { if std.bytes.eq(piece[names[i].0..names[i].1], name) { return i + 1 } }
+    0
 }
 
 /// The links at one node, one way, of one kind or of any.
