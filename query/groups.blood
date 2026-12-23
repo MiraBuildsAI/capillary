@@ -1,0 +1,208 @@
+/// Puts rows into groups, and adds up what they have.
+///
+/// A group is found by the stored values of its columns, so nothing is copied or sorted for a row of a group
+/// that is there already.
+namespace capillary
+
+priv struct Groups {
+    priv len: u64 = 0
+    /// What the rows of each group have in common. The columns that aren't added up are made from that.
+    priv keys: KeySet = KeySet {}
+    /// Values that came only in another form than the one in the key, like 1.0 where the key says 1. For a
+    /// group and one of its columns, this is the form to show.
+    priv others: Map<u64, Vec<u8>> = Map.new()
+    /// What is added up for each group, in the order of the columns.
+    priv totals: Vec<Total> = []
+}
+
+/// Where the walk ended once, with the records that the columns need. `here` is the one of the node itself, and
+/// the others are at `at` in the records of their source.
+@derive(Copy)
+priv struct Place { priv node: NodeRef, priv marks: [Mark], priv here: [u8], priv sources: [Records], priv at: u64, priv ways: u64 }
+
+priv fn mark_of(p: Place, source: u64) -> Mark { if source == 0 { .Node(p.node) } else { p.marks[source - 1] } }
+
+/// The properties of the node or link that a column is about.
+priv fn props_of(p: Place, source: u64) -> [u8] from { p } fails { Error } {
+    if source == 0 { return node_props(p.here)? }
+    let found = record(p.sources[source], p.at)
+    if p.marks[source - 1] is .Link { .. } { found } else { node_props(found)? }
+}
+
+/// The node that a column names by its id, if that's what it does.
+priv fn node_for(p: Place, part: Part) -> Option<NodeRef> {
+    match mark_of(p, part.source) {
+        .Node(node) => if part.field is .Id { .Some(node) } else { .None }
+        .Link { from, to, .. } => if part.field is .From { .Some(from) } else if part.field is .To { .Some(to) } else { .None }
+    }
+}
+
+/// Adds a row to its group.
+priv fn add_to_group(g: Graph, out: Output, mut work: Work, mut a: Groups, p: Place, is_once: bool, mut row: OpenRow) needs { Patience } fails { Error } {
+    row.spans.clear()
+    for i in 0..out.parts.len() {
+        if out.names[i].is_empty() {
+            row.spans.push(Span {})
+            continue
+        }
+        let read: u64 = 0
+        let found = find_span(props_of(p, out.parts[i].source)?, out.names[i], mut read)?
+        busy(mut work, read)?
+        row.spans.push(found)
+    }
+    let at: u64 = 0
+    if out.keyed > 0 {
+        row.key.clear()
+        for i in 0..out.parts.len() { if out.parts[i].tally is .None { push_part(g, mut row.key, out, i, p, row.spans[i])? } }
+        hold_most(mut work, mut row.held, row.key.len())?
+        at = key_number(mut work, mut a.keys, row.key.view_of())?
+    }
+    let is_new = at == a.len
+    if is_new { add_group(mut work, mut a, out)? }
+    if out.keyed > 0 && (is_new || !a.others.is_empty()) { keep_other(mut work, mut a, out, p, row.spans, at, is_new)? }
+    let t = at * (out.parts.len() - out.keyed)
+    for i in 0..out.parts.len() {
+        let .Some(tally) = out.parts[i].tally else { continue }
+        add_part(g, mut work, mut a.totals[t], tally, out, i, p, row.spans[i], is_once)?
+        t += 1
+    }
+}
+
+/// Adds what makes a column the same in two rows.
+priv fn push_part(g: Graph, mut key: std.bytes.Bytes, out: Output, i: u64, p: Place, span: Span) fails { Error } {
+    if out.names[i].is_empty() {
+        // No two nodes have the same id.
+        if node_for(p, out.parts[i]) is .Some(node) { key.push_u32_le(node.number) } else { push_cell(g, mut key, out, i, p)? }
+        return
+    }
+    if span.to == 0 { return key.push_byte(MISSING) }
+    let stored = props_of(p, out.parts[i].source)?[span.from..span.to]
+    if !has_same(stored) { return key.push_bytes(stored) }
+    let at: u64 = 0
+    push_same(mut key, stored, mut at)?
+}
+
+/// Adds the stored form of a column that isn't a property.
+priv fn push_cell(g: Graph, mut into: std.bytes.Bytes, out: Output, i: u64, p: Place) fails { Error } {
+    let part: view Part = out.parts[i]
+    if node_for(p, part) is .Some(node) { return push_id_cell(g, mut into, node)? }
+    match mark_of(p, part.source) {
+        .Link { kind, .. } => push_text(mut into, kind_name(g, kind)?)
+        .Node(_) => {
+            let labels = read_labels(if part.source == 0 { p.here } else { record(p.sources[part.source], p.at) })?
+            push_value(mut into, .List([.Text(label.clone()) for label in labels]))
+        }
+    }
+}
+
+priv fn push_id_cell(g: Graph, mut into: std.bytes.Bytes, node: NodeRef) fails { Error } {
+    let id = id_bytes(g.ids, node)
+    if id.len == 0 { fail damaged("node") }
+    push_text(mut into, id)
+}
+
+priv fn add_group(mut work: Work, mut a: Groups, out: Output) fails { Error } {
+    let sums = out.parts.len() - out.keyed
+    hold(mut work, sums * TOTAL_ROOM)?
+    for _ in 0..sums { a.totals.push(Total {}) }
+    a.len += 1
+}
+
+/// 1 and 1.0 are in one group, whose key says 1. It shows 1.0 when there was no 1. Of several other forms
+/// it's the smallest one, so that it doesn't matter which came first.
+priv fn keep_other(mut work: Work, mut a: Groups, out: Output, p: Place, spans: [Span], at: u64, is_new: bool) fails { Error } {
+    for i in 0..out.parts.len() {
+        if !(out.parts[i].tally is .None) || spans[i].to == 0 { continue }
+        let stored = props_of(p, out.parts[i].source)?[spans[i].from..spans[i].to]
+        if stored[0] != INT && !has_same(stored) { continue }
+        let cell = at * out.parts.len() + i
+        if !is_new {
+            // Without another form, the one in the key was there already, and that is the smallest of all.
+            let .Some(other) = a.others.get_view(cell) else { continue }
+            if !(std.bytes.cmp(stored, other.view_of()) is .Less) { continue }
+        }
+        let key = std.bytes.Bytes.new()
+        let from: u64 = 0
+        push_same(mut key, stored, mut from)?
+        if std.bytes.eq(key, stored) {
+            let _ = a.others.remove(cell)
+            continue
+        }
+        hold(mut work, OTHER_ROOM + stored.len)?
+        a.others.insert(cell, stored.to_vec())
+    }
+}
+
+/// Adds one column of a row to the total of its group.
+priv fn add_part(g: Graph, mut work: Work, mut t: Total, tally: Tally, out: Output, i: u64, p: Place, span: Span, is_once: bool) needs { Patience } fails { Error } {
+    let part: view Part = out.parts[i]
+    if !out.names[i].is_empty() {
+        if span.to == 0 { return }
+        let stored = props_of(p, part.source)?[span.from..span.to]
+        if tally is .Smallest | .Largest { busy(mut work, stored.len)? }
+        return add_total(mut work, mut t, tally, part, stored, p.ways)?
+    }
+    if tally is .Count && !part.distinct {
+        t.count = t.count.saturating_add(p.ways)
+        return
+    }
+    let cell = std.bytes.Bytes.new()
+    push_cell(g, mut cell, out, i, p)?
+    busy(mut work, cell.len())?
+    add_total(mut work, mut t, tally, part, cell.view_of(), p.ways)?
+}
+
+/// Counts rows of the only group, when nothing else matters about them.
+priv fn add_rows(mut work: Work, mut a: Groups, out: Output, rows: u64) fails { Error } {
+    if a.len == 0 { add_group(mut work, mut a, out)? }
+    for t in mut a.totals { t.count = t.count.saturating_add(rows) }
+}
+
+/// Makes a row of each group.
+priv fn groups_to_rows(g: Graph, out: Output, mut work: Work, mut a: Answer) needs { Patience } fails { Error } {
+    let groups = std.mem.replace(mut a.groups, Groups {})
+    // Counting nothing at all still gives a row, which says 0.
+    if groups.len == 0 && out.end > 0 && out.keyed == 0 { add_rows(mut work, mut groups, out, 0)? }
+    let row = OpenRow {}
+    let t: u64 = 0
+    for at in 0..groups.len {
+        clear_records(mut row.cells)
+        row.key.clear()
+        let key: [u8] = if out.keyed == 0 { b"" } else { record(groups.keys.keys, at) }
+        let from: u64 = 0
+        for i in 0..out.parts.len() {
+            let before = row_len(row)
+            if out.parts[i].tally is .Some(tally) {
+                // Decimal numbers are sorted before they are added up.
+                if groups.totals[t].more.get_view(0) is .Some(more) { busy(mut work, more.floats.len() * VALUE_BYTES)? }
+                if total(groups.totals[t], tally)? is .Some(value) { add_value(mut row.cells, value) } else { add_record(mut row.cells, b"") }
+                t += 1
+            } else if groups.others.get_view(at * out.parts.len() + i) is .Some(other) {
+                skip_value(key, mut from)?
+                add_record(mut row.cells, other.view_of())
+            } else { add_key_cell(g, mut row.cells, out.parts[i].field, key, mut from)? }
+            row_grew(mut work, mut row, before)?
+        }
+        push_order(mut work, out.order, mut row)?
+        let before = row_len(row)
+        for i in 0..out.parts.len() { if out.parts[i].tally is .None { push_sorted_cell(mut row.key, record(row.cells, i))? } }
+        row_grew(mut work, mut row, before)?
+        keep(out, mut work, mut a, row, "", 1)?
+    }
+}
+
+/// Adds the cell that is at `from` in the key of a group.
+priv fn add_key_cell(g: Graph, mut cells: Records, field: Field, key: [u8], mut from: u64) fails { Error } {
+    let start = from
+    if field is .Id | .From | .To {
+        from += 4
+        push_id_cell(g, mut cells.bytes, NodeRef { number: std.bytes.load_u32_le(key, start) })?
+        cells.ends.push(cells.bytes.len())
+    } else if key[start] == MISSING {
+        from += 1
+        add_record(mut cells, b"")
+    } else {
+        skip_value(key, mut from)?
+        add_record(mut cells, key[start..from])
+    }
+}

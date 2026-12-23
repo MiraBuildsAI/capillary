@@ -51,6 +51,10 @@ priv struct Output {
     priv shape: Shape
     /// The columns, and then what else is needed to sort.
     priv parts: Vec<Part>
+    /// The property that each part reads, or an empty name when it's about something else.
+    priv names: Vec<str>
+    /// How many parts say which group a row belongs to, because they aren't added up.
+    priv keyed: u64
     priv shown: u64
     /// How many sources the parts read from, counting the ones in between.
     priv sources: u64
@@ -87,6 +91,8 @@ priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
     let marks: u64 = 0
     let stages: Vec<Stage> = []
     let stage = Stage {}
+    // Which name is the first one after the last link.
+    let last: u64 = 0
     match q.start {
         .Id(id) => stage.tests.push(.Id(id.clone()))
         .Label(label) => stage.tests.push(compile_label(label)?)
@@ -101,9 +107,14 @@ priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
                 if f.name is .Some(_) && f.hops is .Some(_) { fail .BadQuery { why: "links that are followed for several hops can't have a name" } }
                 stage.hop = .Some(hop_for(g, f, named == 1)?)
                 end_stage(mut stages, std.mem.replace(mut stage, Stage {}))
+                last = names.len()
             }
         }
     }
+    // The walk is at the last node when it makes a row, so that needs no mark.
+    for i in last..names.len() { names[i].source = 0 }
+    marks -= stage.names
+    stage.names = 0
     end_stage(mut stages, move stage)
     let output = output_for(q, names, shape, marks)?
     let sums = output.parts.any({ p => p.tally is .Some(_) })
@@ -177,21 +188,21 @@ priv fn hop_for(g: Graph, f: Follow, named: bool) -> Hop fails { Error } {
     Hop { kinds, way: f.way, keep, named, hops: f.hops }
 }
 
-priv fn output_for(q: Query, names: [Name], wanted: Shape, marks: u64) -> Output fails { Error } {
+priv fn output_for(q: Query, called: [Name], wanted: Shape, marks: u64) -> Output fails { Error } {
     let parts: Vec<Part> = []
     let shape = wanted
     if shape is .Ids {
         if !q.columns.is_empty() || q.distinct { fail .BadQuery { why: "`ask` gives ids and each one once, so use `rows` to choose columns" } }
         if q.order.any({ o => !o.by.of.is_empty() || o.by.tally is .Some(_) }) { fail .BadQuery { why: "`ask` can only sort by the node that is the answer, so use `rows`" } }
     } else {
-        for c in q.columns { parts.push(part_for(c, names)?) }
-        if parts.is_empty() { parts.push(part_for(Column.id(), names)?) }
+        for c in q.columns { parts.push(part_for(c, called)?) }
+        if parts.is_empty() { parts.push(part_for(Column.id(), called)?) }
         if q.distinct || parts.any({ p => p.tally is .Some(_) }) || q.order.any({ o => o.by.tally is .Some(_) }) { shape = .Groups }
     }
     let shown = parts.len()
     let order: Vec<SortKey> = []
     for o in q.order {
-        let part = part_for(o.by, names)?
+        let part = part_for(o.by, called)?
         let at = parts.find_index({ p => p == part }) ?? parts.len()
         if at == parts.len() {
             if shape is .Groups && part.tally is .None { fail .BadQuery { why: "rows in groups can only be sorted by a tally or by one of the columns" } }
@@ -201,7 +212,9 @@ priv fn output_for(q: Query, names: [Name], wanted: Shape, marks: u64) -> Output
     }
     let end: u64 = if q.limit is .Some(n) { q.skip.saturating_add(n) } else { std.u64.MAX }
     let sources = sources_of(parts)
-    Output { shape, parts, shown, sources, ties: [source for source in 0..=marks], order, skip: q.skip, end }
+    let names: Vec<str> = [if p.field is .Prop(name) { name.clone() } else { "" } for p in parts]
+    let keyed = parts.count({ p => p.tally is .None })
+    Output { shape, parts, names, keyed, shown, sources, ties: [source for source in 0..=marks], order, skip: q.skip, end }
 }
 
 priv fn sources_of(parts: [Part]) -> u64 {

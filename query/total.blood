@@ -12,55 +12,96 @@ priv struct Total {
     /// The whole numbers above zero, and those below it.
     priv above: Wide = Wide {}
     priv below: Wide = Wide {}
-    /// Every other number, with how often it came.
-    priv floats: Vec<(f64, u64)> = []
     priv has_float: bool = false
     /// Something didn't fit even in 128 bits.
     priv is_huge: bool = false
-    /// The smallest or largest value: its sorted form and its stored form.
-    priv best: Option<(Vec<u8>, Vec<u8>)> = .None
-    /// The sorted form of every value that took part, when each may do so only once.
-    priv seen: Set<Vec<u8>> = Set.new()
+    /// One of these when it's needed, and nothing otherwise. There can be a total for every node of a graph,
+    /// and few of them need more than a count and a sum.
+    priv more: Vec<More> = []
 }
 
-priv fn add_total(mut work: Work, mut t: Total, tally: Tally, part: Part, stored: [u8], ways: u64) fails { Error } {
+/// What only some totals need.
+priv struct More {
+    /// Every number that isn't a whole one, with how often it came.
+    priv floats: Vec<(f64, u64)> = []
+    /// The smallest or largest value: its sorted form and its stored form.
+    priv best: Option<(Vec<u8>, Vec<u8>)> = .None
+    /// Every value that took part, when each may do so only once.
+    priv seen: KeySet = KeySet {}
+}
+
+priv fn need_more(mut work: Work, mut t: Total) fails { Error } {
+    if !t.more.is_empty() { return }
+    hold(mut work, MORE_ROOM)?
+    t.more.push(More {})
+}
+
+priv fn add_total(mut work: Work, mut t: Total, tally: Tally, part: Part, stored: [u8], ways: u64) needs { Patience } fails { Error } {
     if stored.len == 0 { return }
+    if tally is .Smallest | .Largest { return keep_best(mut work, mut t, tally is .Largest, stored)? }
     let adds = tally is .Sum | .Average
     if adds && stored[0] != INT && stored[0] != FLOAT { fail .BadValue { why: "only numbers can be added up, not ${shown_value(value_of(stored)?)} in ${field_name(part.field)}" } }
     // Also when the same number was there already as an `Int`.
     if stored[0] == FLOAT { t.has_float = true }
     let times: u64 = if part.distinct { 1 } else { ways }
-    if part.distinct || tally is .Smallest | .Largest {
-        let sorted = std.bytes.Bytes.new()
-        let at: u64 = 0
-        push_sorted(mut sorted, stored, mut at)?
-        if tally is .Smallest | .Largest { return keep_best(mut work, mut t, tally is .Largest, sorted.view_of(), stored)? }
-        let held = SEEN_ROOM + sorted.len()
-        hold(mut work, held)?
-        if !t.seen.insert(std.bytes.Bytes.into_vec(move sorted)) {
-            free(mut work, held)
-            return
-        }
+    if part.distinct {
+        need_more(mut work, mut t)?
+        let known = t.more[0].seen.hashes.len()
+        let n: u64 = 0
+        if has_same(stored) {
+            let key = std.bytes.Bytes.new()
+            let at: u64 = 0
+            push_same(mut key, stored, mut at)?
+            n = key_number(mut work, mut t.more[0].seen, key.view_of())?
+        } else { n = key_number(mut work, mut t.more[0].seen, stored)? }
+        if n < known { return }
     }
     t.count = t.count.saturating_add(times)
     if !adds { return }
     let inside: u64 = 1
-    if stored[0] == INT {
-        add_whole(mut t, stored_int(stored, mut inside)?, times)
-        return
-    }
+    if stored[0] == INT { return add_whole(mut t, stored_int(stored, mut inside)?, times) }
     let x = stored_float(stored, inside)?
     if x.trunc() == x && x < TWO_63 && x >= -TWO_63 { return add_whole(mut t, x.to_i64(), times) }
+    need_more(mut work, mut t)?
     hold(mut work, FLOAT_ROOM)?
-    t.floats.push((x, times))
+    t.more[0].floats.push((x, times))
+}
+
+/// Whether a stored value may be equal to a whole number that is stored in another way, or have one inside.
+@inline
+priv fn has_same(stored: [u8]) -> bool { stored[0] == FLOAT || stored[0] == LIST }
+
+/// Adds a form of the stored value at `at` that is the same for values that are equal, like 1 and 1.0. Every
+/// whole number becomes an `Int` there.
+priv fn push_same(mut key: std.bytes.Bytes, src: [u8], mut at: u64) fails { Error } {
+    let from = at
+    skip_value(src, mut at)?
+    let inside = from + 1
+    if src[from] == FLOAT {
+        let x = stored_float(src, inside)?
+        if x.trunc() == x && x < TWO_63 && x >= -TWO_63 { return push_value(mut key, .Int(x.to_i64())) }
+    }
+    if src[from] == LIST {
+        key.push_byte(LIST)
+        let n = read_count(src, mut inside)?
+        push_count(mut key, n)
+        for _ in 0..n { push_same(mut key, src, mut inside)? }
+        return
+    }
+    key.push_bytes(src[from..at])
 }
 
 priv fn field_name(f: Field) -> str { if f is .Prop(name) { quoted(name) } else { "the id" } }
 
 /// Values that are equal but not the same, like 1 and 1.0, go by their stored form.
-priv fn keep_best(mut work: Work, mut t: Total, largest: bool, sorted: [u8], stored: [u8]) fails { Error } {
-    if t.best is .Some((old, old_stored)) {
-        let better = match std.bytes.cmp(sorted, old) {
+priv fn keep_best(mut work: Work, mut t: Total, largest: bool, stored: [u8]) fails { Error } {
+    need_more(mut work, mut t)?
+    if t.more[0].best is .Some((_, old)) && std.bytes.eq(old, stored) { return }
+    let sorted = std.bytes.Bytes.new()
+    let at: u64 = 0
+    push_sorted(mut sorted, stored, mut at)?
+    if t.more[0].best is .Some((old, old_stored)) {
+        let better = match std.bytes.cmp(sorted.view_of(), old) {
             .Less => !largest
             .Greater => largest
             .Equal => std.bytes.cmp(stored, old_stored) is .Less
@@ -68,11 +109,16 @@ priv fn keep_best(mut work: Work, mut t: Total, largest: bool, sorted: [u8], sto
         if !better { return }
         free(mut work, old.len() + old_stored.len())
     }
-    hold(mut work, sorted.len + stored.len)?
-    t.best = .Some((sorted.to_vec(), stored.to_vec()))
+    hold(mut work, sorted.len() + stored.len)?
+    t.more[0].best = .Some((std.bytes.Bytes.into_vec(move sorted), stored.to_vec()))
 }
 
 priv fn add_whole(mut t: Total, n: i64, times: u64) {
+    // Most numbers are small, and so are their sums.
+    if n >= 0 && n < 1 << 31 && times < 1 << 31 && t.above.lo < 1 << 63 {
+        t.above.lo += n.to_u64() * times
+        return
+    }
     let size: u64 = if n < 0 { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
     let product = size.mul_wide(times)
     let sum: Wide = if n < 0 { t.below } else { t.above }
@@ -87,7 +133,7 @@ priv fn total(t: Total, tally: Tally) -> Option<Value> fails { Error } {
     if t.is_huge || t.count > std.i64.MAX.to_u64() { fail .BadValue { why: "a count or a sum is too big" } }
     match tally {
         .Count => .Some(.Int(t.count.to_i64()))
-        .Smallest | .Largest => if t.best is .Some((_, stored)) { .Some(value_of(stored.view_of())?) } else { .None }
+        .Smallest | .Largest => if t.more.get_view(0) is .Some(more) && more.best is .Some((_, stored)) { .Some(value_of(stored.view_of())?) } else { .None }
         .Sum if !t.has_float => .Some(.Int(whole_sum(t)?))
         .Sum => .Some(.Float(finite(float_sum(t))?))
         .Average if t.count == 0 => .None
@@ -121,7 +167,7 @@ priv fn float_sum(t: Total) -> f64 {
     let whole = size.hi.to_f64() * TWO_63 * 2.0 + size.lo.to_f64()
     let sum: f64 = if below { -whole } else { whole }
     let lost: f64 = 0.0
-    let floats = t.floats.clone()
+    let floats: Vec<(f64, u64)> = if t.more.get_view(0) is .Some(more) { more.floats.clone() } else { [] }
     floats.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
     for (x, times) in floats {
         let y = x * times.to_f64()

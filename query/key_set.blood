@@ -1,0 +1,56 @@
+/// A set of keys, for groups and for values that count only once.
+namespace capillary
+
+/// Each key gets the next number when it comes for the first time.
+priv struct KeySet {
+    priv keys: Records = Records {}
+    /// The hash of each key. Two keys are only compared when these are equal.
+    priv hashes: Vec<u32> = []
+    /// The number of a key plus 1, or 0 when a slot is free. The hash says where to look first.
+    priv slots: Vec<u32> = []
+}
+
+/// Going past this many slots at once is nothing special.
+priv const FEW_STEPS: u64 = 16
+
+/// The number of this key. When it's new, it gets the next one, and its memory is counted.
+priv fn key_number(mut work: Work, mut s: KeySet, key: [u8]) -> u64 needs { Patience } fails { Error } {
+    busy(mut work, key.len)?
+    if s.slots.len() < s.hashes.len() * 2 + 2 { widen_keys(mut work, mut s)? }
+    let hash = (std.hash.wyhash(key, 0) >> 32).to_u32()
+    let last = s.slots.len() - 1
+    let from = hash.to_u64() & last
+    let at = from
+    while s.slots[at] != 0 {
+        let n = s.slots[at].to_u64() - 1
+        if s.hashes[n] == hash && std.bytes.eq(record(s.keys, n), key) {
+            count_steps(mut work, at.wrapping_sub(from) & last)?
+            return n
+        }
+        at = (at + 1) & last
+    }
+    count_steps(mut work, at.wrapping_sub(from) & last)?
+    hold(mut work, KEY_ROOM + key.len)?
+    add_record(mut s.keys, key)
+    s.hashes.push(hash)
+    s.slots.items.set(at, s.hashes.len().to_u32())
+    s.hashes.len() - 1
+}
+
+/// Somebody who chooses the values can make many of them meet in the same slots, so long ways count as work.
+@inline
+priv fn count_steps(mut work: Work, steps: u64) needs { Patience } fails { Error } { if steps > FEW_STEPS { busy(mut work, steps * 4)? } }
+
+/// Makes the table twice as big.
+priv fn widen_keys(mut work: Work, mut s: KeySet) needs { Patience } fails { Error } {
+    let slots = Vec.filled(std.num.max(s.slots.len() * 2, 8), 0u32)
+    let last = slots.len() - 1
+    for n in 0..s.hashes.len() {
+        let from = s.hashes[n].to_u64() & last
+        let at = from
+        while slots[at] != 0 { at = (at + 1) & last }
+        count_steps(mut work, at.wrapping_sub(from) & last)?
+        slots.items.set(at, (n + 1).to_u32())
+    }
+    s.slots = move slots
+}

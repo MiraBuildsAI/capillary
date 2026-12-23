@@ -5,13 +5,9 @@ namespace capillary
 /// `held` says how much memory was counted for it.
 priv struct Kept { priv key: Vec<u8>, priv id: str, priv cells: Vec<Option<Value>>, priv ways: u64, priv held: u64 }
 
-/// Rows with the same values, and what was added up so far. Each column has its place in one of the two
-/// lists.
-priv struct Group { priv cells: Vec<Vec<u8>>, priv totals: Vec<Total>, priv held: u64 }
-
-/// The stored cells of one row and its key, before it's clear that the row is kept. The next row uses the
-/// same memory again.
-priv struct OpenRow { priv cells: Records = Records {}, priv key: std.bytes.Bytes = std.bytes.Bytes.new(), priv held: u64 = 0 }
+/// The stored cells of one row, or where to find them, and its key, before it's clear that the row is kept.
+/// The next row uses the same memory again.
+priv struct OpenRow { priv spans: Vec<Span> = [], priv cells: Records = Records {}, priv key: std.bytes.Bytes = std.bytes.Bytes.new(), priv held: u64 = 0 }
 
 priv struct Answer {
     priv kept: Vec<Kept> = []
@@ -23,23 +19,23 @@ priv struct Answer {
     priv worst: Option<Vec<u8>> = .None
     /// The ids that were already given, when the walk may come across them again.
     priv seen: NodeSet = NodeSet {}
-    /// Where to find each group, by the sorted form of its values.
-    priv index: Map<Vec<u8>, u64> = Map.new()
-    priv groups: Vec<Group> = []
+    priv groups: Groups = Groups {}
 }
 
 /// Adds the places in `passed` to the answer. Returns false when there are enough.
 priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let out: view Output = plan.output
-    let row = OpenRow {}
-    if out.shape is .Groups && out.parts.all({ p => is_row_count(p) }) {
+    let is_grouped = out.shape is .Groups
+    if is_grouped && out.parts.all({ p => is_row_count(p) }) {
         if passed.is_empty() { return true }
         let rows: u64 = 0
         for j in passed { rows = rows.saturating_add(batch.ways[j]) }
-        let at = find_group(out, mut w.work, mut w.answer, row)?
-        for t in mut w.answer.groups[at].totals { t.count = t.count.saturating_add(rows) }
+        add_rows(mut w.work, mut w.answer.groups, out, rows)?
         return true
     }
+    // Every place comes once, so without marks every node does.
+    let is_once = batch.width == 0 && !plan.early
+    let row = OpenRow {}
     defer free(mut w.work, row.held)
     let done: u64 = 0
     let want = passed.len
@@ -48,14 +44,17 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
         defer free(mut w.work, bytes_of(sources))
         for p in 0..n {
             let j = passed[done + p]
-            clear_records(mut row.cells)
-            row.key.clear()
-            for part in out.parts { add_cell(mut w.work, mut row, g, part, batch, j, sources, p)? }
-            match out.shape {
-                .Groups => add_to_group(out, mut w.work, mut w.answer, mut row, if plan.counts { batch.ways[j] } else { 1 })?
-                _ => add_kept(g, plan, mut w.work, mut w.answer, mut row, batch, j)?
+            if is_grouped {
+                let marks: [Mark] = batch.marks.view_of()[j * batch.width..(j + 1) * batch.width]
+                let here: [u8] = if needs_source(out, 0) { record(sources[0], p) } else { b"" }
+                add_to_group(g, out, mut w.work, mut w.answer.groups, Place { node: batch.nodes[j], marks, here, sources, at: p, ways: batch.ways[j] }, is_once, mut row)?
+            } else {
+                clear_records(mut row.cells)
+                row.key.clear()
+                for part in out.parts { add_cell(mut w.work, mut row, g, part, batch, j, sources, p)? }
+                add_kept(g, plan, mut w.work, mut w.answer, mut row, batch, j)?
             }
-            if plan.early && (if out.shape is .Groups { w.answer.groups.len() } else { w.answer.len }) >= out.end { return false }
+            if plan.early && (if is_grouped { w.answer.groups.len } else { w.answer.len }) >= out.end { return false }
         }
         done += n
         // Records that are read for one source are of no use when another one can't keep up.
@@ -287,69 +286,10 @@ priv fn drop_worst(mut work: Work, mut a: Answer, end: u64) needs { Patience } f
     if n > 0 { a.worst = .Some(a.kept[n - 1].key.clone()) }
 }
 
-priv fn add_to_group(out: Output, mut work: Work, mut a: Answer, mut row: OpenRow, ways: u64) needs { Patience } fails { Error } {
-    for i in 0..out.parts.len() {
-        if out.parts[i].tally is .Some(_) { continue }
-        let before = row_len(row)
-        push_sorted_cell(mut row.key, record(row.cells, i))?
-        row_grew(mut work, mut row, before)?
-    }
-    let at = find_group(out, mut work, mut a, row)?
-    let before = work.bytes_left
-    let (cells, totals): (u64, u64) = (0, 0)
-    for i in 0..out.parts.len() {
-        let cell = record(row.cells, i)
-        busy(mut work, cell.len)?
-        if out.parts[i].tally is .Some(tally) {
-            add_total(mut work, mut a.groups[at].totals[totals], tally, out.parts[i], cell, ways)?
-            totals += 1
-            continue
-        }
-        // 1 and 1.0 are in one group. Which of them it shows mustn't depend on which came first.
-        if std.bytes.cmp(cell, a.groups[at].cells[cells]) is .Less { set_cell(mut work, mut a.groups[at].cells[cells], cell)? }
-        cells += 1
-    }
-    a.groups[at].held = a.groups[at].held + before - work.bytes_left
-}
-
-/// The place of the group that a row belongs to, which may be a new one.
-priv fn find_group(out: Output, mut work: Work, mut a: Answer, row: OpenRow) -> u64 fails { Error } {
-    if a.index.index_of_slice_opt(row.key.view_of()) is .Some(at) { return at }
-    let at = a.groups.len()
-    let before = work.bytes_left
-    hold(mut work, GROUP_ROOM + row.key.len())?
-    a.index.insert(row.key.view_of().to_vec(), at)
-    a.groups.push(new_group(mut work, out)?)
-    let n: u64 = 0
-    for i in 0..out.parts.len() {
-        if out.parts[i].tally is .Some(_) { continue }
-        set_cell(mut work, mut a.groups[at].cells[n], record(row.cells, i))?
-        n += 1
-    }
-    a.groups[at].held = before - work.bytes_left
-    at
-}
-
-priv fn set_cell(mut work: Work, mut into: Vec<u8>, cell: [u8]) fails { Error } {
-    hold(mut work, cell.len)?
-    free(mut work, into.len())
-    into = cell.to_vec()
-}
-
-priv fn new_group(mut work: Work, out: Output) -> Group fails { Error } {
-    let sums = out.parts.count({ p => p.tally is .Some(_) })
-    let cells = out.parts.len() - sums
-    hold(mut work, sums * TOTAL_ROOM + cells * CELL_ROOM)?
-    let group = Group { cells: Vec.with_capacity(cells), totals: Vec.with_capacity(sums), held: 0 }
-    for _ in 0..cells { group.cells.push([]) }
-    for _ in 0..sums { group.totals.push(Total {}) }
-    group
-}
-
 /// The answers in their final order, with the first `skip` left out.
-priv fn finish(plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { Patience } fails { Error } {
+priv fn finish(g: Graph, plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { Patience } fails { Error } {
     let out: view Output = plan.output
-    if out.shape is .Groups { groups_to_rows(out, mut work, mut a)? }
+    if out.shape is .Groups { groups_to_rows(g, out, mut work, mut a)? }
     if !plan.early { sort_kept(mut work, mut a.kept)? }
     // One answer stands for a row for each way, and there can be far more ways than things to look at.
     // So the limits count those rows too, before there is any memory for them. A piece of a list whose links
@@ -377,39 +317,4 @@ priv fn finish(plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { 
         if at >= out.end { break }
     }
     all
-}
-
-priv fn groups_to_rows(out: Output, mut work: Work, mut a: Answer) needs { Patience } fails { Error } {
-    // Counting nothing at all still gives a row, which says 0.
-    if a.groups.is_empty() && out.end > 0 && out.parts.all({ p => p.tally is .Some(_) }) {
-        a.groups.push(new_group(mut work, out)?)
-        a.index.insert([], 0)
-    }
-    let row = OpenRow {}
-    let keys = std.mem.replace(mut a.index, Map.new()).into_entries()
-    for (group_key, at) in move keys {
-        let group = std.mem.replace(mut a.groups[at], Group { cells: [], totals: [], held: 0 })
-        clear_records(mut row.cells)
-        row.key.clear()
-        let (cells, totals): (u64, u64) = (0, 0)
-        for part in out.parts {
-            let before = row_len(row)
-            if part.tally is .Some(tally) {
-                // Decimal numbers are sorted before they are added up.
-                busy(mut work, group.totals[totals].floats.len() * VALUE_BYTES)?
-                if total(group.totals[totals], tally)? is .Some(value) { add_value(mut row.cells, value) } else { add_record(mut row.cells, b"") }
-                totals += 1
-            } else {
-                add_record(mut row.cells, group.cells[cells].view_of())
-                cells += 1
-            }
-            row_grew(mut work, mut row, before)?
-        }
-        push_order(mut work, out.order, mut row)?
-        let before = row_len(row)
-        row.key.push_bytes(group_key.view_of())
-        row_grew(mut work, mut row, before)?
-        keep(out, mut work, mut a, row, "", 1)?
-        free(mut work, group.held)
-    }
 }
