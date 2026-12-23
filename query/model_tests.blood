@@ -1,0 +1,644 @@
+/// Asks random questions about random graphs, and compares each answer with one that is worked out the
+/// slow and obvious way: by following every link of every way, one after the other, in plain lists.
+namespace capillary
+
+/// Every kind of value, in the order that sorting gives them. Values on the same line are equal.
+/// Nothing here is calculated, so a mistake in how values are stored or compared can't hide.
+priv fn ladder() -> Vec<Vec<Value>> {
+    let long = "x"
+    for _ in 0..9 { long = "$long$long" }
+    [
+        [.List([])]
+        [.List([.Date(Date { year: 2019, month: 5, day: 1 })])]
+        [.List([.Text("a")])]
+        [.List([.Text("a"), .Int(1)])]
+        [.List([.Text("b")])]
+        [.List([.Bool(false)])]
+        [.List([.Int(1)]), .List([.Float(1.0)])]
+        [.List([.Int(1), .Int(2)])]
+        [.List([.Int(2)])]
+        [.Date(Date { year: 0, month: 1, day: 1 })]
+        [.Date(Date { year: 2019, month: 5, day: 1 })]
+        [.Date(Date { year: 2019, month: 5, day: 2 })]
+        [.Date(Date { year: 2019, month: 12, day: 1 })]
+        [.Date(Date { year: 2020, month: 1, day: 1 })]
+        [.Text("")]
+        [.Text("\0")]
+        [.Text("\0a")]
+        [.Text("\u{1}")]
+        [.Text("1")]
+        [.Text("a")]
+        [.Text("a\0")]
+        [.Text("a\0b")]
+        [.Text("a\u{1}")]
+        [.Text("ab")]
+        [.Text("b")]
+        [.Text("${long}1")]
+        [.Text("${long}2")]
+        [.Text("é")]
+        [.Text("\u{FFFF}")]
+        [.Text("😀")]
+        [.Bool(false)]
+        [.Bool(true)]
+        [.Float(-1.7976931348623157e308)]
+        [.Int(std.i64.MIN), .Float(-9223372036854775808.0)]
+        [.Int(-9223372036854775807)]
+        [.Int(-4)]
+        [.Int(-3)]
+        [.Float(-2.5)]
+        [.Int(-2)]
+        [.Int(-1), .Float(-1.0)]
+        [.Float(-0.75)]
+        [.Float(-0.5)]
+        [.Float(-0.25)]
+        [.Float(-5e-324)]
+        [.Int(0), .Float(0.0), .Float(-0.0)]
+        [.Float(5e-324)]
+        [.Float(0.25)]
+        [.Float(0.5)]
+        [.Float(0.75)]
+        [.Int(1), .Float(1.0)]
+        [.Float(1.5)]
+        [.Int(2), .Float(2.0)]
+        [.Int(3)]
+        [.Int(4)]
+        // The first whole number that a decimal can't hold, between two that it can.
+        [.Int(9007199254740992), .Float(9007199254740992.0)]
+        [.Int(9007199254740993)]
+        [.Int(9007199254740994), .Float(9007199254740994.0)]
+        [.Int(9223372036854774784), .Float(9223372036854774784.0)]
+        [.Int(9223372036854775806)]
+        [.Int(std.i64.MAX)]
+        [.Float(9223372036854775808.0)]
+        [.Float(1e300)]
+    ]
+}
+
+/// Where a missing value goes.
+priv const LAST: f64 = 1e9
+
+/// The place of a value in the ladder.
+priv fn rung(steps: [Vec<Value>], value: Value) -> f64 {
+    for i in 0..steps.len { if steps[i].contains(value) { return i.to_f64() } }
+    // Every value in these tests has a place.
+    assert false
+    -1.0
+}
+
+priv fn type_of(value: Value) -> u64 {
+    match value {
+        .Int(_) | .Float(_) => 0
+        .Text(_) => 1
+        .Bool(_) => 2
+        .Date(_) => 3
+        .List(_) => 4
+    }
+}
+
+/// What a random test draws from: a few values that come back often, and all the others now and then.
+priv struct Palette { steps: Vec<Vec<Value>>, often: Vec<Value> }
+
+priv fn draw_palette(mut t: std.Tape) -> Palette {
+    let steps = ladder()
+    let often: Vec<Value> = []
+    // Neighbours, so that comparing them often means something.
+    let near = t.pick(steps.len() - 3)
+    for i in near..near + 4 { often.append_move(steps[i].clone()) }
+    for _ in 0..2 { often.append_move(steps[t.pick(steps.len())].clone()) }
+    Palette { steps, often }
+}
+
+priv fn draw_value(mut t: std.Tape, p: Palette) -> Value {
+    if t.pick(5) > 0 { return choose(mut t, p.often) }
+    let step = p.steps[t.pick(p.steps.len())].clone()
+    choose(mut t, step)
+}
+
+/// Numbers that add up exactly, so that a sum can be compared.
+priv fn draw_number(mut t: std.Tape) -> Value {
+    let n = t.pick(9).to_i64() - 4
+    if t.bool() { .Int(n) } else { .Float(n.to_f64() * 0.25) }
+}
+
+priv fn node_ids() -> Vec<str> { ["a", "ab", "b", "c", "d"] }
+
+priv fn draw_person(mut t: std.Tape, p: Palette, id: str) -> Node {
+    let n = Node { id: id.clone() }
+    for label in labels() { if t.bool() { n.labels.push(label.clone()) } }
+    if t.pick(4) > 0 { n.props.push(Prop { name: "p", value: draw_value(mut t, p) }) }
+    if t.bool() { n.props.push(Prop { name: "n", value: draw_number(mut t) }) }
+    // A name that starts like another one.
+    if t.pick(3) == 0 { n.props.push(Prop { name: "pp", value: draw_value(mut t, p) }) }
+    n
+}
+
+priv fn draw_link(mut t: std.Tape, p: Palette) -> Link {
+    let l = Link { from: choose(mut t, node_ids()), kind: choose(mut t, kinds()), to: choose(mut t, node_ids()) }
+    if t.bool() { l.props.push(Prop { name: "p", value: draw_value(mut t, p) }) }
+    if t.bool() { l.props.push(Prop { name: "n", value: draw_number(mut t) }) }
+    l
+}
+
+/// Fills an empty graph, or changes one that has something in it.
+priv fn edit(mut t: std.Tape, p: Palette, mut g: Graph, mut m: Model) -> bool needs { std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    let fresh = m.nodes.is_empty()
+    for id in node_ids() { if t.pick(if fresh { 8 } else { 3 }) != 1 { changes.push(.Put(draw_person(mut t, p, id))) } }
+    if t.pick(4) == 0 { changes.push(.Remove { id: choose(mut t, node_ids()) }) }
+    let before = m.clone()
+    if edit_model(mut before, changes) {
+        for _ in 0..t.pick(if fresh { 20 } else { 6 }) {
+            let l = draw_link(mut t, p)
+            if before.nodes.contains(l.from) && before.nodes.contains(l.to) { changes.push(.Connect(move l)) }
+        }
+        if t.bool() { changes.push(.Disconnect { from: choose(mut t, node_ids()), kind: choose(mut t, kinds()), to: choose(mut t, node_ids()) }) }
+    }
+    g.apply_all(changes)?
+    edit_model(mut m, changes)
+}
+
+priv fn draw_filter(mut t: std.Tape, p: Palette, on_link: bool, depth: u64) -> Filter {
+    let names: Vec<str> = if on_link { ["p", "n"] } else { ["p", "n", "pp", "none"] }
+    let name = choose(mut t, names)
+    if depth > 0 && t.pick(3) == 0 {
+        return match t.pick(3) {
+            0 => .Not(draw_filter(mut t, p, on_link, depth - 1))
+            1 => .All([draw_filter(mut t, p, on_link, depth - 1) for _ in 0..t.pick(4)])
+            _ => .Any([draw_filter(mut t, p, on_link, depth - 1) for _ in 0..t.pick(4)])
+        }
+    }
+    let long = "x"
+    for _ in 0..9 { long = "$long$long" }
+    let text = choose(mut t, ["", "a", "a\0", "\0", "b", "1", "x", long, "é", "\u{1}"])
+    let value = if name == "n" { draw_number(mut t) } else { draw_value(mut t, p) }
+    match t.pick(if on_link { 12 } else { 16 }) {
+        0 => .Is(name, value)
+        1 => .Not(.Is(name, value))
+        2 => .Less(name, value)
+        3 => .AtMost(name, value)
+        4 => .More(name, value)
+        5 => .AtLeast(name, value)
+        6 => Filter.between(name, value, draw_value(mut t, p))
+        7 => .StartsWith(name, text)
+        8 => .EndsWith(name, text)
+        9 => .Contains(name, text)
+        10 => .Includes(name, if value is .List(_) { .Int(1) } else { value })
+        11 => .Has(name)
+        12 => .Id(choose(mut t, node_ids()))
+        15 => .Not(.Id(choose(mut t, node_ids())))
+        13 => .Labelled(choose(mut t, labels()))
+        _ => .Linked { kind: choose(mut t, kinds()), to: choose(mut t, node_ids()) }
+    }
+}
+
+priv fn draw_column(mut t: std.Tape, names: [(str, bool)], tally: bool) -> Column {
+    let c = Column {}
+    let on_link: bool = false
+    if names.len > 0 && t.bool() {
+        let (name, is_link) = names[t.pick(names.len)]
+        c.of = name.clone()
+        on_link = is_link
+    }
+    c.field = match t.pick(5) {
+        0 => if on_link { .Kind } else { .Id }
+        1 => if on_link { .Kind } else { .Labels }
+        2 => .Prop("n")
+        _ => .Prop("p")
+    }
+    if tally {
+        c.tally = .Some(choose(mut t, [Tally.Count, .Smallest, .Largest, .Sum, .Average]))
+        // Only these add up without rounding.
+        if c.tally is .Some(.Sum | .Average) { c.field = .Prop("n") }
+        c.distinct = t.pick(3) == 0
+    }
+    c
+}
+
+priv fn draw_query(mut t: std.Tape, p: Palette) -> Query {
+    let q = match t.pick(4) {
+        0 => Query.at(choose(mut t, node_ids()))
+        1 => Query.all(choose(mut t, labels()))
+        _ => Query.everything()
+    }
+    let names: Vec<(str, bool)> = []
+    for i in 0..t.pick(5) {
+        match t.pick(6) {
+            0 => q.steps.push(.Keep(draw_filter(mut t, p, false, 2)))
+            1 | 2 | 3 => {
+                let f = Follow { way: choose(mut t, [Way.Out, .Back, .Both]) }
+                f.kinds = choose(mut t, [["k"], ["kk"], ["kk", "k"], []])
+                if t.pick(3) == 0 { f.keep = draw_filter(mut t, p, true, 1) }
+                if t.pick(4) == 0 { f.hops = .Some(t.pick(4)) } else if t.bool() {
+                    f.name = .Some("l$i")
+                    names.push(("l$i", true))
+                }
+                q.steps.push(.Follow(move f))
+            }
+            _ => {
+                q.steps.push(.Name("n$i"))
+                names.push(("n$i", false))
+            }
+        }
+    }
+    let grouped = t.pick(3) == 0
+    for _ in 0..t.pick(4) { q.columns.push(draw_column(mut t, names, grouped && t.bool())) }
+    q.distinct = t.pick(4) == 0
+    let in_groups = q.distinct || q.columns.any({ c => c.tally is .Some(_) })
+    for _ in 0..t.pick(3) {
+        let by = if !in_groups { draw_column(mut t, names, false) } else if t.bool() || q.columns.is_empty() { draw_column(mut t, names, true) } else { choose(mut t, q.columns) }
+        q.order.push(Order { by, down: t.bool() })
+    }
+    q
+}
+
+/// One way of getting to a node, with what was named on the way.
+priv struct Trail { at: str, nodes: Map<str, str>, links: Map<str, Link> }
+
+/// Works out answers the slow way.
+priv struct Oracle { m: Model, steps: Vec<Vec<Value>> }
+
+priv fn prop_of(props: [Prop], name: str) -> Option<Value> {
+    for p in props { if p.name == name { return .Some(p.value.clone()) } }
+    .None
+}
+
+/// Whether a filter is true of a node, or of a link when `id` is empty.
+priv fn Oracle.truth(o: Oracle, f: Filter, id: str, props: [Prop]) -> Option<bool> {
+    match f {
+        .Is(name, value) => if prop_of(props, name) is .Some(v) { .Some(rung(o.steps, v) == rung(o.steps, value)) } else { .None }
+        .Less(name, value) => o.ordered(props, name, value, { a, b => a < b })
+        .AtMost(name, value) => o.ordered(props, name, value, { a, b => a <= b })
+        .More(name, value) => o.ordered(props, name, value, { a, b => a > b })
+        .AtLeast(name, value) => o.ordered(props, name, value, { a, b => a >= b })
+        .StartsWith(name, text) => if prop_of(props, name) is .Some(.Text(s)) { .Some(s.starts_with(text)) } else { .None }
+        .EndsWith(name, text) => if prop_of(props, name) is .Some(.Text(s)) { .Some(s.ends_with(text)) } else { .None }
+        .Contains(name, text) => if prop_of(props, name) is .Some(.Text(s)) { .Some(s.contains(text)) } else { .None }
+        .Includes(name, value) => if prop_of(props, name) is .Some(.List(items)) { .Some(items.any({ v => rung(o.steps, v) == rung(o.steps, value) })) } else { .None }
+        .Has(name) => .Some(prop_of(props, name) is .Some(_))
+        .Id(want) => .Some(id == want)
+        .Labelled(label) => .Some(o.m.nodes.lookup(id) is .Some(n) && n.labels.contains(label))
+        .Linked { kind, to } => .Some(o.m.links.any({ l => l.from == id && l.kind == kind && l.to == to }))
+        .Not(inner) => match o.truth(inner, id, props) {
+            .Some(yes) => .Some(!yes)
+            .None => .None
+        }
+        .All(fs) => {
+            let all = [o.truth(f, id, props) for f in fs]
+            if all.contains(.Some(false)) { .Some(false) } else if all.contains(.None) { .None } else { .Some(true) }
+        }
+        .Any(fs) => {
+            let all = [o.truth(f, id, props) for f in fs]
+            if all.contains(.Some(true)) { .Some(true) } else if all.contains(.None) { .None } else { .Some(false) }
+        }
+    }
+}
+
+priv fn Oracle.ordered(o: Oracle, props: [Prop], name: str, value: Value, holds_for: |f64, f64| -> bool) -> Option<bool> {
+    let .Some(have) = prop_of(props, name) else { return .None }
+    if type_of(have) != type_of(value) { return .None }
+    .Some(holds_for(rung(o.steps, have), rung(o.steps, value)))
+}
+
+priv fn Oracle.props(o: Oracle, id: str) -> Vec<Prop> { if o.m.nodes.lookup(id) is .Some(n) { n.props.clone() } else { [] } }
+
+/// Where one link leads from here, if anywhere.
+priv fn Oracle.next(o: Oracle, f: Follow, at: str, l: Link) -> Option<str> {
+    if !f.kinds.is_empty() && !f.kinds.contains(l.kind) { return .None }
+    if o.truth(f.keep, "", l.props) != .Some(true) { return .None }
+    if l.from == at && !(f.way is .Back) { return .Some(l.to.clone()) }
+    if l.to == at && !(f.way is .Out) { return .Some(l.from.clone()) }
+    .None
+}
+
+/// Every way through the graph that the question describes.
+priv fn Oracle.trails(o: Oracle, q: Query) -> Vec<Trail> {
+    let trails: Vec<Trail> = []
+    for id in node_ids() {
+        let .Some(n) = o.m.nodes.lookup(id) else { continue }
+        let starts = match q.start {
+            .Id(want) => id == want
+            .Label(label) => n.labels.contains(label)
+            .Everything => true
+        }
+        if starts { trails.push(Trail { at: id.clone(), nodes: Map.new(), links: Map.new() }) }
+    }
+    for step in q.steps {
+        let next: Vec<Trail> = []
+        for trail in trails {
+            match step {
+                .Keep(f) => if o.truth(f, trail.at, o.props(trail.at)) == .Some(true) { next.push(trail.clone()) }
+                .Name(name) => {
+                    let named = trail.clone()
+                    named.nodes.insert(name.clone(), trail.at.clone())
+                    next.push(move named)
+                }
+                .Follow(f) => if f.hops is .Some(hops) {
+                    for id in node_ids() { if o.is_near(f, trail.at, id, hops) { next.push(Trail { at: id.clone(), nodes: trail.nodes.clone(), links: trail.links.clone() }) } }
+                } else {
+                    for l in o.m.links {
+                        let .Some(to) = o.next(f, trail.at, l) else { continue }
+                        let further = Trail { at: to, nodes: trail.nodes.clone(), links: trail.links.clone() }
+                        if f.name is .Some(name) { further.links.insert(name.clone(), l.clone()) }
+                        next.push(move further)
+                    }
+                }
+            }
+        }
+        trails = move next
+    }
+    trails
+}
+
+/// Whether some way of 1 to `hops` links goes from `at` to `to`.
+priv fn Oracle.is_near(o: Oracle, f: Follow, at: str, to: str, hops: u64) -> bool {
+    if hops == 0 { return false }
+    for l in o.m.links {
+        if o.next(f, at, l) is .Some(id) && (id == to || o.is_near(f, id, to, hops - 1)) { return true }
+    }
+    false
+}
+
+priv fn Oracle.cell(o: Oracle, trail: Trail, c: Column) -> Option<Value> {
+    if trail.links.lookup(c.of) is .Some(l) { return if c.field is .Prop(name) { prop_of(l.props, name) } else { .Some(.Text(l.kind.clone())) } }
+    let id: str = if c.of.is_empty() { trail.at.clone() } else { trail.nodes.lookup(c.of) ?? "" }
+    match c.field {
+        .Prop(name) => prop_of(o.props(id), name)
+        .Labels => if o.m.nodes.lookup(id) is .Some(n) { .Some(.List([.Text(label.clone()) for label in n.labels])) } else { .None }
+        _ => .Some(.Text(id))
+    }
+}
+
+/// A number that says where a cell goes when its column is sorted. Equal cells have the same one.
+priv fn Oracle.place(o: Oracle, c: Column, cell: Option<Value>) -> f64 {
+    let .Some(value) = cell else { return LAST }
+    if c.tally is .Some(.Count | .Sum | .Average) { return if value is .Int(n) { n.to_f64() } else if value is .Float(x) { x } else { -1.0 } }
+    let names: Vec<Value> = match c.field {
+        .Prop(_) => return rung(o.steps, value)
+        .Id => [.Text(id.clone()) for id in node_ids()]
+        .Kind => [.Text(kind.clone()) for kind in kinds()]
+        .Labels => [.List([]), .List([.Text("T")]), .List([.Text("T"), .Text("U")]), .List([.Text("U")])]
+    }
+    for i in 0..names.len() { if names[i] == value { return i.to_f64() } }
+    -1.0
+}
+
+priv fn Oracle.tally(o: Oracle, c: Column, tally: Tally, group: [Trail]) -> Option<Value> {
+    let values: Vec<Value> = []
+    let places: Vec<f64> = []
+    let has_float: bool = false
+    for trail in group {
+        let .Some(value) = o.cell(trail, c) else { continue }
+        if value is .Float(_) { has_float = true }
+        let place = o.place(Column { field: c.field.clone() }, .Some(value.clone()))
+        if c.distinct && places.contains(place) { continue }
+        values.push(move value)
+        places.push(place)
+    }
+    let sum: f64 = 0.0
+    for v in values { if v is .Int(n) { sum += n.to_f64() } else if v is .Float(x) { sum += x } }
+    let best: u64 = 0
+    for i in 0..places.len() { if if tally is .Largest { places[i] > places[best] } else { places[i] < places[best] } { best = i } }
+    match tally {
+        .Count => .Some(.Int(values.len().to_i64()))
+        .Sum => .Some(if has_float { .Float(sum) } else { .Int(sum.to_i64()) })
+        .Average => if values.is_empty() { .None } else { .Some(.Float(sum / values.len().to_f64())) }
+        _ => values.get_cloned(best)
+    }
+}
+
+/// A row with the numbers it is sorted by.
+priv struct Row { key: Vec<f64>, cells: Vec<Option<Value>> }
+
+/// The whole answer in order. Rows with the same key can come in any order.
+priv fn Oracle.table(o: Oracle, q: Query) -> Vec<Row> {
+    let columns: Vec<Column> = if q.columns.is_empty() { [Column.id()] } else { q.columns.clone() }
+    let trails = o.trails(q)
+    let out: Vec<Row> = []
+    if !is_grouped(q) {
+        for trail in trails {
+            let key = [if by.down { -o.place(by.by, o.cell(trail, by.by)) } else { o.place(by.by, o.cell(trail, by.by)) } for by in q.order]
+            key.push(o.place(Column.id(), .Some(.Text(trail.at.clone()))))
+            out.push(Row { key, cells: [o.cell(trail, c) for c in columns] })
+        }
+        return sort_rows(move out)
+    }
+    let keys: Vec<Vec<f64>> = []
+    let groups: Vec<Vec<Trail>> = []
+    for trail in trails {
+        let key: Vec<f64> = []
+        for c in columns { if c.tally is .None { key.push(o.place(c, o.cell(trail, c))) } }
+        let at: u64 = 0
+        while at < keys.len() && keys[at] != key { at += 1 }
+        if at == keys.len() {
+            keys.push(move key)
+            groups.push([])
+        }
+        groups[at].push(trail.clone())
+    }
+    if groups.is_empty() && columns.all({ c => c.tally is .Some(_) }) {
+        keys.push([])
+        groups.push([])
+    }
+    for i in 0..groups.len() {
+        let key: Vec<f64> = []
+        for by in q.order {
+            let place = o.place(by.by, o.group_cell(by.by, groups[i]))
+            key.push(if by.down { -place } else { place })
+        }
+        for place in keys[i] { key.push(place) }
+        out.push(Row { key, cells: [o.group_cell(c, groups[i]) for c in columns] })
+    }
+    sort_rows(move out)
+}
+
+priv fn Oracle.group_cell(o: Oracle, c: Column, group: [Trail]) -> Option<Value> {
+    if c.tally is .Some(tally) { o.tally(c, tally, group) } else { o.cell(group[0], c) }
+}
+
+priv fn is_grouped(q: Query) -> bool { q.distinct || q.columns.any({ c => c.tally is .Some(_) }) || q.order.any({ o => o.by.tally is .Some(_) }) }
+
+priv fn sort_rows(move rows: Vec<Row>) -> Vec<Row> {
+    rows.sort_by { a, b =>
+        let order: Ordering = .Equal
+        for i in 0..a.key.len() { if order is .Equal && a.key[i] != b.key[i] { order = if a.key[i] < b.key[i] { .Less } else { .Greater } } }
+        order
+    }
+    rows
+}
+
+/// Whether two rows say the same. In a group, 1 and 1.0 are the same value, and either may be shown.
+priv fn Oracle.same(o: Oracle, q: Query, a: [Option<Value>], b: [Option<Value>]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] == b[i] { continue }
+        if !is_grouped(q) || q.columns.is_empty() { return false }
+        let c = q.columns[i]
+        if c.tally is .Some(.Count | .Sum | .Average) || a[i] is .None || b[i] is .None { return false }
+        if o.place(c, a[i]) != o.place(c, b[i]) { return false }
+    }
+    true
+}
+
+/// Whether both have the same rows, in any order.
+priv fn Oracle.same_rows(o: Oracle, q: Query, want: [Row], got: [Vec<Option<Value>>]) -> bool {
+    if want.len != got.len { return false }
+    let used = [false for _ in 0..got.len]
+    for row in want {
+        let at: u64 = 0
+        while at < got.len && (used[at] || !o.same(q, row.cells, got[at])) { at += 1 }
+        if at == got.len { return false }
+        used[at] = true
+    }
+    true
+}
+
+/// Whether the rows are right and in the right order.
+priv fn Oracle.same_table(o: Oracle, q: Query, want: [Row], got: [Vec<Option<Value>>]) -> bool {
+    if want.len != got.len { return false }
+    let from: u64 = 0
+    for to in 1..=want.len {
+        if to < want.len && want[to].key == want[from].key { continue }
+        if !o.same_rows(q, want[from..to], got[from..to]) { return false }
+        from = to
+    }
+    true
+}
+
+priv fn check_rows(mut t: std.Tape, mut g: Graph, o: Oracle, q: Query) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let want = o.table(q)
+    let got = g.rows(q)?
+    if !o.same_table(q, want, got) { return .Some("rows: ${std.text.show(got)}") }
+    let skip = t.pick(5)
+    let limit = t.pick(5)
+    let page = g.rows(q.clone().skip(skip).limit(limit))?
+    if !q.order.is_empty() || q.columns.any({ c => c.tally is .Some(_) }) {
+        let end = std.num.min(skip + limit, got.len())
+        if page != got[std.num.min(skip, end)..end].to_vec() { return .Some("page $skip+$limit: ${std.text.show(page)}") }
+        return .None
+    }
+    // Without an order the pages come as they're found, but together they are the whole answer.
+    let pages = g.rows(q.clone().limit(skip))?
+    let sizes_fit = pages.len() == std.num.min(skip, got.len()) && page.len() == std.num.min(limit, got.len() - pages.len())
+    pages.append_move(page.clone())
+    pages.append_move(g.rows(q.clone().skip(skip + limit).limit(std.u64.MAX))?)
+    if sizes_fit && o.same_rows(q, want, pages) { .None } else { .Some("pages $skip+$limit: ${std.text.show(pages)}") }
+}
+
+priv fn check_ids(mut t: std.Tape, mut g: Graph, o: Oracle, q: Query) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let q = q.clone()
+    q.columns = []
+    q.distinct = false
+    let order: Vec<Order> = []
+    for by in q.order { if by.by.of.is_empty() && by.by.tally is .None { order.push(by.clone()) } }
+    q.order = order
+    let want: Vec<str> = []
+    for row in o.table(q) { if row.cells[0] is .Some(.Text(id)) && !want.contains(id) { want.push(id.clone()) } }
+    let got = g.ask(q)?
+    if got != want { return .Some("ask: ${std.text.show(got)}, not ${std.text.show(want)}") }
+    let skip = t.pick(4)
+    let limit = t.pick(4)
+    let page = g.ask(q.clone().skip(skip).limit(limit))?
+    if !q.order.is_empty() {
+        let end = std.num.min(skip + limit, got.len())
+        return if page == got[std.num.min(skip, end)..end].to_vec() { .None } else { .Some("ask $skip+$limit: ${std.text.show(page)}") }
+    }
+    let pages = g.ask(q.clone().limit(skip))?
+    let sizes_fit = pages.len() == std.num.min(skip, got.len()) && page.len() == std.num.min(limit, got.len() - pages.len())
+    pages.append_move(page.clone())
+    pages.append_move(g.ask(q.clone().skip(skip + limit).limit(std.u64.MAX))?)
+    pages.sort()
+    want.sort()
+    if sizes_fit && pages == want { .None } else { .Some("ask in pages $skip+$limit: ${std.text.show(pages)}") }
+}
+
+/// The most visits that aren't enough, or `.None` when even one is.
+priv fn most_too_few(mut g: Graph, q: Query) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let low: u64 = 0
+    let high: u64 = 1
+    while is_too_few(mut g, q, high)? {
+        low = high
+        high *= 2
+    }
+    if low == 0 { return .None }
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if is_too_few(mut g, q, middle)? { low = middle } else { high = middle }
+    }
+    .Some(low)
+}
+
+priv fn is_too_few(mut g: Graph, q: Query, max: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let got = try g.rows(q, Options { max_visits: max })
+    match got {
+        .Ok(_) => false
+        .Err(.TooManyVisits { max: said }) if said == max => true
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// A limit that is just big enough gives the whole answer, and nothing in between ever comes back.
+priv fn check_visits(mut g: Graph, q: Query) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(few) = most_too_few(mut g, q)? else { return .None }
+    if g.rows(q, Options { max_visits: few + 1 })? != g.rows(q)? { return .Some("rows with ${few + 1} visits") }
+    // Looking at less than every link that is followed isn't possible.
+    .None
+}
+
+/// What is wrong with an answer, if anything.
+priv fn check_path(mut t: std.Tape, mut g: Graph, o: Oracle) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let from = choose(mut t, node_ids())
+    let to = choose(mut t, node_ids())
+    let kind = choose(mut t, kinds())
+    let hops = t.pick(6)
+    let f = Follow { kinds: [kind.clone()], way: choose(mut t, [Way.Out, .Back, .Both]) }
+    let there = o.m.nodes.contains(from) && o.m.nodes.contains(to)
+    let shortest: Option<u64> = if there && from == to { .Some(0) } else { .None }
+    for n in 1..=hops { if there && shortest is .None && o.is_near(f, from, to, n) { shortest = .Some(n) } }
+    let way = g.path(from, kind, to, hops, f.way)?
+    let said = "path $from $kind $to $hops ${std.text.show(f.way)}: ${std.text.show(way)}"
+    let .Some(ids) = way else { return if shortest is .None { .None } else { .Some(said) } }
+    if shortest != .Some(ids.len() - 1) || ids[0] != from || ids[ids.len() - 1] != to { return .Some(said) }
+    for i in 1..ids.len() { if !o.m.links.any({ l => o.next(f, ids[i - 1], l) == .Some(ids[i].clone()) }) { return .Some(said) } }
+    .None
+}
+
+/// One random graph that changes twice, and random questions about it after each change.
+priv fn random_questions(mut t: std.Tape) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let p = draw_palette(mut t)
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    let o = Oracle { m: Model { nodes: Map.new(), links: [] }, steps: p.steps.clone() }
+    for _ in 0..3 {
+        if !edit(mut t, p, mut g, mut o.m)? { return .Some("edit") }
+        for _ in 0..6 {
+            let q = draw_query(mut t, p)
+            let copy = try { std.json.decode<Query>(std.json.encode(q))? } catch { std.json.Bad { .. } => return .Some("a question as JSON") }
+            if copy != q { return .Some("a question as JSON") }
+            let wrong = check_rows(mut t, mut g, o, q)? ?? check_ids(mut t, mut g, o, q)? ?? ""
+            if !wrong.is_empty() { return .Some("$wrong\n${std.json.encode(q)}\n${std.text.show(o.m)}") }
+        }
+        if check_visits(mut g, draw_query(mut t, p))? is .Some(wrong) { return .Some(wrong) }
+        for _ in 0..3 { if check_path(mut t, mut g, o)? is .Some(wrong) { return .Some(wrong) } }
+    }
+    .None
+}
+
+test "random questions get the same answers as the slow way" {
+    let proof = verify.check(name: "random_questions", seed: 20261223, trials: 300, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs } {
+            let got = try random_questions(mut t)
+            match got {
+                .Ok(.None) => true
+                .Ok(.Some(wrong)) => {
+                    dbg(wrong)
+                    false
+                }
+                .Err(e) => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+}
