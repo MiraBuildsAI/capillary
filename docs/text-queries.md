@@ -497,9 +497,9 @@ MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
 
 Every node has a text as its id. `n.id`, `id(n)` and `{id: '...'}` all mean that one, and an id can't change.
 
-A graph can also hold a property that is called `id`, from a file or from Blood code. While some node has one, a question with `n.id` could mean either. It's refused then, with the advice to write `id(n)`. A text can't read or change that property.
+A graph can also hold a property that is called `id`, from a file or from Blood code. While some node has one, a question with `n.id` could mean either. It's refused then, with the advice to write `id(n)`. A text can't read or change that property. `SET n = {...}` would take it away, so it's refused for a node that has one, and `SET n += {...}` works.
 
-Links have no id. There can be one link of each kind from one node to another.
+Links have no id. There can be one link of each kind from one node to another. If a link has a property that is called `id`, then `r.id` is that one, like any other property.
 
 ## What is different from Neo4j
 

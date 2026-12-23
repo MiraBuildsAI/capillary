@@ -149,6 +149,29 @@ test "a question with n.id is refused while a node has a property called id" {
     }
 }
 
+test "a text never takes away a property called id from a node without saying so" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "robot", labels: ["Robot"], props: [prop("id", .Int(7)), prop("name", .Text("Robbie"))] })])?
+        let before = picture_of(g)?
+        assert complaint(mut g, "MATCH (p) WHERE id(p) = 'robot' SET p.name = 'R', p = {age: 2}") == """
+            line 1, column 51: "robot" has a property that is called "id", and this would take it away. Write SET p += {...}, and it stays
+            MATCH (p) WHERE id(p) = 'robot' SET p.name = 'R', p = {age: 2}
+                                                              ^
+            """.trim()
+        for text in ["MATCH (`my p`:Robot) SET `my p` = {}", "MERGE (`my p`:Robot {id: 'robot'}) ON MATCH SET `my p` = {age: 2}"] { assert complaint(mut g, text).contains("Write SET `my p` += {...}, and it stays") }
+        assert picture_of(g)? == before
+        // With += it stays, and nodes without one don't mind.
+        assert changes_text(g.write("MATCH (p:Robot) SET p += {name: null, age: 2}")?) == "put (robot:Robot {id: 7, age: 2})\n"
+        assert changes_text(g.write("MATCH (p:Company) SET p = {age: 2}")?) == "put (acme:Company {age: 2})\n"
+        // A link has no id of its own, so there it's a property like any other.
+        assert changes_text(g.write("MATCH ({name: 'Sara'})-[r:knows]->({name: 'Ali'}) SET r = {id: 7, x: 1}")?) == "connect (sara)-[:knows {id: 7, x: 1}]->(ali)\n"
+        assert changes_text(g.write("MATCH ()-[r]->() WHERE r.id = 7 SET r = {x: 1}")?) == "connect (sara)-[:knows {x: 1}]->(ali)\n"
+        assert complaint(mut g, "MATCH ()-[r]->() RETURN id(r)").contains("a link has no id")
+    }
+}
+
 test "a text changes everything or nothing" {
     provide { std.sys.MemFs } {
         let g = office()?
