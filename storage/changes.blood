@@ -25,15 +25,25 @@ priv fn edit_of(node: NodeRef, kind: KindRef, other: NodeRef, at: u32) -> Edit {
 
 priv fn Edit.other(e: Edit) -> u32 { (e.link >> 32).to_u32() }
 
-/// A link in a list while the list changes, and where its properties are.
+/// Where the properties of a link are while its list changes.
+@derive(Copy, Eq)
+priv enum Source {
+    /// Among those of the waiting links.
+    New
+    /// In the record of the piece that is being changed, with their length, just as they were read.
+    Packed
+    /// In `ListWork.moved`, because the piece they were in is gone.
+    Moved
+}
+
+/// A link in a list while the list changes.
 @derive(Copy)
 priv struct Item {
     priv other: u32
-    /// How long the properties are, or [[FAR_LEN]].
+    /// How many bytes the properties take there, or [[FAR_LEN]].
     priv len: u32
     priv start: u64
-    /// They're among those read from the store, and not among those of the waiting links.
-    priv old: bool
+    priv source: Source
 }
 
 /// The other end keeps the properties.
@@ -48,11 +58,11 @@ priv struct ListWork {
     priv piece: std.bytes.Bytes = std.bytes.Bytes.new()
     priv props: PropsPiece = PropsPiece {}
     priv numbers: Vec<NodeRef> = []
-    /// The links in the piece as it was, and the properties they had.
+    /// The links in the piece as it was.
     priv before: Vec<Item> = []
-    priv old: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The links as they will be. Those of a piece that became small wait here for the next piece.
     priv items: Vec<Item> = []
+    priv moved: std.bytes.Bytes = std.bytes.Bytes.new()
     priv added: u64 = 0
     priv removed: u64 = 0
     /// The record that is being made.
@@ -81,10 +91,10 @@ priv fn change_lists(mut g: Graph, mut b: Builder, p: Pending, tag: u8, edits: [
 
 priv fn change_list(mut g: Graph, mut b: Builder, p: Pending, tag: u8, node: NodeRef, kind: KindRef, edits: [Edit]) needs { std.sys.Fs } fails { Error } {
     b.work.items.clear()
-    b.work.old.clear()
+    b.work.moved.clear()
     b.work.piece.clear()
-    // A node that is new in this write has no lists yet.
-    if node.number < g.next_node {
+    // A node or kind that is new in this write has no lists yet.
+    if node.number < g.next_node && kind.number < g.next_kind {
         set_list_key(mut b.work.key, tag, node, kind, LAST_PIECE)
         let _ = fetch(mut g, b.work.key, mut b.work.piece)?
     }
@@ -119,11 +129,12 @@ priv fn change_list(mut g: Graph, mut b: Builder, p: Pending, tag: u8, node: Nod
         if is_small(b.work.items, g.sizes) {
             delete_piece(mut b, tag, node, kind, highest, had_props)
             earlier -= 1
+            move_items(mut b.work)?
             continue
         }
         earlier = put_items(mut b, p, g.sizes, tag, node, kind, highest, earlier, had_props)?
         b.work.items.clear()
-        b.work.old.clear()
+        b.work.moved.clear()
     }
     if earlier != was { recount(mut g, mut b, tag, node, kind, earlier)? }
 }
@@ -147,20 +158,37 @@ priv fn seek_piece(g: Graph, mut w: ListWork, tag: u8, node: NodeRef, kind: Kind
 priv fn read_before(mut g: Graph, mut w: ListWork, tag: u8, node: NodeRef, kind: KindRef, highest: u32) needs { std.sys.Fs } fails { Error } {
     w.numbers.clear()
     w.before.clear()
-    if w.piece.is_empty() { return }
-    let at: u64 = 0
-    let head = read_count(w.piece.view_of(), mut at)?
-    if !unpack(w.piece.view_of(), at, mut w.numbers) { fail damaged("list of links") }
     w.props.bytes.clear()
+    let at: u64 = 0
+    let head = if w.piece.is_empty() { 0 } else { read_count(w.piece.view_of(), mut at)? }
+    if !unpack(w.piece.view_of(), at, mut w.numbers) { fail damaged("list of links") }
     if head & 1 == 1 {
         set_list_key(mut w.key, props_tag(tag), node, kind, highest)
         if !fetch(mut g, w.key, mut w.props.bytes)? { fail damaged("links") }
     }
     start_props(mut w.props)?
     for other in w.numbers {
-        let start = w.old.len()
-        let len = if next_props(mut w.props, mut w.old)? { (w.old.len() - start).to_u32() } else { FAR_LEN }
-        w.before.push(Item { other: other.number, len, start, old: true })
+        let start = w.props.at
+        let len = if w.props.bytes.is_empty() { 0 } else { read_count(w.props.bytes.view_of(), mut w.props.at)? }
+        if len > 1 { w.props.at += len }
+        w.before.push(Item { other: other.number, len: if len == 0 { 0 } else if len == FAR { FAR_LEN } else { (w.props.at - start).to_u32() }, start, source: .Packed })
+    }
+    if w.props.at > w.props.bytes.len() { fail damaged("links") }
+}
+
+/// Keeps the properties of the waiting items, because the record they are in is about to be replaced.
+priv fn move_items(mut w: ListWork) fails { Error } {
+    for i in 0..w.items.len() {
+        let item = w.items[i]
+        if item.source != .Packed { continue }
+        item.source = .Moved
+        if item.len > 0 && item.len != FAR_LEN {
+            w.props.at = item.start
+            item.start = w.moved.len()
+            let _ = next_props(mut w.props, mut w.moved)?
+            item.len = (w.moved.len() - item.start).to_u32()
+        }
+        w.items.items.set(i, item)
     }
 }
 
@@ -188,7 +216,7 @@ priv fn merge(mut w: ListWork, p: Pending, tag: u8, edits: [Edit], far_props: u6
             continue
         }
         let is_far = tag == 'i' && size - 1 > far_props
-        w.items.push(Item { other, len: if is_far { FAR_LEN } else { (size - 1).to_u32() }, start, old: false })
+        w.items.push(Item { other, len: if is_far { FAR_LEN } else { (size - 1).to_u32() }, start, source: .New })
         if !was { w.added += 1 }
     }
 }
@@ -267,30 +295,32 @@ priv fn pack_props(mut w: ListWork, p: Pending, from: u64, to: u64) fails { Erro
     w.names.clear()
     w.name_text.clear()
     w.links.clear()
-    for i in from..to {
+    let keep = keep_names(mut w)
+    let i = from
+    while i < to {
         let item = w.items[i]
+        i += 1
         if item.len == 0 { w.links.push_byte(0); continue }
         if item.len == FAR_LEN { push_count(mut w.links, FAR); continue }
-        w.one.clear()
         let end = item.start + item.len.to_u64()
-        let src = if item.old { w.old.view_range(item.start, end) } else { p.props.view_range(item.start, end) }
-        let at: u64 = 0
-        while at < src.len {
-            let name = read_sized(src, mut at)?
-            let k: u64 = 0
-            while k < w.names.len() && !std.bytes.eq(w.name_text.view_range(w.names[k].0, w.names[k].1), name) { k += 1 }
-            if k == w.names.len() && k < MAX_NAMES {
-                let start = w.name_text.len()
-                w.name_text.push_bytes(name)
-                w.names.push((start, w.name_text.len()))
+        if item.source == .Packed && keep {
+            // Links that follow each other there are copied together.
+            while i < to && w.items[i].source == .Packed && w.items[i].start == end && w.items[i].len > 0 && w.items[i].len != FAR_LEN {
+                end += w.items[i].len.to_u64()
+                i += 1
             }
-            if k < w.names.len() { push_count(mut w.one, k + 1) } else {
-                w.one.push_byte(0)
-                push_sized(mut w.one, name)
-            }
-            let value = at
-            skip_value(src, mut at)?
-            w.one.push_bytes(src[value..at])
+            w.links.push_bytes(w.props.bytes.view_range(item.start, end))
+            continue
+        }
+        w.one.clear()
+        if item.source == .Packed {
+            let all = std.bytes.Bytes.new()
+            w.props.at = item.start
+            let _ = next_props(mut w.props, mut all)?
+            pack_link(mut w.names, mut w.name_text, mut w.one, all.view_of())?
+        } else {
+            let src = if item.source == .New { p.props.view_range(item.start, end) } else { w.moved.view_range(item.start, end) }
+            pack_link(mut w.names, mut w.name_text, mut w.one, src)?
         }
         push_sized(mut w.links, w.one.view_of())
     }
@@ -298,6 +328,43 @@ priv fn pack_props(mut w: ListWork, p: Pending, from: u64, to: u64) fails { Erro
     push_count(mut w.out, w.names.len())
     for (start, end) in w.names { push_sized(mut w.out, w.name_text.view_range(start, end)) }
     w.out.push_bytes(w.links.view_of())
+}
+
+/// Starts with the names that the record had, so that links which didn't change can be copied as they
+/// are. Names that no link uses anymore stay there too, so it starts afresh once names take up more than
+/// a quarter of the record.
+priv fn keep_names(mut w: ListWork) -> bool {
+    let bytes: u64 = 0
+    for (start, end) in w.props.names { bytes += end - start }
+    if bytes == 0 || bytes * 4 > w.props.bytes.len() { return false }
+    for (start, end) in w.props.names {
+        let at = w.name_text.len()
+        w.name_text.push_bytes(w.props.bytes.view_range(start, end))
+        w.names.push((at, w.name_text.len()))
+    }
+    true
+}
+
+/// Writes the properties of one link, with the place of each name instead of the name.
+priv fn pack_link(mut names: Vec<(u64, u64)>, mut text: std.bytes.Bytes, mut out: std.bytes.Bytes, src: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < src.len {
+        let name = read_sized(src, mut at)?
+        let k: u64 = 0
+        while k < names.len() && !std.bytes.eq(text.view_range(names[k].0, names[k].1), name) { k += 1 }
+        if k == names.len() && k < MAX_NAMES {
+            let start = text.len()
+            text.push_bytes(name)
+            names.push((start, text.len()))
+        }
+        if k < names.len() { push_count(mut out, k + 1) } else {
+            out.push_byte(0)
+            push_sized(mut out, name)
+        }
+        let value = at
+        skip_value(src, mut at)?
+        out.push_bytes(src[value..at])
+    }
 }
 
 priv fn delete_piece(mut b: Builder, tag: u8, node: NodeRef, kind: KindRef, highest: u32, had_props: bool) {
