@@ -44,6 +44,11 @@ priv struct Range {
     priv to: std.bytes.Bytes
     /// Where the value starts in a key of the property index, or 0 in any other range.
     priv value_at: u64 = 0
+    /// Where the number of the node starts, when everything before it is the same in all of these keys.
+    /// Then the records are in the order of the nodes, and the range can be cut at any of them.
+    priv node_at: u64 = 0
+    /// How many nodes to go past at once, when that's known by now.
+    priv stride: u64 = 0
 }
 
 priv fn start_key(mut key: std.bytes.Bytes, tag: u8) {
@@ -111,7 +116,28 @@ priv fn everything_in(tag: u8) -> Range {
     range_under(move key)
 }
 
-priv fn all_nodes() -> Range { everything_in('n') }
+priv fn all_nodes() -> Range { by_node(everything_in('n')) }
+
+/// The same range, when every key in it goes on with the number of a node after what `from` has now.
+priv fn by_node(move r: Range) -> Range {
+    r.node_at = r.from.len()
+    r
+}
+
+/// The first number that can still come in a range that goes by node.
+priv fn node_from(r: Range) -> u32 {
+    if r.from.len() < r.node_at + 4 { return 0 }
+    let node = std.bytes.load_u32_be(r.from.view_of(), r.node_at)
+    // A scan that stopped goes on right after the last key.
+    if r.from.len() > r.node_at + 4 { node.saturating_add(1) } else { node }
+}
+
+/// Makes `key` the end of the part that comes before a node.
+priv fn set_cut(mut key: std.bytes.Bytes, r: Range, node: u32) {
+    key.clear()
+    key.push_bytes(r.from.view_range(0, r.node_at))
+    key.push_u32_be(node)
+}
 
 /// Every id, in order.
 priv fn all_ids() -> Range { everything_in('t') }
@@ -124,7 +150,7 @@ priv fn name_range(tag: u8, name: str) -> Range {
     range_under(move key)
 }
 
-priv fn label_range(label: str) -> Range { name_range('l', label) }
+priv fn label_range(label: str) -> Range { by_node(name_range('l', label)) }
 
 /// Every node that has the property.
 priv fn prop_range(name: str) -> Range {
@@ -160,6 +186,7 @@ priv fn value_range(name: str, op: Op, value: [u8]) -> Range {
         .Is => {
             r.from = move before
             r.to = move after
+            if whole { r.node_at = r.from.len() }
         }
         .Less => r.to = if whole { move before } else { move after }
         .AtMost => r.to = move after
@@ -184,6 +211,7 @@ priv fn text_range(name: str, text: str) -> Range {
 
 /// Keeps only what is in both ranges. They have to be ranges of the same property.
 priv fn narrow(mut r: Range, other: Range) {
+    if other.node_at > 0 { r.node_at = other.node_at }
     if std.bytes.cmp(other.from, r.from) is .Greater { r.from = other.from.clone() }
     if std.bytes.cmp(other.to, r.to) is .Less { r.to = other.to.clone() }
 }
@@ -191,6 +219,8 @@ priv fn narrow(mut r: Range, other: Range) {
 priv fn is_done(r: Range) -> bool { !(std.bytes.cmp(r.from, r.to) is .Less) }
 
 /// Visits up to `max` records and returns how many. A visit that returns false is the last one.
+///
+/// This copies every record. [[sweep]] doesn't, so it's for when nobody knows how much there is.
 priv fn scan(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> Result<bool, Error>) -> u64 needs { std.sys.Fs } fails { Error } {
     if max == 0 || is_done(r) { return 0 }
     let n: u64 = 0
@@ -218,9 +248,54 @@ priv fn scan(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> Result<boo
     n
 }
 
-/// Visits every record in the range, until a visit fails.
-priv fn each_record(g: Graph, move r: Range, visit: ([u8], [u8]) -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
-    let _ = scan(g, mut r, std.u64.MAX, { k, v => visit(k, v)?; .Ok(true) })?
+/// Whether records can be read where they are. Otherwise `kv` has to copy each of them.
+priv fn is_in_place(g: Graph) -> bool { g.sizes.in_place ?? g.settled }
+
+/// Like [[scan]] for the part of a range that comes before `cut`, but it reads the records where they are,
+/// which is much faster. It can't stop early, so what comes after the last visit still goes by unseen.
+/// That takes little time for each record, but there may only be so many of them before `cut`.
+priv fn sweep(g: Graph, mut r: Range, cut: [u8], max: u64, visit: ([u8], [u8]) -> Result<bool, Error>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let to: [u8] = if std.bytes.cmp(cut, r.to) is .Less { cut } else { r.to.view_of() }
+    if max == 0 || !(std.bytes.cmp(r.from, to) is .Less) { return 0 }
+    if !is_in_place(g) {
+        let part = Range { from: std.mem.take(mut r.from), to: std.bytes.Bytes.new() }
+        part.to.push_bytes(to)
+        let n = scan(g, mut part, max, visit)?
+        r.from = move part.from
+        return n
+    }
+    let n: u64 = 0
+    let is_over: bool = false
+    let next = std.bytes.Bytes.new()
+    let wrong: Option<Error> = .None
+    let _ = try {
+        g.db.scan_each(.Some(r.from.view_of()), .Some(to), { k, v =>
+            if !is_over {
+                n += 1
+                match visit(k, v) {
+                    .Ok(more) => is_over = !more || n == max
+                    .Err(e) => {
+                        wrong = .Some(e)
+                        is_over = true
+                    }
+                }
+                if is_over {
+                    next.push_bytes(k)
+                    next.push_byte(0)
+                }
+            }
+        })?
+    } catch { e => fail .Storage { cause: e } }
+    if wrong is .Some(e) { fail e }
+    r.from.clear()
+    r.from.push_bytes(if next.is_empty() { to } else { next.view_of() })
+    n
+}
+
+/// Visits every record in the range, until a visit fails, and returns how many there were.
+priv fn each_record(g: Graph, move r: Range, visit: ([u8], [u8]) -> Result<(), Error>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let to = r.to.clone()
+    sweep(g, mut r, to.view_of(), std.u64.MAX, { k, v => visit(k, v)?; .Ok(true) })?
 }
 
 /// Reads one record into `out` and says whether it was there.

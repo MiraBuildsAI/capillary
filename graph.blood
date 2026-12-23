@@ -15,6 +15,8 @@ pub linear struct Graph {
     priv next_kind: u32 = 1
     /// The log that `kv` wrote to when its files were last mapped.
     priv log: u32 = 0
+    /// Nothing waits in the memory of `kv`, so it can read records where they are in its files.
+    priv settled: bool = false
     priv sizes: Sizes = Sizes {}
     /// Whether some node has a property that is called `id`, once a text wanted to know.
     priv has_id_prop: Option<bool> = .None
@@ -35,8 +37,12 @@ priv struct Sizes {
     priv look: u64 = 64
     /// When a question may stop early, it takes the first index that is longer than this.
     priv long_look: u64 = 1000
-    /// How many nodes a sweep has to find to be worth its start.
-    priv sweep: u64 = 32
+    /// How many nodes that nobody asked for may go by to read the next one without looking it up.
+    priv gap: u64 = 16
+    /// How many nodes in a row are read together when `kv` has to copy each of them.
+    priv run: u64 = 16
+    /// Whether to read records where they are, or `.None` to do that whenever `kv` can.
+    priv in_place: Option<bool> = .None
     /// How many answers may wait beyond those that were asked for, before the worst are dropped.
     priv spare: u64 = 512
     /// Records that are read together stop when they hold this many bytes, although one can be bigger.
@@ -63,6 +69,7 @@ priv fn open_graph(dir: str, config: kv.Config) -> Graph needs { std.sys.Fs } fa
     let db = try { kv.KvDb.open_mapped(dir, config)? } catch { e => fail .Storage { cause: e } }
     let g = Graph { db: move db }
     g.log = g.db.stats().wal_id
+    g.settled = g.db.stats().mem_entries == 0
     try {
         check_version(mut g)?
         read_memory(mut g)?
@@ -106,9 +113,8 @@ pub fn Graph.link(mut g: Graph, from: str, kind: str, to: str) -> Option<Link> n
 /// The ids of every node with this label, sorted.
 pub fn Graph.labelled(g: Graph, label: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     check_name(label)?
-    let range = label_range(label)
     let hits: Vec<Hit> = []
-    let _ = next_nodes(g, mut range, std.u64.MAX, mut hits)?
+    all_in(g, label_range(label), mut hits)?
     let nodes: Vec<NodeRef> = [hit.node for hit in hits]
     sorted_ids(g, nodes)?
 }
@@ -119,9 +125,8 @@ pub fn Graph.find(mut g: Graph, name: str, value: Value) -> Vec<str> needs { std
     check_name(name)?
     check_value(value)?
     let want = sorted_value(value)?
-    let range = value_range(name, .Is, want.view_of())
     let hits: Vec<Hit> = []
-    let _ = next_nodes(g, mut range, std.u64.MAX, mut hits)?
+    all_in(g, value_range(name, .Is, want.view_of()), mut hits)?
     let out: Vec<NodeRef> = []
     for hit in hits { if hit.sure || holds_value(mut g, hit.node, name, want)? { out.push(hit.node) } }
     sorted_ids(g, out)?

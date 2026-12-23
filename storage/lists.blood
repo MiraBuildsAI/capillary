@@ -213,8 +213,9 @@ priv struct LinkRange {
     priv kind: Option<KindRef>
     priv back: bool
     priv started: bool = false
-    /// The pieces that weren't read yet.
+    /// The pieces that weren't read yet, and how many the list has when that's known.
     priv left: Option<Range> = .None
+    priv pieces: u64 = std.u64.MAX
     priv order: PieceOrder = PieceOrder {}
     priv over: bool = false
 }
@@ -292,6 +293,9 @@ priv fn next_links(mut g: Graph, mut r: LinkRange, max: u64, with_kinds: bool, w
     into.others.len()
 }
 
+/// So many pieces are read where they are, also when only the first of them are needed now.
+priv const FEW_PIECES: u64 = 256
+
 /// Reads the next pieces, until they hold `want` links.
 priv fn read_pieces(mut g: Graph, mut r: LinkRange, want: u64, mut into: Links) needs { std.sys.Fs } fails { Error } {
     into.read.clear()
@@ -309,14 +313,26 @@ priv fn read_pieces(mut g: Graph, mut r: LinkRange, want: u64, mut into: Links) 
             let (earlier, _) = read_head(into.record.view_of(), mut at, LAST_PIECE)?
             if earlier == 0 { return add_piece(g, mut r.order, mut into.read, mut into.pieces, into.key.view_of(), into.record.view_of())? }
             r.left = .Some(pieces_of(tag, r.node, kind))
+            r.pieces = earlier + 1
         } else { r.left = .Some(lists_of(tag, r.node)) }
     }
     let .Some(range) = std.mem.take(mut r.left) else { return }
-    let _ = scan(g, mut range, std.u64.MAX, { k, v => try {
-        add_piece(g, mut r.order, mut into.read, mut into.pieces, k, v)?
-        into.read.len() < want
-    } })?
+    let cut = range.to.clone()
+    // Going past the pieces that have to wait takes less time than copying the others does.
+    if r.pieces.saturating_sub(r.order.pieces) <= FEW_PIECES {
+        let _ = sweep(g, mut range, cut.view_of(), std.u64.MAX, { k, v => read_into(g, mut r.order, mut into, k, v, want) })?
+    } else {
+        let _ = scan(g, mut range, std.u64.MAX, { k, v => read_into(g, mut r.order, mut into, k, v, want) })?
+    }
     if is_done(range) { end_pieces(r.order)? } else { r.left = .Some(move range) }
+}
+
+/// Reads one piece, and says whether there's room for another one.
+priv fn read_into(g: Graph, mut o: PieceOrder, mut into: Links, key: [u8], piece: [u8], want: u64) -> Result<bool, Error> {
+    try {
+        add_piece(g, mut o, mut into.read, mut into.pieces, key, piece)?
+        into.read.len() < want
+    }
 }
 
 /// Adds the numbers of one piece to `read`.

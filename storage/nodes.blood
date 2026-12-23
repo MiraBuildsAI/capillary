@@ -6,19 +6,60 @@ namespace capillary
 @derive(Copy)
 priv struct Hit { priv node: NodeRef, priv sure: bool }
 
-/// Adds the next nodes in the range, at most `max`, and returns how many.
+/// Adds the next nodes in the range, at most `max`, and returns how many. There may be none although the
+/// range isn't over yet.
 priv fn next_nodes(g: Graph, mut r: Range, max: u64, mut into: Vec<Hit>) -> u64 needs { std.sys.Fs } fails { Error } {
-    let head = r.value_at
     let first = into.len()
-    let n = scan(g, mut r, max, { k, _ => try {
-        let node = node_found(k)?
-        if k.len < head + AFTER_VALUE { fail damaged("index") }
-        into.push(Hit { node, sure: head == 0 || k.len - AFTER_VALUE - head < MAX_INDEXED })
+    let head = r.value_at
+    let n = next_entries(g, mut r, max, { k, _ => add_hit(k, head, mut into) })?
+    check_hits(g, into, first)?
+    n
+}
+
+/// Adds every node in the range.
+priv fn all_in(g: Graph, move r: Range, mut into: Vec<Hit>) needs { std.sys.Fs } fails { Error } {
+    let first = into.len()
+    let head = r.value_at
+    let _ = each_record(g, move r, { k, _ => if add_hit(k, head, mut into) is .Err(e) { .Err(e) } else { .Ok(()) } })?
+    check_hits(g, into, first)?
+}
+
+priv fn add_hit(key: [u8], head: u64, mut into: Vec<Hit>) -> Result<bool, Error> {
+    try {
+        let node = node_found(key)?
+        if key.len < head + AFTER_VALUE { fail damaged("index") }
+        into.push(Hit { node, sure: head == 0 || key.len - AFTER_VALUE - head < MAX_INDEXED })
         true
-    } })?
-    // In a loop of its own the processor fetches many ids from memory at once. During the scan it would
-    // wait for each.
-    for i in first..into.len() { if !is_node(g.ids, into[i].node) { fail damaged("index") } }
+    }
+}
+
+/// In a loop of its own the processor fetches many ids from memory at once. During the scan it would wait
+/// for each.
+priv fn check_hits(g: Graph, hits: Vec<Hit>, first: u64) fails { Error } { for i in first..hits.len() { if !is_node(g.ids, hits[i].node) { fail damaged("index") } } }
+
+/// Visits the next entries of an index, at most `max`, and returns how many. There may be none although
+/// the range isn't over yet.
+///
+/// A range that goes by node is cut after a few nodes at a time, and after more of them when only few of
+/// them are in it.
+priv fn next_entries(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> Result<bool, Error>) -> u64 needs { std.sys.Fs } fails { Error } {
+    if r.node_at == 0 || !is_in_place(g) { return scan(g, mut r, max, visit)? }
+    let cut = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let passed: u64 = 0
+    while n < max && passed < g.sizes.entries && !is_done(r) {
+        let stride = std.num.min(std.num.max(r.stride, max - n), g.sizes.entries)
+        let is_last: bool = true
+        if after_nodes(g.ids, node_from(r), stride) is .Some(node) {
+            set_cut(mut cut, r, node)
+            is_last = false
+        }
+        let to: [u8] = if is_last { r.to.view_of() } else { cut.view_of() }
+        let found = sweep(g, mut r, to, max - n, visit)?
+        n += found
+        passed += stride
+        r.stride = if found * 8 < stride { stride * 8 } else { stride / 2 }
+    }
     n
 }
 
@@ -43,10 +84,12 @@ priv fn clear_records(mut r: Records) {
     r.ends.clear()
 }
 
-/// Adds the record of the next nodes in a range from [[all_nodes]], at most `max`, and returns how
+/// Adds the records of the next nodes in a range from [[all_nodes]], at most `max`, and returns how
 /// many. It stops early once the records have `most` bytes.
 priv fn next_records(g: Graph, mut r: Range, max: u64, most: u64, mut into: Vec<Hit>, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
-    scan(g, mut r, max, { k, v => try {
+    let cut = std.bytes.Bytes.new()
+    if after_nodes(g.ids, node_from(r), max) is .Some(node) { set_cut(mut cut, r, node) } else { cut.push_bytes(r.to.view_of()) }
+    sweep(g, mut r, cut.view_of(), max, { k, v => try {
         let node = node_in(k)?
         if !is_node(g.ids, node) { fail damaged("node") }
         into.push(Hit { node, sure: true })
@@ -66,48 +109,52 @@ priv fn read_node(mut g: Graph, node: NodeRef, mut out: std.bytes.Bytes) needs {
 /// them, unless their records have `most` bytes before that.
 priv fn read_nodes(mut g: Graph, nodes: [NodeRef], most: u64, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
     let done: u64 = 0
-    // Reading on is about ten times faster than looking up the next one, but starting costs as much as
-    // ten lookups. So it goes on for as long as that pays off.
-    while nodes.len - done >= g.sizes.sweep && into.bytes.len() < most {
-        let n = sweep(g, nodes[done..nodes.len], most, mut into)?
-        done += n
-        if n < g.sizes.sweep { break }
-    }
     let key = std.bytes.Bytes.new()
     let found = std.bytes.Bytes.new()
-    let first = done
+    let run: u64 = 0
     while done < nodes.len && (done == 0 || into.bytes.len() < most) {
-        // Many links to one node often come one after the other.
-        if done == first || nodes[done] != nodes[done - 1] {
-            set_node_key(mut key, nodes[done])
-            if !fetch(mut g, key, mut found)? { fail damaged("node") }
+        if done >= run {
+            run = end_of_run(g, nodes, done)
+            if run - done > 1 {
+                done += read_run(g, nodes[done..run], most, mut into)?
+                continue
+            }
         }
+        set_node_key(mut key, nodes[done])
+        if !fetch(mut g, key, mut found)? { fail damaged("node") }
         add_record(mut into, found.view_of())
         done += 1
     }
     done
 }
 
-/// How many nodes in a row that nobody asked for a sweep passes before it gives up.
-priv const MAX_PASSED: u64 = 8
+/// How far to read on from `nodes[from]` before the next one is better looked up. Finding a record takes as
+/// long as going past many others, unless `kv` has to copy those.
+priv fn end_of_run(g: Graph, nodes: [NodeRef], from: u64) -> u64 {
+    let in_place = is_in_place(g)
+    let gap: u64 = if in_place { g.sizes.gap } else { 1 }
+    let to = from + 1
+    while to < nodes.len && to - from < g.sizes.batch && nodes[to].number >= nodes[to - 1].number && (nodes[to].number - nodes[to - 1].number).to_u64() <= gap { to += 1 }
+    if in_place || to - from >= g.sizes.run { to } else { from + 1 }
+}
 
-/// Reads on from the first of these nodes, and adds the records of those that come next. Returns how
-/// many of them it found, which is fewer when they aren't in order or far apart.
-priv fn sweep(g: Graph, nodes: [NodeRef], most: u64, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
-    let done: u64 = 0
-    let passed: u64 = 0
+/// Adds the records of nodes in order, with a scan from the first to the last of them.
+priv fn read_run(g: Graph, nodes: [NodeRef], most: u64, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
     let range = all_nodes()
     set_node_key(mut range.from, nodes[0])
-    let _ = scan(g, mut range, std.u64.MAX, { k, v => try {
-        passed += 1
+    let cut = std.bytes.Bytes.new()
+    set_cut(mut cut, range, nodes[nodes.len - 1].number + 1)
+    let done: u64 = 0
+    let _ = sweep(g, mut range, cut.view_of(), std.u64.MAX, { k, v => try {
         let node = node_in(k)?
         while done < nodes.len && node == nodes[done] && into.bytes.len() < most {
             add_record(mut into, v)
             done += 1
-            passed = 0
         }
-        done < nodes.len && passed <= MAX_PASSED && into.bytes.len() < most
+        if done < nodes.len && node.number > nodes[done].number { fail damaged("node") }
+        done < nodes.len && into.bytes.len() < most
     } })?
+    if done < nodes.len && into.bytes.len() < most { fail damaged("node") }
     done
 }
 
