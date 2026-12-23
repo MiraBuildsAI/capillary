@@ -1,0 +1,137 @@
+/// Questions about a graph. A [[Query]] is plain data: it says where to start and which steps to
+/// take, and `Graph.ask` follows them.
+///
+/// ```blood
+/// // Who does Sara know that works at Acme?
+/// g.ask(Query.at("sara").out("knows").linked("works_at", "acme"))?
+/// ```
+namespace capillary
+
+@derive(Eq, Show, std.Json)
+pub enum Start {
+    Id(str)
+    /// Every node with this label.
+    Label(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Step {
+    /// Follow links of this kind forwards.
+    Out { kind: str }
+    /// Follow links of this kind backwards.
+    Back { kind: str }
+    /// Everything between 1 and `hops` links of this kind away. Each node is visited once, so a
+    /// loop in the graph can't make this grow without end.
+    Reach { kind: str, hops: u64 }
+    /// Keep only nodes with this label.
+    Labelled { label: str }
+    /// Keep only nodes that have this link.
+    Linked { kind: str, to: str }
+    /// Keep only nodes whose property has exactly this value.
+    With { name: str, value: Value }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Query { pub start: Start, pub steps: Vec<Step> = [] }
+
+pub fn Query.at(id: str) -> Query { Query { start: .Id(id.clone()) } }
+
+pub fn Query.all(label: str) -> Query { Query { start: .Label(label.clone()) } }
+
+priv fn then(move q: Query, move step: Step) -> Query {
+    q.steps.push(move step)
+    q
+}
+
+pub fn Query.out(move q: Query, kind: str) -> Query { then(move q, .Out { kind: kind.clone() }) }
+
+pub fn Query.back(move q: Query, kind: str) -> Query { then(move q, .Back { kind: kind.clone() }) }
+
+pub fn Query.reach(move q: Query, kind: str, hops: u64) -> Query { then(move q, .Reach { kind: kind.clone(), hops }) }
+
+pub fn Query.with(move q: Query, name: str, move value: Value) -> Query { then(move q, .With { name: name.clone(), value: move value }) }
+
+pub fn Query.labelled(move q: Query, label: str) -> Query { then(move q, .Labelled { label: label.clone() }) }
+
+pub fn Query.linked(move q: Query, kind: str, to: str) -> Query { then(move q, .Linked { kind: kind.clone(), to: to.clone() }) }
+
+/// The ids that answer `q`, sorted, each one once. An unknown id or kind gives no answers.
+pub fn Graph.ask(mut g: Graph, q: Query) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let here: Vec<str> = match q.start {
+        .Id(id) => if g.node(id)? is .Some(_) { [id.clone()] } else { [] }
+        .Label(label) => g.labelled(label)?
+    }
+    for step in q.steps {
+        let next: Set<str> = Set.new()
+        if step is .Reach { kind, hops } {
+            here = reach(g, here, kind, hops)?
+            continue
+        }
+        for id in here {
+            match step {
+                .Out { kind } => for t in g.targets(id, kind)? { let _ = next.insert(t.clone()) }
+                .Back { kind } => for t in g.sources(id, kind)? { let _ = next.insert(t.clone()) }
+                .Labelled { label } => if g.node(id)? is .Some(n) && n.labels.contains(label) { let _ = next.insert(id.clone()) }
+                .With { name, value } => if g.node(id)? is .Some(n) && has_prop(n, name, value) { let _ = next.insert(id.clone()) }
+                .Reach { .. } => {}
+                .Linked { kind, to } => if g.link(id, kind, to)? is .Some(_) { let _ = next.insert(id.clone()) }
+            }
+        }
+        here = []
+        for id in next.items_view() { here.push(id.clone()) }
+    }
+    here.sort()
+    here
+}
+
+priv fn reach(g: Graph, start: [str], kind: str, hops: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let seen: Set<str> = Set.new()
+    let edge: Vec<str> = []
+    for id in start { edge.push(id.clone()) }
+    for _ in 0..hops {
+        let next: Vec<str> = []
+        for id in edge {
+            for t in g.targets(id, kind)? { if seen.insert(t.clone()) { next.push(t.clone()) } }
+        }
+        if next.is_empty() { break }
+        edge = move next
+    }
+    let out: Vec<str> = []
+    for id in seen.items_view() { out.push(id.clone()) }
+    out
+}
+
+/// The shortest way from `from` to `to` over links of this kind, both ends included, or `.None` when
+/// there is none within `hops` links.
+pub fn Graph.path(mut g: Graph, from: str, kind: str, to: str, hops: u64) -> Option<Vec<str>> needs { std.sys.Fs } fails { Error } {
+    if g.node(from)? is .None || g.node(to)? is .None { return .None }
+    if from == to { return .Some([from.clone()]) }
+    let came: Map<str, str> = Map.new()
+    let edge: Vec<str> = [from.clone()]
+    for _ in 0..hops {
+        let next: Vec<str> = []
+        for id in edge {
+            for t in g.targets(id, kind)? {
+                if t == from || came.contains(t) { continue }
+                came.insert(t.clone(), id.clone())
+                if t == to { return .Some(trace(came, from, to)) }
+                next.push(t.clone())
+            }
+        }
+        if next.is_empty() { return .None }
+        edge = move next
+    }
+    .None
+}
+
+priv fn trace(came: Map<str, str>, from: str, to: str) -> Vec<str> {
+    let back: Vec<str> = [to.clone()]
+    let at: str = to.clone()
+    while came.lookup(at) is .Some(prev) {
+        back.push(prev.clone())
+        at = prev.clone()
+        if at == from { break }
+    }
+    back.reverse()
+    back
+}

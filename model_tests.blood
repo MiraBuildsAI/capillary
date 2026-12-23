@@ -1,0 +1,163 @@
+/// Checks the graph against a slow, obvious copy of it, and against power loss.
+namespace capillary
+
+priv struct Model { nodes: Map<str, Node>, links: Vec<Link> }
+
+priv fn Model.apply(mut m: Model, change: Change) {
+    match change {
+        .Put(n) => m.nodes.insert(n.id.clone(), n.clone())
+        .Remove { id } => {
+            let _ = m.nodes.remove(id)
+            let kept: Vec<Link> = []
+            for l in m.links { if l.from != id && l.to != id { kept.push(l.clone()) } }
+            m.links = kept
+        }
+        .Connect(l) => if m.nodes.contains(l.from) && m.nodes.contains(l.to) && !m.links.contains(l) { m.links.push(l.clone()) }
+        .Disconnect { from, kind, to } => {
+            let kept: Vec<Link> = []
+            for l in m.links { if !(l.from == from && l.kind == kind && l.to == to) { kept.push(l.clone()) } }
+            m.links = kept
+        }
+    }
+}
+
+priv fn ids() -> Vec<str> { ["a", "b", "ab", "c"] }
+priv fn kinds() -> Vec<str> { ["k", "kk"] }
+priv fn labels() -> Vec<str> { ["T", "U"] }
+
+/// The last two are longer than a key keeps, and differ only at the very end.
+priv fn values() -> Vec<Value> {
+    let long = "x"
+    for _ in 0..9 { long = "$long$long" }
+    [.Int(1), .Text("1"), .Text("a\0b"), .Text("${long}1"), .Text("${long}2")]
+}
+
+priv fn choose(mut t: std.Tape, from: [str]) -> str { from[t.pick(from.len)].clone() }
+
+priv fn draw_node(mut t: std.Tape) -> Node {
+    let n = Node { id: choose(mut t, ids()) }
+    for label in labels() { if t.bool() { n.labels.push(label.clone()) } }
+    if t.bool() {
+        let all = values()
+        n.props.push(Prop { name: "p", value: all[t.pick(all.len())].clone() })
+    }
+    n
+}
+
+priv fn draw_change(mut t: std.Tape) -> Change {
+    match t.pick(6) {
+        0 | 1 => .Put(draw_node(mut t))
+        2 | 3 => .Connect(Link { from: choose(mut t, ids()), kind: choose(mut t, kinds()), to: choose(mut t, ids()) })
+        4 => .Disconnect { from: choose(mut t, ids()), kind: choose(mut t, kinds()), to: choose(mut t, ids()) }
+        _ => .Remove { id: choose(mut t, ids()) }
+    }
+}
+
+/// Every answer the graph gives, compared with the model's.
+priv fn agrees(mut g: Graph, m: Model) -> bool needs { std.sys.Fs } fails { Error } {
+    for id in ids() {
+        if g.node(id)? != m.nodes.lookup(id) { return false }
+        for kind in kinds() {
+            let to: Vec<str> = []
+            let from: Vec<str> = []
+            for l in m.links {
+                if l.kind == kind && l.from == id { to.push(l.to.clone()) }
+                if l.kind == kind && l.to == id { from.push(l.from.clone()) }
+            }
+            to.sort()
+            from.sort()
+            if g.targets(id, kind)? != to || g.sources(id, kind)? != from { return false }
+        }
+    }
+    for label in labels() {
+        let want: Vec<str> = []
+        for id in ids() { if m.nodes.lookup(id) is .Some(n) && n.labels.contains(label) { want.push(id.clone()) } }
+        want.sort()
+        if g.labelled(label)? != want { return false }
+    }
+    for value in values() {
+        let want: Vec<str> = []
+        for id in ids() { if m.nodes.lookup(id) is .Some(n) && has_prop(n, "p", value) { want.push(id.clone()) } }
+        want.sort()
+        if g.find("p", value)? != want { return false }
+    }
+    true
+}
+
+priv fn random_run(mut t: std.Tape, mut m: Model) -> bool needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    if !agrees(mut g, m)? { return false }
+    for _ in 0..12 {
+        let change = draw_change(mut t)
+        // Linking to a missing node is refused, and the model skips it too.
+        let refused: Option<Error> = (try g.apply(change)).err()
+        if refused is .Some(e) && !(e is .NoSuchNode { .. }) { fail e }
+        m.apply(change)
+        if !agrees(mut g, m)? { return false }
+    }
+    true
+}
+
+test "random edits match a simple model, also after reopening" {
+    let proof = verify.check(name: "random_edits", seed: 20261223, trials: 60, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs } {
+            let m = Model { nodes: Map.new(), links: [] }
+            (try random_run(mut t, mut m)).ok() == .Some(true) && (try random_run(mut t, mut m)).ok() == .Some(true)
+        }
+    }
+    proof.assert_ok()
+}
+
+/// Removes `b`, which has links on both sides, on a disk that is about to fail.
+priv fn remove_b() -> bool needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    g.apply(.Remove { id: "b" })?
+    true
+}
+
+priv fn seed_graph() needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    for id in ["a", "b", "c"] { g.put(id, "T")? }
+    g.connect("a", "k", "b")?
+    g.connect("b", "k", "c")?
+    g.connect("c", "kk", "b")?
+}
+
+/// 0: all of the removal is there. 1: none of it is. 2: something in between, which must not happen.
+priv fn after_crash() -> u64 needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    let before = Model { nodes: Map.new(), links: [] }
+    for id in ["a", "b", "c"] { before.apply(.Put(Node { id: id.clone(), labels: ["T"] })) }
+    before.apply(.Connect(Link { from: "a", kind: "k", to: "b" }))
+    before.apply(.Connect(Link { from: "b", kind: "k", to: "c" }))
+    before.apply(.Connect(Link { from: "c", kind: "kk", to: "b" }))
+    if agrees(mut g, before)? { return 1 }
+    before.apply(.Remove { id: "b" })
+    if agrees(mut g, before)? { 0 } else { 2 }
+}
+
+test "power loss at any disk write leaves the removal whole or undone" (seed: u64) {
+    let whole: u64 = 0
+    let undone: u64 = 0
+    // Filling the graph takes about 30 disk writes and the removal about 3, so this passes both.
+    for at in 1..=40 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            seed_graph()?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            // Any failure here is the power going out.
+            let finished: bool = (try remove_b()).ok() ?? false
+            std.sim.Disk.crash(seed * 100 + at)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let state = after_crash()?
+            assert state != 2
+            // A removal that reported success must survive the power loss.
+            assert !(finished && state == 1)
+            if state == 0 { whole += 1 } else { undone += 1 }
+        }
+    }
+    assert whole > 0 && undone > 0
+}

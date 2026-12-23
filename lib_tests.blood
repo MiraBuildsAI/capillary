@@ -1,0 +1,170 @@
+namespace capillary
+
+/// Sara knows Ali and Mina, both of whom work, but at different places.
+priv fn people(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    for id in ["sara", "ali", "mina"] { g.put(id, "Person")? }
+    for id in ["acme", "globex"] { g.put(id, "Company")? }
+    g.connect("sara", "knows", "ali")?
+    g.connect("sara", "knows", "mina")?
+    g.connect("ali", "works_at", "acme")?
+    g.connect("mina", "works_at", "globex")?
+}
+
+test "answers who Sara knows at Acme" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        people(mut g)?
+        assert g.ask(Query.at("sara").out("knows").linked("works_at", "acme"))? == ["ali"]
+        assert g.ask(Query.at("sara").out("knows").out("works_at"))? == ["acme", "globex"]
+        assert g.ask(Query.at("acme").back("works_at").back("knows"))? == ["sara"]
+        assert g.ask(Query.all("Person"))? == ["ali", "mina", "sara"]
+        assert g.ask(Query.at("sara").out("knows").labelled("Company"))?.is_empty()
+        assert g.ask(Query.at("nobody").out("knows"))?.is_empty()
+    }
+}
+
+priv fn write_and_close(dir: str) needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open(dir)?
+    defer g.close_quiet()
+    people(mut g)?
+    g.apply(.Connect(Link { from: "ali", kind: "knows", to: "mina", props: [Prop { name: "since", value: .Int(2019) }] }))?
+}
+
+test "keeps everything after closing" {
+    provide { std.sys.MemFs } {
+        write_and_close("/g")?
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        assert g.targets("sara", "knows")? == ["ali", "mina"]
+        let props: Vec<Prop> = if g.link("ali", "knows", "mina")? is .Some(l) { l.props.clone() } else { [] }
+        assert props == [Prop { name: "since", value: .Int(2019) }]
+    }
+}
+
+test "removing a node removes its links on both sides" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        people(mut g)?
+        g.connect("ali", "knows", "ali")?
+        g.apply(.Remove { id: "ali" })?
+        assert g.targets("sara", "knows")? == ["mina"]
+        assert g.sources("acme", "works_at")?.is_empty()
+        assert g.labelled("Person")? == ["mina", "sara"]
+        g.put("ali", "Person")?
+        assert g.targets("ali", "works_at")?.is_empty()
+        assert g.sources("ali", "knows")?.is_empty()
+    }
+}
+
+test "a new label replaces the old one and keeps links" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        people(mut g)?
+        g.put("ali", "Robot")?
+        assert g.labelled("Person")? == ["mina", "sara"]
+        assert g.labelled("Robot")? == ["ali"]
+        assert g.targets("sara", "knows")? == ["ali", "mina"]
+    }
+}
+
+test "names that share a beginning stay apart" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        for id in ["a", "ab", "b", "bc"] { g.put(id, "T")? }
+        g.connect("a", "k", "b")?
+        g.connect("ab", "k", "bc")?
+        g.connect("a", "kk", "bc")?
+        assert g.targets("a", "k")? == ["b"]
+        assert g.sources("b", "k")? == ["a"]
+    }
+}
+
+test "a node can have several labels and be found by any property" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply(.Put(Node { id: "ali", labels: ["Person", "Doctor"], props: [Prop { name: "city", value: .Text("Leeds") }] }))?
+        g.apply(.Put(Node { id: "mina", labels: ["Person"], props: [Prop { name: "city", value: .Text("York") }] }))?
+        assert g.labelled("Doctor")? == ["ali"]
+        assert g.labelled("Person")? == ["ali", "mina"]
+        assert g.find("city", .Text("York"))? == ["mina"]
+        assert g.ask(Query.all("Person").with("city", .Text("Leeds")))? == ["ali"]
+        g.apply(.Put(Node { id: "ali", labels: ["Person"], props: [Prop { name: "city", value: .Text("York") }] }))?
+        assert g.labelled("Doctor")?.is_empty()
+        assert g.find("city", .Text("Leeds"))?.is_empty()
+        assert g.find("city", .Text("York"))? == ["ali", "mina"]
+    }
+}
+
+test "walks through loops end, and find the shortest way" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        for id in ["a", "b", "c", "d", "alone"] { g.put(id, "T")? }
+        // a and b point at each other, and d is three steps away or two through c.
+        g.connect("a", "k", "b")?
+        g.connect("b", "k", "a")?
+        g.connect("b", "k", "c")?
+        g.connect("a", "k", "c")?
+        g.connect("c", "k", "d")?
+        assert g.ask(Query.at("a").reach("k", 1))? == ["b", "c"]
+        assert g.ask(Query.at("a").reach("k", 1000000))? == ["a", "b", "c", "d"]
+        assert g.path("a", "k", "d", 9)? == .Some(["a", "c", "d"])
+        assert g.path("a", "k", "d", 1)? is .None
+        assert g.path("a", "k", "alone", 9)? is .None
+        assert g.path("a", "k", "a", 9)? == .Some(["a"])
+    }
+}
+
+test "a second program can't open the same graph and overwrite it" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        let second: Option<Error> = match (try Graph.open("/g")) {
+            .Ok(other) => {
+                other.close_quiet()
+                .None
+            }
+            .Err(e) => .Some(e)
+        }
+        assert second is .Some(.Storage { cause: kv.Error.Locked })
+        assert g.labelled("T")? == ["a"]
+    }
+}
+
+test "a tightly connected graph doesn't make a long walk explode" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // Every node links to every node, so there are 4 to the power of 1000 different routes.
+        for id in ["a", "b", "c", "d"] { g.put(id, "T")? }
+        for from in ["a", "b", "c", "d"] {
+            for to in ["a", "b", "c", "d"] { g.connect(from, "k", to)? }
+        }
+        assert g.ask(Query.at("a").reach("k", 1000))? == ["a", "b", "c", "d"]
+        assert g.path("a", "k", "d", 1000)? == .Some(["a", "d"])
+    }
+}
+
+priv fn failure(mut g: Graph, change: Change) -> Option<Error> needs { std.sys.Fs } {
+    (try g.apply(change)).err()
+}
+
+test "refuses bad names and links to nowhere" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        assert failure(mut g, .Put(Node { id: "", labels: ["T"] })) is .Some(.BadName { .. })
+        assert failure(mut g, .Put(Node { id: "x\0y", labels: ["T"] })) is .Some(.BadName { .. })
+        assert failure(mut g, .Connect(Link { from: "a", kind: "k", to: "b" })) is .Some(.NoSuchNode { .. })
+        assert failure(mut g, .Put(Node { id: "b", labels: ["T", "T"] })) is .Some(.Repeated { .. })
+        assert g.targets("a", "k")?.is_empty()
+        assert g.node("b")? is .None
+    }
+}

@@ -1,0 +1,256 @@
+/// A graph database that lives inside your program. It stores things and the links between them on
+/// disk, and answers questions about both.
+///
+/// Every edit is a [[Change]]. `Graph.apply` writes one change completely or not at all, so a crash
+/// can't leave half a link behind.
+namespace capillary
+
+/// The longest id, label or link kind, in bytes.
+pub const MAX_NAME: u64 = 1024
+
+@derive(Eq, Show, std.Json)
+pub enum Value {
+    Text(str)
+    Int(i64)
+    Bool(bool)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Prop { pub name: str, pub value: Value }
+
+/// A thing in the graph. `id` is yours to choose, and `labels` say what sorts of thing it is.
+@derive(Eq, Show, std.Json)
+pub struct Node { pub id: str, pub labels: Vec<str> = [], pub props: Vec<Prop> = [] }
+
+/// `from` points at `to`. There is at most one link of each `kind` between two things.
+@derive(Eq, Show, std.Json)
+pub struct Link { pub from: str, pub kind: str, pub to: str, pub props: Vec<Prop> = [] }
+
+@derive(Eq, Show, std.Json)
+pub enum Change {
+    /// Adds the node, or replaces the one with the same id.
+    Put(Node)
+    /// Removes the node and every link that touches it.
+    Remove { id: str }
+    /// Adds the link, or replaces its properties.
+    Connect(Link)
+    Disconnect { from: str, kind: str, to: str }
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// An id, label or kind is empty, longer than [[MAX_NAME]], or contains a zero byte.
+    BadName { name: str }
+    /// The same label or property name appears twice on one node or link.
+    Repeated { name: str }
+    /// A link needs both of its ends to exist first.
+    NoSuchNode { id: str }
+    /// A stored record can't be read.
+    Damaged { what: str }
+    Storage { cause: kv.Error }
+}
+
+/// An open graph. One program can hold a folder open at a time.
+pub linear struct Graph { priv db: kv.KvDb }
+
+// Five kinds of record share one sorted store. Parts of a key are separated by a zero byte, which no
+// name can contain, so a prefix never matches half a name.
+//   n id            the node
+//   l label id      finds nodes by label
+//   p name value id finds nodes by property, with the value as JSON, which never holds a zero byte
+//   o from kind to  the link
+//   i to kind from  finds links backwards
+priv fn node_key(id: str) -> Vec<u8> { std.bytes.of_str("n\0$id") }
+priv fn label_key(label: str, id: str) -> Vec<u8> { std.bytes.of_str("l\0$label\0$id") }
+priv fn prop_key(p: Prop, id: str) -> Vec<u8> { std.bytes.of_str("p\0${p.name}\0${short(p.value)}\0$id") }
+priv fn out_key(from: str, kind: str, to: str) -> Vec<u8> { std.bytes.of_str("o\0$from\0$kind\0$to") }
+priv fn in_key(from: str, kind: str, to: str) -> Vec<u8> { std.bytes.of_str("i\0$to\0$kind\0$from") }
+
+/// The longest piece of a property value that goes into a key. `Graph.find` checks the rest.
+priv const MAX_INDEXED: u64 = 256
+
+priv fn short(value: Value) -> str {
+    let text = std.json.encode(value)
+    if text.len() <= MAX_INDEXED { return text }
+    text[0..text.floor_char_boundary(MAX_INDEXED)].clone()
+}
+
+priv fn check_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > MAX_NAME || name.contains("\0") { fail .BadName { name: name.clone() } }
+}
+
+priv fn check_node(n: Node) fails { Error } {
+    check_name(n.id)?
+    let seen: Set<str> = Set.new()
+    for label in n.labels {
+        check_name(label)?
+        if !seen.insert(label.clone()) { fail .Repeated { name: label.clone() } }
+    }
+    check_props(n.props)?
+}
+
+priv fn check_props(props: [Prop]) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for p in props {
+        check_name(p.name)?
+        if !seen.insert(p.name.clone()) { fail .Repeated { name: p.name.clone() } }
+    }
+}
+
+priv fn check_link(from: str, kind: str, to: str) fails { Error } {
+    check_name(from)?
+    check_name(kind)?
+    check_name(to)?
+}
+
+pub fn Graph.open(dir: str) -> Graph needs { std.sys.Fs } fails { Error } {
+    let db = try { kv.KvDb.open(dir)? } catch { e => fail .Storage { cause: e } }
+    Graph { db: move db }
+}
+
+pub fn Graph.close(move g: Graph) needs { std.sys.Fs } fails { Error } {
+    let Graph { db } = move g
+    try { kv.KvDb.close(move db)? } catch { e => fail .Storage { cause: e } }
+}
+
+/// Closes the graph and ignores a failure. For `defer`.
+pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } {
+    let Graph { db } = move g
+    kv.KvDb.close_quiet(move db)
+}
+
+priv fn read(mut g: Graph, k: [u8]) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let found = try { g.db.get(k)? } catch { e => fail .Storage { cause: e } }
+    match found {
+        .None => .None
+        .Some(bytes) => try { .Some(std.text.from_utf8(bytes)?) } catch { Malformed { .. } => fail .Damaged { what: "text" } }
+    }
+}
+
+priv fn write(mut g: Graph, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Error } {
+    try { g.db.write_batch(batch)? } catch { e => fail .Storage { cause: e } }
+}
+
+/// The last part of every key that begins with `start`, in sorted order.
+priv fn tails(g: Graph, start: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let head = std.bytes.of_str(start)
+    let out: Vec<str> = []
+    let bad: bool = false
+    let _ = try {
+        g.db.scan_prefix_each(head, { k, _ =>
+            match (try std.text.from_utf8_slice(k[head.len()..k.len])) {
+                .Ok(s) => out.push(s.clone())
+                .Err(_) => bad = true
+            }
+        })?
+    } catch { e => fail .Storage { cause: e } }
+    if bad { fail .Damaged { what: "key" } }
+    out
+}
+
+pub fn Graph.node(mut g: Graph, id: str) -> Option<Node> needs { std.sys.Fs } fails { Error } {
+    match read(mut g, node_key(id))? {
+        .None => .None
+        .Some(text) => try { .Some(std.json.decode<Node>(text)?) } catch { std.json.Bad { .. } => fail .Damaged { what: "node $id" } }
+    }
+}
+
+pub fn Graph.link(mut g: Graph, from: str, kind: str, to: str) -> Option<Link> needs { std.sys.Fs } fails { Error } {
+    match read(mut g, out_key(from, kind, to))? {
+        .None => .None
+        .Some(text) => try { .Some(std.json.decode<Link>(text)?) } catch { std.json.Bad { .. } => fail .Damaged { what: "link $from $kind $to" } }
+    }
+}
+
+/// The ids of every node with this label, sorted.
+pub fn Graph.labelled(g: Graph, label: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { tails(g, "l\0$label\0")? }
+
+/// The ids of every node whose property `name` has exactly this value, sorted.
+pub fn Graph.find(mut g: Graph, name: str, value: Value) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let piece = short(value)
+    let ids = tails(g, "p\0$name\0$piece\0")?
+    if piece.len() < MAX_INDEXED - 3 { return ids }
+    // The value was cut short, so some of these may only share its beginning.
+    let same: Vec<str> = []
+    for id in ids {
+        if g.node(id)? is .Some(n) && has_prop(n, name, value) { same.push(id.clone()) }
+    }
+    same
+}
+
+priv fn has_prop(n: Node, name: str, value: Value) -> bool { n.props.any({ p => p.name == name && p.value == value }) }
+
+/// Where the links of this kind lead from `id`, sorted.
+pub fn Graph.targets(g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { tails(g, "o\0$id\0$kind\0")? }
+
+/// Which nodes point at `id` with a link of this kind, sorted.
+pub fn Graph.sources(g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { tails(g, "i\0$id\0$kind\0")? }
+
+priv fn need_node(mut g: Graph, id: str) needs { std.sys.Fs } fails { Error } {
+    if g.node(id)? is .None { fail .NoSuchNode { id: id.clone() } }
+}
+
+/// Writes one change, completely or not at all. Removing something that isn't there does nothing.
+pub fn Graph.apply(mut g: Graph, change: Change) needs { std.sys.Fs } fails { Error } {
+    let batch = kv.WriteBatch.new()
+    match change {
+        .Put(n) => {
+            check_node(n)?
+            if g.node(n.id)? is .Some(old) { forget(mut batch, old) }
+            batch.put(node_key(n.id), std.bytes.of_str(std.json.encode(n)))
+            for label in n.labels { batch.put(label_key(label, n.id), []) }
+            for p in n.props { batch.put(prop_key(p, n.id), []) }
+        }
+        .Remove { id } => {
+            let .Some(old) = g.node(id)? else { return }
+            batch.delete(node_key(id))
+            forget(mut batch, old)
+            for rest in tails(g, "o\0$id\0")? {
+                let (kind, other) = split_tail(rest)?
+                batch.delete(out_key(id, kind, other))
+                batch.delete(in_key(id, kind, other))
+            }
+            for rest in tails(g, "i\0$id\0")? {
+                let (kind, other) = split_tail(rest)?
+                batch.delete(in_key(other, kind, id))
+                batch.delete(out_key(other, kind, id))
+            }
+        }
+        .Connect(l) => {
+            check_link(l.from, l.kind, l.to)?
+            check_props(l.props)?
+            need_node(mut g, l.from)?
+            need_node(mut g, l.to)?
+            batch.put(out_key(l.from, l.kind, l.to), std.bytes.of_str(std.json.encode(l)))
+            batch.put(in_key(l.from, l.kind, l.to), [])
+        }
+        .Disconnect { from, kind, to } => {
+            check_link(from, kind, to)?
+            batch.delete(out_key(from, kind, to))
+            batch.delete(in_key(from, kind, to))
+        }
+    }
+    write(mut g, batch)?
+}
+
+/// Drops everything that finds this node by label or property.
+priv fn forget(mut batch: kv.WriteBatch, old: Node) {
+    for label in old.labels { batch.delete(label_key(label, old.id)) }
+    for p in old.props { batch.delete(prop_key(p, old.id)) }
+}
+
+/// Splits `kind`, zero byte, `id`.
+priv fn split_tail(rest: str) -> (str, str) fails { Error } {
+    let at = rest.find("\0") catch { NotFound { .. } => fail .Damaged { what: "key" } }
+    (rest[0..at].clone(), rest[at + 1..rest.len()].clone())
+}
+
+/// Adds or replaces a node with one label and no properties.
+pub fn Graph.put(mut g: Graph, id: str, label: str) needs { std.sys.Fs } fails { Error } {
+    g.apply(.Put(Node { id: id.clone(), labels: [label.clone()] }))?
+}
+
+/// Links two existing nodes, without properties.
+pub fn Graph.connect(mut g: Graph, from: str, kind: str, to: str) needs { std.sys.Fs } fails { Error } {
+    g.apply(.Connect(Link { from: from.clone(), kind: kind.clone(), to: to.clone() }))?
+}
