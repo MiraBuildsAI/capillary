@@ -1,0 +1,102 @@
+/// Turns conditions into filters, and what comes after `MATCH` into the steps of a [[Query]].
+namespace capillary
+
+/// A filter that is true when the condition is. `is_not` says that it's under a `NOT`.
+///
+/// Only what is true stays, so something unknown can be written as false, or as true under a `NOT`.
+priv fn filter_for(mut given: Given, c: Cond, is_not: bool) -> Filter fails { TextError } {
+    take_parts(mut given, c.at, 1)?
+    match c.what {
+        .Known(value) => known(value, is_not)
+        .Missing(term) => known(.Some(value_for(mut given, term)? is .None), is_not)
+        .Compare { spot, op, value } => {
+            let .Some(name) = spot.name else { return id_filter(value_for(mut given, value)?, given, value.at, is_not)? }
+            let .Some(value) = value_for(mut given, value)? else { return known(.None, is_not) }
+            match op {
+                .Is => .Is(name.clone(), value)
+                .Less => .Less(name.clone(), value)
+                .AtMost => .AtMost(name.clone(), value)
+                .More => .More(name.clone(), value)
+                .AtLeast => .AtLeast(name.clone(), value)
+            }
+        }
+        .Text { spot, op, value } => {
+            let name = spot.name.clone() ?? ""
+            let .Some(text) = text_for(mut given, value, "what comes here")? else { return known(.None, is_not) }
+            match op {
+                .StartsWith => .StartsWith(name, text)
+                .EndsWith => .EndsWith(name, text)
+                .Contains => .Contains(name, text)
+            }
+        }
+        .Among { spot, value } => {
+            let .Some(values) = values_for(mut given, value)? else { return known(.None, is_not) }
+            let any: Vec<Filter> = []
+            for item in values { any.push(if spot.name is .Some(name) { if item is .Some(v) { .Is(name.clone(), v.clone()) } else { known(.None, is_not) } } else { id_filter(item, given, value.at, is_not)? }) }
+            if any.len() == 1 { any.pop() ?? .Any([]) } else { .Any(move any) }
+        }
+        .Includes { spot, value } => {
+            let name = spot.name.clone() ?? ""
+            // Nothing is in an empty list, and whether `null` is in any other list is unknown.
+            let .Some(value) = value_for(mut given, value)? else { return if is_not { .Not(.Is(name, .List([]))) } else { .Any([]) } }
+            .Includes(name, value)
+        }
+        .Has(spot) => if spot.name is .Some(name) { .Has(name.clone()) } else { known(.Some(true), is_not) }
+        .Labelled { label, .. } => {
+            let .Some(label) = text_for(mut given, label, "a label")? else { return known(.None, is_not) }
+            .Labelled(label)
+        }
+        .Linked { kind, to, .. } => {
+            let .Some(to) = text_for(mut given, to, "an id")? else { return known(.Some(false), is_not) }
+            .Linked { kind: kind.clone(), to }
+        }
+        .Each { inner, .. } => filter_for(mut given, inner, is_not)?
+        .All(cs) => .All(filters_for(mut given, cs, is_not)?)
+        .Any(cs) => .Any(filters_for(mut given, cs, is_not)?)
+        .Not(inner) => .Not(filter_for(mut given, inner, !is_not)?)
+    }
+}
+
+priv fn filters_for(mut given: Given, cs: [Cond], is_not: bool) -> Vec<Filter> fails { TextError } {
+    let out: Vec<Filter> = []
+    for c in cs { out.push(filter_for(mut given, c, is_not)?) }
+    out
+}
+
+/// A filter for something that is the same for every node and link.
+priv fn known(value: Option<bool>, is_not: bool) -> Filter { if value ?? is_not { .All([]) } else { .Any([]) } }
+
+priv fn id_filter(value: Option<Value>, given: Given, at: u64, is_not: bool) -> Filter fails { TextError } {
+    match value {
+        .None => known(.None, is_not)
+        .Some(.Text(id)) => .Id(id.clone())
+        .Some(_) => fail wrong_at(given.text, at, "an id is always a text, like 'sara'")
+    }
+}
+
+/// The filter for conditions that all have to be true.
+priv fn filter_of(mut given: Given, tests: [Cond]) -> Filter fails { TextError } {
+    if tests.len == 1 { filter_for(mut given, tests[0], false)? } else { .All(filters_for(mut given, tests, false)?) }
+}
+
+/// The steps that find what comes after `MATCH`. What is used later gets its own name, except for the
+/// node at the end, which needs none.
+priv fn steps_for(mut given: Given, route: Route, things: [Thing]) -> Vec<Step> fails { TextError } {
+    let steps: Vec<Step> = []
+    for i in 0..route.stops.len() {
+        if i > 0 {
+            let step: view Move = route.moves[i - 1]
+            let name: Option<str> = if things[step.thing].used { .Some(things[step.thing].name.clone()) } else { .None }
+            take_parts(mut given, step.at, step.kinds.len())?
+            steps.push(.Follow(Follow { kinds: step.kinds.clone(), way: step.way, keep: filter_of(mut given, step.tests)?, name, hops: step.hops }))
+        }
+        let stop: view Stop = route.stops[i]
+        if !stop.tests.is_empty() { steps.push(.Keep(filter_of(mut given, stop.tests)?)) }
+        if things[stop.thing].used && i + 1 < route.stops.len() { steps.push(.Name(things[stop.thing].name.clone())) }
+        if steps.len() > MAX_STEPS { fail wrong_at(given.text, stop.at, "a question can't have more than $MAX_STEPS steps, and each link, each node with conditions and each name that is used later is one") }
+    }
+    steps
+}
+
+/// Fails when the question is too big to run, so that this error has a place in the text too.
+priv fn check_size(given: Given, q: Query) fails { TextError } { if size_of(q) > MAX_PARTS { fail wrong_at(given.text, given.most_at, too_many_parts()) } }

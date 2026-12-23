@@ -1,0 +1,317 @@
+/// Writes random questions as text, and checks that the answers are the same as those that are worked out
+/// the slow way for the question itself.
+namespace capillary
+
+/// A text while it's written, with the values for its parameters.
+priv struct Pen { priv params: Vec<Param> = [] }
+
+/// One of several ways to write the same thing.
+priv fn some_way(mut t: std.Tape, ways: Vec<str>) -> str { choose(mut t, ways) }
+
+/// Upper or lower case, because Cypher doesn't mind.
+priv fn word(mut t: std.Tape, text: str) -> str { if t.pick(4) == 0 { std.text.ascii_lower_str(text) } else { text.clone() } }
+
+priv fn space(mut t: std.Tape) -> str { some_way(mut t, [" ", " ", " ", "  ", "\n", "\t", " /* a ' note */ ", " // RETURN x\n", "\u{A0}"]) }
+
+/// Nothing, or space where none is needed.
+priv fn gap(mut t: std.Tape) -> str { if t.pick(8) == 0 { space(mut t) } else { "" } }
+
+priv fn name_text(mut t: std.Tape, name: str) -> str { if t.pick(4) == 0 { "`$name`" } else { name.clone() } }
+
+priv fn text_literal(mut t: std.Tape, text: str) -> str {
+    let mark = if t.bool() { "'" } else { "\"" }
+    let out = mark.clone()
+    for c in text.chars() {
+        if c == '\\' { out.push("\\\\") } else if c == '\'' || c == '"' { out.push("\\"); out.push_scalar(c) } else if text.len() < 20 && t.pick(4) == 0 { out.push("\\U${std.text.fmt_hex_u64(c.to_u64(), 8)}") } else { out.push_scalar(c) }
+    }
+    out.push(mark)
+    out
+}
+
+priv fn literal(mut t: std.Tape, value: Value) -> str {
+    match value {
+        .Text(s) => text_literal(mut t, s)
+        .Int(n) => "$n"
+        .Float(x) => float_text(x)
+        .Bool(b) => word(mut t, if b { "TRUE" } else { "FALSE" })
+        .Date(d) => "date(${gap(mut t)}'${d.to_str()}')"
+        .List(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(literal(mut t, item)) }
+            "[${gap(mut t)}${std.text.join(parts, ", ")}]"
+        }
+    }
+}
+
+priv fn term_text(mut t: std.Tape, mut pen: Pen, value: Value) -> str {
+    if t.pick(3) > 0 { return literal(mut t, value) }
+    let name = "v${pen.params.len()}"
+    pen.params.push(Param.new(name, value.clone()))
+    "$$${name_text(mut t, name)}"
+}
+
+/// Two sides with a sign between them, or the other way around.
+priv fn sides(mut t: std.Tape, left: str, sign: str, flipped: str, right: str) -> str {
+    let (a, b) = (gap(mut t), gap(mut t))
+    if t.pick(3) == 0 { "$right$a$flipped$b$left" } else { "$left$a$sign$b$right" }
+}
+
+/// A filter as a condition about `v`, with brackets around it when something else could tear it apart.
+priv fn filter_text(mut t: std.Tape, mut pen: Pen, f: Filter, v: str) -> str {
+    match f {
+        .Is(name, value) => {
+            let x = term_text(mut t, mut pen, value)
+            if t.pick(6) == 0 { "$v.$name ${word(mut t, "IN")} [$x]" } else { sides(mut t, "$v.${name_text(mut t, name)}", "=", "=", x) }
+        }
+        .Less(name, value) => sides(mut t, "$v.$name", "<", ">", term_text(mut t, mut pen, value))
+        .AtMost(name, value) => sides(mut t, "$v.$name", "<=", ">=", term_text(mut t, mut pen, value))
+        .More(name, value) => sides(mut t, "$v.$name", ">", "<", term_text(mut t, mut pen, value))
+        .AtLeast(name, value) => sides(mut t, "$v.$name", ">=", "<=", term_text(mut t, mut pen, value))
+        .StartsWith(name, text) => "$v.$name ${word(mut t, "STARTS")}${space(mut t)}${word(mut t, "WITH")} ${term_text(mut t, mut pen, .Text(text.clone()))}"
+        .EndsWith(name, text) => "$v.$name ${word(mut t, "ENDS WITH")} ${term_text(mut t, mut pen, .Text(text.clone()))}"
+        .Contains(name, text) => "$v.$name ${word(mut t, "CONTAINS")} ${term_text(mut t, mut pen, .Text(text.clone()))}"
+        .Includes(name, value) => "${term_text(mut t, mut pen, value)} ${word(mut t, "IN")} $v.$name"
+        .Has(name) => if t.bool() { "$v.$name ${word(mut t, "IS NOT NULL")}" } else { "NOT $v.$name IS NULL" }
+        .Id(id) => {
+            let x = term_text(mut t, mut pen, .Text(id.clone()))
+            if t.pick(4) == 0 { "${id_text(mut t, v)} IN [$x]" } else { sides(mut t, id_text(mut t, v), "=", "=", x) }
+        }
+        .Labelled(label) => if t.pick(3) == 0 { "${term_text(mut t, mut pen, .Text(label.clone()))} IN ${word(mut t, "labels")}($v)" } else { "$v:${name_text(mut t, label)}" }
+        .Linked { kind, to } => {
+            let end = "({id:${gap(mut t)}${term_text(mut t, mut pen, .Text(to.clone()))}})"
+            if t.bool() { "($v)-[:$kind]->$end" } else { "$end<-[:${name_text(mut t, kind)}]-($v)" }
+        }
+        .All(fs) => {
+            if fs.is_empty() { return word(mut t, "TRUE") }
+            if fs.len() == 2 && fs[0] is .AtLeast(low_name, low) && fs[1] is .AtMost(high_name, high) && low_name == high_name && t.bool() {
+                let first = term_text(mut t, mut pen, low)
+                return "$first <= $v.$low_name <= ${term_text(mut t, mut pen, high)}"
+            }
+            joined_text(mut t, mut pen, fs, v, "AND")
+        }
+        .Any(fs) => {
+            if fs.is_empty() { return word(mut t, "FALSE") }
+            joined_text(mut t, mut pen, fs, v, "OR")
+        }
+        .Not(inner) => "${if t.pick(5) == 0 { "NOT NOT " } else { "" }}${word(mut t, "NOT")} ${filter_text(mut t, mut pen, inner, v)}"
+    }
+}
+
+priv fn joined_text(mut t: std.Tape, mut pen: Pen, fs: [Filter], v: str, sign: str) -> str {
+    // `x = 1 OR x = 2` can be written as `x IN [1, 2]`.
+    if sign == "OR" && t.bool() && ids_text(mut t, mut pen, fs, v) is .Some(text) { return text }
+    let out = "("
+    for i in 0..fs.len {
+        if i > 0 { out.push("${space(mut t)}${word(mut t, sign)}${space(mut t)}") }
+        out.push(filter_text(mut t, mut pen, fs[i], v))
+    }
+    "$out)"
+}
+
+priv fn ids_text(mut t: std.Tape, mut pen: Pen, fs: [Filter], v: str) -> Option<str> {
+    let ids: Vec<Value> = []
+    for f in fs {
+        let .Id(id) = f else { return .None }
+        ids.push(.Text(id.clone()))
+    }
+    .Some("${id_text(mut t, v)} IN ${term_text(mut t, mut pen, .List(ids))}")
+}
+
+priv fn id_text(mut t: std.Tape, v: str) -> str { if t.bool() { "$v.id" } else { "${word(mut t, "id")}($v)" } }
+
+/// A node or link of the pattern, while the question is written.
+priv struct Drawn { priv name: str, priv labels: str, priv props: Vec<(str, str)>, priv hops: str, priv way: Way, priv used: bool }
+
+priv fn drawn(name: str) -> Drawn { Drawn { name: name.clone(), labels: "", props: [], hops: "", way: .Out, used: false } }
+
+/// Writes what goes between the brackets.
+priv fn drawn_text(mut t: std.Tape, d: Drawn) -> str {
+    let out = if d.used || t.bool() { d.name.clone() } else { "" }
+    out.push("${gap(mut t)}${d.labels}${d.hops}")
+    if !d.props.is_empty() {
+        let parts = ["$name: $value" for (name, value) in d.props]
+        out.push("${gap(mut t)}{${std.text.join(parts, ",${space(mut t)}")}}")
+    }
+    out
+}
+
+/// Puts a filter into the pattern when it can be there, and otherwise into `conditions`.
+priv fn keep_text(mut t: std.Tape, mut pen: Pen, mut d: Drawn, f: Filter, on_link: bool, mut conditions: Vec<str>) {
+    if f is .All(fs) && t.bool() {
+        for inner in fs { keep_text(mut t, mut pen, mut d, inner, on_link, mut conditions) }
+        return
+    }
+    if t.bool() {
+        if f is .Labelled(label) { d.labels.push(":${name_text(mut t, label)}"); return }
+        let (name, value): (str, Option<Value>) = if f is .Id(id) { ("id", .Some(.Text(id.clone()))) } else if f is .Is(name, value) { (name.clone(), .Some(value.clone())) } else { ("", .None) }
+        if value is .Some(value) && !d.props.any({ other => other.0 == name }) {
+            d.props.push((name, term_text(mut t, mut pen, value)))
+            return
+        }
+    }
+    d.used = true
+    conditions.push(if d.hops.is_empty() { filter_text(mut t, mut pen, f, d.name) } else { "${word(mut t, "all")}(x IN ${d.name} WHERE ${filter_text(mut t, mut pen, f, "x")})" })
+}
+
+/// A column without its tally.
+priv fn plain_text(mut t: std.Tape, field: Field, v: str) -> str {
+    match field {
+        .Id => id_text(mut t, v)
+        .Labels => "${word(mut t, "labels")}($v)"
+        .Kind => "type($v)"
+        .From => if t.bool() { "id(startNode($v))" } else { "startNode($v).id" }
+        .To => if t.bool() { "id(endNode($v))" } else { "endNode($v).id" }
+        .Prop(name) => "$v.${name_text(mut t, name)}"
+    }
+}
+
+priv fn column_text(mut t: std.Tape, c: Column, v: str) -> str {
+    let inside = plain_text(mut t, c.field, v)
+    let .Some(tally) = c.tally else { return inside }
+    if tally is .Count && c.field is .Id && t.bool() { inside = if c.distinct || t.bool() { v.clone() } else { "*" } }
+    let function = match tally {
+        .Count => "count"
+        .Sum => "sum"
+        .Average => "avg"
+        .Smallest => "min"
+        .Largest => "max"
+    }
+    "${word(mut t, function)}(${if c.distinct { "${word(mut t, "DISTINCT")} " } else { "" }}${gap(mut t)}$inside)"
+}
+
+/// The nodes and links of a question, ready to be written as a pattern.
+priv struct Drawing { priv nodes: Vec<Drawn>, priv links: Vec<Drawn>, priv conditions: Vec<str>, priv names: Map<str, str> }
+
+/// Draws the steps of a question. The nodes are called `a0`, `a1` and so on, and the links `r0`, `r1`.
+priv fn drawing_of(mut t: std.Tape, mut pen: Pen, q: Query) -> Drawing {
+    // `names` says which name in the text stands for a name in the question.
+    let d = Drawing { nodes: [drawn("a0")], links: [], conditions: [], names: Map.new() }
+    match q.start {
+        .Id(id) => keep_text(mut t, mut pen, mut d.nodes[0], .Id(id.clone()), false, mut d.conditions)
+        .Label(label) => keep_text(mut t, mut pen, mut d.nodes[0], .Labelled(label.clone()), false, mut d.conditions)
+        .Everything => {}
+    }
+    for step in q.steps {
+        let last = d.nodes.len() - 1
+        match step {
+            .Keep(f) => keep_text(mut t, mut pen, mut d.nodes[last], f, false, mut d.conditions)
+            .Name(name) => d.names.insert(name.clone(), d.nodes[last].name.clone())
+            .Follow(f) => {
+                let link = drawn("r${d.links.len()}")
+                link.way = f.way
+                if !f.kinds.is_empty() { link.labels = ":${std.text.join(f.kinds, if t.bool() { "|" } else { "|:" })}" }
+                if f.hops is .Some(hops) { link.hops = if t.bool() { "*1..$hops" } else { "*..$hops" } }
+                keep_text(mut t, mut pen, mut link, f.keep, true, mut d.conditions)
+                if f.name is .Some(name) { d.names.insert(name.clone(), link.name.clone()) }
+                d.links.push(move link)
+                d.nodes.push(drawn("a${d.nodes.len()}"))
+            }
+        }
+    }
+    d
+}
+
+/// Writes `MATCH` and `WHERE`. Everything in `used` keeps its name.
+priv fn match_text(mut t: std.Tape, d: Drawing, used: Vec<str>) -> str {
+    let out = "${word(mut t, "MATCH")}${space(mut t)}"
+    for i in 0..d.nodes.len() {
+        if i > 0 {
+            let link = d.links[i - 1].clone()
+            link.used = link.used || used.contains(link.name)
+            let inside = drawn_text(mut t, link)
+            let line = if inside.is_empty() && t.bool() { "--" } else { "-[$inside]-" }
+            out.push(match link.way {
+                .Out => "$line>"
+                .Back => "<$line"
+                .Both => if t.pick(4) == 0 { "<$line>" } else { line }
+            })
+        }
+        let node = d.nodes[i].clone()
+        node.used = node.used || used.contains(node.name)
+        out.push("(${drawn_text(mut t, node)})")
+    }
+    if !d.conditions.is_empty() { out.push("${space(mut t)}${word(mut t, "WHERE")} ${std.text.join(d.conditions, "${space(mut t)}${word(mut t, "AND")} ")}") }
+    out
+}
+
+/// The question as text, up to `SKIP` and `LIMIT`.
+priv fn question_text(mut t: std.Tape, mut pen: Pen, q: Query) -> str {
+    let d = drawing_of(mut t, mut pen, q)
+    let last = d.nodes[d.nodes.len() - 1].name.clone()
+    let columns: Vec<str> = []
+    let written: Vec<str> = []
+    let shown: Vec<Column> = if q.columns.is_empty() { [Column.id()] } else { q.columns.clone() }
+    for c in shown {
+        let text = column_text(mut t, c, d.names.lookup(c.of) ?? last)
+        let name = "c${columns.len()}"
+        if t.pick(3) == 0 && !written.contains(text) { name = text.clone() } else { text.push(" ${word(mut t, "AS")} $name") }
+        columns.push(name)
+        written.push(text)
+    }
+    let order: Vec<str> = []
+    for by in q.order {
+        let at = shown.find_index({ c => c == by.by })
+        let text = if at is .Some(i) && columns[i] == "c$i" && t.bool() { columns[i].clone() } else { column_text(mut t, by.by, d.names.lookup(by.by.of) ?? last) }
+        order.push("$text${if by.down { " ${word(mut t, "DESC")}" } else if t.pick(3) == 0 { " ASC" } else { "" }}")
+    }
+    let used: Vec<str> = [last.clone()]
+    for c in shown { if d.names.lookup(c.of) is .Some(name) { used.push(name) } }
+    for by in q.order { if d.names.lookup(by.by.of) is .Some(name) { used.push(name) } }
+    let out = match_text(mut t, d, used)
+    out.push("${space(mut t)}${word(mut t, "RETURN")} ${if q.distinct { "${word(mut t, "DISTINCT")} " } else { "" }}${std.text.join(written, ",${gap(mut t)}")}")
+    if !order.is_empty() { out.push("${space(mut t)}${word(mut t, "ORDER BY")} ${std.text.join(order, ", ")}") }
+    out
+}
+
+/// What is wrong with the answer to a question that was written as text, if anything.
+priv fn check_question(mut t: std.Tape, mut g: Graph, o: Oracle, q: Query) -> Option<str> needs { std.sys.Fs } fails { Error, TextError } {
+    let pen = Pen {}
+    let text = question_text(mut t, mut pen, q)
+    let asked = ReadText.parse(text)?
+    let got = asked.run(mut g, pen.params)?
+    let said = "$text\n${std.text.show(pen.params)}\n${std.text.show(got.rows)}"
+    if got.columns != asked.columns() || !is_answer(o, q, got.rows) { return .Some(said) }
+    if asked.run(mut g, pen.params)? != got || g.rows(asked.to_query(mut g, pen.params)?)? != got.rows { return .Some("again: $said") }
+    let skip = t.pick(5)
+    let limit = t.pick(5)
+    let has_skip = skip > 0 || t.bool()
+    let tail = "${if has_skip { " SKIP ${term_text(mut t, mut pen, .Int(skip.to_i64()))}" } else { "" }} LIMIT ${term_text(mut t, mut pen, .Int(limit.to_i64()))}${some_way(mut t, ["", ";", " ; "])}"
+    let page = g.read("$text$tail", pen.params)?.rows
+    let end = std.num.min(skip + limit, got.rows.len())
+    let start = std.num.min(skip, end)
+    let is_sorted = !q.order.is_empty() || q.columns.any({ c => c.tally is .Some(_) })
+    if if is_sorted { page == got.rows.view_of()[start..end].to_vec() } else { page.len() == end - start } { .None } else { .Some("$tail: ${std.text.show(page)}\n$said") }
+}
+
+priv fn random_texts(mut t: std.Tape) -> Option<str> needs { std.sys.Fs } fails { Error, TextError } {
+    let p = draw_palette(mut t)
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    if t.pick(4) > 0 { g.sizes = tiny_sizes(mut t) }
+    let o = Oracle { m: Model { nodes: Map.new(), links: [] }, steps: p.steps.clone() }
+    if !edit(mut t, p, mut g, mut o.m)? { return .Some("edit") }
+    for _ in 0..12 { if check_question(mut t, mut g, o, draw_query(mut t, p))? is .Some(wrong) { return .Some("$wrong\n${std.text.show(o.m)}") } }
+    .None
+}
+
+test "random questions as text get the same answers as the slow way" {
+    let proof = verify.check(name: "random_texts", seed: 20261224, trials: 300, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs } {
+            try {
+                let wrong = random_texts(mut t)?
+                if wrong is .Some(text) { dbg(text.clone()) }
+                wrong is .None
+            } catch {
+                TextError { why, line, column, shown } => {
+                    dbg(TextError { why, line, column, shown }.to_str())
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+}

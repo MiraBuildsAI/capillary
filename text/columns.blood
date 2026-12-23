@@ -1,0 +1,187 @@
+/// Reads what comes after `RETURN`: the columns, how to sort them, and how many rows to give.
+namespace capillary
+
+priv struct Returned {
+    /// The names of the columns.
+    priv names: Vec<str> = []
+    priv columns: Vec<Column> = []
+    priv order: Vec<Order> = []
+    priv distinct: bool = false
+    priv skip: Option<Term> = .None
+    priv limit: Option<Term> = .None
+}
+
+/// Reads everything from `RETURN` to the end of the text. `last` is the node where the pattern ends, which
+/// needs no name in a [[Column]].
+priv fn read_returned(mut p: Parser, last: u64) -> Returned fails { TextError } {
+    need_word(mut p, "RETURN")?
+    let r = Returned { distinct: take_word(mut p, "DISTINCT")? }
+    loop {
+        let at = p.now.from
+        let column = read_column(mut p, last)?
+        let name: str = ""
+        let place = at
+        if take_word(mut p, "AS")? {
+            place = p.now.from
+            name = need_name(mut p, "a name for this column")?
+        } else { name.push(p.text[at..p.used]) }
+        if r.names.contains(name) { fail wrong(p, place, "there are two columns called ${quoted(name)}, so give one another name with AS") }
+        r.names.push(name)
+        r.columns.push(column)
+        if r.columns.len() > MAX_PARTS { fail wrong(p, at, too_many_parts()) }
+        if !take_mark(mut p, ',')? { break }
+    }
+    if take_word(mut p, "ORDER")? {
+        need_word(mut p, "BY")?
+        read_order(mut p, last, mut r)?
+    }
+    if take_word(mut p, "SKIP")? { r.skip = .Some(need_term(mut p)?) }
+    if take_word(mut p, "LIMIT")? { r.limit = .Some(need_term(mut p)?) }
+    if r.limit is .Some(_) && is_word(p, "SKIP") { fail wrong(p, p.now.from, "SKIP has to come before LIMIT") }
+    need_end(mut p, if r.limit is .Some(_) { "the end of the text" } else if r.skip is .Some(_) { "LIMIT or the end of the text" } else if !r.order.is_empty() { "a comma, SKIP, LIMIT or the end of the text" } else { "a comma, AS, ORDER BY, SKIP, LIMIT or the end of the text" })?
+    r
+}
+
+/// Makes sure that nothing is left, except for one semicolon.
+priv fn need_end(mut p: Parser, wanted: str) fails { TextError } {
+    if take_mark(mut p, ';')? && !(p.now.sign is .End) { fail wrong(p, p.now.from, "there can be only one question or change in a text, and nothing after the semicolon") }
+    if !(p.now.sign is .End) { fail expected(p, wanted) }
+}
+
+priv fn read_order(mut p: Parser, last: u64, mut r: Returned) fails { TextError } {
+    let is_grouped = r.distinct || r.columns.any({ c => c.tally is .Some(_) })
+    loop {
+        let at = p.now.from
+        let named: Option<u64> = if is_name(p) && !is_before(p, '(')? { r.names.find_index({ name => name == name_in(now_text(p)) }) } else { .None }
+        let by = if named is .Some(i) {
+            if is_before(p, '.')? { fail wrong(p, at, "${now_shown(p)} is the name of a column here, so give the column another name") }
+            advance(mut p)?
+            r.columns[i].clone()
+        } else {
+            if is_name(p) && !is_before(p, '(')? && find_thing(p, name_in(now_text(p))) is .None { fail unknown_name(p, r.names) }
+            read_column(mut p, last)?
+        }
+        if by.tally is .Some(_) && !is_grouped { fail wrong(p, at, "to sort by this, it has to come after RETURN too") }
+        if by.tally is .None && is_grouped && !r.columns.contains(by) { fail wrong(p, at, "each row stands for several, so they can only be sorted by a column or by something like count(*)") }
+        let down = take_word(mut p, "DESC")? || take_word(mut p, "DESCENDING")?
+        if !down && !take_word(mut p, "ASC")? { let _ = take_word(mut p, "ASCENDING")? }
+        r.order.push(Order { by, down })
+        if r.order.len() > MAX_PARTS { fail wrong(p, at, too_many_parts()) }
+        if !take_mark(mut p, ',')? { break }
+    }
+}
+
+/// Reads one column, with or without a function around it that turns many values into one.
+priv fn read_column(mut p: Parser, last: u64) -> Column fails { TextError } {
+    let at = p.now.from
+    if is_mark(p, '*') { fail wrong(p, at, "* isn't supported, so name what to return, like p.name") }
+    if is_name(p) && is_before(p, '(')? && tally_named(p) is .Some(tally) {
+        let c = read_tally(mut p, last, tally)?
+        no_math(p)?
+        return c
+    }
+    let c = read_plain(mut p, last)?
+    no_math(p)?
+    c
+}
+
+priv fn tally_named(p: Parser) -> Option<Tally> {
+    if is_word(p, "count") { return .Some(.Count) }
+    if is_word(p, "sum") { return .Some(.Sum) }
+    if is_word(p, "avg") { return .Some(.Average) }
+    if is_word(p, "min") { return .Some(.Smallest) }
+    if is_word(p, "max") { return .Some(.Largest) }
+    .None
+}
+
+/// Reads `count(*)`, `sum(p.age)` and so on.
+priv fn read_tally(mut p: Parser, last: u64, tally: Tally) -> Column fails { TextError } {
+    advance(mut p)?
+    advance(mut p)?
+    let distinct = take_word(mut p, "DISTINCT")?
+    let at = p.now.from
+    let c = Column.count()
+    if tally is .Count && take_mark(mut p, '*')? {
+        if distinct { fail wrong(p, at, "DISTINCT needs something to compare, like count(DISTINCT p.city)") }
+    } else if tally is .Count && is_name(p) && is_before(p, ')')? {
+        let thing = need_thing(mut p)?
+        if distinct {
+            if !(p.things[thing].sort is .Node) { fail wrong(p, at, "different links can't be counted, but the nodes at their ends can") }
+            c = column_of(mut p, last, thing, .Id)
+            c.distinct = true
+        }
+    } else {
+        if is_name(p) && is_before(p, '(')? && tally_named(p) is .Some(_) { fail wrong(p, at, "${now_text(p)}(...) can't be inside another function") }
+        c = read_plain(mut p, last)?
+        if tally is .Sum | .Average && !(c.field is .Prop(_)) { fail wrong(p, at, "only a property can be added up") }
+        c.distinct = distinct
+    }
+    c.tally = .Some(tally)
+    need_mark(mut p, ')', "a )")?
+    c
+}
+
+/// Reads `p.name`, `id(p)`, `labels(p)`, `type(r)`, or the id of the node at an end of a link.
+priv fn read_plain(mut p: Parser, last: u64) -> Column fails { TextError } {
+    let at = p.now.from
+    if !is_name(p) || is_word(p, "true") || is_word(p, "false") || is_word(p, "null") { fail wrong(p, at, "a column has to come from a node or a link, like p.name, and not ${now_shown(p)}") }
+    if is_before(p, '(')? {
+        if is_word(p, "id") {
+            if is_id_of_end(p)? {
+                advance(mut p)?
+                advance(mut p)?
+                let c = read_link_end(mut p, last)?
+                need_mark(mut p, ')', "a )")?
+                return c
+            }
+            let thing = need_node_in(mut p)?
+            return column_of(mut p, last, thing, .Id)
+        }
+        if is_word(p, "labels") {
+            let thing = need_node_in(mut p)?
+            return column_of(mut p, last, thing, .Labels)
+        }
+        if is_word(p, "type") {
+            let thing = need_link_in(mut p)?
+            return column_of(mut p, last, thing, .Kind)
+        }
+        if is_word(p, "startNode") || is_word(p, "endNode") {
+            let c = read_link_end(mut p, last)?
+            let place = p.now.from
+            if !take_mark(mut p, '.')? { fail wrong(p, at, "a whole node can't be a column, but its id can, like id(startNode(r))") }
+            if !is_name(p) || name_in(now_text(p)) != "id" { fail wrong(p, place, "only the id of this node can be a column. To get more of it, give it a name in the pattern") }
+            if p.dot_id is .None { p.dot_id = .Some(p.now.from) }
+            advance(mut p)?
+            return c
+        }
+        fail wrong(p, at, unsupported_function(now_text(p)))
+    }
+    let thing = need_thing(mut p)?
+    if !is_mark(p, '.') {
+        let name = p.things[thing].name.clone()
+        fail wrong(p, at, if p.things[thing].sort is .Node { "a whole node can't be a column, so write what you need of it, like id($name), labels($name) or $name.name" } else { "a whole link can't be a column, so write what you need of it, like type($name) or $name.since" })
+    }
+    let spot = need_spot(mut p, thing)?
+    column_of(mut p, last, thing, if spot.name is .Some(name) { .Prop(name.clone()) } else { .Id })
+}
+
+/// Whether `id(startNode(r))` or `id(endNode(r))` comes next.
+priv fn is_id_of_end(p: Parser) -> bool fails { TextError } {
+    let open = next_token(p.text, p.now.to)?
+    let inside = next_token(p.text, open.to)?
+    let word = p.text[inside.from..inside.to]
+    if !std.text.eq_ignore_ascii_case(word, "startNode") && !std.text.eq_ignore_ascii_case(word, "endNode") { return false }
+    next_token(p.text, inside.to)?.sign == .Mark('(')
+}
+
+/// Reads `startNode(r)` or `endNode(r)`, and gives the id of that node.
+priv fn read_link_end(mut p: Parser, last: u64) -> Column fails { TextError } {
+    let field: Field = if is_word(p, "startNode") { .From } else { .To }
+    let thing = need_link_in(mut p)?
+    column_of(mut p, last, thing, move field)
+}
+
+priv fn column_of(mut p: Parser, last: u64, thing: u64, move field: Field) -> Column {
+    p.things[thing].used = true
+    Column { of: if thing == last { "" } else { p.things[thing].name.clone() }, field }
+}

@@ -1,0 +1,44 @@
+/// Questions as text: `MATCH ... WHERE ... RETURN ...`.
+namespace capillary
+
+/// Reads a question. Nothing in it can change a graph.
+priv fn read_question(text: str) -> ReadText fails { TextError } {
+    let p = parser_for(text)?
+    let explains = take_word(mut p, "EXPLAIN")?
+    refuse_change(p)?
+    need_word(mut p, "MATCH")?
+    let route = read_route(mut p)?
+    refuse_change(p)?
+    if !is_word(p, "RETURN") { fail expected(p, if route.stops.len() == 1 && route.stops[0].tests.is_empty() { "a link, WHERE or RETURN" } else { "WHERE or RETURN" }) }
+    let last = route.stops[route.stops.len() - 1].thing
+    let returned = read_returned(mut p, last)?
+    let r = ReadText { text: text.clone(), slots: p.params.clone(), things: p.things.clone(), route, returned, explains, dot_id: p.dot_id, ready: .None }
+    if r.slots.is_empty() { r.ready = .Some(question_for(r, [])?) }
+    r
+}
+
+/// Fails when the next word would change the graph.
+priv fn refuse_change(p: Parser) fails { TextError } {
+    if !CHANGES.any({ word => is_word(p, word) }) { return }
+    fail wrong(p, p.now.from, "${now_shown(p)} changes the graph, and this can only read it. `Graph.write` can change it")
+}
+
+/// Every word that a change can start with.
+priv const CHANGES: [str; 6] = ["CREATE", "MERGE", "SET", "REMOVE", "DELETE", "DETACH"]
+
+/// The question with these values for its parameters.
+priv fn question_for(r: ReadText, params: [Param]) -> Query fails { TextError } {
+    let given = given_for(r.text, r.slots, params)?
+    let q = Query { start: .Everything, steps: steps_for(mut given, r.route, r.things)?, columns: r.returned.columns.clone(), distinct: r.returned.distinct, order: r.returned.order.clone() }
+    if r.returned.skip is .Some(t) { q.skip = count_for(mut given, t, "SKIP")? }
+    if r.returned.limit is .Some(t) { q.limit = .Some(count_for(mut given, t, "LIMIT")?) }
+    check_size(given, q)?
+    q
+}
+
+/// Fails when the text asks for `n.id`, and some node has a property with that name. Then nobody can tell
+/// which of the two is meant.
+priv fn check_dot_id(mut g: Graph, text: str, dot_id: Option<u64>) needs { std.sys.Fs } fails { Error, TextError } {
+    let .Some(at) = dot_id else { return }
+    if has_id_prop(mut g)? { fail wrong_at(text, at, "some nodes in this graph have a property that is called \"id\" too. Write id(n) for the id of a node") }
+}

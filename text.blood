@@ -1,0 +1,107 @@
+/// Questions and changes written as text, in a small part of Cypher.
+///
+/// `Graph.read` answers a question.
+namespace capillary
+
+/// A value for a `$name` in a text. It's never read as text, so whatever it holds, it can't change what
+/// the text means.
+@derive(Eq, Show, std.Json)
+pub struct Param {
+    pub name: str
+    /// `.None` stands for `null`.
+    pub value: Option<Value>
+}
+
+/// A parameter with this value.
+pub fn Param.new(name: str, move value: Value) -> Param { Param { name: name.clone(), value: .Some(move value) } }
+
+/// A parameter that is `null`.
+pub fn Param.null(name: str) -> Param { Param { name: name.clone(), value: .None } }
+
+/// A text that makes no sense or asks for something that isn't supported, or that doesn't fit its
+/// parameters or the graph.
+@derive(Eq, Show)
+pub struct TextError {
+    /// What is wrong, and often what to write instead.
+    pub why: str
+    /// The place in the text. Both count from 1, and a column is one character.
+    pub line: u64
+    pub column: u64
+    /// That line of the text, cut when it's long, and under it a line with a mark at the place.
+    pub shown: str
+}
+
+/// Everything about the error, on three lines.
+pub fn TextError.to_str(e: TextError) -> str { "line ${e.line}, column ${e.column}: ${e.why}\n${e.shown}" }
+
+/// The answer to a question that was asked as text.
+@derive(Eq, Show, std.Json)
+pub struct Table {
+    /// What each column is called: the name after `AS`, or else what the text says there.
+    pub columns: Vec<str>
+    /// One list of cells for each row, with `.None` for `null`.
+    pub rows: Vec<Vec<Option<Value>>>
+}
+
+/// A question that was read from a text and can be asked many times, each time with other parameters.
+pub struct ReadText {
+    priv text: str
+    priv slots: Vec<Slot>
+    priv things: Vec<Thing>
+    priv route: Route
+    priv returned: Returned
+    priv explains: bool
+    /// The first place that asks for `id` as if it were a property.
+    priv dot_id: Option<u64>
+    /// The finished question, when there are no parameters.
+    priv ready: Option<Query>
+}
+
+/// Reads a question.
+pub fn ReadText.parse(text: str) -> ReadText fails { TextError } { read_question(text)? }
+
+/// What the columns of the answer will be called.
+pub fn ReadText.columns(r: ReadText) -> Vec<str> { if r.explains { ["plan"] } else { r.returned.names.clone() } }
+
+/// The same question as plain data, with these values in it. It needs the graph to see whether some node
+/// has a property that is called `id`, because `n.id` could mean either then, and is refused.
+pub fn ReadText.to_query(r: ReadText, mut g: Graph, params: Vec<Param> = []) -> Query needs { std.sys.Fs } fails { Error, TextError } {
+    check_dot_id(mut g, r.text, r.dot_id)?
+    if r.ready is .Some(q) && params.is_empty() { return q.clone() }
+    question_for(r, params)?
+}
+
+/// Asks the question.
+pub fn ReadText.run(r: ReadText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs } fails { Error, TextError } {
+    check_dot_id(mut g, r.text, r.dot_id)?
+    if r.explains { return plan_table(g.explain(question_for(r, params)?, options)?) }
+    let rows = if r.ready is .Some(q) { g.rows(q, options)? } else { g.rows(question_for(r, params)?, options)? }
+    Table { columns: r.columns(), rows }
+}
+
+/// Like [[ReadText.run]], but fails with `OutOfTime` when it takes longer than this.
+pub fn ReadText.run_within(r: ReadText, mut g: Graph, time: std.time.Duration, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    check_dot_id(mut g, r.text, r.dot_id)?
+    if r.explains { return plan_table(g.explain(question_for(r, params)?, options)?) }
+    let rows = if r.ready is .Some(q) { g.rows_within(q, time, options)? } else { g.rows_within(question_for(r, params)?, time, options)? }
+    Table { columns: r.columns(), rows }
+}
+
+priv fn plan_table(lines: [str]) -> Table { Table { columns: ["plan"], rows: [[.Some(.Text(line.clone()))] for line in lines] } }
+
+/// Asks a question that is written as text. It can't change anything: a text that would is refused before
+/// anything runs.
+///
+/// ```blood
+/// g.read("MATCH (p:Person)-[:works_at]->({id: $$company}) WHERE p.age > 40 RETURN p.name", [.new("company", .Text("acme"))])?
+/// ```
+///
+/// With `EXPLAIN` in front, it says in a few lines how the question would run.
+pub fn Graph.read(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs } fails { Error, TextError } {
+    ReadText.parse(text)?.run(mut g, params, options)?
+}
+
+/// Like [[Graph.read]], but fails with `OutOfTime` when it takes longer than this.
+pub fn Graph.read_within(mut g: Graph, text: str, time: std.time.Duration, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    ReadText.parse(text)?.run_within(mut g, time, params, options)?
+}

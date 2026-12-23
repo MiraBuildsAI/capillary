@@ -1,0 +1,87 @@
+/// The part of a text after `MATCH`: which nodes and links to look for.
+namespace capillary
+
+/// Nodes, with links from each to the next, and everything that has to be true about them.
+priv struct Route { priv stops: Vec<Stop> = [], priv moves: Vec<Move> = [] }
+
+priv struct Stop { priv at: u64, priv thing: u64, priv tests: Vec<Cond> }
+
+priv struct Move { priv at: u64, priv thing: u64, priv kinds: Vec<str>, priv way: Way, priv hops: Option<u64>, priv tests: Vec<Cond> }
+
+/// Reads what comes after `MATCH`, with the conditions after `WHERE`.
+priv fn read_route(mut p: Parser) -> Route fails { TextError } {
+    let line = read_line(mut p, true)?
+    if is_mark(p, ',') { fail wrong(p, p.now.from, "several patterns with a comma aren't supported. Draw one line, like (a)-[:knows]->(b)<-[:knows]-(c)") }
+    let route = Route {}
+    for part in line.nodes {
+        let tests: Vec<Cond> = [Cond { at: part.at, what: .Labelled { thing: part.thing, label: Term { at: part.at, what: .Fixed(.Text(label.clone())) } } } for label in part.labels]
+        for prop in part.props {
+            let is_id = prop.name == "id"
+            if is_id && p.dot_id is .None { p.dot_id = .Some(prop.at) }
+            tests.push(equals(prop, Spot { thing: part.thing, name: if is_id { .None } else { .Some(prop.name.clone()) } }))
+        }
+        route.stops.push(Stop { at: part.at, thing: part.thing, tests })
+    }
+    for part in line.links {
+        let tests: Vec<Cond> = [equals(prop, Spot { thing: part.thing, name: .Some(prop.name.clone()) }) for prop in part.props]
+        route.moves.push(Move { at: part.at, thing: part.thing, kinds: part.kinds.clone(), way: part.way, hops: part.hops, tests })
+    }
+    if take_word(mut p, "WHERE")? { hang(p, mut route, read_cond(mut p)?, false)? }
+    if is_word(p, "MATCH") { fail wrong(p, p.now.from, "a text can have only one MATCH. Draw everything as one line, like (a)-[:knows]->(b)-[:knows]->(c)") }
+    route
+}
+
+priv fn equals(prop: PropPart, move spot: Spot) -> Cond { Cond { at: prop.at, what: .Compare { spot, op: .Is, value: prop.value.clone() } } }
+
+/// Hangs a condition on the node or link that it's about. Those that all have to be true can be about
+/// different things.
+priv fn hang(p: Parser, mut route: Route, move c: Cond, is_not: bool) fails { TextError } {
+    let at = c.at
+    if c.what is .Each { links, inner } && !is_not {
+        let about: Option<u64> = .Some(links)
+        check_about(p, inner, mut about)?
+        add_condition(mut route, links, inner.clone())
+        return
+    }
+    // When not one of several may be true, each of them has to be false.
+    let is_split = match c.what {
+        .Not(_) => true
+        .All(_) => !is_not
+        .Any(_) => is_not
+        _ => false
+    }
+    if !is_split {
+        let about: Option<u64> = .None
+        check_about(p, c, mut about)?
+        add_condition(mut route, about ?? route.stops[0].thing, if is_not { Cond { at, what: .Not(move c) } } else { c })
+        return
+    }
+    match move c.what {
+        .Not(inner) => hang(p, mut route, move inner, !is_not)?
+        .All(cs) | .Any(cs) => for inner in move cs { hang(p, mut route, move inner, is_not)? }
+        _ => {}
+    }
+}
+
+priv fn add_condition(mut route: Route, thing: u64, move c: Cond) {
+    if route.stops.find_index({ stop => stop.thing == thing }) is .Some(i) { route.stops[i].tests.push(move c); return }
+    if route.moves.find_index({ step => step.thing == thing }) is .Some(i) { route.moves[i].tests.push(move c) }
+}
+
+/// Fails when a condition is about more than one thing. `about` is the one that was found so far.
+priv fn check_about(p: Parser, c: Cond, mut about: Option<u64>) fails { TextError } {
+    let thing: u64 = match c.what {
+        .Compare { spot, .. } | .Text { spot, .. } | .Among { spot, .. } | .Includes { spot, .. } => spot.thing
+        .Has(spot) => spot.thing
+        .Labelled { thing, .. } | .Linked { thing, .. } => thing
+        .Each { .. } => fail wrong(p, c.at, "all(...) can only be joined to other conditions with AND")
+        .Not(inner) => return check_about(p, inner, mut about)?
+        .All(cs) | .Any(cs) => {
+            for inner in cs { check_about(p, inner, mut about)? }
+            return
+        }
+        .Known(_) | .Missing(_) => return
+    }
+    if about is .Some(other) && other != thing { fail wrong(p, c.at, "conditions about different things can only be joined with AND, and this one is about ${quoted(p.things[thing].name)} and not ${quoted(p.things[other].name)}") }
+    about = .Some(thing)
+}

@@ -1,0 +1,253 @@
+/// Values in a text: written out, or as a parameter.
+namespace capillary
+
+/// A value, and where it is.
+priv struct Term { priv at: u64, priv what: What }
+
+priv enum What {
+    Fixed(Value)
+    Null
+    /// A parameter, by its place in `Parser.params`.
+    Param(u64)
+    /// A list with something in it that isn't known yet, or `null`, or another list.
+    List(Vec<Term>)
+}
+
+/// The most bytes that the values in one question or change may take, counting one that is used twice as
+/// two. A parameter is copied each time, so a short text could take a lot of memory without this.
+priv const MAX_VALUES: u64 = 67_108_864
+
+/// A text with the values of its parameters, while it's turned into a question or into changes.
+priv struct Given {
+    priv text: str
+    priv values: Vec<Option<Value>>
+    /// How many bytes the values took so far.
+    priv bytes: u64 = 0
+    /// How many conditions there are so far.
+    priv parts: u64 = 0
+    /// The most that were made for one place in the text, and which place that is.
+    priv most: u64 = 0
+    priv most_at: u64 = 0
+}
+
+/// Finds a value for every parameter of the text.
+priv fn given_for(text: str, slots: [Slot], params: [Param]) -> Given fails { TextError } {
+    let given = Given { text: text.clone(), values: [] }
+    for slot in slots {
+        let at = params.find_index({ p => p.name == slot.name }) ?? fail wrong_at(text, slot.at, "there's no value for the parameter ${quoted(slot.name)}")
+        if params[at + 1..].any({ p => p.name == slot.name }) { fail wrong_at(text, slot.at, "there are two values for the parameter ${quoted(slot.name)}") }
+        if params[at].value is .Some(value) { check_text_value(text, slot.at, value)? }
+        given.values.push(params[at].value.clone())
+    }
+    given
+}
+
+/// Fails at this place when the value can't be stored or compared.
+priv fn check_text_value(text: str, at: u64, value: Value) fails { TextError } {
+    try { check_value(value)? } catch {
+        Error.BadValue { why } => fail wrong_at(text, at, why)
+        e => fail wrong_at(text, at, std.text.show(e))
+    }
+}
+
+/// Counts the bytes of a value that is about to be copied.
+priv fn take_value(mut given: Given, at: u64, value: Value) fails { TextError } {
+    given.bytes += value_bytes(value)
+    if given.bytes > MAX_VALUES { fail wrong_at(given.text, at, "the values of one text can't take more than $MAX_VALUES bytes together") }
+}
+
+/// Counts `n` conditions that are made for what is written here.
+priv fn take_parts(mut given: Given, at: u64, n: u64) fails { TextError } {
+    given.parts += n
+    if n > given.most {
+        given.most = n
+        given.most_at = at
+    }
+    if given.parts > MAX_PARTS { fail wrong_at(given.text, given.most_at, too_many_parts()) }
+}
+
+priv fn too_many_parts() -> str { "a question can't have more than $MAX_PARTS conditions, kinds, columns and things to sort by, and each value in a list after IN is one" }
+
+/// The value of a term, or `.None` for `null`.
+priv fn value_for(mut given: Given, t: Term) -> Option<Value> fails { TextError } {
+    match t.what {
+        .Fixed(value) => {
+            check_text_value(given.text, t.at, value)?
+            take_value(mut given, t.at, value)?
+            .Some(value.clone())
+        }
+        .Null => .None
+        .Param(i) => {
+            let value = given.values[i].clone()
+            if value is .Some(v) { take_value(mut given, t.at, v)? }
+            value
+        }
+        .List(items) => {
+            let values: Vec<Value> = []
+            for item in items { values.push(value_for(mut given, item)? ?? fail wrong_at(given.text, item.at, "a list can't hold null")) }
+            let list: Value = .List(move values)
+            check_text_value(given.text, t.at, list)?
+            .Some(move list)
+        }
+    }
+}
+
+/// Every value in the list after `IN`, or `.None` when there's `null` instead of a list.
+priv fn values_for(mut given: Given, t: Term) -> Option<Vec<Option<Value>>> fails { TextError } {
+    let out: Vec<Option<Value>> = []
+    match t.what {
+        // These can hold other lists, because each of them is compared on its own.
+        .List(items) => {
+            take_parts(mut given, t.at, items.len())?
+            for item in items { out.push(value_for(mut given, item)?) }
+        }
+        .Null => return .None
+        .Fixed(_) | .Param(_) => {
+            let .Some(list) = value_for(mut given, t)? else { return .None }
+            let .List(items) = move list else { fail wrong_at(given.text, t.at, "IN needs a list") }
+            take_parts(mut given, t.at, items.len())?
+            for item in move items { out.push(.Some(move item)) }
+        }
+    }
+    .Some(move out)
+}
+
+/// The text of a term, or `.None` for `null`. `what` says what needs it.
+priv fn text_for(mut given: Given, t: Term, what: str) -> Option<str> fails { TextError } {
+    match value_for(mut given, t)? {
+        .None => .None
+        .Some(.Text(text)) => .Some(text)
+        .Some(_) => fail wrong_at(given.text, t.at, "$what has to be a text")
+    }
+}
+
+/// The number of a term after `SKIP` or `LIMIT`.
+priv fn count_for(mut given: Given, t: Term, what: str) -> u64 fails { TextError } {
+    if value_for(mut given, t)? is .Some(.Int(n)) && n >= 0 { return n.to_u64() }
+    fail wrong_at(given.text, t.at, "$what needs a whole number that isn't below zero")
+}
+
+/// Reads a value. `null` is one too.
+priv fn need_term(mut p: Parser) -> Term fails { TextError } {
+    let at = p.now.from
+    let what = read_what(mut p)?
+    if p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^') { fail wrong(p, p.now.from, "calculating isn't supported, so pass the result as a parameter") }
+    Term { at, what: move what }
+}
+
+priv fn read_what(mut p: Parser) -> What fails { TextError } {
+    let at = p.now.from
+    match p.now.sign {
+        .Whole | .Decimal => need_number(mut p, false)?
+        .Mark('-') => {
+            advance(mut p)?
+            if !(p.now.sign is .Whole | .Decimal) { fail expected(p, "a number after the minus") }
+            need_number(mut p, true)?
+        }
+        .Text => .Fixed(.Text(need_text(mut p)?))
+        .Param => .Param(need_param(mut p)?)
+        .Mark('[') => need_list(mut p)?
+        .Mark('{') => fail wrong(p, at, "a map can't be a value")
+        .Word => {
+            if take_word(mut p, "true")? { return .Fixed(.Bool(true)) }
+            if take_word(mut p, "false")? { return .Fixed(.Bool(false)) }
+            if take_word(mut p, "null")? { return .Null }
+            if is_word(p, "date") && is_before(p, '(')? { return .Fixed(.Date(need_date(mut p)?)) }
+            if is_before(p, '(')? { fail wrong(p, at, unsupported_function(now_text(p))) }
+            if find_thing(p, now_text(p)) is .Some(_) { fail wrong(p, at, "a value has to be written out or be a parameter, and can't come from ${now_shown(p)}") }
+            fail expected(p, "a value")
+        }
+        _ => fail expected(p, "a value")
+    }
+}
+
+priv fn need_number(mut p: Parser, is_below: bool) -> What fails { TextError } {
+    let at = p.now.from
+    let digits: str = if is_below { "-${now_text(p)}" } else { now_text(p).to_owned() }
+    let value: Value = if p.now.sign is .Whole {
+        .Int(try { std.num.parse_i64(digits)? } catch { _ => fail wrong(p, at, "a whole number has to fit in 64 bits") })
+    } else {
+        let x = try { std.num.parse_f64(digits)? } catch { _ => fail wrong(p, at, "this isn't a number") }
+        if !x.is_finite() { fail wrong(p, at, "this number is too big") }
+        .Float(x)
+    }
+    advance(mut p)?
+    .Fixed(move value)
+}
+
+/// `date('2019-05-01')`
+priv fn need_date(mut p: Parser) -> Date fails { TextError } {
+    advance(mut p)?
+    advance(mut p)?
+    if !(p.now.sign is .Text) { fail expected(p, "a day between quotes, like date('2019-05-01')") }
+    let at = p.now.from
+    let text = need_text(mut p)?
+    let date = try { Date.from_str(text)? } catch { _ => fail wrong(p, at, "${quoted(text)} isn't a day like 2019-05-01") }
+    need_mark(mut p, ')', ") after the day")?
+    date
+}
+
+priv fn need_list(mut p: Parser) -> What fails { TextError } {
+    advance(mut p)?
+    nest(mut p)?
+    let items: Vec<Term> = []
+    if !is_mark(p, ']') {
+        loop {
+            items.push(need_term(mut p)?)
+            if !take_mark(mut p, ',')? { break }
+        }
+    }
+    need_mark(mut p, ']', "a comma or ] in this list")?
+    p.nested -= 1
+    // Most lists are known already, and then nothing is left to do for each question.
+    let is_known = items.all({ item => item.what is .Fixed(value) && !(value is .List(_)) })
+    if !is_known { return .List(move items) }
+    let values: Vec<Value> = []
+    for item in items { if item.what is .Fixed(value) { values.push(value.clone()) } }
+    .Fixed(.List(move values))
+}
+
+/// The text between quotes, with whatever its backslashes stand for.
+priv fn need_text(mut p: Parser) -> str fails { TextError } {
+    let (from, to) = (p.now.from + 1, p.now.to - 1)
+    let b: [u8] = p.text
+    let out: str = ""
+    let at = from
+    loop {
+        let slash = std.bytes.find_byte(b, at, to, '\\')
+        if at == from && slash == to { out = p.text[from..to].clone() } else { out.push(p.text[at..slash]) }
+        if slash == to { break }
+        at = slash + 2
+        match b[slash + 1] {
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'r' => out.push("\r")
+            'b' => out.push("\u{8}")
+            'f' => out.push("\u{C}")
+            '\\' => out.push("\\")
+            '\'' => out.push("'")
+            '"' => out.push("\"")
+            '`' => out.push("`")
+            'u' => out.push(coded_char(p, mut at, 4, to)?)
+            'U' => out.push(coded_char(p, mut at, 8, to)?)
+            _ => fail wrong(p, slash, "a backslash can't come before this. Write \\\\ for one backslash")
+        }
+    }
+    advance(mut p)?
+    out
+}
+
+/// The character whose number is written in this many hexadecimal digits.
+priv fn coded_char(p: Parser, mut at: u64, digits: u64, end: u64) -> str fails { TextError } {
+    let b: [u8] = p.text
+    let from = at
+    let c: u32 = 0
+    for _ in 0..digits {
+        if at == end || !std.text.is_ascii_hexdigit(b[at]) || c >= 0x0100_0000 { fail wrong(p, from - 2, "this needs $digits hexadecimal digits, like \\u00e9") }
+        let digit = std.text.ascii_lower(b[at])
+        c = c * 16 + (if digit >= 'a' { digit - 'a' + 10 } else { digit - '0' }).to_u32()
+        at += 1
+    }
+    if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) { fail wrong(p, from - 2, "there's no such character") }
+    std.text.from_scalar(c)
+}
