@@ -1,0 +1,152 @@
+/// Filters, made ready to be asked about many nodes.
+namespace capillary
+
+/// How deep filters can sit inside each other.
+priv const MAX_DEPTH: u64 = 64
+
+@derive(Copy)
+priv enum TextOp { StartsWith, EndsWith, Contains }
+
+/// A [[Filter]] whose values are already in their sorted form.
+priv enum Test {
+    Compare { name: str, op: Op, value: std.bytes.Bytes }
+    Text { name: str, op: TextOp, text: str }
+    Includes { name: str, value: std.bytes.Bytes }
+    Has(str)
+    Id(str)
+    Labelled(str)
+    Linked { kind: str, to: str }
+    All(Vec<Test>)
+    Any(Vec<Test>)
+    Not(Test)
+}
+
+priv fn compile(f: Filter, on_link: bool, depth: u64) -> Test fails { Error } {
+    if depth > MAX_DEPTH { fail .BadQuery { why: "the filter is nested more than $MAX_DEPTH deep" } }
+    match f {
+        .Is(name, value) => compile_compare(name, .Is, value)?
+        .Less(name, value) => compile_compare(name, .Less, value)?
+        .AtMost(name, value) => compile_compare(name, .AtMost, value)?
+        .More(name, value) => compile_compare(name, .More, value)?
+        .AtLeast(name, value) => compile_compare(name, .AtLeast, value)?
+        .StartsWith(name, text) => compile_text(name, .StartsWith, text)?
+        .EndsWith(name, text) => compile_text(name, .EndsWith, text)?
+        .Contains(name, text) => compile_text(name, .Contains, text)?
+        .Includes(name, value) => {
+            check_name(name)?
+            check_value(value)?
+            .Includes { name: name.clone(), value: sorted_value(value)? }
+        }
+        .Has(name) => {
+            check_name(name)?
+            .Has(name.clone())
+        }
+        .Id(_) | .Labelled(_) | .Linked { .. } if on_link => fail .BadQuery { why: "a filter on a link can only look at its properties" }
+        .Id(id) => .Id(id.clone())
+        .Labelled(label) => .Labelled(label.clone())
+        .Linked { kind, to } => .Linked { kind: kind.clone(), to: to.clone() }
+        .All(fs) => .All(compile_all(fs, on_link, depth)?)
+        .Any(fs) => .Any(compile_all(fs, on_link, depth)?)
+        .Not(inner) => .Not(compile(inner, on_link, depth + 1)?)
+    }
+}
+
+priv fn compile_all(fs: [Filter], on_link: bool, depth: u64) -> Vec<Test> fails { Error } {
+    let out: Vec<Test> = []
+    for f in fs { out.push(compile(f, on_link, depth + 1)?) }
+    out
+}
+
+priv fn compile_compare(name: str, op: Op, value: Value) -> Test fails { Error } {
+    check_name(name)?
+    check_value(value)?
+    .Compare { name: name.clone(), op, value: sorted_value(value)? }
+}
+
+priv fn compile_text(name: str, op: TextOp, text: str) -> Test fails { Error } {
+    check_name(name)?
+    .Text { name: name.clone(), op, text: text.clone() }
+}
+
+/// Whether the test looks at the node's record, or only at its id and links.
+priv fn needs_record(t: Test) -> bool {
+    match t {
+        .Id(_) | .Linked { .. } => false
+        .All(ts) | .Any(ts) => ts.any({ t => needs_record(t) })
+        .Not(t) => needs_record(t)
+        _ => true
+    }
+}
+
+/// What is stored about the node or link that a test is asked about. A link has only properties.
+priv struct Subject { record: [u8], props: [u8] }
+
+/// True, false, or `.None` when it can't be known. `Not`, `All` and `Any` treat unknown the way Cypher
+/// and SQL do.
+priv fn eval(mut g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
+    match t {
+        .Compare { name, op, value } => compare(mut w.scratch, s.props, name, op, value.view_of())?
+        .Text { name, op, text } => {
+            let .Some(stored) = find_prop(s.props, name)? else { return .None }
+            if stored[0] != TEXT { return .None }
+            let at: u64 = 1
+            let have = read_sized(stored, mut at)?
+            .Some(match op {
+                .StartsWith => std.bytes.starts_with(have, text)
+                .EndsWith => std.bytes.ends_with(have, text)
+                .Contains => text.is_empty() || std.bytes.find(have, 0, have.len, text) < have.len
+            })
+        }
+        .Includes { name, value } => includes(mut w.scratch, s.props, name, value.view_of())?
+        .Has(name) => .Some(find_prop(s.props, name)? is .Some(_))
+        .Id(id) => .Some(has_id(node, id))
+        .Labelled(label) => .Some(has_label(s.record, label)?)
+        .Linked { kind, to } => {
+            spend(mut w, 1)?
+            .Some(has_link(mut g, node, kind, to)?)
+        }
+        .Not(t) => if eval(mut g, mut w, t, node, s)? is .Some(yes) { .Some(!yes) } else { .None }
+        .All(ts) => eval_all(mut g, mut w, ts, node, s, false)?
+        .Any(ts) => eval_all(mut g, mut w, ts, node, s, true)?
+    }
+}
+
+/// The first answer that is `decisive` is the answer for the whole list.
+priv fn eval_all(mut g: Graph, mut w: Work, ts: [Test], node: NodeRef, s: Subject, decisive: bool) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
+    let unknown: bool = false
+    for t in ts {
+        match eval(mut g, mut w, t, node, s)? {
+            .None => unknown = true
+            .Some(yes) => if yes == decisive { return .Some(decisive) }
+        }
+    }
+    if unknown { .None } else { .Some(!decisive) }
+}
+
+priv fn compare(mut have: std.bytes.Bytes, props: [u8], name: str, op: Op, value: [u8]) -> Option<bool> fails { Error } {
+    let .Some(stored) = find_prop(props, name)? else { return .None }
+    have.clear()
+    let at: u64 = 0
+    push_sorted(mut have, stored, mut at)?
+    if op is .Is { return .Some(std.bytes.eq(have, value)) }
+    if !same_type(have.view_of(), value) { return .None }
+    let order = std.bytes.cmp(have, value)
+    .Some(match op {
+        .Less => order is .Less
+        .AtMost => !(order is .Greater)
+        .More => order is .Greater
+        _ => !(order is .Less)
+    })
+}
+
+priv fn includes(mut item: std.bytes.Bytes, props: [u8], name: str, value: [u8]) -> Option<bool> fails { Error } {
+    let .Some(stored) = find_prop(props, name)? else { return .None }
+    if stored[0] != LIST { return .None }
+    let at: u64 = 1
+    for _ in 0..read_count(stored, mut at)? {
+        item.clear()
+        push_sorted(mut item, stored, mut at)?
+        if std.bytes.eq(item, value) { return .Some(true) }
+    }
+    .Some(false)
+}

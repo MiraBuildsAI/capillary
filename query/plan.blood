@@ -1,0 +1,204 @@
+/// Turns a [[Query]] into the work to do, and refuses one that makes no sense.
+namespace capillary
+
+/// The work for one question. The walk goes from stage to stage, along links.
+priv struct Plan {
+    /// Finds the first nodes by id, when the question names one.
+    id: Option<str> = .None
+    /// Ways to find the first nodes in an index. Without any, all nodes are read.
+    finders: Vec<Finder> = []
+    stages: Vec<Stage> = []
+    output: Output
+    /// Nothing depends on the order of the answers, so the walk stops when it has enough.
+    early: bool
+    /// How many ways lead to a node matters.
+    counts: bool
+}
+
+/// What to do with a node once the walk gets there.
+priv struct Stage {
+    tests: Vec<Test> = []
+    /// One of the tests looks at the node's record.
+    reads: bool = false
+    /// How many names that are used later this node has.
+    names: u64 = 0
+    hop: Option<Hop> = .None
+}
+
+/// Links to follow to the next stage.
+priv struct Hop { kinds: Vec<Option<str>>, way: Way, keep: Option<Test>, named: bool, hops: Option<u64> }
+
+/// Part of an index, and which of the first stage's tests it answers.
+priv struct Finder { range: Range, name: str, answers: Vec<u64> }
+
+/// What comes out: the ids of nodes, one row for each way, or one row for each group.
+@derive(Copy, Eq)
+priv enum Shape { Ids, Rows, Groups }
+
+priv struct Output {
+    shape: Shape
+    /// The columns, and then what else is needed to sort.
+    parts: Vec<Part>
+    shown: u64
+    /// How many sources the parts read from, counting the ones in between.
+    sources: u64
+    order: Vec<SortKey>
+    skip: u64
+    /// Where the last answer ends, counted before leaving out the first `skip`.
+    end: u64
+}
+
+@derive(Copy)
+priv struct SortKey { part: u64, down: bool }
+
+/// A [[Column]] whose name was looked up. `source` 0 is the node that the walk ends at, and 1 is the
+/// first name.
+@derive(Eq)
+priv struct Part { source: u64, field: Field, tally: Option<Tally>, distinct: bool }
+
+/// A name in a question. `source` is 0 when no column uses it.
+priv struct Name { text: str, is_link: bool, source: u64 }
+
+priv fn plan_for(q: Query, shape: Shape) -> Plan fails { Error } {
+    let names: Vec<Name> = []
+    let marks: u64 = 0
+    let stages: Vec<Stage> = []
+    let stage = Stage {}
+    let id: Option<str> = .None
+    match q.start {
+        .Id(text) => id = .Some(text.clone())
+        .Label(label) => stage.tests.push(.Labelled(label.clone()))
+        .Everything => {}
+    }
+    for step in q.steps {
+        match step {
+            .Keep(filter) => add_test(mut stage.tests, compile(filter, false, 0)?)
+            .Name(name) => stage.names += add_name(mut names, mut marks, q, name, false)?
+            .Follow(f) => {
+                let named: u64 = if f.name is .Some(name) { add_name(mut names, mut marks, q, name, true)? } else { 0 }
+                if f.name is .Some(_) && f.hops is .Some(_) { fail .BadQuery { why: "links that are followed for several hops can't have a name" } }
+                stage.hop = .Some(hop_for(f, named == 1)?)
+                stages.push(std.mem.replace(mut stage, Stage {}))
+            }
+        }
+    }
+    stages.push(move stage)
+    for i in 0..stages.len() { stages[i].reads = stages[i].tests.any({ t => needs_record(t) }) }
+    let output = output_for(q, names, shape)?
+    let sums = output.parts.any({ p => p.tally is .Some(_) })
+    let counts = match output.shape {
+        .Ids => false
+        .Rows => true
+        .Groups => output.parts.any({ p => !p.distinct && p.tally is .Some(.Count | .Sum | .Average) })
+    }
+    let early = q.limit is .Some(_) && output.order.is_empty() && !sums
+    let finders = if id is .None { finders_for(stages[0].tests) } else { [] }
+    Plan { id, finders, stages, output: move output, early, counts }
+}
+
+/// Adds a test to those that all have to be true.
+priv fn add_test(mut tests: Vec<Test>, move t: Test) {
+    match move t {
+        .All(ts) => for t in move ts { add_test(mut tests, move t) }
+        t => tests.push(move t)
+    }
+}
+
+/// Returns how many marks the walk has to leave for this name: 1, or 0 when nobody looks at it.
+priv fn add_name(mut names: Vec<Name>, mut marks: u64, q: Query, name: str, is_link: bool) -> u64 fails { Error } {
+    check_name(name)?
+    if names.any({ n => n.text == name }) { fail .BadQuery { why: "the name \"$name\" is used twice" } }
+    let used = q.columns.any({ c => c.of == name }) || q.order.any({ o => o.by.of == name })
+    if used { marks += 1 }
+    names.push(Name { text: name.clone(), is_link, source: if used { marks } else { 0 } })
+    if used { 1 } else { 0 }
+}
+
+priv fn hop_for(f: Follow, named: bool) -> Hop fails { Error } {
+    let kinds: Vec<Option<str>> = []
+    let seen: Set<str> = Set.new()
+    for kind in f.kinds {
+        if !seen.insert(kind.clone()) { fail .Repeated { name: kind.clone() } }
+        kinds.push(.Some(kind.clone()))
+    }
+    if kinds.is_empty() { kinds.push(.None) }
+    let keep: Option<Test> = match compile(f.keep, true, 0)? {
+        .All(ts) if ts.is_empty() => .None
+        t => .Some(t)
+    }
+    Hop { kinds, way: f.way, keep, named, hops: f.hops }
+}
+
+priv fn output_for(q: Query, names: [Name], shape: Shape) -> Output fails { Error } {
+    let parts: Vec<Part> = []
+    let shape = shape
+    if shape is .Ids {
+        if !q.columns.is_empty() || q.distinct { fail .BadQuery { why: "`ask` gives ids and each one once, so use `rows` to choose columns" } }
+        if q.order.any({ o => !o.by.of.is_empty() || o.by.tally is .Some(_) }) { fail .BadQuery { why: "`ask` can only sort by the node that is the answer, so use `rows`" } }
+    } else {
+        for c in q.columns { parts.push(part_for(c, names)?) }
+        if parts.is_empty() { parts.push(part_for(Column.id(), names)?) }
+        if q.distinct || parts.any({ p => p.tally is .Some(_) }) || q.order.any({ o => o.by.tally is .Some(_) }) { shape = .Groups }
+    }
+    let shown = parts.len()
+    let order: Vec<SortKey> = []
+    for o in q.order {
+        let part = part_for(o.by, names)?
+        let at = parts.find_index({ p => p == part }) ?? parts.len()
+        if at == parts.len() {
+            if shape is .Groups && part.tally is .None { fail .BadQuery { why: "rows in groups can only be sorted by a tally or by one of the columns" } }
+            parts.push(move part)
+        }
+        order.push(SortKey { part: at, down: o.down })
+    }
+    let end: u64 = if q.limit is .Some(n) { q.skip.saturating_add(n) } else { std.u64.MAX }
+    let sources: u64 = 0
+    for p in parts { sources = std.num.max(sources, p.source + 1) }
+    Output { shape, parts, shown, sources, order, skip: q.skip, end }
+}
+
+priv fn part_for(c: Column, names: [Name]) -> Part fails { Error } {
+    let on_link: bool = false
+    let source: u64 = 0
+    if !c.of.is_empty() {
+        let at = names.find_index({ n => n.text == c.of }) ?? fail .BadQuery { why: "nothing is called \"${c.of}\"" }
+        on_link = names[at].is_link
+        source = names[at].source
+    }
+    match c.field {
+        .Prop(name) => check_name(name)?
+        .Id | .Labels => if on_link { fail .BadQuery { why: "a link has a kind and properties, but no id or labels" } }
+        .Kind => if !on_link { fail .BadQuery { why: "only a link has a kind" } }
+    }
+    if c.tally is .Some(.Sum | .Average) && !(c.field is .Prop(_)) { fail .BadQuery { why: "only a property can be added up" } }
+    Part { source, field: c.field.clone(), tally: c.tally, distinct: c.distinct }
+}
+
+/// Every index that can find the nodes for which all these tests are true, or a few more than those.
+/// The ones for properties come first, because a label only says which nodes to read.
+priv fn finders_for(tests: [Test]) -> Vec<Finder> {
+    let out: Vec<Finder> = []
+    for i in 0..tests.len {
+        match tests[i] {
+            .Compare { name, op, value } => add_finder(mut out, name, value_range(name, op, value.view_of()), i)
+            .Text { name, op: .StartsWith, text } => add_finder(mut out, name, text_range(name, text), i)
+            .Has(name) => add_finder(mut out, name, prop_range(name), i)
+            _ => {}
+        }
+    }
+    for i in 0..tests.len {
+        if tests[i] is .Labelled(label) { out.push(Finder { range: label_range(label), name: "", answers: [i] }) }
+    }
+    out
+}
+
+priv fn add_finder(mut finders: Vec<Finder>, name: str, move range: Range, checked: u64) {
+    for f in mut finders {
+        if f.name == name {
+            narrow(mut f.range, range)
+            f.answers.push(checked)
+            return
+        }
+    }
+    finders.push(Finder { range: move range, name: name.clone(), answers: [checked] })
+}

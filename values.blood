@@ -1,0 +1,255 @@
+/// How values become bytes, in two forms.
+///
+/// The stored form is small and gives the exact value back. The sorted form is for comparing: two
+/// values are equal when their sorted bytes are, and sorted bytes are in the order of the values. So
+/// the index, filters, sorting and grouping all agree on what "equal" and "less" mean.
+///
+/// The order across types is the one Cypher uses: lists, dates, text, false, true, numbers. A whole
+/// number and a decimal number with the same value have the same sorted bytes.
+namespace capillary
+
+// The first byte of both forms. Numbers share NUMBER in the sorted form.
+priv const LIST: u8 = 1
+priv const DATE: u8 = 2
+priv const TEXT: u8 = 3
+priv const FALSE: u8 = 4
+priv const TRUE: u8 = 5
+priv const INT: u8 = 6
+priv const FLOAT: u8 = 7
+priv const NUMBER: u8 = 6
+/// Sorts after every value, for a property that isn't there.
+priv const MISSING: u8 = 255
+
+/// The first whole number too big for an `i64`, which `f64` can hold exactly.
+priv const TWO_63: f64 = 9_223_372_036_854_775_808.0
+
+priv fn damaged(what: str) -> Error { .Damaged { what: what.clone() } }
+
+priv fn cut(src: [u8], from: u64, to: u64) -> [u8] fails { Error } {
+    if from > to || to > src.len { fail damaged("value") }
+    src[from..to]
+}
+
+/// Seven bits at a time, lowest first. The high bit says that more follow.
+priv fn push_count(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn read_count(src: [u8], mut at: u64) -> u64 fails { Error } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= src.len || shift > 63 { fail damaged("count") }
+        let b = src[at].to_u64()
+        at += 1
+        n = n | ((b & 127) << shift)
+        if b < 128 { return n }
+        shift += 7
+    }
+}
+
+/// A count, and then that many bytes.
+priv fn push_sized(mut out: std.bytes.Bytes, bytes: [u8]) {
+    push_count(mut out, bytes.len)
+    out.push_bytes(bytes)
+}
+
+priv fn read_sized(src: [u8], mut at: u64) -> [u8] fails { Error } {
+    let n = read_count(src, mut at)?
+    if n > src.len - at { fail damaged("text") }
+    let from = at
+    at += n
+    src[from..at]
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch { Malformed { .. } => fail damaged("text") }
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        .Text(s) => push_text(mut out, s)
+        .Int(n) => {
+            out.push_byte(INT)
+            // Small numbers take one or two bytes, also when they're negative.
+            push_count(mut out, (n << 1).to_u64() ^ (n >> 63).to_u64())
+        }
+        .Float(x) => {
+            out.push_byte(FLOAT)
+            out.push_u64_le(std.f64.to_bits(x))
+        }
+        .Bool(b) => out.push_byte(if b { TRUE } else { FALSE })
+        .Date(d) => {
+            out.push_byte(DATE)
+            out.push_u32_be((d.year.to_u32() << 9) | (d.month.to_u32() << 5) | d.day.to_u32())
+        }
+        .List(items) => {
+            out.push_byte(LIST)
+            push_count(mut out, items.len())
+            for item in items { push_value(mut out, item) }
+        }
+    }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte(TEXT)
+    push_sized(mut out, text)
+}
+
+/// Moves `at` past the stored value that starts there.
+priv fn skip_value(src: [u8], mut at: u64) fails { Error } {
+    if at >= src.len { fail damaged("value") }
+    let tag = src[at]
+    at += 1
+    match tag {
+        TEXT => { let _ = read_sized(src, mut at)? }
+        INT => { let _ = read_count(src, mut at)? }
+        FLOAT => at += 8
+        DATE => at += 4
+        FALSE | TRUE => {}
+        LIST => for _ in 0..read_count(src, mut at)? { skip_value(src, mut at)? }
+        _ => fail damaged("value")
+    }
+    if at > src.len { fail damaged("value") }
+}
+
+priv fn stored_int(src: [u8], mut at: u64) -> i64 fails { Error } {
+    let n = read_count(src, mut at)?
+    (n >> 1).to_i64() ^ (0 - (n & 1).to_i64())
+}
+
+priv fn stored_float(src: [u8], at: u64) -> f64 fails { Error } { std.f64.from_bits(std.bytes.load_u64_le(cut(src, at, at + 8)?, 0)) }
+
+priv fn read_value(src: [u8], mut at: u64) -> Value fails { Error } {
+    let from = at
+    skip_value(src, mut at)?
+    let inside = from + 1
+    match src[from] {
+        TEXT => .Text(text_of(read_sized(src, mut inside)?)?)
+        INT => .Int(stored_int(src, mut inside)?)
+        FLOAT => .Float(stored_float(src, inside)?)
+        DATE => {
+            let d = std.bytes.load_u32_be(src, inside)
+            .Date(Date { year: (d >> 9).to_u16(), month: ((d >> 5) & 15).to_u8(), day: (d & 31).to_u8() })
+        }
+        LIST => {
+            let items: Vec<Value> = []
+            for _ in 0..read_count(src, mut inside)? { items.push(read_value(src, mut inside)?) }
+            .List(move items)
+        }
+        tag => .Bool(tag == TRUE)
+    }
+}
+
+priv fn value_of(stored: [u8]) -> Value fails { Error } {
+    let at: u64 = 0
+    read_value(stored, mut at)?
+}
+
+/// Adds the sorted form of the stored value that starts at `at`.
+///
+/// No sorted value is the beginning of another one, so whatever follows it in a key can't change the
+/// order.
+priv fn push_sorted(mut out: std.bytes.Bytes, src: [u8], mut at: u64) fails { Error } {
+    if at >= src.len { fail damaged("value") }
+    let tag = src[at]
+    let inside = at + 1
+    skip_value(src, mut at)?
+    match tag {
+        TEXT => {
+            out.push_byte(TEXT)
+            push_escaped(mut out, read_sized(src, mut inside)?)
+            out.push_byte(0)
+            out.push_byte(1)
+        }
+        INT => push_sorted_int(mut out, stored_int(src, mut inside)?)
+        FLOAT => push_sorted_number(mut out, stored_float(src, inside)?, 0)
+        LIST => {
+            out.push_byte(LIST)
+            for _ in 0..read_count(src, mut inside)? { push_sorted(mut out, src, mut inside)? }
+            // Smaller than any item, so a list comes before a longer one that starts the same.
+            out.push_byte(0)
+        }
+        _ => out.push_bytes(src[inside - 1..at])
+    }
+}
+
+/// A zero byte ends the text in its sorted form, so one inside it is marked.
+priv fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
+    let from: u64 = 0
+    loop {
+        let zero = std.bytes.find_byte(text, from, text.len, 0)
+        out.push_bytes(text[from..zero])
+        if zero == text.len { break }
+        out.push_byte(0)
+        out.push_byte(255)
+        from = zero + 1
+    }
+}
+
+/// Above 2^53 an `f64` skips whole numbers. So a whole number is sorted by the nearest `f64`, and then
+/// by how far it is from that, which is never more than 512.
+priv fn push_sorted_int(mut out: std.bytes.Bytes, n: i64) {
+    let near = n.to_f64()
+    let off = if near == TWO_63 { (n - std.i64.MAX) - 1 } else { n - near.to_i64() }
+    push_sorted_number(mut out, near, off)
+}
+
+priv fn push_sorted_number(mut out: std.bytes.Bytes, x: f64, off: i64) {
+    // Adding zero turns -0.0 into 0.0. The bits of a positive number are already in order, and those
+    // of a negative one are in the opposite order.
+    let bits = std.f64.to_bits(x + 0.0)
+    out.push_byte(NUMBER)
+    out.push_u64_be(if bits >> 63 == 1 { ~bits } else { bits | (1 << 63) })
+    out.push_u16_be((off + 32_768).to_u16())
+}
+
+/// The sorted form of a value from a question.
+priv fn sorted_value(value: Value) -> std.bytes.Bytes fails { Error } {
+    let stored = std.bytes.Bytes.new()
+    push_value(mut stored, value)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    push_sorted(mut out, stored.view_of(), mut at)?
+    out
+}
+
+/// Whether two sorted values are of types that `<` can compare. False and true are one type.
+priv fn same_type(a: [u8], b: [u8]) -> bool { a[0] == b[0] || (is_bool(a[0]) && is_bool(b[0])) }
+
+priv fn is_bool(tag: u8) -> bool { tag == FALSE || tag == TRUE }
+
+/// Properties are stored one after the other, each as its name and its value.
+priv fn push_props(mut out: std.bytes.Bytes, props: [Prop]) {
+    for p in props {
+        push_sized(mut out, p.name)
+        push_value(mut out, p.value)
+    }
+}
+
+/// The stored value of a property, or `.None` when it isn't there.
+priv fn find_prop(props: [u8], name: str) -> Option<[u8]> from { props } fails { Error } {
+    let at: u64 = 0
+    while at < props.len {
+        let found = std.bytes.eq(read_sized(props, mut at)?, name)
+        let from = at
+        skip_value(props, mut at)?
+        if found { return .Some(props[from..at]) }
+    }
+    .None
+}
+
+priv fn read_props(props: [u8]) -> Vec<Prop> fails { Error } {
+    let out: Vec<Prop> = []
+    let at: u64 = 0
+    while at < props.len {
+        let name = text_of(read_sized(props, mut at)?)?
+        out.push(Prop { name, value: read_value(props, mut at)? })
+    }
+    out
+}

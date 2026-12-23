@@ -1,0 +1,66 @@
+/// The shortest way between two nodes.
+namespace capillary
+
+/// A search from one end: how each node was reached, and the nodes it reached last.
+priv struct Side { came: Map<NodeRef, NodeRef>, edge: Vec<NodeRef>, hop: Hop }
+
+/// Searches from both ends, one link at a time, always from the end with the fewest nodes to go on
+/// from. When the two meet, the way is a shortest one: a node that both had reached earlier would have
+/// ended the search then.
+priv fn shortest_way(mut g: Graph, from: str, kind: str, to: str, hops: u64, way: Way, options: Options) -> Option<Vec<str>> needs { std.sys.Fs, Patience } fails { Error } {
+    let work = work_for(options)
+    spend(mut work, 2)?
+    let .Some(first) = find_node(mut g, from)? else { return .None }
+    let .Some(last) = find_node(mut g, to)? else { return .None }
+    if first == last { return .Some([from.clone()]) }
+    let back: Way = match way {
+        .Out => .Back
+        .Back => .Out
+        .Both => .Both
+    }
+    let a = Side { came: Map.new(), edge: [first.clone()], hop: hop_for(Follow { kinds: [kind.clone()], way }, false)? }
+    let b = Side { came: Map.new(), edge: [last.clone()], hop: hop_for(Follow { kinds: [kind.clone()], way: back }, false)? }
+    a.came.insert(first.clone(), first.clone())
+    b.came.insert(last.clone(), last.clone())
+    for _ in 0..hops {
+        let met = if a.edge.len() <= b.edge.len() { widen(mut g, mut work, mut a, b.came)? } else { widen(mut g, mut work, mut b, a.came)? }
+        if met is .Some(node) {
+            let out = trace(a.came, node)
+            out.reverse()
+            for id in trace(b.came, node)[1..] { out.push(id.clone()) }
+            return .Some(out)
+        }
+        if a.edge.is_empty() || b.edge.is_empty() { return .None }
+    }
+    .None
+}
+
+/// Goes one link further from one end. Returns a node that the other end had already reached.
+priv fn widen(mut g: Graph, mut work: Work, mut s: Side, other: Map<NodeRef, NodeRef>) -> Option<NodeRef> needs { std.sys.Fs, Patience } fails { Error } {
+    let next: Vec<NodeRef> = []
+    let links = Links {}
+    for at in s.edge {
+        let fan = fan_at(s.hop, at)
+        while next_fan(mut g, mut work, s.hop, mut fan, MAX_LINKS, mut links)? {
+            for node in links.others {
+                if s.came.contains(node) { continue }
+                s.came.insert(node.clone(), at.clone())
+                if other.contains(node) { return .Some(node.clone()) }
+                next.push(node.clone())
+            }
+        }
+    }
+    s.edge = move next
+    .None
+}
+
+/// The ids from this node back to the end where the search began, which came from itself.
+priv fn trace(came: Map<NodeRef, NodeRef>, node: NodeRef) -> Vec<str> {
+    let out: Vec<str> = [id_of(node)]
+    let at = node.clone()
+    while came.get_cloned(at) is .Some(before) && before != at {
+        out.push(id_of(before))
+        at = move before
+    }
+    out
+}

@@ -26,7 +26,7 @@ pub fn Graph.save_json(g: Graph, path: str) needs { std.sys.Fs } fails { Error }
         file.abort()
         fail e
     } }
-    finish(move file, path, out)?
+    finish_file(move file, path, out)?
 }
 
 /// Saves the nodes to a CSV file, with one column for each property.
@@ -57,7 +57,7 @@ pub fn Graph.save_nodes(g: Graph, path: str) needs { std.sys.Fs } fails { Error 
         file.abort()
         fail e
     } }
-    finish(move file, path, out)?
+    finish_file(move file, path, out)?
 }
 
 /// Saves the links to a CSV file, with one column for each property.
@@ -86,38 +86,17 @@ pub fn Graph.save_links(g: Graph, path: str) needs { std.sys.Fs } fails { Error 
         file.abort()
         fail e
     } }
-    finish(move file, path, out)?
-}
-
-priv fn stored<T: std.Json>(bytes: [u8]) -> Option<T> {
-    try { .Some(std.json.decode<T>(std.text.from_utf8_slice(bytes)?)?) } catch {
-        Malformed { .. } => .None
-        std.json.Bad { .. } => .None
-    }
+    finish_file(move file, path, out)?
 }
 
 /// Visits every node in order of id. The visitor stops the walk by returning a failure.
-priv fn each_node(g: Graph, visit: |Node| -> Option<Error>) needs { std.sys.Fs } fails { Error } {
-    let wrong: Option<Error> = .None
-    let _ = try {
-        g.db.scan_prefix_each_while(std.bytes.of_str("n\0"), { _, v =>
-            wrong = if stored<Node>(v) is .Some(n) { visit(n) } else { .Some(.Damaged { what: "node" }) }
-            wrong is .None
-        })?
-    } catch { e => fail .Storage { cause: e } }
-    if wrong is .Some(e) { fail e }
+priv fn each_node(g: Graph, visit: Node -> Option<Error>) needs { std.sys.Fs } fails { Error } {
+    each_record(g, all_nodes(), { k, v => try { visit(stored_node(k, v)?) } catch { e => .Some(e) } })?
 }
 
 /// Visits every link, in order of where it starts.
-priv fn each_link(g: Graph, visit: |Link| -> Option<Error>) needs { std.sys.Fs } fails { Error } {
-    let wrong: Option<Error> = .None
-    let _ = try {
-        g.db.scan_prefix_each_while(std.bytes.of_str("o\0"), { _, v =>
-            wrong = if stored<Link>(v) is .Some(l) { visit(l) } else { .Some(.Damaged { what: "link" }) }
-            wrong is .None
-        })?
-    } catch { e => fail .Storage { cause: e } }
-    if wrong is .Some(e) { fail e }
+priv fn each_link(g: Graph, visit: Link -> Option<Error>) needs { std.sys.Fs } fails { Error } {
+    each_record(g, all_links(), { k, v => try { visit(stored_link(k, v)?) } catch { e => .Some(e) } })?
 }
 
 priv fn create(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Error } {
@@ -144,7 +123,7 @@ priv fn write_ready(file: std.sys.AtomicFile, path: str, mut out: std.bytes.Byte
     if out.len() < SAVE_BYTES { .None } else { write_out(file, path, mut out) }
 }
 
-priv fn finish(move file: std.sys.AtomicFile, path: str, move out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+priv fn finish_file(move file: std.sys.AtomicFile, path: str, move out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     if write_out(file, path, mut out) is .Some(e) {
         file.abort()
         fail e
@@ -188,25 +167,54 @@ priv fn json_props(mut out: std.bytes.Bytes, props: [Prop]) {
         if i > 0 { out.push_byte(',') }
         std.json.push_str(mut out, props[i].name)
         out.push_byte(':')
-        match props[i].value {
-            .Text(s) => std.json.push_str(mut out, s)
-            .Int(n) => out.push_i64(n)
-            .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        }
+        json_value(mut out, props[i].value)
     }
     out.push_byte('}')
+}
+
+priv fn json_value(mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        .Text(s) => std.json.push_str(mut out, s)
+        .Int(n) => out.push_i64(n)
+        .Float(x) => out.push_str(float_text(x))
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Date(d) => {
+            out.push_str("{\"date\":\"")
+            out.push_str(d.to_str())
+            out.push_str("\"}")
+        }
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                json_value(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+    }
+}
+
+/// The shortest text that reads back as the same number. It always has a point or an exponent, so a
+/// file tells 1.0 apart from 1.
+priv fn float_text(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest(mut out, x)
+    out
 }
 
 priv fn kind_of(value: Value) -> Kind {
     match value {
         .Text(_) => .Text
         .Int(_) => .Int
+        .Float(_) => .Float
         .Bool(_) => .Bool
+        .Date(_) => .Date
+        .List(_) => .List
     }
 }
 
 /// The name a column gets on the first line, written so that loading reads the same column back.
-priv fn column_name(c: Column) -> str {
+priv fn column_name(c: CsvColumn) -> str {
     match c {
         .Id => "id"
         .Labels => "labels"
@@ -220,7 +228,10 @@ priv fn column_name(c: Column) -> str {
 priv fn prop_column_name(name: str, kind: Kind) -> str {
     match kind {
         .Int => "$name:int"
+        .Float => "$name:float"
         .Bool => "$name:bool"
+        .Date => "$name:date"
+        .List => "$name:list"
         .Text => {
             let taken = match name {
                 "id" | "labels" | "from" | "kind" | "to" => true
@@ -269,11 +280,7 @@ priv fn Columns.write_row(mut c: Columns, mut out: std.bytes.Bytes, props: [Prop
     for i in 0..c.row.len() {
         out.push_byte(',')
         if c.row[i] == 0 { continue }
-        match props[c.row[i] - 1].value {
-            .Text(s) => csv_cell(mut out, s)
-            .Int(n) => out.push_i64(n)
-            .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        }
+        push_csv_value(mut out, props[c.row[i] - 1].value)
         c.row[i] = 0
     }
     out.push_byte('\n')
@@ -282,4 +289,17 @@ priv fn Columns.write_row(mut c: Columns, mut out: std.bytes.Bytes, props: [Prop
 priv fn csv_cell(mut out: std.bytes.Bytes, text: str) {
     // Quotes tell an empty text apart from a missing one.
     if text.is_empty() { out.push_str("\"\"") } else { csv.write_field(mut out, text, csv.Options.rfc4180()) }
+}
+
+priv fn push_csv_value(mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        .Text(s) => csv_cell(mut out, s)
+        .Date(d) => out.push_str(d.to_str())
+        .List(_) => {
+            let json = std.bytes.Bytes.new()
+            json_value(mut json, value)
+            csv_cell(mut out, std.text.from_utf8_lossy(json.view_of()))
+        }
+        .Int(_) | .Float(_) | .Bool(_) => json_value(mut out, value)
+    }
 }

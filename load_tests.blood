@@ -78,10 +78,10 @@ test "loads nodes and links from CSV" {
 }
 
 @derive(Copy)
-priv enum Way { Json, Nodes, Links }
+priv enum Format { Json, Nodes, Links }
 
 /// Which line of the text is refused, and the reason in words.
-priv fn refusal(way: Way, text: str) -> (u64, str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn refusal(way: Format, text: str) -> (u64, str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let g = Graph.open("/g")?
     defer g.close_quiet()
     put_file("/bad", text)?
@@ -101,11 +101,15 @@ priv fn refusal(way: Way, text: str) -> (u64, str) needs { std.sys.Fs } fails { 
 
 test "says which line is wrong, and why" {
     provide { std.sys.MemFs } {
-        let bad: Vec<(Way, str, u64, str)> = [
-            (.Json, "{\"id\":\"a\"}\n{\"id\":\"b\",\"props\":{\"x\":1.5}}", 2, "whole 64-bit")
-            (.Json, "{\"id\":\"a\"}\n{\"id\":\"b\",\"props\":{\"x\":99999999999999999999}}", 2, "whole 64-bit")
-            (.Json, "{\"id\":\"b\",\"props\":{\"x\":[1]}}", 1, "a property has to be")
-            (.Json, "{\"id\":\"b\",\"props\":{\"x\":null}}", 1, "a property has to be")
+        let bad: Vec<(Format, str, u64, str)> = [
+            (.Json, "{\"id\":\"a\"}\n{\"id\":\"b\",\"props\":{\"x\":99999999999999999999}}", 2, "doesn't fit in 64 bits")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":1e400}}", 1, "too big")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":[1,[2]]}}", 1, "can't hold another list")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":[1,null]}}", 1, "can't be null")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":null}}", 1, "can't be null")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":{\"date\":\"2019-02-29\"}}}", 1, "isn't a day")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":{\"date\":\"2019-02-28\",\"y\":1}}}", 1, "is a date")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":{}}}", 1, "is a date")
             (.Json, "{\"id\":\"b\",\"props\":{\"x\":1,\"x\":2}}", 1, "Repeated")
             (.Json, "{\"id\":\"b\",\"id\":\"c\"}", 1, "Repeated")
             (.Json, "{\"id\":\"b\",\"label\":\"T\"}", 1, "unknown field \"label\"")
@@ -130,6 +134,12 @@ test "says which line is wrong, and why" {
             (.Nodes, "id,x:int\na,1\nb,one", 3, "whole number")
             (.Nodes, "id,x:int\na,99999999999999999999", 2, "too big")
             (.Nodes, "id,x:bool\na,yes", 2, "true or false")
+            (.Nodes, "id,x:float\na,1.5\nb,nan", 3, "number")
+            (.Nodes, "id,x:float\na,1e400", 2, "number")
+            (.Nodes, "id,x:date\na,2019-5-1", 2, "isn't a day")
+            (.Nodes, "id,x:list\na,1", 2, "has to be a list")
+            (.Nodes, "id,x:list\na,\"[1,[2]]\"", 2, "can't hold another list")
+            (.Nodes, "id,x:list\na,\"[1,\"", 2, "has to be a list")
             (.Nodes, "id,x,x:int\na,1,1", 2, "Repeated")
             (.Nodes, "id,x\na,\"two\nlines\"\nb,\"open", 4, "never closed")
             (.Nodes, "id\nb\"c", 2, "middle of a cell")
@@ -222,19 +232,33 @@ test "the biggest node comes back from a file, and a bigger one is refused" {
     provide { std.sys.MemFs } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
-        // This character takes six bytes in JSON, more than any other.
-        let big = Node { id: "n", props: [Prop { name: "p", value: .Text(long_text("\u{1}", MAX_RECORD - 2)) }] }
-        g.apply(.Put(big.clone()))?
-        g.save_json("/j")?
-        g.save_nodes("/n")?
-        g.apply(.Remove { id: "n" })?
-        let _ = g.load_json("/j")?
-        assert g.node("n")? == .Some(big.clone())
-        g.apply(.Remove { id: "n" })?
-        let _ = g.load_nodes("/n")?
-        assert g.node("n")? == .Some(big.clone())
-        let more = Node { id: "nn", props: big.props.clone() }
-        assert (try g.apply(.Put(more))).err() == .Some(.TooBig { bytes: MAX_RECORD + 1 })
+        // A list of as many small items as fit, each with as long a text as its type can have.
+        let small: Vec<Value> = [.Text(""), .Bool(false), .Date(Date { year: 2019, month: 12, day: 31 }), .Float(-2.2250738585072014e-308), .Int(std.i64.MIN)]
+        let values: Vec<Value> = [
+            // This character takes six bytes in JSON, more than any other.
+            .Text(long_text("\u{1}", MAX_RECORD - 2))
+            .List([small[i % small.len()].clone() for i in 0..(MAX_RECORD - 2) / 8])
+        ]
+        for item in small {
+            let json = std.bytes.Bytes.new()
+            json_value(mut json, item)
+            assert json.len() + 1 < 8 * (MAX_LINE / MAX_RECORD)
+        }
+        for value in values {
+            let spare = MAX_RECORD - 2 - value_bytes(value)
+            let big = Node { id: "n", props: [Prop { name: "p", value: value.clone() }] }
+            g.apply(.Put(big.clone()))?
+            g.save_json("/j")?
+            g.save_nodes("/n")?
+            g.apply(.Remove { id: "n" })?
+            let _ = g.load_json("/j")?
+            assert g.node("n")? == .Some(big.clone())
+            g.apply(.Remove { id: "n" })?
+            let _ = g.load_nodes("/n")?
+            assert g.node("n")? == .Some(big.clone())
+            let more = Node { id: long_text("n", spare + 2), props: big.props.clone() }
+            assert (try g.apply(.Put(more))).err() == .Some(.TooBig { bytes: MAX_RECORD + 1 })
+        }
     }
 }
 
@@ -279,16 +303,24 @@ priv fn odd_props(mut t: std.Tape) -> Vec<Prop> {
     for _ in 0..t.pick(4) {
         let name = choose(mut t, odd())
         if !used.insert(name.clone()) { continue }
-        let value: Value = match t.pick(5) {
-            0 => .Text("")
-            1 => .Int(std.i64.MIN)
-            2 => .Int(7)
-            3 => .Bool(t.bool())
-            _ => .Text(choose(mut t, odd()))
-        }
+        let value: Value = if t.pick(4) == 0 { .List([odd_value(mut t) for _ in 0..t.pick(4)]) } else { odd_value(mut t) }
         props.push(Prop { name, value })
     }
     props
+}
+
+priv fn odd_value(mut t: std.Tape) -> Value {
+    match t.pick(11) {
+        0 => .Text("")
+        1 => .Int(std.i64.MIN)
+        2 => .Int(7)
+        3 => .Bool(t.bool())
+        // Decimals that look like whole numbers, and the ends of what they can hold.
+        4 => .Float(choose(mut t, [7.0, -0.0, 1e300, 9007199254740993.0]))
+        5 => .Float(choose(mut t, [0.1, -5e-324, 1.7976931348623157e308]))
+        6 => .Date(choose(mut t, [Date { year: 0, month: 1, day: 1 }, Date { year: 9999, month: 12, day: 31 }, Date { year: 2020, month: 2, day: 29 }]))
+        _ => .Text(choose(mut t, odd()))
+    }
 }
 
 /// CSV has one order of columns for the whole file.

@@ -1,0 +1,124 @@
+/// Adding up the values of a group. The result never depends on the order in which they come.
+namespace capillary
+
+/// A whole number of 128 bits, without a sign.
+@derive(Copy)
+priv struct Wide { hi: u64 = 0, lo: u64 = 0 }
+
+/// What is known so far about the values of one column in one group.
+priv struct Total {
+    /// How many there are.
+    count: u64 = 0
+    /// The whole numbers above zero, and those below it.
+    above: Wide = Wide {}
+    below: Wide = Wide {}
+    /// Every other number, with how often it came.
+    floats: Vec<(f64, u64)> = []
+    has_float: bool = false
+    /// Something didn't fit even in 128 bits.
+    is_huge: bool = false
+    /// The smallest or largest value: its sorted form and its stored form.
+    best: Option<(Vec<u8>, Vec<u8>)> = .None
+    /// The sorted form of every value that took part, when each may do so only once.
+    seen: Set<Vec<u8>> = Set.new()
+}
+
+priv fn add_total(mut t: Total, tally: Tally, part: Part, stored: [u8], ways: u64) fails { Error } {
+    if stored.len == 0 { return }
+    let adds = tally is .Sum | .Average
+    if adds && stored[0] != INT && stored[0] != FLOAT { fail .BadValue { why: "only numbers can be added up, not ${std.text.show(value_of(stored)?)} in ${field_name(part.field)}" } }
+    // Also when the same number was there already as an `Int`.
+    if stored[0] == FLOAT { t.has_float = true }
+    let times: u64 = if part.distinct { 1 } else { ways }
+    if part.distinct || tally is .Smallest | .Largest {
+        let sorted = std.bytes.Bytes.new()
+        let at: u64 = 0
+        push_sorted(mut sorted, stored, mut at)?
+        if tally is .Smallest | .Largest { return keep_best(mut t, tally is .Largest, sorted.view_of(), stored) }
+        if !t.seen.insert(std.bytes.Bytes.into_vec(move sorted)) { return }
+    }
+    t.count = t.count.saturating_add(times)
+    if !adds { return }
+    let inside: u64 = 1
+    if stored[0] == INT {
+        add_whole(mut t, stored_int(stored, mut inside)?, times)
+        return
+    }
+    let x = stored_float(stored, inside)?
+    if x.trunc() == x && x < TWO_63 && x >= -TWO_63 { add_whole(mut t, x.to_i64(), times) } else { t.floats.push((x, times)) }
+}
+
+priv fn field_name(f: Field) -> str { if f is .Prop(name) { "\"$name\"" } else { "the id" } }
+
+/// Values that are equal but not the same, like 1 and 1.0, go by their stored form.
+priv fn keep_best(mut t: Total, largest: bool, sorted: [u8], stored: [u8]) {
+    if t.best is .Some((old, old_stored)) {
+        let better = match std.bytes.cmp(sorted, old) {
+            .Less => !largest
+            .Greater => largest
+            .Equal => std.bytes.cmp(stored, old_stored) is .Less
+        }
+        if !better { return }
+    }
+    t.best = .Some((sorted.to_vec(), stored.to_vec()))
+}
+
+priv fn add_whole(mut t: Total, n: i64, times: u64) {
+    let size: u64 = if n < 0 { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
+    let product = size.mul_wide(times)
+    let sum: Wide = if n < 0 { t.below } else { t.above }
+    let lo = sum.lo.wrapping_add(product.lo)
+    let carry: u64 = if lo < sum.lo { 1 } else { 0 }
+    let hi = sum.hi.saturating_add(product.hi).saturating_add(carry)
+    if hi == std.u64.MAX { t.is_huge = true }
+    if n < 0 { t.below = Wide { hi, lo } } else { t.above = Wide { hi, lo } }
+}
+
+priv fn total(t: Total, tally: Tally) -> Option<Value> fails { Error } {
+    if t.is_huge || t.count > std.i64.MAX.to_u64() { fail .BadValue { why: "a count or a sum is too big" } }
+    match tally {
+        .Count => .Some(.Int(t.count.to_i64()))
+        .Smallest | .Largest => if t.best is .Some((_, stored)) { .Some(value_of(stored.view_of())?) } else { .None }
+        .Sum if !t.has_float => .Some(.Int(whole_sum(t)?))
+        .Sum => .Some(.Float(finite(float_sum(t))?))
+        .Average if t.count == 0 => .None
+        .Average => .Some(.Float(finite(float_sum(t) / t.count.to_f64())?))
+    }
+}
+
+priv fn finite(x: f64) -> f64 fails { Error } { if x.is_finite() { x } else { fail .BadValue { why: "a sum is too big" } } }
+
+priv fn is_less(a: Wide, b: Wide) -> bool { a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) }
+
+/// The whole numbers added up: how far from zero, and whether below it.
+priv fn difference(t: Total) -> (Wide, bool) {
+    let below = is_less(t.above, t.below)
+    let (big, small) = if below { (t.below, t.above) } else { (t.above, t.below) }
+    let borrow: u64 = if big.lo < small.lo { 1 } else { 0 }
+    (Wide { hi: big.hi - small.hi - borrow, lo: big.lo.wrapping_sub(small.lo) }, below)
+}
+
+priv fn whole_sum(t: Total) -> i64 fails { Error } {
+    let (size, below) = difference(t)
+    let most: u64 = if below { 1 << 63 } else { std.i64.MAX.to_u64() }
+    if size.hi > 0 || size.lo > most { fail .BadValue { why: "a sum doesn't fit in 64 bits" } }
+    if below { 0u64.wrapping_sub(size.lo).to_i64() } else { size.lo.to_i64() }
+}
+
+/// Adds from the smallest number to the largest, and keeps track of what each step rounds away
+/// (Neumaier's sum).
+priv fn float_sum(t: Total) -> f64 {
+    let (size, below) = difference(t)
+    let whole = size.hi.to_f64() * TWO_63 * 2.0 + size.lo.to_f64()
+    let sum: f64 = if below { -whole } else { whole }
+    let lost: f64 = 0.0
+    let floats = t.floats.clone()
+    floats.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for (x, times) in floats {
+        let y = x * times.to_f64()
+        let next = sum + y
+        lost += if sum.abs() >= y.abs() { (sum - next) + y } else { (y - next) + sum }
+        sum = next
+    }
+    sum + lost
+}

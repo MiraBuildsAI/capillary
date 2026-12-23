@@ -7,7 +7,7 @@
 /// {"from":"sara","kind":"knows","to":"ali","props":{"since":2019}}
 /// ```
 ///
-/// CSV needs one file for nodes and one for links. The first line names the columns. Columns other
+/// CSV needs one file for nodes and one for links. The first line names the columns. CsvColumns other
 /// than these are properties, and are text unless the name ends in `:int` or `:bool`:
 ///
 /// ```csv
@@ -166,7 +166,7 @@ priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } 
             "props" => {
                 let object = f.value
                 if !(object.kind()? is .Object) { fail Error.BadRow { why: "\"props\" has to be an object" } }
-                while object.next_field()? is .Some(p) { props.push(Prop { name: p.key_str()?, value: json_value(p.value)? }) }
+                while object.next_field()? is .Some(p) { props.push(Prop { name: p.key_str()?, value: read_json(p.value)? }) }
             }
             _ => fail Error.BadRow { why: "unknown field \"$key\"" }
         }
@@ -184,20 +184,45 @@ priv fn json_text(c: std.json.Cursor, field: str) -> str fails { Error, std.json
     c.as_str()?
 }
 
-priv fn json_value(c: std.json.Cursor) -> Value fails { Error, std.json.Bad } {
+priv fn read_json(c: std.json.Cursor) -> Value fails { Error, std.json.Bad } {
     match c.kind()? {
         .Str => .Text(c.as_str()?)
         .Bool => .Bool(c.as_bool()?)
-        .Number => .Int(try { c.as_i64()? } catch { std.json.Bad { .. } => fail Error.BadRow { why: "a number that isn't a whole 64-bit number" } })
-        _ => fail Error.BadRow { why: "a property has to be text, a whole number, true or false" }
+        .Number => {
+            let whole = !c.raw()?.any({ b => b == '.' || b == 'e' || b == 'E' })
+            try { if whole { .Int(c.as_i64()?) } else { .Float(c.as_f64()?) } } catch {
+                std.json.Bad { .. } => fail Error.BadRow { why: if whole { "a whole number that doesn't fit in 64 bits" } else { "a decimal number that's too big" } }
+            }
+        }
+        .Array => {
+            let items: Vec<Value> = []
+            let rest = c
+            while rest.next_elem()? is .Some(item) {
+                if item.kind()? is .Array { fail Error.BadRow { why: "a list can't hold another list" } }
+                items.push(read_json(item)?)
+            }
+            .List(move items)
+        }
+        .Object => {
+            let rest = c
+            let day: Option<str> = .None
+            if rest.next_field()? is .Some(f) && f.key_str()? == "date" { day = .Some(f.value.as_str()?) }
+            if day is .Some(text) && rest.next_field()? is .None { return .Date(row_date(text)?) }
+            fail Error.BadRow { why: "the only object a property can be is a date, like {\"date\":\"2019-05-01\"}" }
+        }
+        .Null => fail Error.BadRow { why: "a property can't be null, so leave it out" }
     }
 }
 
+priv fn row_date(text: str) -> Date fails { Error } {
+    try { Date.from_str(text)? } catch { _ => fail .BadRow { why: "\"$text\" isn't a day like 2019-05-01" } }
+}
+
 @derive(Eq, Show, Copy)
-priv enum Kind { Text, Int, Bool }
+priv enum Kind { Text, Int, Float, Bool, Date, List }
 
 @derive(Eq, Show)
-priv enum Column { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind } }
+priv enum CsvColumn { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind } }
 
 /// Loads nodes from a CSV file with an `id` column, and optionally `labels`, separated by `;`.
 ///
@@ -213,7 +238,7 @@ priv fn load_csv(mut g: Graph, path: str, nodes: bool, piece: u64) -> Loaded nee
     defer std.sys.Fs.close_quiet(move fd)
     let rows = csv.StreamReader.new(csv.Options { strict_quotes: true, max_field_bytes: MAX_LINE, max_fields_per_row: MAX_RECORD })
     let spans: Vec<csv.FieldSpan> = []
-    let columns: Vec<Column> = []
+    let columns: Vec<CsvColumn> = []
     let fresh = std.bytes.Bytes.new()
     let started: bool = false
     loop {
@@ -270,12 +295,12 @@ priv fn cell(data: [u8], span: csv.FieldSpan) -> str fails { Error } {
     } catch { Malformed { .. } => fail .BadRow { why: "the text isn't valid UTF-8" } }
 }
 
-priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<Column> fails { Error } {
-    let out: Vec<Column> = []
+priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<CsvColumn> fails { Error } {
+    let out: Vec<CsvColumn> = []
     let seen: Set<str> = Set.new()
     for span in spans {
         let name = cell(data, span)?
-        let column: Column = match name {
+        let column: CsvColumn = match name {
             "id" if nodes => .Id
             "labels" if nodes => .Labels
             "from" if !nodes => .From
@@ -286,7 +311,7 @@ priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<Colu
         if !seen.insert(column_name(column)) { fail .Repeated { name } }
         out.push(move column)
     }
-    let needed: Vec<Column> = if nodes { [.Id] } else { [.From, .Kind, .To] }
+    let needed: Vec<CsvColumn> = if nodes { [.Id] } else { [.From, .Kind, .To] }
     if !needed.all({ c => out.contains(c) }) {
         fail .BadRow { why: if nodes { "the first line has to name an \"id\" column" } else { "the first line has to name \"from\", \"kind\" and \"to\" columns" } }
     }
@@ -294,14 +319,14 @@ priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<Colu
 }
 
 /// Splits `age:int` into its name and type. Only a known type counts, so `a:b` is a whole name.
-priv fn prop_column(name: str) -> Column {
-    for (end, kind) in [(":text", Kind.Text), (":int", Kind.Int), (":bool", Kind.Bool)] {
+priv fn prop_column(name: str) -> CsvColumn {
+    for (end, kind) in [(":text", Kind.Text), (":int", Kind.Int), (":float", Kind.Float), (":bool", Kind.Bool), (":date", Kind.Date), (":list", Kind.List)] {
         if name.ends_with(end) { return .Prop { name: name[0..name.len() - end.len()].clone(), kind } }
     }
     .Prop { name: name.clone(), kind: .Text }
 }
 
-priv fn csv_change(data: [u8], spans: [csv.FieldSpan], columns: [Column], nodes: bool) -> Change fails { Error } {
+priv fn csv_change(data: [u8], spans: [csv.FieldSpan], columns: [CsvColumn], nodes: bool) -> Change fails { Error } {
     if spans.len != columns.len { fail .BadRow { why: "the line has ${spans.len} cells, but there are ${columns.len} columns" } }
     let n = Node { id: "" }
     let l = Link { from: "", kind: "", to: "" }
@@ -340,6 +365,21 @@ priv fn csv_value(text: str, name: str, kind: Kind) -> Value fails { Error } {
             "true" => .Bool(true)
             "false" => .Bool(false)
             _ => fail .BadRow { why: "\"$name\" has to be true or false, not \"$text\"" }
+        }
+        .Float => {
+            let x = std.num.parse_f64(text) ?? std.f64.NAN
+            if !x.is_finite() { fail .BadRow { why: "\"$name\" has to be a number, not \"$text\"" } }
+            .Float(x)
+        }
+        .Date => .Date(row_date(text)?)
+        .List => {
+            let c = std.json.Cursor.new(text)
+            let list = try { read_json(c)? } catch {
+                std.json.Bad { .. } => fail .BadRow { why: "\"$name\" has to be a list like [1,\"two\"], not \"$text\"" }
+                e => fail e
+            }
+            if !(list is .List(_)) { fail .BadRow { why: "\"$name\" has to be a list like [1,\"two\"], not \"$text\"" } }
+            list
         }
     }
 }

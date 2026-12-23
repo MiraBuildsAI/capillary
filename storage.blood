@@ -1,0 +1,478 @@
+/// Where everything is kept in the key/value store. Only this file knows what a key looks like, and
+/// the rest of the library holds on to nodes as a [[NodeRef]].
+///
+/// Five kinds of record share one sorted store. A zero byte separates the parts of a key:
+///
+/// ```text
+/// n id             the node: its properties, then its labels
+/// l label id       finds nodes by label
+/// p name value id  finds nodes by property, with the value in its sorted form
+/// o from kind to   the link: its properties
+/// i to kind from   finds links backwards
+/// ```
+///
+/// No name can contain a zero byte, so the last one in a key always comes right before the id at the
+/// end, whatever the value holds.
+namespace capillary
+
+/// The longest piece of a sorted value that goes into a key. Values with a longer sorted form share a
+/// key when they start the same, so the node has to be read to tell them apart.
+priv const MAX_INDEXED: u64 = 256
+
+/// A node that is in the graph. For now this is its id.
+@derive(Eq, Hash)
+priv struct NodeRef { priv id: str }
+
+/// The node called `id`, when it's already known to be there or it doesn't matter.
+priv fn node_ref(id: str) -> NodeRef { NodeRef { id: id.clone() } }
+
+/// The id of a node.
+priv fn id_of(node: NodeRef) -> str { node.id.clone() }
+
+priv fn has_id(node: NodeRef, id: str) -> bool { node.id == id }
+
+priv fn push_id(mut out: std.bytes.Bytes, node: NodeRef) { out.push_str(node.id) }
+
+/// A stretch of the store, from `from` up to but not including `to`. Scanning takes what it visited
+/// out of the range, so the next scan goes on from there.
+priv struct Range {
+    priv from: std.bytes.Bytes
+    priv to: std.bytes.Bytes
+    /// Where the value starts in a key of the property index, or 0 in any other range.
+    priv value_at: u64 = 0
+}
+
+priv fn push_part(mut key: std.bytes.Bytes, part: str) {
+    key.push_byte(0)
+    key.push_str(part)
+}
+
+priv fn key_of(tag: str, part: str) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.new()
+    key.push_str(tag)
+    push_part(mut key, part)
+    key
+}
+
+/// Every key that has the parts of this one and then at least one more.
+priv fn range_under(move key: std.bytes.Bytes) -> Range {
+    let to = key.clone()
+    key.push_byte(0)
+    to.push_byte(1)
+    Range { from: move key, to: move to }
+}
+
+priv fn everything_in(tag: str) -> Range {
+    let key = std.bytes.Bytes.new()
+    key.push_str(tag)
+    range_under(move key)
+}
+
+priv fn all_nodes() -> Range { everything_in("n") }
+
+priv fn all_links() -> Range { everything_in("o") }
+
+priv fn label_range(label: str) -> Range { range_under(key_of("l", label)) }
+
+/// Every node that has the property.
+priv fn prop_range(name: str) -> Range {
+    let r = range_under(key_of("p", name))
+    r.value_at = r.from.len()
+    r
+}
+
+/// How a property can be compared with a value.
+@derive(Copy, Eq, Show)
+priv enum Op { Is, Less, AtMost, More, AtLeast }
+
+/// Every node whose property compares like this with a sorted value. Nodes with a value of another
+/// type are not in it.
+priv fn value_range(name: str, op: Op, value: [u8]) -> Range {
+    let r = prop_range(name)
+    // The first and the last byte that a value of the same type can start with.
+    let (first, last) = if is_bool(value[0]) { (FALSE, TRUE) } else { (value[0], value[0]) }
+    let piece = value[0..std.num.min(value.len, MAX_INDEXED)]
+    let whole = piece.len < MAX_INDEXED
+    // The keys with exactly this piece begin at the piece and a 0, and end at the piece and a 1. When
+    // it was cut short they may or may not match, so they always stay in.
+    let before = std.bytes.Bytes.new()
+    before.push_bytes(r.from.view_of())
+    before.push_bytes(piece)
+    let after = before.clone()
+    before.push_byte(0)
+    after.push_byte(1)
+    r.to = r.from.clone()
+    r.to.push_byte(last + 1)
+    r.from.push_byte(first)
+    match op {
+        .Is => {
+            r.from = move before
+            r.to = move after
+        }
+        .Less => r.to = if whole { move before } else { move after }
+        .AtMost => r.to = move after
+        .More => r.from = if whole { move after } else { move before }
+        .AtLeast => r.from = move before
+    }
+    r
+}
+
+/// Every node whose property is a text that starts with `text`.
+priv fn text_range(name: str, text: str) -> Range {
+    let r = prop_range(name)
+    let start = std.bytes.Bytes.new()
+    start.push_byte(TEXT)
+    push_escaped(mut start, text)
+    r.from.push_bytes(start.view_range(0, std.num.min(start.len(), MAX_INDEXED)))
+    r.to = r.from.clone()
+    // No key goes on with a byte this high here: UTF-8 never has it, and a marked zero is whole.
+    r.to.push_byte(255)
+    r
+}
+
+/// Keeps only what is in both ranges. They have to be ranges of the same property.
+priv fn narrow(mut r: Range, other: Range) {
+    if std.bytes.cmp(other.from, r.from) is .Greater { r.from = other.from.clone() }
+    if std.bytes.cmp(other.to, r.to) is .Less { r.to = other.to.clone() }
+}
+
+priv fn is_done(r: Range) -> bool { !(std.bytes.cmp(r.from, r.to) is .Less) }
+
+/// Visits up to `max` records and returns how many.
+priv fn scan(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> ()) -> u64 needs { std.sys.Fs } fails { Error } {
+    if max == 0 || is_done(r) { return 0 }
+    let n: u64 = 0
+    let next = std.bytes.Bytes.new()
+    let _ = try {
+        g.db.scan_each_while(.Some(r.from.view_of()), .Some(r.to.view_of()), { k, v =>
+            visit(k, v)
+            n += 1
+            if n == max {
+                next.push_bytes(k)
+                next.push_byte(0)
+            }
+            n < max
+        })?
+    } catch { e => fail .Storage { cause: e } }
+    r.from = if n == max { move next } else { r.to.clone() }
+    n
+}
+
+/// Visits every record in the range, until a visit returns a failure.
+priv fn each_record(g: Graph, r: Range, visit: ([u8], [u8]) -> Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let wrong: Option<Error> = .None
+    let _ = try {
+        g.db.scan_each_while(.Some(r.from.view_of()), .Some(r.to.view_of()), { k, v =>
+            let e: Option<Error> = visit(k, v)
+            wrong = e.clone()
+            wrong is .None
+        })?
+    } catch { e => fail .Storage { cause: e } }
+    if wrong is .Some(e) { fail e }
+}
+
+/// Where the last part of a key starts.
+priv fn last_part(key: [u8]) -> u64 { if std.bytes.rfind_byte(key, 0) is .Some(at) { at + 1 } else { 0 } }
+
+/// A node that a range led to. When it isn't `sure`, the value was too long for its key and the node
+/// has to be read.
+priv struct Hit { node: NodeRef, sure: bool }
+
+/// Adds the next nodes in the range, at most `max`, and returns how many.
+priv fn next_nodes(g: Graph, mut r: Range, max: u64, mut into: Vec<Hit>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let head = r.value_at
+    let bad: bool = false
+    let n = scan(g, mut r, max, { k, _ =>
+        let at = last_part(k)
+        match (try std.text.from_utf8_slice(k[at..k.len])) {
+            .Ok(id) => into.push(Hit { node: NodeRef { id }, sure: head == 0 || at - 1 - head < MAX_INDEXED })
+            .Err(_) => bad = true
+        }
+    })?
+    if bad { fail damaged("key") }
+    n
+}
+
+/// Records of nodes or links, one after the other.
+priv struct Records {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ends: Vec<u64> = []
+}
+
+priv fn record(r: Records, i: u64) -> [u8] {
+    let from = if i == 0 { 0 } else { r.ends[i - 1] }
+    r.bytes.view_range(from, r.ends[i])
+}
+
+priv fn add_record(mut r: Records, bytes: [u8]) {
+    r.bytes.push_bytes(bytes)
+    r.ends.push(r.bytes.len())
+}
+
+priv fn clear_records(mut r: Records) {
+    r.bytes.clear()
+    r.ends.clear()
+}
+
+/// Adds the record of the next nodes in a range from [[all_nodes]], at most `max`, and returns how
+/// many.
+priv fn next_records(g: Graph, mut r: Range, max: u64, mut into: Vec<Hit>, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+    let bad: bool = false
+    let n = scan(g, mut r, max, { k, v =>
+        match (try std.text.from_utf8_slice(k[2..k.len])) {
+            .Ok(id) => {
+                into.push(Hit { node: NodeRef { id }, sure: true })
+                add_record(mut records, v)
+            }
+            .Err(_) => bad = true
+        }
+    })?
+    if bad { fail damaged("key") }
+    n
+}
+
+/// Reads one record into `out` and says whether it was there.
+priv fn fetch(mut g: Graph, key: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    try { g.db.get_into(key, mut out)? } catch { e => fail .Storage { cause: e } }
+}
+
+priv fn find_node(mut g: Graph, id: str) -> Option<NodeRef> needs { std.sys.Fs } fails { Error } {
+    let ignored = std.bytes.Bytes.new()
+    if fetch(mut g, key_of("n", id), mut ignored)? { .Some(node_ref(id)) } else { .None }
+}
+
+/// Adds the record of each of these nodes, in the same order.
+priv fn read_nodes(mut g: Graph, nodes: [NodeRef], mut into: Records) needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    let found = std.bytes.Bytes.new()
+    for i in 0..nodes.len {
+        // Many links to one node often come one after the other.
+        if i == 0 || nodes[i] != nodes[i - 1] {
+            key.clear()
+            key.push_str("n\0")
+            push_id(mut key, nodes[i])
+            if !fetch(mut g, key, mut found)? { fail damaged("node") }
+        }
+        add_record(mut into, found.view_of())
+    }
+}
+
+/// The part of a node's record that holds its properties.
+priv fn node_props(record: [u8]) -> [u8] fails { Error } {
+    let at: u64 = 0
+    read_sized(record, mut at)?
+}
+
+priv fn has_label(record: [u8], label: str) -> bool fails { Error } {
+    let at: u64 = 0
+    let _ = read_sized(record, mut at)?
+    while at < record.len { if std.bytes.eq(read_sized(record, mut at)?, label) { return true } }
+    false
+}
+
+priv fn read_labels(record: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let _ = read_sized(record, mut at)?
+    while at < record.len { out.push(text_of(read_sized(record, mut at)?)?) }
+    out
+}
+
+priv fn to_node(id: str, record: [u8]) -> Node fails { Error } {
+    Node { id: id.clone(), labels: read_labels(record)?, props: read_props(node_props(record)?)? }
+}
+
+/// The node that a key and its record are about.
+priv fn stored_node(key: [u8], record: [u8]) -> Node fails { Error } { to_node(text_of(key[2..key.len])?, record)? }
+
+/// The link that a key and its record are about.
+priv fn stored_link(key: [u8], props: [u8]) -> Link fails { Error } {
+    let kind_at = std.bytes.find_byte(key, 2, key.len, 0) + 1
+    let to_at = last_part(key)
+    if kind_at >= to_at { fail damaged("link") }
+    Link {
+        from: text_of(key[2..kind_at - 1])?
+        kind: text_of(key[kind_at..to_at - 1])?
+        to: text_of(key[to_at..key.len])?
+        props: read_props(props)?
+    }
+}
+
+/// The links at one node, one way, of one kind or of any.
+priv struct LinkRange { priv node: NodeRef, priv back: bool, priv range: Range, priv kind_at: u64 }
+
+priv fn links_at(node: NodeRef, kind: Option<str>, back: bool) -> LinkRange {
+    let tag: str = if back { "i" } else { "o" }
+    let kind_at = 2 + node.id.len() + 1
+    let key = key_of(tag, node.id)
+    if kind is .Some(name) { push_part(mut key, name) }
+    LinkRange { node: node.clone(), back, range: range_under(move key), kind_at }
+}
+
+/// Some links of one node, with what was asked for about each of them.
+priv struct Links {
+    others: Vec<NodeRef> = []
+    kinds: Vec<str> = []
+    props: Records = Records {}
+}
+
+/// Replaces `into` with the next links in the range, at most `max`, and returns how many. Leaves out
+/// their kinds and properties when nobody needs them.
+priv fn next_links(mut g: Graph, mut r: LinkRange, max: u64, with_kinds: bool, with_props: bool, mut into: Links) -> u64 needs { std.sys.Fs } fails { Error } {
+    into.others.clear()
+    into.kinds.clear()
+    clear_records(mut into.props)
+    let bad: bool = false
+    let kind_at = r.kind_at
+    let read_now = with_props && !r.back
+    let kinds = with_kinds || (with_props && r.back)
+    let n = scan(g, mut r.range, max, { k, v =>
+        let at = last_part(k)
+        match (try std.text.from_utf8_slice(k[at..k.len])) {
+            .Ok(id) => into.others.push(NodeRef { id })
+            .Err(_) => bad = true
+        }
+        if kinds {
+            match (try std.text.from_utf8_slice(k[kind_at..at - 1])) {
+                .Ok(kind) => into.kinds.push(kind)
+                .Err(_) => bad = true
+            }
+        }
+        if read_now { add_record(mut into.props, v) }
+    })?
+    if bad { fail damaged("key") }
+    if with_props && r.back {
+        // Only the record in the other direction holds the properties.
+        let found = std.bytes.Bytes.new()
+        for i in 0..into.others.len() {
+            if !read_link(mut g, into.others[i], into.kinds[i], r.node, mut found)? { fail damaged("link") }
+            add_record(mut into.props, found.view_of())
+        }
+    }
+    n
+}
+
+priv fn is_over(r: LinkRange) -> bool { is_done(r.range) }
+
+priv fn is_back(r: LinkRange) -> bool { r.back }
+
+/// Reads the properties of a link into `out` and says whether the link is there.
+priv fn read_link(mut g: Graph, from: NodeRef, kind: str, to: NodeRef, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let key = key_of("o", from.id)
+    push_part(mut key, kind)
+    push_part(mut key, to.id)
+    fetch(mut g, key, mut out)?
+}
+
+/// Whether the node has this link to the node called `to`, which may not exist.
+priv fn has_link(mut g: Graph, from: NodeRef, kind: str, to: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let ignored = std.bytes.Bytes.new()
+    read_link(mut g, from, kind, node_ref(to), mut ignored)?
+}
+
+/// Edits that will be written together. The buffers are reused for each key and record.
+priv struct Edits {
+    priv batch: kv.WriteBatch = kv.WriteBatch.new()
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv props: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv record: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn set_key(mut e: Edits, tag: str, a: str, b: str) {
+    e.key.clear()
+    e.key.push_str(tag)
+    push_part(mut e.key, a)
+    push_part(mut e.key, b)
+}
+
+/// The key that finds a node by the stored value at `at` in `props`, and moves `at` past it.
+priv fn set_prop_key(mut e: Edits, name: str, id: str, mut at: u64) fails { Error } {
+    set_key(mut e, "p", name, "")
+    let head = e.key.len()
+    push_sorted(mut e.key, e.props.view_of(), mut at)?
+    if e.key.len() - head > MAX_INDEXED { e.key.truncate(head + MAX_INDEXED) }
+    push_part(mut e.key, id)
+}
+
+priv fn put_node(mut e: Edits, n: Node) fails { Error } {
+    e.props.clear()
+    for p in n.props {
+        push_sized(mut e.props, p.name)
+        let at = e.props.len()
+        push_value(mut e.props, p.value)
+        set_prop_key(mut e, p.name, n.id, mut at)?
+        e.batch.put(e.key.view_of(), b"")
+    }
+    e.record.clear()
+    push_sized(mut e.record, e.props.view_of())
+    for label in n.labels {
+        push_sized(mut e.record, label)
+        set_key(mut e, "l", label, n.id)
+        e.batch.put(e.key.view_of(), b"")
+    }
+    e.key.clear()
+    e.key.push_str("n")
+    push_part(mut e.key, n.id)
+    e.batch.put(e.key.view_of(), e.record.view_of())
+}
+
+/// Drops everything that finds this node by label or property.
+priv fn forget_node(mut e: Edits, old: Node) fails { Error } {
+    for label in old.labels {
+        set_key(mut e, "l", label, old.id)
+        e.batch.delete(e.key.view_of())
+    }
+    for p in old.props {
+        e.props.clear()
+        push_value(mut e.props, p.value)
+        let at: u64 = 0
+        set_prop_key(mut e, p.name, old.id, mut at)?
+        e.batch.delete(e.key.view_of())
+    }
+}
+
+/// Drops the node itself.
+priv fn remove_node(mut e: Edits, id: str) {
+    e.key.clear()
+    e.key.push_str("n")
+    push_part(mut e.key, id)
+    e.batch.delete(e.key.view_of())
+}
+
+priv fn put_link(mut e: Edits, l: Link) {
+    e.props.clear()
+    push_props(mut e.props, l.props)
+    set_key(mut e, "o", l.from, l.kind)
+    push_part(mut e.key, l.to)
+    e.batch.put(e.key.view_of(), e.props.view_of())
+    set_key(mut e, "i", l.to, l.kind)
+    push_part(mut e.key, l.from)
+    e.batch.put(e.key.view_of(), b"")
+}
+
+priv fn remove_link(mut e: Edits, from: str, kind: str, to: str) {
+    set_key(mut e, "o", from, kind)
+    push_part(mut e.key, to)
+    e.batch.delete(e.key.view_of())
+    set_key(mut e, "i", to, kind)
+    push_part(mut e.key, from)
+    e.batch.delete(e.key.view_of())
+}
+
+/// Drops every link that touches the node, among those already stored.
+priv fn remove_links_of(mut g: Graph, mut e: Edits, id: str) needs { std.sys.Fs } fails { Error } {
+    let links = Links {}
+    for back in [false, true] {
+        let range = links_at(node_ref(id), .None, back)
+        let _ = next_links(mut g, mut range, std.u64.MAX, true, false, mut links)?
+        for i in 0..links.others.len() {
+            let other = links.others[i].id.clone()
+            if back { remove_link(mut e, other, links.kinds[i], id) } else { remove_link(mut e, id, links.kinds[i], other) }
+        }
+    }
+}
+
+priv fn write(mut g: Graph, e: Edits) needs { std.sys.Fs } fails { Error } {
+    try { g.db.write_batch(e.batch)? } catch { e => fail .Storage { cause: e } }
+}

@@ -1,137 +1,387 @@
-/// Questions about a graph. A [[Query]] is plain data: it says where to start and which steps to
-/// take, and `Graph.ask` follows them.
+/// Questions about a graph. A [[Query]] is plain data: it says where to start, which steps to take and
+/// what to give back. `Graph.ask` gives the ids of the nodes it ends at, and `Graph.rows` gives a table.
 ///
 /// ```blood
 /// // Who does Sara know that works at Acme?
 /// g.ask(Query.at("sara").out("knows").linked("works_at", "acme"))?
+///
+/// // How many people live in each city, and how old are they on average? The biggest city first.
+/// g.rows(Query.all("Person").show([.prop("city"), .count(), .average("age")]).sort_down_by(.count()))?
 /// ```
+///
+/// Values compare the way they do in Cypher:
+///
+/// - `1` and `1.0` are equal. Any other two types never are.
+/// - `<` works within one type. Text goes by its Unicode code points, false comes before true, and
+///   lists go item by item.
+/// - Comparing a property that isn't there, or `<` between two types, is neither true nor false but
+///   unknown, and so is `Not` of it. Only what is true stays.
+/// - Sorting goes across types: lists, dates, text, false, true, numbers, and then what is missing.
 namespace capillary
 
+/// A question about a graph.
+@derive(Eq, Show, std.Json)
+pub struct Query {
+    pub start: Start
+    pub steps: Vec<Step> = []
+    /// What `Graph.rows` gives back. Without any, it's the id of the node each answer ends at.
+    pub columns: Vec<Column> = []
+    /// Leaves out rows that are the same as an earlier one.
+    pub distinct: bool = false
+    /// The first one counts most. Answers that tie come in order of id.
+    pub order: Vec<Order> = []
+    /// How many answers to leave out at the start.
+    pub skip: u64 = 0
+    /// The most answers to give. With a limit and no order, a question stops as soon as it has enough:
+    /// always the same answers for the same graph, but not those with the lowest ids.
+    pub limit: Option<u64> = .None
+}
+
+/// Where a question starts.
 @derive(Eq, Show, std.Json)
 pub enum Start {
+    /// The node with this id.
     Id(str)
     /// Every node with this label.
     Label(str)
+    /// Every node.
+    Everything
 }
 
+/// What to do next with each node that a question has reached.
 @derive(Eq, Show, std.Json)
 pub enum Step {
-    /// Follow links of this kind forwards.
-    Out { kind: str }
-    /// Follow links of this kind backwards.
-    Back { kind: str }
-    /// Everything between 1 and `hops` links of this kind away. Each node is visited once, so a
-    /// loop in the graph can't make this grow without end.
-    Reach { kind: str, hops: u64 }
-    /// Keep only nodes with this label.
-    Labelled { label: str }
-    /// Keep only nodes that have this link.
-    Linked { kind: str, to: str }
-    /// Keep only nodes whose property has exactly this value.
-    With { name: str, value: Value }
+    /// Moves on along links.
+    Follow(Follow)
+    /// Keeps only the nodes for which this is true.
+    Keep(Filter)
+    /// Gives the node a name, so that columns can still use it after the question has moved on.
+    Name(str)
 }
 
-@derive(Eq, Show, std.Json)
-pub struct Query { pub start: Start, pub steps: Vec<Step> = [] }
+/// Which way to follow a link.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Way {
+    /// From `from` to `to`.
+    Out
+    /// From `to` to `from`.
+    Back
+    /// Either way. A link from a node to itself still counts once.
+    Both
+}
 
+/// Which links to follow.
+@derive(Eq, Show, std.Json)
+pub struct Follow {
+    /// Links of any of these kinds, or of every kind when it's empty.
+    pub kinds: Vec<str> = []
+    pub way: Way = .Out
+    /// Follow only the links for which this is true. It can only look at properties.
+    pub keep: Filter = .All([])
+    /// A name for the link, so that columns can use it.
+    pub name: Option<str> = .None
+    /// Goes on for up to this many links, to everything that's between 1 and that many links away.
+    /// Each node is visited once, so a loop in the graph can't make this grow without end.
+    pub hops: Option<u64> = .None
+}
+
+/// Something that is true, false or unknown about a node or a link.
+@derive(Eq, Show, std.Json)
+pub enum Filter {
+    /// The property equals the value.
+    Is(str, Value)
+    /// The property is less than the value.
+    Less(str, Value)
+    /// The property is less than the value or equal to it.
+    AtMost(str, Value)
+    /// The property is more than the value.
+    More(str, Value)
+    /// The property is more than the value or equal to it.
+    AtLeast(str, Value)
+    /// The property is a text that starts with this. Capital letters matter.
+    StartsWith(str, str)
+    /// The property is a text that ends with this.
+    EndsWith(str, str)
+    /// The property is a text with this somewhere in it.
+    Contains(str, str)
+    /// The property is a list with this value in it.
+    Includes(str, Value)
+    /// The property is there. Never unknown.
+    Has(str)
+    /// The node has this id.
+    Id(str)
+    /// The node has this label.
+    Labelled(str)
+    /// The node has this link.
+    Linked { kind: str, to: str }
+    /// Every one of these is true. An empty list is true.
+    All(Vec<Filter>)
+    /// At least one of these is true. An empty list is false.
+    Any(Vec<Filter>)
+    /// This is false.
+    Not(Filter)
+}
+
+/// The property is from `low` up to and including `high`.
+pub fn Filter.between(name: str, move low: Value, move high: Value) -> Filter {
+    .All([.AtLeast(name.clone(), move low), .AtMost(name.clone(), move high)])
+}
+
+/// What to read from a node or a link.
+@derive(Eq, Show, std.Json)
+pub enum Field {
+    /// The id of a node.
+    Id
+    /// The labels of a node, as a list.
+    Labels
+    /// The kind of a link.
+    Kind
+    /// A property, by name.
+    Prop(str)
+}
+
+/// How to turn all the values in a group into one. A value that isn't there doesn't take part.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Tally {
+    /// How many values there are.
+    Count
+    /// The values added up, or 0 when there are none. Fails for anything but numbers.
+    Sum
+    /// The average as a `Float`. Fails for anything but numbers.
+    Average
+    Smallest
+    Largest
+}
+
+/// One column of the table that `Graph.rows` gives.
+///
+/// When any column has a tally, rows with the same values in the other columns become one group, and
+/// each group gives one row.
+@derive(Eq, Show, std.Json)
+pub struct Column {
+    /// The name of a node or link, or empty for the node the question ends at.
+    pub of: str = ""
+    pub field: Field = .Id
+    pub tally: Option<Tally> = .None
+    /// Lets each different value take part in the tally once.
+    pub distinct: bool = false
+}
+
+/// What to sort by.
+@derive(Eq, Show, std.Json)
+pub struct Order {
+    /// This doesn't have to be a column of the table. In a table with groups, it has to be a tally or one
+    /// of the columns.
+    pub by: Column
+    /// Largest first. What is missing comes last, and first when this is set.
+    pub down: bool = false
+}
+
+/// Choices for one question.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// The most index entries, nodes and links to look at before giving up. The same question on the
+    /// same graph always looks at the same number.
+    pub max_visits: u64 = std.u64.MAX
+}
+
+/// Starts at the node with this id.
 pub fn Query.at(id: str) -> Query { Query { start: .Id(id.clone()) } }
 
+/// Starts at every node with this label.
 pub fn Query.all(label: str) -> Query { Query { start: .Label(label.clone()) } }
 
-priv fn then(move q: Query, move step: Step) -> Query {
+/// Starts at every node.
+pub fn Query.everything() -> Query { Query { start: .Everything } }
+
+/// Adds a step.
+pub fn Query.then(move q: Query, move step: Step) -> Query {
     q.steps.push(move step)
     q
 }
 
-pub fn Query.out(move q: Query, kind: str) -> Query { then(move q, .Out { kind: kind.clone() }) }
+/// Follows links as described.
+pub fn Query.follow(move q: Query, move links: Follow) -> Query { q.then(.Follow(move links)) }
 
-pub fn Query.back(move q: Query, kind: str) -> Query { then(move q, .Back { kind: kind.clone() }) }
+/// Follows links of this kind forwards.
+pub fn Query.out(move q: Query, kind: str) -> Query { q.follow(.out(kind)) }
 
-pub fn Query.reach(move q: Query, kind: str, hops: u64) -> Query { then(move q, .Reach { kind: kind.clone(), hops }) }
+/// Follows links of this kind backwards.
+pub fn Query.back(move q: Query, kind: str) -> Query { q.follow(.back(kind)) }
 
-pub fn Query.with(move q: Query, name: str, move value: Value) -> Query { then(move q, .With { name: name.clone(), value: move value }) }
+/// Follows links of this kind either way.
+pub fn Query.both(move q: Query, kind: str) -> Query { q.follow(.both(kind)) }
 
-pub fn Query.labelled(move q: Query, label: str) -> Query { then(move q, .Labelled { label: label.clone() }) }
+/// Goes to everything that's between 1 and `hops` links of this kind away.
+pub fn Query.reach(move q: Query, kind: str, hops: u64) -> Query { q.follow(Follow.out(kind).up_to(hops)) }
 
-pub fn Query.linked(move q: Query, kind: str, to: str) -> Query { then(move q, .Linked { kind: kind.clone(), to: to.clone() }) }
+/// Keeps only nodes for which this is true.
+pub fn Query.keep(move q: Query, move filter: Filter) -> Query { q.then(.Keep(move filter)) }
 
-/// The ids that answer `q`, sorted, each one once. An unknown id or kind gives no answers.
-pub fn Graph.ask(mut g: Graph, q: Query) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    let here: Vec<str> = match q.start {
-        .Id(id) => if g.node(id)? is .Some(_) { [id.clone()] } else { [] }
-        .Label(label) => g.labelled(label)?
-    }
-    for step in q.steps {
-        let next: Set<str> = Set.new()
-        if step is .Reach { kind, hops } {
-            here = reach(g, here, kind, hops)?
-            continue
-        }
-        for id in here {
-            match step {
-                .Out { kind } => for t in g.targets(id, kind)? { let _ = next.insert(t.clone()) }
-                .Back { kind } => for t in g.sources(id, kind)? { let _ = next.insert(t.clone()) }
-                .Labelled { label } => if g.node(id)? is .Some(n) && n.labels.contains(label) { let _ = next.insert(id.clone()) }
-                .With { name, value } => if g.node(id)? is .Some(n) && has_prop(n, name, value) { let _ = next.insert(id.clone()) }
-                .Reach { .. } => {}
-                .Linked { kind, to } => if g.link(id, kind, to)? is .Some(_) { let _ = next.insert(id.clone()) }
-            }
-        }
-        here = []
-        for id in next.items_view() { here.push(id.clone()) }
-    }
-    here.sort()
-    here
+/// Keeps only nodes whose property equals this value.
+pub fn Query.with(move q: Query, name: str, move value: Value) -> Query { q.keep(.Is(name.clone(), move value)) }
+
+/// Keeps only nodes with this label.
+pub fn Query.labelled(move q: Query, label: str) -> Query { q.keep(.Labelled(label.clone())) }
+
+/// Keeps only nodes that have this link.
+pub fn Query.linked(move q: Query, kind: str, to: str) -> Query { q.keep(.Linked { kind: kind.clone(), to: to.clone() }) }
+
+/// Names the nodes reached so far.
+pub fn Query.named(move q: Query, name: str) -> Query { q.then(.Name(name.clone())) }
+
+/// Says what `Graph.rows` gives back.
+pub fn Query.show(move q: Query, move columns: Vec<Column>) -> Query {
+    q.columns.append_move(move columns)
+    q
 }
 
-priv fn reach(g: Graph, start: [str], kind: str, hops: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    let seen: Set<str> = Set.new()
-    let edge: Vec<str> = []
-    for id in start { edge.push(id.clone()) }
-    for _ in 0..hops {
-        let next: Vec<str> = []
-        for id in edge {
-            for t in g.targets(id, kind)? { if seen.insert(t.clone()) { next.push(t.clone()) } }
-        }
-        if next.is_empty() { break }
-        edge = move next
-    }
-    let out: Vec<str> = []
-    for id in seen.items_view() { out.push(id.clone()) }
-    out
+/// Leaves out rows that are the same as an earlier one.
+pub fn Query.once(move q: Query) -> Query {
+    q.distinct = true
+    q
+}
+
+/// Sorts by a property of the node the question ends at, smallest first.
+pub fn Query.sort(move q: Query, name: str) -> Query { q.sort_by(.prop(name)) }
+
+/// Sorts by a property of the node the question ends at, largest first.
+pub fn Query.sort_down(move q: Query, name: str) -> Query { q.sort_down_by(.prop(name)) }
+
+/// Sorts by a column, smallest first.
+pub fn Query.sort_by(move q: Query, move column: Column) -> Query {
+    q.order.push(Order { by: move column })
+    q
+}
+
+/// Sorts by a column, largest first.
+pub fn Query.sort_down_by(move q: Query, move column: Column) -> Query {
+    q.order.push(Order { by: move column, down: true })
+    q
+}
+
+/// Leaves out the first `n` answers.
+pub fn Query.skip(move q: Query, n: u64) -> Query {
+    q.skip = n
+    q
+}
+
+/// Gives at most `n` answers.
+pub fn Query.limit(move q: Query, n: u64) -> Query {
+    q.limit = .Some(n)
+    q
+}
+
+/// Links of this kind, forwards.
+pub fn Follow.out(kind: str) -> Follow { Follow { kinds: [kind.clone()] } }
+
+/// Links of this kind, backwards.
+pub fn Follow.back(kind: str) -> Follow { Follow { kinds: [kind.clone()], way: .Back } }
+
+/// Links of this kind, either way.
+pub fn Follow.both(kind: str) -> Follow { Follow { kinds: [kind.clone()], way: .Both } }
+
+/// Follows only the links for which this is true.
+pub fn Follow.keep(move f: Follow, move filter: Filter) -> Follow {
+    f.keep = move filter
+    f
+}
+
+/// Names the link.
+pub fn Follow.named(move f: Follow, name: str) -> Follow {
+    f.name = .Some(name.clone())
+    f
+}
+
+/// Goes on for up to this many links.
+pub fn Follow.up_to(move f: Follow, hops: u64) -> Follow {
+    f.hops = .Some(hops)
+    f
+}
+
+/// The id of the node.
+pub fn Column.id() -> Column { Column {} }
+
+/// A property.
+pub fn Column.prop(name: str) -> Column { Column { field: .Prop(name.clone()) } }
+
+/// How many rows there are in the group.
+pub fn Column.count() -> Column { Column { tally: .Some(.Count) } }
+
+/// The property added up.
+pub fn Column.sum(name: str) -> Column { tally_of(name, .Sum) }
+
+/// The average of the property.
+pub fn Column.average(name: str) -> Column { tally_of(name, .Average) }
+
+/// The smallest value of the property.
+pub fn Column.smallest(name: str) -> Column { tally_of(name, .Smallest) }
+
+/// The largest value of the property.
+pub fn Column.largest(name: str) -> Column { tally_of(name, .Largest) }
+
+priv fn tally_of(name: str, tally: Tally) -> Column { Column { field: .Prop(name.clone()), tally: .Some(tally) } }
+
+/// Reads from the node or link with this name instead.
+pub fn Column.of(move c: Column, name: str) -> Column {
+    c.of = name.clone()
+    c
+}
+
+/// Lets each different value take part in the tally once.
+pub fn Column.once(move c: Column) -> Column {
+    c.distinct = true
+    c
+}
+
+/// The ids of the nodes that a question ends at, each one once, sorted by id unless the question has
+/// an order or a limit. An unknown id, label or kind gives no answers.
+pub fn Graph.ask(mut g: Graph, q: Query, options: Options = Options {}) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    provide { Patience.Endless } { answer_ids(mut g, q, options)? }
+}
+
+/// Like [[Graph.ask]], but fails with `OutOfTime` when it takes longer than this.
+pub fn Graph.ask_within(mut g: Graph, q: Query, time: std.time.Duration, options: Options = Options {}) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    provide { Patience.Until(std.sys.Clock.now(), time) } { answer_ids(mut g, q, options)? }
+}
+
+/// The table that a question describes, one list of cells for each row, with `.None` for a cell that
+/// has no value.
+///
+/// There is one row for each way of getting to a node, as in Cypher: a friend of two friends is in it
+/// twice. `Query.once` and `Column.once` leave out repeats. Following links for several `hops` counts
+/// each node once.
+///
+/// Without an order, rows come sorted by the ids of their nodes, and groups by their values.
+pub fn Graph.rows(mut g: Graph, q: Query, options: Options = Options {}) -> Vec<Vec<Option<Value>>> needs { std.sys.Fs } fails { Error } {
+    provide { Patience.Endless } { answer_rows(mut g, q, options)? }
+}
+
+/// Like [[Graph.rows]], but fails with `OutOfTime` when it takes longer than this.
+pub fn Graph.rows_within(mut g: Graph, q: Query, time: std.time.Duration, options: Options = Options {}) -> Vec<Vec<Option<Value>>> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    provide { Patience.Until(std.sys.Clock.now(), time) } { answer_rows(mut g, q, options)? }
 }
 
 /// The shortest way from `from` to `to` over links of this kind, both ends included, or `.None` when
 /// there is none within `hops` links.
-pub fn Graph.path(mut g: Graph, from: str, kind: str, to: str, hops: u64) -> Option<Vec<str>> needs { std.sys.Fs } fails { Error } {
-    if g.node(from)? is .None || g.node(to)? is .None { return .None }
-    if from == to { return .Some([from.clone()]) }
-    let came: Map<str, str> = Map.new()
-    let edge: Vec<str> = [from.clone()]
-    for _ in 0..hops {
-        let next: Vec<str> = []
-        for id in edge {
-            for t in g.targets(id, kind)? {
-                if t == from || came.contains(t) { continue }
-                came.insert(t.clone(), id.clone())
-                if t == to { return .Some(trace(came, from, to)) }
-                next.push(t.clone())
-            }
-        }
-        if next.is_empty() { return .None }
-        edge = move next
-    }
-    .None
+pub fn Graph.path(mut g: Graph, from: str, kind: str, to: str, hops: u64, way: Way = .Out, options: Options = Options {}) -> Option<Vec<str>> needs { std.sys.Fs } fails { Error } {
+    provide { Patience.Endless } { shortest_way(mut g, from, kind, to, hops, way, options)? }
 }
 
-priv fn trace(came: Map<str, str>, from: str, to: str) -> Vec<str> {
-    let back: Vec<str> = [to.clone()]
-    let at: str = to.clone()
-    while came.lookup(at) is .Some(prev) {
-        back.push(prev.clone())
-        at = prev.clone()
-        if at == from { break }
+/// Like [[Graph.path]], but fails with `OutOfTime` when it takes longer than this.
+pub fn Graph.path_within(mut g: Graph, from: str, kind: str, to: str, hops: u64, time: std.time.Duration, way: Way = .Out, options: Options = Options {}) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    provide { Patience.Until(std.sys.Clock.now(), time) } { shortest_way(mut g, from, kind, to, hops, way, options)? }
+}
+
+/// Decides whether a question may go on. It's a service so that only a question with a time limit
+/// needs a clock.
+priv service Patience { fn check() fails { Error }; }
+
+priv layer Patience.Endless: Patience { fn check() fails { Error } {} }
+
+priv layer Patience.Until(start: u64, time: std.time.Duration): Patience needs { std.sys.Clock } {
+    fn check() fails { Error } {
+        let most = std.num.max(time.ns, 0).to_u64()
+        if std.sys.Clock.now() - start >= most { fail .OutOfTime { millis: most / 1_000_000 } }
     }
-    back.reverse()
-    back
 }

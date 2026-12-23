@@ -1,0 +1,176 @@
+/// What a graph holds, how it can change, and what can go wrong.
+namespace capillary
+
+/// The longest id, label, link kind or property name, in bytes.
+pub const MAX_NAME: u64 = 1024
+
+/// The most one node or link can hold, in bytes: its names and texts together, 8 more for each other
+/// value, and 8 for each item of a list.
+pub const MAX_RECORD: u64 = 4_194_304
+
+/// A day, without a time of day or a time zone. Years go from 0 to 9999.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct Date { pub year: u16, pub month: u8, pub day: u8 }
+
+/// Reads a day written like `2019-05-01`.
+pub fn Date.from_str(text: str) -> Date fails { Error } {
+    let d = try { std.time.parse_date(text)? } catch { Malformed { .. } => fail .BadValue { why: "\"$text\" isn't a day like 2019-05-01" } }
+    Date { year: d.year.to_u16(), month: d.month, day: d.day }
+}
+
+/// Writes the day like `2019-05-01`.
+pub fn Date.to_str(d: Date) -> str {
+    let out = ""
+    push_padded(mut out, d.year.to_u64(), 4)
+    out.push("-")
+    push_padded(mut out, d.month.to_u64(), 2)
+    out.push("-")
+    push_padded(mut out, d.day.to_u64(), 2)
+    out
+}
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// The value of a property.
+///
+/// `==` tells `Int(1)` and `Float(1.0)` apart, but questions treat them as the same number.
+@derive(Eq, Show, std.Json)
+pub enum Value {
+    Text(str)
+    /// A whole number, always exact.
+    Int(i64)
+    /// A decimal number. Infinity and "not a number" are refused.
+    Float(f64)
+    Bool(bool)
+    Date(Date)
+    /// Several values, which may be of different types. A list can't hold another list.
+    List(Vec<Value>)
+}
+
+/// A named value on a node or a link.
+@derive(Eq, Show, std.Json)
+pub struct Prop { pub name: str, pub value: Value }
+
+/// A thing in the graph. `id` is yours to choose, and `labels` say what sorts of thing it is.
+@derive(Eq, Show, std.Json)
+pub struct Node { pub id: str, pub labels: Vec<str> = [], pub props: Vec<Prop> = [] }
+
+/// `from` points at `to`. There is at most one link of each `kind` between two nodes.
+@derive(Eq, Show, std.Json)
+pub struct Link { pub from: str, pub kind: str, pub to: str, pub props: Vec<Prop> = [] }
+
+/// One edit to a graph.
+@derive(Eq, Show, std.Json)
+pub enum Change {
+    /// Adds the node, or replaces the one with the same id.
+    Put(Node)
+    /// Removes the node and every link that touches it.
+    Remove { id: str }
+    /// Adds the link, or replaces its properties.
+    Connect(Link)
+    /// Removes the link.
+    Disconnect { from: str, kind: str, to: str }
+}
+
+/// Why something failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// A name is empty, longer than [[MAX_NAME]], or contains a zero byte.
+    BadName { name: str }
+    /// A value can't be stored, compared or added up, and why.
+    BadValue { why: str }
+    /// A question doesn't make sense, and why.
+    BadQuery { why: str }
+    /// The same label or property name appears twice on one node or link.
+    Repeated { name: str }
+    /// A node or link holds more than [[MAX_RECORD]] bytes.
+    TooBig { bytes: u64 }
+    /// A link needs both of its ends to exist first.
+    NoSuchNode { id: str }
+    /// The question needed more than `Options.max_visits`.
+    TooManyVisits { max: u64 }
+    /// The question took longer than the time it was given.
+    OutOfTime { millis: u64 }
+    /// A stored record can't be read.
+    Damaged { what: str }
+    /// A row in a file isn't a node or a link, and why.
+    BadRow { why: str }
+    /// A file to load from or save to can't be read or written.
+    File { path: str, kind: std.sys.IoKind }
+    /// A saved file is complete and in place, but the disk didn't confirm it. If the power goes out
+    /// now, the older file could come back.
+    Unconfirmed { path: str }
+    /// The key/value store underneath failed.
+    Storage { cause: kv.Error }
+}
+
+priv fn check_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > MAX_NAME || name.contains("\0") { fail .BadName { name: name.clone() } }
+}
+
+priv fn check_value(value: Value) fails { Error } {
+    match value {
+        .Float(x) => if !x.is_finite() { fail .BadValue { why: "a number has to be finite" } }
+        .Date(d) => check_date(d)?
+        .List(items) => for item in items {
+            if item is .List(_) { fail .BadValue { why: "a list can't hold another list" } }
+            check_value(item)?
+        }
+        .Text(_) | .Int(_) | .Bool(_) => {}
+    }
+}
+
+priv fn check_date(d: Date) fails { Error } {
+    if d.year <= 9999 && d.month >= 1 && d.month <= 12 && d.day >= 1 && d.day <= std.time.days_in_month(d.year.to_i32(), std.time.Month(d.month)) { return }
+    fail .BadValue { why: "${d.to_str()} isn't a day" }
+}
+
+/// How much of [[MAX_RECORD]] a value takes up: the length of a text, and 8 bytes for anything else. A
+/// list takes 8 bytes for each item, and the lengths of its texts.
+priv fn value_bytes(value: Value) -> u64 {
+    match value {
+        .Text(s) => s.len()
+        .List(items) => {
+            let bytes: u64 = 0
+            for item in items { bytes += 8 + (if item is .Text(s) { s.len() } else { 0 }) }
+            bytes
+        }
+        _ => 8
+    }
+}
+
+/// Returns how many bytes the properties hold.
+priv fn check_props(props: [Prop]) -> u64 fails { Error } {
+    let bytes: u64 = 0
+    let seen: Set<str> = Set.new()
+    for p in props {
+        check_name(p.name)?
+        if !seen.insert(p.name.clone()) { fail .Repeated { name: p.name.clone() } }
+        check_value(p.value)?
+        bytes += p.name.len() + value_bytes(p.value)
+    }
+    if bytes > MAX_RECORD { fail .TooBig { bytes } }
+    bytes
+}
+
+priv fn check_node(n: Node) fails { Error } {
+    check_name(n.id)?
+    let seen: Set<str> = Set.new()
+    for label in n.labels {
+        check_name(label)?
+        if !seen.insert(label.clone()) { fail .Repeated { name: label.clone() } }
+    }
+    let bytes = check_props(n.props)? + n.id.len()
+    for label in n.labels { bytes += label.len() }
+    if bytes > MAX_RECORD { fail .TooBig { bytes } }
+}
+
+priv fn check_link(from: str, kind: str, to: str) fails { Error } {
+    check_name(from)?
+    check_name(kind)?
+    check_name(to)?
+}

@@ -1,0 +1,206 @@
+/// A graph database that lives inside your program. It stores nodes and the links between them on
+/// disk, and answers questions about both.
+///
+/// Every edit is a [[Change]]. `Graph.apply` writes one change completely or not at all, so a crash
+/// can't leave half a link behind.
+namespace capillary
+
+/// An open graph. One program can hold a folder open at a time.
+pub linear struct Graph { priv db: kv.KvDb }
+
+/// Opens the graph in this folder, or starts an empty one.
+pub fn Graph.open(dir: str) -> Graph needs { std.sys.Fs } fails { Error } {
+    // Mapped files make looking up one record several times faster. They never change once written.
+    let db = try { kv.KvDb.open_mapped(dir, kv.Config {})? } catch { e => fail .Storage { cause: e } }
+    Graph { db: move db }
+}
+
+/// Closes the graph and says when that fails.
+pub fn Graph.close(move g: Graph) needs { std.sys.Fs } fails { Error } {
+    let Graph { db } = move g
+    try { kv.KvDb.close(move db)? } catch { e => fail .Storage { cause: e } }
+}
+
+/// Closes the graph and ignores a failure. For `defer`.
+pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } {
+    let Graph { db } = move g
+    kv.KvDb.close_quiet(move db)
+}
+
+/// The node with this id, or `.None`.
+pub fn Graph.node(mut g: Graph, id: str) -> Option<Node> needs { std.sys.Fs } fails { Error } {
+    let found = std.bytes.Bytes.new()
+    if !fetch(mut g, key_of("n", id), mut found)? { return .None }
+    .Some(to_node(id, found.view_of())?)
+}
+
+/// The link between two nodes, or `.None`.
+pub fn Graph.link(mut g: Graph, from: str, kind: str, to: str) -> Option<Link> needs { std.sys.Fs } fails { Error } {
+    let found = std.bytes.Bytes.new()
+    if !read_link(mut g, node_ref(from), kind, node_ref(to), mut found)? { return .None }
+    .Some(Link { from: from.clone(), kind: kind.clone(), to: to.clone(), props: read_props(found.view_of())? })
+}
+
+/// The ids of every node with this label, sorted.
+pub fn Graph.labelled(g: Graph, label: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let range = label_range(label)
+    let hits: Vec<Hit> = []
+    let _ = next_nodes(g, mut range, std.u64.MAX, mut hits)?
+    [id_of(hit.node) for hit in hits]
+}
+
+/// The ids of every node whose property `name` equals this value, sorted. `Int(1)` also finds
+/// `Float(1.0)`.
+pub fn Graph.find(mut g: Graph, name: str, value: Value) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    check_name(name)?
+    check_value(value)?
+    let want = sorted_value(value)?
+    let range = value_range(name, .Is, want.view_of())
+    let hits: Vec<Hit> = []
+    let _ = next_nodes(g, mut range, std.u64.MAX, mut hits)?
+    let out: Vec<str> = []
+    for hit in hits { if hit.sure || holds_value(mut g, hit.node, name, want)? { out.push(id_of(hit.node)) } }
+    out
+}
+
+priv fn holds_value(mut g: Graph, node: NodeRef, name: str, want: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let records = Records {}
+    read_nodes(mut g, [node.clone()], mut records)?
+    let .Some(value) = find_prop(node_props(record(records, 0))?, name)? else { return false }
+    let sorted = std.bytes.Bytes.new()
+    let at: u64 = 0
+    push_sorted(mut sorted, value, mut at)?
+    std.bytes.eq(sorted, want)
+}
+
+/// Where the links of this kind lead from `id`, sorted.
+pub fn Graph.targets(mut g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { other_ends(mut g, id, kind, false)? }
+
+/// Which nodes point at `id` with a link of this kind, sorted.
+pub fn Graph.sources(mut g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { other_ends(mut g, id, kind, true)? }
+
+priv fn other_ends(mut g: Graph, id: str, kind: str, back: bool) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let range = links_at(node_ref(id), .Some(kind.clone()), back)
+    let links = Links {}
+    let _ = next_links(mut g, mut range, std.u64.MAX, false, false, mut links)?
+    [id_of(node) for node in links.others]
+}
+
+/// Nodes that are stored for sure, so that they're looked up only once.
+priv struct Known { priv ids: Set<str> = Set.new(), priv bytes: u64 = 0 }
+
+/// About how much memory [[Known]] may use.
+priv const MAX_KNOWN: u64 = 16_777_216
+
+/// Changes that passed their checks and wait to be written together.
+priv struct Pending {
+    priv edits: Edits
+    /// The last change to each node, as a place in the list of changes.
+    priv nodes: Map<str, u64>
+    /// The links added to each node. Only kept when the list also removes nodes, which has to find them.
+    priv links: Option<Map<str, Vec<u64>>>
+}
+
+/// Writes one change, completely or not at all. Removing something that isn't there does nothing.
+pub fn Graph.apply(mut g: Graph, change: Change) needs { std.sys.Fs } fails { Error } { g.apply_all([change.clone()])? }
+
+/// Writes many changes at once: all of them, or none if one is refused. Later changes see earlier
+/// ones, so a list can add two nodes and then link them.
+///
+/// Every write waits for the disk, so one call with many changes is much faster than many calls.
+pub fn Graph.apply_all(mut g: Graph, changes: [Change]) needs { std.sys.Fs } fails { Error } {
+    let at: u64 = 0
+    let known = Known {}
+    write_all(mut g, changes, mut known, mut at)?
+}
+
+/// `at` ends up at the change that was refused. `known` can be used for the next list too, as long as
+/// no list removes a node.
+priv fn write_all(mut g: Graph, changes: [Change], mut known: Known, mut at: u64) needs { std.sys.Fs } fails { Error } {
+    let removes = changes.any({ c => c is .Remove { .. } })
+    let p = Pending { edits: Edits {}, nodes: Map.new(), links: if removes { .Some(Map.new()) } else { .None } }
+    for i in 0..changes.len {
+        at = i
+        stage(mut g, mut p, mut known, changes, i)?
+    }
+    write(mut g, p.edits)?
+}
+
+/// The node as it will be once the pending changes are written.
+priv fn node_after(mut g: Graph, p: Pending, changes: [Change], id: str) -> Option<Node> needs { std.sys.Fs } fails { Error } {
+    let .Some(i) = p.nodes.lookup(id) else { return g.node(id)? }
+    if changes[i] is .Put(n) { .Some(n.clone()) } else { .None }
+}
+
+priv fn need_node(mut g: Graph, p: Pending, mut known: Known, changes: [Change], id: str) needs { std.sys.Fs } fails { Error } {
+    let there = match p.nodes.lookup(id) {
+        .Some(i) => changes[i] is .Put(_)
+        .None => known.ids.contains(id) || is_stored(mut g, mut known, id)?
+    }
+    if !there { fail .NoSuchNode { id: id.clone() } }
+}
+
+priv fn is_stored(mut g: Graph, mut known: Known, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if find_node(mut g, id)? is .None { return false }
+    // A huge graph mustn't fill the memory with ids.
+    if known.bytes >= MAX_KNOWN { known = Known {} }
+    known.bytes += id.len() + 40
+    let _ = known.ids.insert(id.clone())
+    true
+}
+
+priv fn stage(mut g: Graph, mut p: Pending, mut known: Known, changes: [Change], i: u64) needs { std.sys.Fs } fails { Error } {
+    match changes[i] {
+        .Put(n) => {
+            check_node(n)?
+            if node_after(mut g, p, changes, n.id)? is .Some(old) { forget_node(mut p.edits, old)? }
+            put_node(mut p.edits, n)?
+            p.nodes.insert(n.id.clone(), i)
+        }
+        .Remove { id } => {
+            let .Some(old) = node_after(mut g, p, changes, id)? else { return }
+            remove_node(mut p.edits, id)
+            forget_node(mut p.edits, old)?
+            remove_links_of(mut g, mut p.edits, id)?
+            for j in take_links(mut p, id) { if changes[j] is .Connect(l) { remove_link(mut p.edits, l.from, l.kind, l.to) } }
+            p.nodes.insert(id.clone(), i)
+        }
+        .Connect(l) => {
+            check_link(l.from, l.kind, l.to)?
+            let _ = check_props(l.props)?
+            need_node(mut g, p, mut known, changes, l.from)?
+            need_node(mut g, p, mut known, changes, l.to)?
+            put_link(mut p.edits, l)
+            note_link(mut p, l, i)
+        }
+        .Disconnect { from, kind, to } => {
+            check_link(from, kind, to)?
+            remove_link(mut p.edits, from, kind, to)
+        }
+    }
+}
+
+priv fn note_link(mut p: Pending, l: Link, i: u64) {
+    let .Some(links) = std.mem.take(mut p.links) else { return }
+    links.push_entry(l.from.clone(), i)
+    links.push_entry(l.to.clone(), i)
+    p.links = .Some(move links)
+}
+
+/// The links added to this node so far. Its removal deletes them, so they're forgotten here.
+priv fn take_links(mut p: Pending, id: str) -> Vec<u64> {
+    let .Some(links) = std.mem.take(mut p.links) else { return [] }
+    let added: Vec<u64> = links.remove(id) ?? []
+    p.links = .Some(move links)
+    added
+}
+
+/// Adds or replaces a node with one label and no properties.
+pub fn Graph.put(mut g: Graph, id: str, label: str) needs { std.sys.Fs } fails { Error } {
+    g.apply(.Put(Node { id: id.clone(), labels: [label.clone()] }))?
+}
+
+/// Links two existing nodes, without properties.
+pub fn Graph.connect(mut g: Graph, from: str, kind: str, to: str) needs { std.sys.Fs } fails { Error } {
+    g.apply(.Connect(Link { from: from.clone(), kind: kind.clone(), to: to.clone() }))?
+}
