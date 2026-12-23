@@ -2,7 +2,7 @@
 
 A graph database that lives inside your Blood program. It stores things and the links between them on disk, and answers questions about both. No server.
 
-> Early and experimental. Built for Blood 0.0.19. The storage format will change.
+> Early and experimental. Built for Blood 0.0.19. The storage format will change, and there's no way yet to open a graph that another version made. It fails with an error that says so. Save the graph with the version that made it, and load that file into a new folder.
 
 ```blood
 let g = capillary.Graph.open("people.graph")?
@@ -70,8 +70,10 @@ g.save_json("copy.jsonl")?
 - A question can be given a limit on how much it may look at, or on time. It then fails with an error that says which limit it was.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
+- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. When the graph is much bigger than that, more memory makes loading a lot faster.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
+- The ids of all things are kept in memory while a graph is open. IDSCOST
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 
@@ -85,6 +87,9 @@ g.save_json("copy.jsonl")?
 - Dates with a time of day, and lists inside lists.
 - Limit how much memory a question uses. Sorting or grouping a big graph without a `limit` keeps the whole answer in memory.
 - Sort by an index. Sorting looks at everything that matches, also with a `limit`.
+- Open a graph that another version of capillary made.
+- Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
+- Give space back to the disk right after removing things. The key/value store does that later, when it merges its files.
 - Run in a browser. Blood's `std.sys.MemFs` uses a lock that isn't available there.
 
 ## Speed
@@ -117,7 +122,11 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 
 `load_tests.blood` saves and loads random graphs with awkward names and values, and checks that they come back the same.
 
-`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. It also cuts the power at each disk write of a removal, and checks that nothing is left half done.
+`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `storage/check_tests.blood` goes through everything in the store and checks every rule of the layout.
+
+`storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, merging and loading, and checks that nothing is left half done.
+
+`storage/store_tests.blood` has the big cases: a thing with 100,000 links, links with a megabyte each, hundreds of kinds, and graphs of other versions.
 
 `query/model_tests.blood` asks random questions about random graphs, and compares each answer with one worked out the slow way, by following every link one after the other.
 
