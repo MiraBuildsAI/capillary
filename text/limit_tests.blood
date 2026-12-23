@@ -43,6 +43,8 @@ test "brackets can be nested as deep as the limit and not deeper" {
             assert said_no(mut g, "MATCH (p) WHERE ${again("$part(", n)}${part}p.age = 3${again(")", n)} RETURN p.name") == said
         }
         assert said_no(mut g, "MATCH (p) WHERE ${again("(", 20)}p.age = 1${again(")", 20)} RETURN p.name") == ""
+        // Brackets next to each other aren't inside each other.
+        assert said_no(mut g, "MATCH (p) WHERE ${again("(p.age IN [1])", 30, " OR ")} RETURN p.name") == ""
         assert said_no(mut g, "MATCH (p) WHERE p.age IN ${again("[", 20)}1${again("]", 20)} RETURN p.name") == "1:44 a list can't hold another list"
         assert said_no(mut g, "MATCH (p) WHERE p.age IN ${again("[", 21)}1${again("]", 21)} RETURN p.name") == "1:47 brackets can't be nested more than 20 deep"
         let walk = "MATCH (p)-[r*1..2]->() WHERE all(x IN r WHERE "
@@ -66,6 +68,10 @@ test "a question can only have so many parts" {
         assert said_no(mut g, "MATCH (p) RETURN $columns") == "1:${11 + columns.len()} $parts"
         assert said_no(mut g, "MATCH (p) RETURN p.a ORDER BY ${again("p.a", 1001, ",")}") == "1:4031 $parts"
         assert said_no(mut g, "MATCH (p)-[:${std.text.join(["k$i" for i in 0..1001], "|")}]->() RETURN p.a") == "1:4908 a link can't have more than 1000 kinds in a text"
+
+        // Kinds count together, and the mark goes to a link.
+        let kinds = std.text.join(["k$i" for i in 0..600], "|")
+        assert said_no(mut g, "MATCH (p)-[:$kinds]->()-[:$kinds]->() RETURN p.a") == "1:10 $parts"
 
         let steps = "a question can't have more than 100 steps, and each link, each node with conditions and each name that is used later is one"
         assert said_no(mut g, "MATCH ()${again("-->()", 100)} RETURN count(*)") == ""
@@ -112,5 +118,13 @@ test "a change counts its work" {
         }
         assert stopped == 100 && g.read("MATCH (p) WHERE p.bio IS NOT NULL RETURN count(*)")?.rows == [[.Some(.Int(0))]]
         assert g.write(text, params, Options { max_visits: 6 * 102 })?.len() == 6
+
+        // Changing a node with many properties takes more.
+        g.write("CREATE (:Big {id: 'big', ${std.text.join(["p$i: 1" for i in 0..640], ", ")}})")?
+        let small = try { g.write("MATCH (p {id: 'big'}) SET p.p1 = 2", [], Options { max_visits: 20 })?.len() } catch {
+            Error.TooManyVisits { .. } => 100
+            _ => ?
+        }
+        assert small == 100 && g.write("MATCH (p {id: 'big'}) SET p.p1 = 2", [], Options { max_visits: 22 })?.len() == 1
     }
 }

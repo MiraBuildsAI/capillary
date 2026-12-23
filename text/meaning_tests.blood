@@ -1,0 +1,106 @@
+/// What conditions, values and changes mean, worked out by hand from the rules of Cypher.
+namespace capillary
+
+/// The ids of the people for whom a condition about `p` is true.
+priv fn whose(mut g: Graph, condition: str, params: Vec<Param> = []) -> str needs { std.sys.Fs } fails { Error, TextError } {
+    std.text.join(first_cells(g.read("MATCH (p:Person) WHERE $condition RETURN p.id ORDER BY p.id", params)?), " ")
+}
+
+/// The office, where Sara speaks two languages, Ali one and Mina none. Nothing is known about Omar.
+priv fn speaking_office() -> Graph needs { std.sys.Fs } fails { Error, TextError } {
+    let g = office()?
+    errdefer g.close_quiet()
+    let _ = g.write("MERGE (s {id: 'sara'}) MERGE (a {id: 'ali'}) MERGE (m {id: 'mina'}) SET s.speaks = ['en', 'fa'], a.speaks = ['en'], m.speaks = []")?
+    g
+}
+
+test "what is unknown is not true, and neither is the opposite" {
+    provide { std.sys.MemFs } {
+        let g = speaking_office()?
+        defer g.close_quiet()
+        let everyone = "ali mina omar sara"
+        for (condition, who) in [
+            ("p.city = 'Leeds'", "mina sara"), ("NOT p.city = 'Leeds'", "ali"), ("p.city <> 'Leeds'", "ali")
+            ("p.age = null", ""), ("NOT p.age = null", ""), ("p.age <> null", ""), ("p.age < null", ""), ("NOT p.age < null", "")
+            ("p.age = '41'", ""), ("NOT p.age = '41'", "ali mina sara"), ("p.age < 'x'", ""), ("NOT p.age < 'x'", "")
+            ("p.age IN [41, null]", "sara"), ("NOT p.age IN [41, null]", ""), ("p.age IN null", ""), ("NOT p.age IN null", "")
+            ("p.age IN []", ""), ("NOT p.age IN []", everyone.clone()), ("p.age IN [41, 'x', [1]]", "sara")
+            ("'en' IN p.speaks", "ali sara"), ("NOT 'en' IN p.speaks", "mina"), ("null IN p.speaks", ""), ("NOT null IN p.speaks", "mina"), ("p.speaks = []", "mina")
+            ("p.name STARTS WITH null", ""), ("NOT p.name ENDS WITH null", ""), ("NOT p.city CONTAINS 'e'", "ali")
+            ("p.id = null", ""), ("NOT p.id = null", ""), ("p.id IN ['ali', null]", "ali"), ("NOT p.id IN ['ali', null]", ""), ("p.id IS NULL", ""), ("p.id IS NOT NULL", everyone.clone())
+            ("null", ""), ("NOT null", ""), ("true", everyone.clone()), ("NOT false", everyone.clone()), ("null IS NULL", everyone.clone()), ("NOT 1 IS NULL", everyone.clone())
+            ("p.age > 30 OR null", "ali sara"), ("p.age > 30 AND null", ""), ("NOT (p.age > 30 AND null)", "mina"), ("NOT (p.age > 30 OR null)", "")
+            ("null IN labels(p)", ""), ("NOT null IN labels(p)", ""), ("NOT 'Admin' IN labels(p)", "ali omar sara"), ("NOT p:Admin", "ali omar sara"), ("labels(p) IS NULL", "")
+            ("(p)-[:works_at]->({id: 'acme'})", "ali mina"), ("({id: 'sara'})-[:knows]->(p)", ""), ("({id: 'acme'})<-[:works_at]-(p)", "ali mina")
+            ("(p)-[:works_at]->({id: null})", ""), ("NOT (p)-[:works_at]->({id: null})", everyone.clone())
+        ] {
+            let said = try { whose(mut g, condition)? } catch { TextError { why, .. } => why.clone(), e => fail e }
+            // Only the node where a link starts can be asked for it.
+            let wanted = if condition.starts_with("({id: 'sara'})") { "a pattern in WHERE can only go from a node with a name to one with an id, like (p)-[:kind]->({id: 'x'}). Put anything else after MATCH" } else { who.clone() }
+            assert "$condition: $said" == "$condition: $wanted"
+        }
+        // The same with a parameter.
+        for condition in ["p.age = $$x", "NOT p.age = $$x", "p.age IN $$x", "NOT p.age IN [$$x]", "$$x IN p.speaks", "p.id = $$x", "NOT p.name CONTAINS $$x", "$$x IS NOT NULL"] { assert whose(mut g, condition, [.null("x")])? == "" }
+        assert whose(mut g, "$$x IS NULL AND NOT $$x IN p.speaks", [.null("x")])? == "mina"
+    }
+}
+
+test "conditions about two things keep their meaning when they're pulled apart" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        for (condition, pairs) in [
+            ("a.age > 40 AND b.age < 30", "sara-mina")
+            ("NOT (a.age < 40 OR b.age < 30)", "sara-ali")
+            ("NOT (a.age < 40 OR NOT (b.age < 30 AND r.since < 2015))", "sara-mina")
+            ("NOT NOT (a.age > 40 AND NOT b.age < 30)", "sara-ali")
+            ("NOT (NOT a.id = 'ali' OR r.since > 2030)", "ali-omar")
+        ] {
+            let rows = g.read("MATCH (a)-[r:knows]->(b) WHERE $condition RETURN a.id, b.id ORDER BY a.id, b.id")?.rows
+            assert std.text.join(["${cell_text(row[0])}-${cell_text(row[1])}" for row in rows], " ") == pairs
+        }
+        assert g.read("MATCH (a)-[:knows]->(b) RETURN count(a), count(DISTINCT a), count(DISTINCT id(b))")?.rows == [[.Some(.Int(3)), .Some(.Int(2)), .Some(.Int(3))]]
+    }
+}
+
+test "texts and names can hold any character" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        for (written, means) in [
+            (r"'it\'s'", "it's"), (r"'it\\'", "it\\"), (r"'\\\''", "\\'"), ("'say \\\"hi\\\"'", "say \"hi\""), ("\"it's\"", "it's"), ("\"\\\"\"", "\""), (r"'\n\t\r\b\f\`'", "\n\t\r\u{8}\u{C}`")
+            (r"'\u00e9\U0001F600'", "é😀"), (r"'\uD7FF\uE000\U0010FFFF'", "\u{D7FF}\u{E000}\u{10FFFF}"), ("'// no comment /*'", "// no comment /*"), ("'a\nb'", "a\nb"), ("''", "")
+        ] {
+            g.write("MERGE (p {id: 'omar'}) SET p.x = $written")?
+            assert first_cells(g.read("MATCH (p {id: 'omar'}) RETURN p.x")?) == [means.clone()]
+        }
+        for written in [r"'\uD800'", r"'\uDFFF'", r"'\U00110000'", r"'\UFFFFFFFF'"] { assert complaint(mut g, "MATCH (p) WHERE p.x = $written RETURN p.x").contains("there's no such character") }
+
+        g.write("MATCH (p {id: 'omar'}) SET p.`first name` = 'O', p.`a``b` = 1, p.`MATCH` = 2, p:`New ``Label```")?
+        assert g.node("omar")? == .Some(Node { id: "omar", labels: ["Person", "New `Label`"], props: [prop("name", .Text("Omar")), prop("x", .Text("")), prop("first name", .Text("O")), prop("a`b", .Int(1)), prop("MATCH", .Int(2))] })
+        let t = g.read("MATCH (`the ``one```:`New ``Label```) WHERE `the ``one```.`a``b` = 1 RETURN `the ``one```.`first name` AS `x``y`, `the ``one```.match")?
+        assert t == Table { columns: ["x`y", "`the ``one```.match"], rows: [[.Some(.Text("O")), .None]] }
+    }
+}
+
+test "changes in one text that touch each other" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        for (text, said) in [
+            // A link goes together with its node, whichever end that is.
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r DETACH DELETE b", "remove (omar)\n")
+            ("MATCH (a {id: 'ali'})-[r:works_at]->(b) DELETE r DETACH DELETE a", "remove (ali)\n")
+            // Omar's only link goes away with Ali, so nothing holds him.
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) DELETE b DETACH DELETE a", "remove (omar)\nremove (ali)\n")
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r, b", "remove (omar)\n")
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) SET r.x = 1 DELETE r", "disconnect (ali)-[:knows]->(omar)\n")
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r MERGE (a)-[:knows]->(b)", "connect (ali)-[:knows]->(omar)\n")
+            ("MATCH (p {id: 'omar'}) SET p.x = 1, p:New REMOVE p.x, p:New", "nothing\n")
+        ] { assert changes_text(WriteText.parse(text)?.to_changes(mut g)?) == said }
+        for text in ["MATCH (a {id: 'ali'})-[r:knows]->(b) DETACH DELETE b SET r.x = 1", "MATCH (a {id: 'ali'})-[r:knows]->(b) DETACH DELETE a REMOVE r.since"] { assert complaint(mut g, text).contains("\"r\" is deleted before this") }
+        // A question for the graph knows about a property called id, and so does one that is turned into data.
+        g.apply_all([.Put(Node { id: "robot", props: [prop("id", .Int(1))] })])?
+        assert (try { let _ = ReadText.parse("MATCH (p) RETURN p.id")?.to_query(mut g)?; "" } catch { TextError { why, .. } => why.clone(), e => fail e }).contains("a property that is called \"id\" too")
+    }
+}
