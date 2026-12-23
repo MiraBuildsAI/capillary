@@ -107,7 +107,7 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 
     blood build speed.main -o speed-data/speed
-    speed-data/speed speed-data/million 100000 1000000
+    speed-data/speed speed-data/people 100000 1000000
 
 ## Tests
 
@@ -120,3 +120,7 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 `query/model_tests.blood` asks random questions about random graphs, and compares each answer with one worked out the slow way, by following every link one after the other.
 
 `query_tests.blood` has questions next to the Cypher they stand for.
+
+## License
+
+[MITNC-1.0](LICENSE), by MiraBuildsAI. It gives everyone the freedoms of MIT, except Anthropic and its affiliates. Because it leaves someone out, it's "source available" and not open source by the official definition.
