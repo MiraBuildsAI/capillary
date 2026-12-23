@@ -522,9 +522,19 @@ For texts that come from other people:
 
 - `read` can't change anything, and parameters can't change a text.
 - A text can have up to 100,000 bytes, 20 brackets inside each other, 1,000 nodes and links, 1,000 parameters, and 1,000 labels, kinds or properties in one place. A question can have 100 steps, and 1,000 conditions and columns, where each value in a list after `IN` counts as one. All values together can take 64 MB, and a parameter that is used twice counts twice.
-- Nothing limits how much a question looks at, unless you say so. `Options { max_visits: 100_000 }` limits that for `read` and `write`, and `read_within` limits the time.
+- Nothing else is limited unless you say so. Set all three of these limits: how much a question may look at, how much memory it may use, and how long it may take.
 
 ```blood
-let limited = g.read("MATCH (a)--(b)--(c) RETURN count(*)", [], capillary.Options { max_visits: 100_000 })?
-let quick = g.read_within("MATCH (a)--(b)--(c) RETURN count(*)", std.time.millis(200))?
+let limits = capillary.Options { max_visits: 100_000, max_bytes: 64_000_000 }
+let table = g.read_within("MATCH (a)--(b)--(c) RETURN count(*)", std.time.millis(200), [], limits)?
 ```
+
+It then fails with `TooManyVisits`, `TooManyBytes` or `OutOfTime`, and gives no answer. The first two don't depend on the computer: the same question on the same graph always reaches them at the same point.
+
+`write` takes `max_visits` and `max_bytes` too, but it has no limit on time.
+
+What these limits don't cover:
+
+- The time is checked now and then, so a question can take a little longer than that.
+- `max_bytes` counts what an answer or a change needs while it's worked out. The text and its values come on top. So does writing a change to the disk, which can take five times as much memory as the change itself.
+- Each limit is for one question. Nothing limits how many of them someone asks.

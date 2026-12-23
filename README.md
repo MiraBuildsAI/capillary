@@ -45,10 +45,10 @@ g.rows(people.clone()
 // How many people live in each city, and how old are they on average? The biggest city first.
 g.rows(people.clone().show([.prop("city"), .count(), .average("age")]).sort_down_by(.count()))?
 
-// Who has Sara met since 2019? Give up after looking at 10,000 things and links.
+// Who has Sara met since 2019? Give up after looking at 10,000 things and links, or when it needs more than 10 MB.
 g.ask(
     capillary.Query.at("sara").follow(capillary.Follow.both("knows").keep(.AtLeast("since", .Int(2019))))
-    capillary.Options { max_visits: 10_000 }
+    capillary.Options { max_visits: 10_000, max_bytes: 10_000_000 }
 )?
 ```
 
