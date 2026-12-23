@@ -1,0 +1,145 @@
+/// Runs every example in `docs/text-queries.md` and in the README, and compares what comes out with what is
+/// written there.
+namespace capillary
+
+/// An example in a Markdown file: a text, and what is written under it.
+priv struct Example { priv line: u64, priv text: str, priv answer: str }
+
+/// The file, from the folder of this package or one inside it.
+priv fn read_page(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    for up in ["", "../", "../../"] { if std.sys.Fs.exists("$up$name")? { return std.sys.Fs.read_text("$up$name")? } }
+    std.sys.Fs.read_text(name)?
+}
+
+/// Every block of code that starts with this mark. What is written under it is the table that comes next,
+/// or the next block that is marked `text`.
+priv fn examples_in(page: str, mark: str) -> Vec<Example> {
+    let lines = page.lines()
+    let out: Vec<Example> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        i += 1
+        if lines[i - 1] != "```$mark" { continue }
+        let (line, text) = (i, block_at(lines, mut i))
+        while i < lines.len() && lines[i].is_empty() { i += 1 }
+        let answer = ""
+        if i < lines.len() && lines[i] == "```text" {
+            i += 1
+            answer = block_at(lines, mut i)
+        } else {
+            while i < lines.len() && lines[i].starts_with("|") {
+                answer.push("${lines[i]}\n")
+                i += 1
+            }
+        }
+        out.push(Example { line, text, answer })
+    }
+    out
+}
+
+/// The lines up to the end of a block.
+priv fn block_at(lines: [str], mut i: u64) -> str {
+    let out = ""
+    while lines[i] != "```" {
+        out.push("${lines[i]}\n")
+        i += 1
+    }
+    i += 1
+    out
+}
+
+/// The parameters in the comment at the start, like `// $min = 3, $city = 'York'`.
+priv fn params_in(text: str) -> Vec<Param> fails { TextError } {
+    let out: Vec<Param> = []
+    if !text.starts_with("// $$") { return out }
+    let line: str = text.lines()[0].replace("// ", "")
+    let p = parser_for(line)?
+    loop {
+        let i = need_param(mut p)?
+        need_mark(mut p, '=', "=")?
+        let given = given_for("", [], [])?
+        out.push(Param { name: p.params[i].name.clone(), value: value_for(mut given, need_term(mut p)?)? })
+        if !take_mark(mut p, ',')? { return out }
+    }
+}
+
+priv fn cell_text(cell: Option<Value>) -> str {
+    match cell {
+        .None => "null"
+        .Some(.Text(s)) => s.clone()
+        .Some(.Int(n)) => "$n"
+        .Some(.Float(x)) => "$x"
+        .Some(.Bool(b)) => "$b"
+        .Some(.Date(d)) => d.to_str()
+        .Some(.List(items)) => "[${std.text.join([cell_text(.Some(item.clone())) for item in items], ", ")}]"
+    }
+}
+
+/// An answer as a table in Markdown, or as plain lines when it's a plan.
+priv fn table_text(t: Table) -> str {
+    if t.columns == ["plan"] { return std.text.join(["${cell_text(row[0])}\n" for row in t.rows], "") }
+    let out = "| ${std.text.join(t.columns, " | ")} |\n|${again("---|", t.columns.len())}\n"
+    for row in t.rows { out.push("| ${std.text.join([cell_text(cell) for cell in row], " | ")} |\n") }
+    out
+}
+
+priv fn props_shown(props: [Prop]) -> str {
+    if props.len == 0 { return "" }
+    " {${std.text.join(["${prop.name}: ${cell_text(.Some(prop.value.clone()))}" for prop in props], ", ")}}"
+}
+
+/// Changes, each on a line.
+priv fn changes_text(changes: [Change]) -> str {
+    if changes.len == 0 { return "nothing\n" }
+    let out = ""
+    for change in changes {
+        out.push(match change {
+            .Put(n) => "put (${n.id}:${std.text.join(n.labels, ":")}${props_shown(n.props)})\n"
+            .Remove { id } => "remove ($id)\n"
+            .Connect(l) => "connect (${l.from})-[:${l.kind}${props_shown(l.props)}]->(${l.to})\n"
+            .Disconnect { from, kind, to } => "disconnect ($from)-[:$kind]->($to)\n"
+        })
+    }
+    out
+}
+
+/// What comes out when a text is used on a graph that `first` has made.
+priv fn outcome(first: str, text: str) -> str fails { Error } {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        try {
+            let _ = g.write(first)?
+            let params = params_in(text)?
+            let changes = CHANGES.any({ word => text.contains("$word ") })
+            if changes { changes_text(g.write(text, params)?) } else { table_text(g.read(text, params)?) }
+        } catch {
+            TextError { why, line, column, shown } => "${TextError { why, line, column, shown }.to_str()}\n"
+            e => fail e
+        }
+    }
+}
+
+test "every text on the page about text gives what is written under it" {
+    let page = provide { std.sys.Host } { read_page("docs/text-queries.md")? }
+    let examples = examples_in(page, "cypher")
+    let first = examples[0].text.clone()
+    assert examples.len() > 35
+    for example in examples.view_of()[1..] {
+        assert "line ${example.line}\n${outcome(first, example.text)?}" == "line ${example.line}\n${example.answer}"
+    }
+}
+
+test "every line of Blood that the pages show for text is also in a test" {
+    provide { std.sys.Host } {
+        let tests = read_page("text_tests.blood")?
+        for name in ["docs/text-queries.md", "README.md"] {
+            let examples = examples_in(read_page(name)?, "blood")
+            assert examples.any({ example => example.text.contains("MATCH") })
+            for example in examples {
+                if !example.text.contains("MATCH") { continue }
+                for line in example.text.lines() { assert line.starts_with("//") || tests.contains(line.trim()) }
+            }
+        }
+    }
+}

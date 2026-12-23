@@ -21,6 +21,15 @@ g.ask(capillary.Query.at("sara").out("knows").linked("works_at", "acme"))?   // 
 g.path("sara", "knows", "ali", 6)?
 ```
 
+Or ask and change it with text, in a small part of Cypher:
+
+```blood
+g.read("MATCH ({id: $$id})-[:knows]->(p)-[:works_at]->({id: 'acme'}) RETURN p.id, labels(p)", [.new("id", .Text("sara"))])?
+g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) SET p.city = 'Leeds'")?
+```
+
+[docs/text-queries.md](docs/text-queries.md) has an example of everything that works, and what is different from Neo4j.
+
 `ask` gives ids. `rows` gives a table, and can filter, sort, count and group:
 
 ```blood
@@ -68,6 +77,9 @@ g.save_json("copy.jsonl")?
 - Comparing, like `age > 80`, uses an index, so it doesn't look at everything.
 - A question with a limit and no order stops as soon as it has enough.
 - A question can be given a limit on how much it may look at, or on time. It then fails with an error that says which limit it was.
+- Questions and changes can be written as text. Values are passed next to it, so what a user types can't change a question. What isn't supported is refused with an error that points at the place.
+- `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question will run.
+- A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
 - You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
@@ -79,7 +91,7 @@ g.save_json("copy.jsonl")?
 
 ## What it doesn't do yet
 
-- Text queries, like Cypher.
+- Understand all of Cypher. [docs/text-queries.md](docs/text-queries.md) lists what is missing.
 - Leave out ways that use the same link twice. Neo4j does, LadybugDB doesn't, and neither do we.
 - Questions with more than 100 steps, or more than 1,000 conditions and columns.
 - Compare two things in one question with each other, like "friends who are older than Sara".
@@ -132,7 +144,7 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `storage/check_tests.blood` goes through everything in the store and checks every rule of the layout.
 
-`storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, merging and loading, and checks that nothing is left half done.
+`storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, merging, loading and changing with text, and checks that nothing is left half done.
 
 `storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that nothing notices yet.
 
@@ -143,6 +155,14 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 `query/index_tests.blood` compares what the index finds with what reading every node finds.
 
 `query_tests.blood` has questions next to the Cypher they stand for.
+
+`text/model_tests.blood` writes random questions as text and checks that they give the same answers, and `text/write_tests.blood` compares random changes with a simple copy of the graph.
+
+`text/hostile_tests.blood` tries random and broken texts, and very long and very deep ones. `text/error_tests.blood` has every error message, and the place that it has to point at.
+
+`text/docs_tests.blood` runs every example in `docs/text-queries.md`.
+
+`query/ends_tests.blood` asks random questions from both ends, and checks that the answers are the same.
 
 ## License
 

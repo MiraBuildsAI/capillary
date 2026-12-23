@@ -1,0 +1,214 @@
+/// Questions and changes as text, the way a program uses them.
+namespace capillary
+
+/// The graph of `docs/text-queries.md`.
+priv fn office() -> Graph needs { std.sys.Fs } fails { Error, TextError } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    let _ = g.write("""
+        CREATE (sara:Person {id: 'sara', name: 'Sara', age: 41, city: 'Leeds'}),
+               (ali:Person {id: 'ali', name: 'Ali', age: 35, city: 'York'}),
+               (mina:Person:Admin {id: 'mina', name: 'Mina', age: 29, city: 'Leeds'}),
+               (omar:Person {id: 'omar', name: 'Omar'}),
+               (acme:Company {id: 'acme', name: 'Acme'}),
+               (sara)-[:knows {since: 2019}]->(ali),
+               (sara)-[:knows {since: 2010}]->(mina),
+               (ali)-[:knows {since: 2021}]->(omar),
+               (ali)-[:works_at]->(acme),
+               (mina)-[:works_at]->(acme)
+    """)?
+    g
+}
+
+/// The first cell of each row.
+priv fn first_cells(t: Table) -> Vec<str> { [cell_text(row[0]) for row in t.rows] }
+
+/// What a text is refused with.
+priv fn complaint(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> str needs { std.sys.Fs } {
+    try {
+        let _ = if CHANGES.any({ word => text.contains(word) }) { g.write(text, params, options)?.len() } else { g.read(text, params, options)?.rows.len() }
+        "nothing"
+    } catch {
+        TextError { why, line, column, shown } => TextError { why, line, column, shown }.to_str()
+        e => std.text.show(e)
+    }
+}
+
+test "the examples of the pages work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = office()?
+        defer g.close_quiet()
+
+        let old = g.read("MATCH (p:Person) WHERE p.age > $$min RETURN p.name, p.age ORDER BY p.age", [.new("min", .Int(30))])?
+        assert old.columns == ["p.name", "p.age"]
+        assert old.rows == [[.Some(.Text("Ali")), .Some(.Int(35))], [.Some(.Text("Sara")), .Some(.Int(41))]]
+
+        let neighbours = capillary.ReadText.parse("MATCH ({id: $$id})--(n) RETURN n.id")?
+        for id in ["sara", "omar"] {
+            let near = neighbours.run(mut g, [.new("id", .Text(id.clone()))])?
+            assert near.rows.len() > 0
+        }
+
+        let limited = g.read("MATCH (a)--(b)--(c) RETURN count(*)", [], capillary.Options { max_visits: 100_000 })?
+        let quick = g.read_within("MATCH (a)--(b)--(c) RETURN count(*)", std.time.millis(200))?
+        assert limited == quick
+
+        g.write("MERGE (p:Person {id: 'mina'}) SET p.age = 30")?
+        assert first_cells(g.read("MATCH (p {id: 'mina'}) RETURN p.age")?) == ["30"]
+
+        g.read("MATCH ({id: $$id})-[:knows]->(p)-[:works_at]->({id: 'acme'}) RETURN p.id, labels(p)", [.new("id", .Text("sara"))])?
+        g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) SET p.city = 'Leeds'")?
+        assert first_cells(g.read("MATCH (p {city: 'Leeds'}) RETURN p.id")?) == ["ali", "mina", "sara"]
+    }
+}
+
+test "a text that was read once can be used with other values" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        let who = ReadText.parse("MATCH (p:Person) WHERE p.city = $$city RETURN p.name AS who ORDER BY who LIMIT $$most")?
+        assert who.columns() == ["who"]
+        assert first_cells(who.run(mut g, [.new("city", .Text("Leeds")), .new("most", .Int(5))])?) == ["Mina", "Sara"]
+        assert first_cells(who.run(mut g, [.new("most", .Int(1)), .new("city", .Text("Leeds")), .new("not used", .Int(1))])?) == ["Mina"]
+        assert first_cells(who.run(mut g, [.null("city"), .new("most", .Int(5))])?) == []
+        assert who.to_query(mut g, [.new("city", .Text("York")), .new("most", .Int(5))])? == Query.everything().keep(.All([.Labelled("Person"), .Is("city", .Text("York"))])).show([.prop("name")]).sort("name").limit(5)
+
+        let move_to = WriteText.parse("MATCH (p {id: $$id}) SET p.city = $$city")?
+        let first = move_to.to_changes(mut g, [.new("id", .Text("omar")), .new("city", .Text("Hull"))])?
+        assert first == [.Put(Node { id: "omar", labels: ["Person"], props: [prop("name", .Text("Omar")), prop("city", .Text("Hull"))] })]
+        // Asking what would change doesn't change it.
+        assert g.node("omar")? == .Some(Node { id: "omar", labels: ["Person"], props: [prop("name", .Text("Omar"))] })
+        assert move_to.run(mut g, [.new("id", .Text("omar")), .new("city", .Text("Hull"))])? == first
+        assert move_to.run(mut g, [.new("id", .Text("omar")), .new("city", .Text("Hull"))])? == []
+        assert move_to.run(mut g, [.new("id", .Text("nobody")), .new("city", .Text("Hull"))])? == []
+        assert first_cells(g.read("MATCH (p {city: 'Hull'}) RETURN p.id")?) == ["omar"]
+    }
+}
+
+test "a parameter is never read as text" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        for value in ["' OR true", "'}) DETACH DELETE p //", "$$city", "`", "\\'", "Leeds' OR p.city = 'York"] {
+            let params: Vec<Param> = [.new("city", .Text(value.clone()))]
+            assert g.read("MATCH (p {city: $$city}) RETURN p.id", params)?.rows == []
+            g.write("MATCH (p {id: 'omar'}) SET p.city = $$city", params)?
+            assert first_cells(g.read("MATCH (p) WHERE p.city = $$city RETURN p.city", params)?) == [value.clone()]
+        }
+        assert g.read("MATCH (p) RETURN count(*)")?.rows == [[.Some(.Int(5))]]
+    }
+}
+
+test "EXPLAIN says how a question would run, and doesn't run it" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        let text = "MATCH (p:Person)-[:knows]->(q)-[:works_at]->(c {id: $$id}) RETURN p.name"
+        let params: Vec<Param> = [.new("id", .Text("acme"))]
+        let plan = g.read("explain $text", params)?
+        assert plan.columns == ["plan"] && ReadText.parse("EXPLAIN $text")?.columns() == ["plan"]
+        let q = ReadText.parse(text)?.to_query(mut g, params)?
+        assert first_cells(plan) == g.explain(q)?
+        assert first_cells(plan) == ["Finds 4 nodes by their label.", "Follows \"knows\" links forwards.", "Follows \"works_at\" links forwards.", "Checks the id.", "Gives a row for each way to get there."]
+        // The same from the other end.
+        g.sizes.from_end = .Some(true)
+        assert first_cells(g.read("EXPLAIN $text", params)?).view_of()[..2] == ["Starts where the question ends, because that's less work.", "Starts at the node \"acme\"."]
+    }
+}
+
+test "a question with n.id is refused while a node has a property called id" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        let by_dot = ReadText.parse("MATCH (p)-[:works_at]->(c) WHERE p.id = 'ali' RETURN c.name")?
+        assert first_cells(by_dot.run(mut g)?) == ["Acme"]
+        g.apply_all([.Put(Node { id: "robot", props: [prop("id", .Text("ali"))] })])?
+        let refused = """
+            line 1, column 36: some nodes in this graph have a property that is called "id" too. Write id(n) for the id of a node
+            MATCH (p)-[:works_at]->(c) WHERE p.id = 'ali' RETURN c.name
+                                               ^
+            """
+        for text in [
+            "MATCH (p)-[:works_at]->(c) WHERE p.id = 'ali' RETURN c.name"
+            "MATCH (p) WHERE p.name = 'Ali' RETURN p.id"
+            "MATCH (p {id: 'ali'}) RETURN p.name"
+            "MATCH (p) WHERE (p)-[:works_at]->({id: 'acme'}) RETURN p.name"
+            "MATCH (p) RETURN p.name ORDER BY p.id"
+            "MATCH (p)-[r]->(q) RETURN startNode(r).id"
+            "MATCH (p {id: 'ali'}) SET p.age = 1"
+        ] { assert complaint(mut g, text).contains("some nodes in this graph have a property that is called \"id\" too") }
+        assert complaint(mut g, "MATCH (p)-[:works_at]->(c) WHERE p.id = 'ali' RETURN c.name") == refused.trim()
+        // These can only mean one thing.
+        assert first_cells(g.read("MATCH (p)-[:works_at]->(c) WHERE id(p) = 'ali' RETURN c.name")?) == ["Acme"]
+        assert g.write("MERGE (:Person {id: 'ali'})")? == [] && g.write("CREATE (:Robot {id: 'other'})")?.len() == 1
+        // A link has no id, so there it's a property like any other.
+        g.write("MATCH (p)-[r:works_at]->() WHERE id(p) = 'ali' SET r.id = 7")?
+        assert first_cells(g.read("MATCH ()-[r]->() WHERE r.id = 7 RETURN r.id")?) == ["7"]
+        g.write("MATCH (p) WHERE id(p) = 'robot' DELETE p")?
+        assert first_cells(by_dot.run(mut g)?) == ["Acme"]
+    }
+}
+
+test "a text changes everything or nothing" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        let before = picture_of(g)?
+        for text in [
+            "CREATE (:Person {id: 'new'}) CREATE (:Person {id: 'sara'})"
+            "MATCH (p:Person) SET p.age = 1 DELETE p"
+            "MATCH (a {id: 'sara'})-[:knows]->(b) SET b.seen = true CREATE (a)-[:knows]->(b)"
+            "MATCH (p:Person) CREATE (:Copy {id: 'copy'})"
+        ] {
+            assert complaint(mut g, text) != "nothing"
+            assert picture_of(g)? == before
+        }
+        assert complaint(mut g, "MATCH (p:Person) SET p.age = 1", [], Options { max_visits: 5 }) == "Error.TooManyVisits { max: 5 }"
+        assert picture_of(g)? == before
+    }
+}
+
+test "a text finds things first, and then changes them" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        // Following its own new links would never end.
+        assert g.write("MATCH (a)-[:knows]->(b) MERGE (b)-[:knows]->(a)")?.len() == 3
+        assert first_cells(g.read("MATCH ({id: 'sara'})<-[:knows]-(p) RETURN p.id")?) == ["ali", "mina"]
+        // The second change sees what the first one did.
+        g.write("MATCH (p {id: 'sara'}) SET p.city = 'Hull' SET p.city = 'Bath', p.age = null MERGE (q:Person {id: 'zoe'}) MERGE (p)-[:knows]->(q) SET q.age = 1 REMOVE q.age")?
+        assert g.read("MATCH ({id: 'sara'})-[:knows]->(q {id: 'zoe'}) RETURN q.age, labels(q)")?.rows == [[.None, .Some(.List([.Text("Person")]))]]
+        assert g.read("MATCH (p {id: 'sara'}) RETURN p.city, p.age")?.rows == [[.Some(.Text("Bath")), .None]]
+    }
+}
+
+test "a question can be stopped by the clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = office()?
+        defer g.close_quiet()
+        let ask = ReadText.parse("MATCH (a)--(b)--(c)--(d) RETURN count(*)")?
+        assert ask.run_within(mut g, std.time.millis(1000))? == ask.run(mut g)?
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let stopped = try {
+            let _ = g.read_within("MATCH (a)--(b)--(c)--(d) RETURN count(*)", std.time.millis(1000))?
+            false
+        } catch {
+            Error.OutOfTime { .. } => true
+            _ => ?
+        }
+        assert stopped
+    }
+}
+
+test "an error shows the line with a mark under the place" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        assert complaint(mut g, "MATCH (p)\n\tWHERE p.age ! 3\nRETURN p.name") == "line 2, column 14: expected a comparison, like = or IN, not \"!\"\n WHERE p.age ! 3\n             ^"
+        assert complaint(mut g, "MATCH (p) WHERE p.name = 'é😀' RETRUN p.name") == "line 1, column 31: expected AND, OR or RETURN, not \"RETRUN\". Did you mean \"RETURN\"?\nMATCH (p) WHERE p.name = 'é😀' RETRUN p.name\n                              ^"
+        assert complaint(mut g, "MATCH (p)  // people\n\n") == "line 1, column 10: expected a link, WHERE or RETURN, not the end of the text\nMATCH (p)  // people\n         ^"
+        let long = again("p.age = 1 AND ", 20)
+        assert complaint(mut g, "MATCH (p) WHERE ${long}q.age = 1 AND $long p.age = 1 RETURN p.id") == "line 1, column 297: nothing here is called \"q\"\n…age = 1 AND p.age = 1 AND p.age = 1 AND q.age = 1 AND p.age = 1 AND p.age = 1 AND p.age = 1 AND p.ag…\n                                         ^"
+        assert complaint(mut g, "MATCH (p) WHERE q.age = 1 AND $long p.age = 1 RETURN p.id") == "line 1, column 17: nothing here is called \"q\"\nMATCH (p) WHERE q.age = 1 AND p.age = 1 AND p.age = 1 AND p.age = 1 AND p.age = 1 AND p.age = 1 AND …\n                ^"
+    }
+}

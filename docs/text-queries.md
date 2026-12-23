@@ -1,0 +1,528 @@
+# Questions and changes as text
+
+capillary understands a small part of Cypher, the language of Neo4j. A text becomes a `Query` or a list of `Change`, the same ones you can write in Blood, so both give the same answers at the same speed.
+
+```blood
+let old = g.read("MATCH (p:Person) WHERE p.age > $$min RETURN p.name, p.age ORDER BY p.age", [.new("min", .Int(30))])?
+assert old.columns == ["p.name", "p.age"]
+assert old.rows == [[.Some(.Text("Ali")), .Some(.Int(35))], [.Some(.Text("Sara")), .Some(.Int(41))]]
+
+g.write("MERGE (p:Person {id: 'mina'}) SET p.age = 30")?
+```
+
+In Blood, `$$` in a text stands for one `$`.
+
+`read` only reads. It refuses a text that changes something, before it runs. `write` makes the changes, all of them or none, and gives back a list of what it changed.
+
+Every example on this page is run by a test. They all start with this graph:
+
+```cypher
+CREATE (sara:Person {id: 'sara', name: 'Sara', age: 41, city: 'Leeds', born: date('1984-03-09'), speaks: ['en', 'fa']}),
+       (ali:Person {id: 'ali', name: 'Ali', age: 35, city: 'York', speaks: ['en']}),
+       (mina:Person:Admin {id: 'mina', name: 'Mina', age: 29, city: 'Leeds'}),
+       (omar:Person {id: 'omar', name: 'Omar'}),
+       (acme:Company {id: 'acme', name: 'Acme'}),
+       (sara)-[:knows {since: 2019}]->(ali),
+       (sara)-[:knows {since: 2010}]->(mina),
+       (ali)-[:knows {since: 2021}]->(omar),
+       (ali)-[:works_at]->(acme),
+       (mina)-[:works_at]->(acme)
+```
+
+## Finding
+
+Nodes are in round brackets. A label comes after a colon, and with several labels the node needs all of them.
+
+```cypher
+MATCH (p:Person) RETURN p.name
+```
+
+| p.name |
+|---|
+| Ali |
+| Mina |
+| Omar |
+| Sara |
+
+```cypher
+MATCH (p:Person:Admin) RETURN p.name
+```
+
+| p.name |
+|---|
+| Mina |
+
+Properties can be in the pattern:
+
+```cypher
+MATCH (p {city: 'Leeds', age: 41}) RETURN p.name
+```
+
+| p.name |
+|---|
+| Sara |
+
+Links have a direction: `-->`, `<--`, or `--` for both. The kind comes after a colon, and `|` allows several kinds.
+
+```cypher
+MATCH ({id: 'sara'})-[:knows]->(friend)-[:works_at]->(company) RETURN friend.name, company.name
+```
+
+| friend.name | company.name |
+|---|---|
+| Ali | Acme |
+| Mina | Acme |
+
+```cypher
+MATCH (p)<-[:knows]-(other) RETURN p.name, other.name
+```
+
+| p.name | other.name |
+|---|---|
+| Omar | Ali |
+| Ali | Sara |
+| Mina | Sara |
+
+```cypher
+MATCH ({id: 'ali'})-[:knows|works_at]-(x) RETURN x.name
+```
+
+| x.name |
+|---|
+| Acme |
+| Omar |
+| Sara |
+
+A link can have a name and properties too:
+
+```cypher
+MATCH (a)-[r:knows {since: 2019}]->(b) RETURN a.name, r.since, b.name
+```
+
+| a.name | r.since | b.name |
+|---|---|---|
+| Sara | 2019 | Ali |
+
+`*1..3` follows up to three links in a row. A walk always needs an upper limit, and gives each node once.
+
+```cypher
+MATCH ({id: 'sara'})-[:knows*1..3]->(p) RETURN p.name
+```
+
+| p.name |
+|---|
+| Ali |
+| Mina |
+| Omar |
+
+## Conditions
+
+`=`, `<>`, `<`, `<=`, `>` and `>=` compare a property with a value. `AND`, `OR` and `NOT` join conditions, and brackets group them.
+
+```cypher
+MATCH (p:Person) WHERE p.age >= 30 AND NOT (p.city = 'York' OR p.name = 'Mina') RETURN p.name
+```
+
+| p.name |
+|---|
+| Sara |
+
+```cypher
+MATCH (p:Person) WHERE 30 <= p.age < 40 RETURN p.name
+```
+
+| p.name |
+|---|
+| Ali |
+
+Texts can be compared by how they start or end, or by what is in them. Upper and lower case matter.
+
+```cypher
+MATCH (p:Person) WHERE p.name STARTS WITH 'S' OR p.name ENDS WITH 'i' OR p.name CONTAINS 'mar' RETURN p.name
+```
+
+| p.name |
+|---|
+| Ali |
+| Omar |
+| Sara |
+
+`IN` looks for a value in a list. The list can be in the question or on the node.
+
+```cypher
+MATCH (p:Person) WHERE p.city IN ['Leeds', 'Hull'] AND 'fa' IN p.speaks RETURN p.name
+```
+
+| p.name |
+|---|
+| Sara |
+
+A property that isn't there is `null`:
+
+```cypher
+MATCH (p:Person) WHERE p.age IS NULL RETURN p.name
+```
+
+| p.name |
+|---|
+| Omar |
+
+```cypher
+MATCH (p:Person) WHERE p.speaks IS NOT NULL RETURN p.name
+```
+
+| p.name |
+|---|
+| Ali |
+| Sara |
+
+Conditions can ask for labels, and for a link to a node with an id:
+
+```cypher
+MATCH (p) WHERE p:Company OR p:Admin OR 'Robot' IN labels(p) RETURN p.name
+```
+
+| p.name |
+|---|
+| Acme |
+| Mina |
+
+```cypher
+MATCH (p:Person) WHERE NOT (p)-[:works_at]->({id: 'acme'}) RETURN p.name
+```
+
+| p.name |
+|---|
+| Omar |
+| Sara |
+
+`all` asks something about every link of a walk:
+
+```cypher
+MATCH ({id: 'sara'})-[r:knows*1..3]->(p) WHERE all(link IN r WHERE link.since > 2015) RETURN p.name
+```
+
+| p.name |
+|---|
+| Ali |
+| Omar |
+
+Conditions about different nodes and links can be joined with `AND`, but not with `OR`:
+
+```cypher
+MATCH (a)-[r:knows]->(b) WHERE a.age > 40 AND r.since > 2015 AND b.age < 40 RETURN a.name, b.name
+```
+
+| a.name | b.name |
+|---|---|
+| Sara | Ali |
+
+## Values
+
+| | |
+|---|---|
+| Text | `'Leeds'` or `"Leeds"`, with `\'`, `\"`, `\\`, `\n`, `\t` and `\u00e9` |
+| Whole number | `41`, `-3` |
+| Decimal number | `1.75`, `-2e3` |
+| Yes or no | `true`, `false` |
+| Date | `date('2019-05-01')` |
+| List | `['en', 'fa']` |
+| Nothing | `null` |
+
+```cypher
+MATCH (p) WHERE p.born < date('1990-01-01') RETURN p.name, p.born, p.speaks
+```
+
+| p.name | p.born | p.speaks |
+|---|---|---|
+| Sara | 1984-03-09 | [en, fa] |
+
+Names with other characters need backticks, like `` p.`first name` ``. Comments are `// up to the end of the line` or `/* between these */`. Upper and lower case don't matter for words like `MATCH`, but they do for names, labels, kinds and properties.
+
+## Answers
+
+Each part after `RETURN` is a column. `AS` gives it a name. `id`, `labels` and `type` give the id and the labels of a node, and the kind of a link.
+
+```cypher
+MATCH (a:Admin)-[r]-(b) RETURN id(a) AS admin, labels(a), type(r), id(b), id(startNode(r)), id(endNode(r))
+```
+
+| admin | labels(a) | type(r) | id(b) | id(startNode(r)) | id(endNode(r)) |
+|---|---|---|---|---|---|
+| mina | [Person, Admin] | works_at | acme | mina | acme |
+| mina | [Person, Admin] | knows | sara | sara | mina |
+
+`DISTINCT` leaves out rows that are there already:
+
+```cypher
+MATCH (p:Person) RETURN DISTINCT p.city
+```
+
+| p.city |
+|---|
+| Leeds |
+| York |
+| null |
+
+`count`, `sum`, `avg`, `min` and `max` turn many rows into one. Every other column says what to group by.
+
+```cypher
+MATCH (p:Person) RETURN p.city, count(*), avg(p.age), min(p.name), max(p.age) ORDER BY count(*) DESC, p.city
+```
+
+| p.city | count(*) | avg(p.age) | min(p.name) | max(p.age) |
+|---|---|---|---|---|
+| Leeds | 2 | 35.0 | Mina | 41 |
+| York | 1 | 35.0 | Ali | 35 |
+| null | 1 | null | Omar | null |
+
+```cypher
+MATCH (p:Person) RETURN count(p.city), count(DISTINCT p.city), sum(p.age)
+```
+
+| count(p.city) | count(DISTINCT p.city) | sum(p.age) |
+|---|---|---|
+| 3 | 2 | 105 |
+
+`ORDER BY` sorts, by columns or by anything else that `RETURN` could show. `null` comes last, or first with `DESC`. `SKIP` and `LIMIT` cut a piece out of the answer.
+
+```cypher
+MATCH (p:Person) RETURN p.name AS who ORDER BY p.age DESC, who SKIP 1 LIMIT 2
+```
+
+| who |
+|---|
+| Sara |
+| Ali |
+
+## Parameters
+
+Don't put what a user typed into a text. Write `$name` instead, and give the value next to the text. It's never read as text, so it can't change what the text means. The examples here name the values in a comment.
+
+```cypher
+// $city = "York' OR true", $ids = ['ali', 'mina']
+MATCH (p:Person) WHERE p.city = $city OR p.id IN $ids RETURN p.name
+```
+
+| p.name |
+|---|
+| Ali |
+| Mina |
+
+Parameters can stand for values and for the numbers after `SKIP` and `LIMIT`. They can't stand for labels, kinds or names. `Param.null("name")` stands for `null`.
+
+## Changing
+
+Under each change is what `write` gives back, in short.
+
+`CREATE` makes nodes and links. Every node needs an id that nobody else has. Several patterns can follow each other, with commas between them.
+
+```cypher
+CREATE (n:Person {id: 'nora', name: 'Nora'})-[:knows {since: 2024}]->(p:Person {id: 'paul'}), (p)-[:knows]->(n)
+```
+
+```text
+put (nora:Person {name: Nora})
+put (paul:Person)
+connect (nora)-[:knows {since: 2024}]->(paul)
+connect (paul)-[:knows]->(nora)
+```
+
+`MERGE` finds its whole pattern, or else makes everything in it that is new to the text. When it finds it, nothing changes:
+
+```cypher
+MERGE (:Person {id: 'sara', name: 'Sara'})
+```
+
+```text
+nothing
+```
+
+```cypher
+MERGE (p:Person {id: 'nora'}) ON CREATE SET p.visits = 1 ON MATCH SET p.seen = true
+```
+
+```text
+put (nora:Person {visits: 1})
+```
+
+After a `MATCH`, a change runs for every row that was found:
+
+```cypher
+MATCH (p:Person)-[:works_at]->({id: 'acme'}) SET p.city = 'Hull', p:Employee
+```
+
+```text
+put (ali:Person:Employee {name: Ali, age: 35, city: Hull, speaks: [en]})
+put (mina:Person:Admin:Employee {name: Mina, age: 29, city: Hull})
+```
+
+To link nodes that are there already, find the first one, and `MERGE` the others by their id:
+
+```cypher
+MATCH (a {id: 'omar'}) MERGE (b:Company {id: 'acme'}) MERGE (a)-[:works_at]->(b)
+```
+
+```text
+connect (omar)-[:works_at]->(acme)
+```
+
+`SET` changes properties and adds labels. `= null` takes a property away. `=` with curly brackets replaces every property, and `+=` keeps the ones that it doesn't name.
+
+```cypher
+MATCH (a {id: 'sara'})-[r:knows]->(b {id: 'ali'}) SET r.since = 2020, a = {name: 'Sara'}, b += {age: 36, city: null}
+```
+
+```text
+put (sara:Person {name: Sara})
+put (ali:Person {name: Ali, age: 36, speaks: [en]})
+connect (sara)-[:knows {since: 2020}]->(ali)
+```
+
+`REMOVE` takes away properties and labels:
+
+```cypher
+MATCH (p:Admin) REMOVE p.age, p.city, p:Admin
+```
+
+```text
+put (mina:Person {name: Mina})
+```
+
+`DELETE` deletes links, and nodes without links:
+
+```cypher
+MATCH ({id: 'sara'})-[r:knows]->(p) WHERE r.since < 2015 DELETE r
+```
+
+```text
+disconnect (sara)-[:knows]->(mina)
+```
+
+```cypher
+MATCH (p {id: 'omar'}) DELETE p
+```
+
+```text
+line 1, column 31: "omar" still has links. DETACH DELETE deletes those too
+MATCH (p {id: 'omar'}) DELETE p
+                              ^
+```
+
+`DETACH DELETE` deletes a node and all of its links:
+
+```cypher
+MATCH (p {id: 'omar'}) DETACH DELETE p
+```
+
+```text
+remove (omar)
+```
+
+A text first reads everything that `MATCH` finds, and changes the graph at the end. So `MATCH` never comes across something that the same text made or changed. If anything fails, nothing changes. `MATCH` that finds nothing is not a failure, and then nothing changes either.
+
+`WriteText.to_changes` gives the list without changing anything.
+
+## How a question runs
+
+`EXPLAIN` in front of a question says how it would run, without asking it. The answer has one column, and a row for each step.
+
+```cypher
+EXPLAIN MATCH (p:Person)-[:works_at]->(c {id: 'acme'}) WHERE p.age > 20 RETURN p.name
+```
+
+```text
+Finds 3 nodes with the index of "age".
+Checks the label "Person".
+Follows "works_at" links forwards.
+Checks the id.
+Gives a row for each way to get there.
+```
+
+A question starts at the end that looks like less work, which isn't always the end that is written first. The answers are the same. In a small graph like this one it makes no difference, so there it always starts where the text does.
+
+## Asking again
+
+A text that is used often can be read once:
+
+```blood
+let neighbours = capillary.ReadText.parse("MATCH ({id: $$id})--(n) RETURN n.id")?
+for id in ["sara", "omar"] {
+    let near = neighbours.run(mut g, [.new("id", .Text(id.clone()))])?
+    assert near.rows.len() > 0
+}
+```
+
+`WriteText.parse` does the same for changes. `to_query` gives the `Query` that a text stands for.
+
+## Errors
+
+An error says what is wrong and where. `TextError` has the reason, the line, the column, and the line with a mark. `to_str` puts them together:
+
+```cypher
+MATCH (p:Person)
+WHER p.age > 30
+RETURN p.name
+```
+
+```text
+line 2, column 1: expected WHERE or RETURN, not "WHER". Did you mean "WHERE"?
+WHER p.age > 30
+^
+```
+
+```cypher
+MATCH (p:Person) WHERE p.age > 30 RETURN q.name
+```
+
+```text
+line 1, column 42: nothing here is called "q"
+MATCH (p:Person) WHERE p.age > 30 RETURN q.name
+                                         ^
+```
+
+What isn't supported is refused by its name, and never guessed at:
+
+```cypher
+MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
+```
+
+```text
+line 1, column 18: OPTIONAL MATCH isn't supported
+MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
+                 ^
+```
+
+## Ids
+
+Every node has a text as its id. `n.id`, `id(n)` and `{id: '...'}` all mean that one, and an id can't change.
+
+A graph can also hold a property that is called `id`, from a file or from Blood code. While some node has one, a question with `n.id` could mean either. It's refused then, with the advice to write `id(n)`. A text can't read or change that property.
+
+Links have no id. There can be one link of each kind from one node to another.
+
+## What is different from Neo4j
+
+- Every new node needs an id, in the text or as a parameter.
+- There can be only one link of a kind from one node to another. A second `CREATE` of it fails.
+- A question can go over the same link twice. In `(a)-[:knows]-(b)-[:knows]-(c)`, `c` can be `a` again.
+- `*1..3` gives each node that it reaches once, and not once for every way.
+- `id(n)` is a text, and not a number.
+- `MATCH` takes one line of nodes and links, and a name can be in it only once.
+- `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
+- Inside a list, items of different types have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
+
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, regular expressions, times of day, lists inside lists, and functions other than the ones on this page.
+
+## Limits
+
+For texts that come from other people:
+
+- `read` can't change anything, and parameters can't change a text.
+- A text can have up to 100,000 bytes, 20 brackets inside each other, 1,000 nodes and links, and 1,000 parameters. A question can have 100 steps, and 1,000 conditions and columns, where each value in a list after `IN` counts as one. All values together can take 64 MB, and a parameter that is used twice counts twice.
+- Nothing limits how much a question looks at, unless you say so. `Options { max_visits: 100_000 }` limits that for `read` and `write`, and `read_within` limits the time.
+
+```blood
+let limited = g.read("MATCH (a)--(b)--(c) RETURN count(*)", [], capillary.Options { max_visits: 100_000 })?
+let quick = g.read_within("MATCH (a)--(b)--(c) RETURN count(*)", std.time.millis(200))?
+```
