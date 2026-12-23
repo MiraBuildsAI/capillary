@@ -118,6 +118,9 @@ g.save_json("copy.jsonl")?
 | Friends of friends, for 1,000 people | 0.03 s |
 | Shortest way between two people, up to 6 links | 0.05 ms each |
 | Everyone over 80 in one city | 0.08 ms |
+| Someone's friends under 40, sorted, as a `Query` | 0.011 ms |
+| The same as text that was read before | 0.011 ms |
+| Reading that text | 0.003 ms |
 | The 10 oldest people | 20 ms |
 | People and average age, for each of 1,000 cities | 26 ms |
 | Follow every link and count | 0.12 s |

@@ -96,7 +96,7 @@ priv fn load(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio
     say("save          ${ms(t)}")?
 }
 
-priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.LoadError, std.sys.IoError } {
+priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.LoadError, capillary.TextError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     if !std.sys.Fs.exists("$dir/graph")? { load(dir, nodes, links)? }
     let t = std.perf.now_ns()
@@ -172,7 +172,43 @@ priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio 
     say("the same, following links back     ${ms(t)}, $new found, ${each(t, all_links)}")?
     say("most memory   ${peak_memory()}")?
 
+    ask_with_text(mut g, nodes)?
     edit(mut g, nodes)?
+}
+
+/// Asks one question in three ways: as data, as a text that was read before, and as a text that is read
+/// again each time.
+priv fn ask_with_text(mut g: capillary.Graph, nodes: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.TextError, std.sys.IoError } {
+    let text = "MATCH (p {id: $$id})-[k:knows]->(friend:Person) WHERE k.since >= 2015 AND friend.age < 40 RETURN id(friend), friend.city, k.since ORDER BY k.since LIMIT 10"
+    let since = capillary.Follow.out("knows").keep(.AtLeast("since", .Int(2015))).named("k")
+    let asked = capillary.ReadText.parse(text)?
+    let took: [u64; 4] = [0u64; 4]
+    let rows: [u64; 3] = [0u64; 3]
+    let d = Dice { state: 4 }
+    // The first round only fills the caches.
+    for round in 0..21 {
+        let ids: Vec<str> = ["p${d.roll(nodes)}" for _ in 0..500]
+        for way in 0..4 {
+            let t = std.perf.now_ns()
+            for id in ids {
+                match way {
+                    0 => rows[0] += g.rows(
+                        capillary.Query.at(id).follow(since.clone()).labelled("Person").keep(.Less("age", .Int(40)))
+                            .show([.id(), .prop("city"), capillary.Column.prop("since").of("k")]).sort_by(capillary.Column.prop("since").of("k")).limit(10)
+                    )?.len()
+                    1 => rows[1] += asked.run(mut g, [.new("id", .Text(id.clone()))])?.rows.len()
+                    2 => rows[2] += g.read(text, [.new("id", .Text(id.clone()))])?.rows.len()
+                    _ => { let _ = capillary.ReadText.parse(text)? }
+                }
+            }
+            if round > 0 { took[way] += std.perf.now_ns() - t }
+        }
+    }
+    let names = ["friends under 40, as a Query     ", "the same, a text read once       ", "the same, a text read each time  ", "only reading that text           "]
+    for way in 0..4 {
+        let more = if way < 3 { "${rows[way]} found" } else { "${took[way] / 10_000} ns each" }
+        say("10,000 x ${names[way]} ${took[way] / 1_000_000}.${took[way] / 100_000 % 10} ms, $more")?
+    }
 }
 
 /// Times a few edits. The graph is the same again at the end.
@@ -223,6 +259,7 @@ pub fn main() -> u8 {
         try { run(args[0], nodes, links)?; 0 } catch {
             capillary.LoadError { line, cause, .. } => { std.sys.Stdio.eprintln("line $line: ${std.text.show(cause)}"); 1 }
             std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("$path: ${std.text.show(kind)}"); 1 }
+            capillary.TextError { why, .. } => { std.sys.Stdio.eprintln(why); 1 }
             e => { std.sys.Stdio.eprintln(std.text.show(e)); 1 }
         }
     }
