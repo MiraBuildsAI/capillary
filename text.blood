@@ -1,6 +1,7 @@
 /// Questions and changes written as text, in a small part of Cypher.
 ///
-/// `Graph.read` answers a question.
+/// `Graph.read` answers a question, and `Graph.write` makes changes. `docs/text-queries.md` describes
+/// everything that a text can say.
 namespace capillary
 
 /// A value for a `$name` in a text. It's never read as text, so whatever it holds, it can't change what
@@ -104,4 +105,47 @@ pub fn Graph.read(mut g: Graph, text: str, params: Vec<Param> = [], options: Opt
 /// Like [[Graph.read]], but fails with `OutOfTime` when it takes longer than this.
 pub fn Graph.read_within(mut g: Graph, text: str, time: std.time.Duration, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
     ReadText.parse(text)?.run_within(mut g, time, params, options)?
+}
+
+/// A change that was read from a text and can be made many times, each time with other parameters.
+pub struct WriteText {
+    priv text: str
+    priv slots: Vec<Slot>
+    priv things: Vec<Thing>
+    /// What comes after `MATCH`, if there is one.
+    priv route: Option<Route>
+    priv clauses: Vec<Clause>
+    /// The first place after `MATCH` that asks for `id` as if it were a property.
+    priv dot_id: Option<u64>
+}
+
+/// Reads a change.
+pub fn WriteText.parse(text: str) -> WriteText fails { TextError } { read_change(text)? }
+
+/// What the text would change in the graph as it is now, without changing it. The list is ready for
+/// `Graph.apply_all`.
+pub fn WriteText.to_changes(w: WriteText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Vec<Change> needs { std.sys.Fs } fails { Error, TextError } {
+    changes_for(mut g, w, params, options)?
+}
+
+/// Makes the changes, all of them or none, and returns them.
+pub fn WriteText.run(w: WriteText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Vec<Change> needs { std.sys.Fs } fails { Error, TextError } {
+    let changes = changes_for(mut g, w, params, options)?
+    g.apply_all(changes)?
+    changes
+}
+
+/// Changes the graph as a text says, and returns every change that it made. The list is empty when
+/// nothing had to change, for example because `MATCH` found nothing.
+///
+/// ```blood
+/// g.write("MERGE (:Person {id: 'mina', name: $$name})", [.new("name", .Text("Mina"))])?
+/// g.write("MATCH (a {id: 'sara'})-[r:knows]->(b) WHERE b.age < 18 DELETE r")?
+/// ```
+///
+/// All changes are made together or not at all. The text first reads everything it needs, so it never
+/// comes across its own changes while it looks. The limit in `options` counts what `MATCH` looks at, and
+/// then each node and link that the changes are about.
+pub fn Graph.write(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> Vec<Change> needs { std.sys.Fs } fails { Error, TextError } {
+    WriteText.parse(text)?.run(mut g, params, options)?
 }

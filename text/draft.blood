@@ -1,0 +1,140 @@
+/// What a graph will look like after a text, kept in memory until all of it worked.
+namespace capillary
+
+/// Every node and link that the text looked at or changed, as it was and as it will be.
+priv struct Draft {
+    priv nodes: Vec<DraftNode> = []
+    priv node_at: Map<str, u64> = Map.new()
+    priv links: Vec<DraftLink> = []
+    priv link_at: Map<str, u64> = Map.new()
+    /// The nodes that `DELETE` took away without `DETACH`, and where the text says so.
+    priv doomed: Vec<(u64, u64)> = []
+}
+
+priv struct DraftNode {
+    priv id: str
+    priv was: Option<Node>
+    priv now: Option<Node>
+    /// Where in the text it changed last.
+    priv at: u64 = 0
+    /// The text deleted it, so its id can't be used again before the next text.
+    priv gone: bool = false
+    /// Its links went with it.
+    priv detached: bool = false
+    /// Which of the draft's links touch it.
+    priv links: Vec<u64> = []
+}
+
+priv struct DraftLink { priv was: Option<Link>, priv now: Option<Link>, priv at: u64 = 0 }
+
+/// Finds the node in the draft, or reads it from the graph.
+priv fn draft_node(mut g: Graph, mut d: Draft, id: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    if d.node_at.lookup_str(id) is .Some(i) { return i }
+    let node = g.node(id)?
+    d.node_at.insert(id.clone(), d.nodes.len())
+    d.nodes.push(DraftNode { id: id.clone(), was: node.clone(), now: node })
+    d.nodes.len() - 1
+}
+
+/// The same for a link. A link that was there is gone when one of its ends was detached.
+priv fn draft_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    // Names can't have a zero byte in them.
+    let key = "$from\0$kind\0$to"
+    if d.link_at.lookup_str(key) is .Some(i) { return i }
+    let (a, b) = (draft_node(mut g, mut d, from)?, draft_node(mut g, mut d, to)?)
+    let was = g.link(from, kind, to)?
+    let i = d.links.len()
+    d.links.push(DraftLink { was: was.clone(), now: if d.nodes[a].detached || d.nodes[b].detached { .None } else { was } })
+    d.link_at.insert(key, i)
+    d.nodes[a].links.push(i)
+    if a != b { d.nodes[b].links.push(i) }
+    i
+}
+
+/// Deletes a node, and with `detach` its links too. Deleting it again does nothing.
+priv fn drop_node(mut d: Draft, i: u64, at: u64, detach: bool) {
+    if d.nodes[i].now is .Some(_) {
+        d.nodes[i].now = .None
+        d.nodes[i].gone = true
+        if !detach { d.doomed.push((i, at)) }
+    }
+    if !detach || d.nodes[i].detached { return }
+    d.nodes[i].detached = true
+    for link in d.nodes[i].links.clone() { d.links[link].now = .None }
+}
+
+/// Fails when a node was deleted that still has links.
+priv fn check_doomed(mut g: Graph, d: Draft, text: str) needs { std.sys.Fs } fails { Error, TextError } {
+    for (i, at) in d.doomed {
+        let node: view DraftNode = d.nodes[i]
+        if node.detached { continue }
+        let has_new = node.links.any({ link => d.links[link].now is .Some(_) })
+        if !has_new && !has_more_links(mut g, d, node)? { continue }
+        fail wrong_at(text, at, "${quoted(node.id)} still has links. DETACH DELETE deletes those too")
+    }
+}
+
+/// Whether the graph has a link of this node that the draft doesn't delete.
+priv fn has_more_links(mut g: Graph, d: Draft, node: DraftNode) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(was) = node.was else { return false }
+    let .Some(stored) = find_node(g, was.id) else { return false }
+    for back in [false, true] {
+        let range = links_at(stored, .None, back)
+        let links = Links {}
+        while !is_over(range) {
+            let n = next_links(mut g, mut range, 1024, true, false, mut links)?
+            for i in 0..n {
+                let other = id_of(g, links.others[i])?
+                if d.node_at.lookup_str(other) is .Some(at) && d.nodes[at].detached { continue }
+                let kind = kind_name(g, links.kinds[i])?
+                let key = if back { "$other\0$kind\0${was.id}" } else { "${was.id}\0$kind\0$other" }
+                if d.link_at.lookup_str(key) is .Some(at) && d.links[at].now is .None { continue }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Everything that is different now, in an order in which the graph can change: what goes, then nodes,
+/// and then links.
+priv fn changes_in(d: Draft, text: str) -> Vec<Change> fails { TextError } {
+    let out: Vec<Change> = []
+    for node in d.nodes { if node.was is .Some(was) && node.now is .None { out.push(.Remove { id: was.id.clone() }) } }
+    for node in d.nodes {
+        let .Some(now) = node.now else { continue }
+        if node.was is .Some(was) && same_labels(was.labels, now.labels) && same_props(was.props, now.props) { continue }
+        try { check_node(now)? } catch { e => fail wrong_at(text, node.at, refusal_of(e)) }
+        out.push(.Put(now.clone()))
+    }
+    for link in d.links {
+        // A link goes together with the nodes at its ends.
+        if link.was is .Some(was) && link.now is .None && is_kept(d, was.from) && is_kept(d, was.to) { out.push(.Disconnect { from: was.from.clone(), kind: was.kind.clone(), to: was.to.clone() }) }
+    }
+    for link in d.links {
+        let .Some(now) = link.now else { continue }
+        if link.was is .Some(was) && same_props(was.props, now.props) { continue }
+        try { let _ = check_props(now.props)? } catch { e => fail wrong_at(text, link.at, refusal_of(e)) }
+        out.push(.Connect(now.clone()))
+    }
+    out
+}
+
+/// Whether both hold the same, in any order.
+priv fn same_props(a: Vec<Prop>, b: Vec<Prop>) -> bool {
+    if a.len() != b.len() || a == b { return a.len() == b.len() }
+    let (x, y) = (a.clone(), b.clone())
+    x.sort_by { p, q => p.name.cmp(q.name) }
+    y.sort_by { p, q => p.name.cmp(q.name) }
+    x == y
+}
+
+priv fn same_labels(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() || a == b { return a.len() == b.len() }
+    let (x, y) = (a.clone(), b.clone())
+    x.sort()
+    y.sort()
+    x == y
+}
+
+priv fn is_kept(d: Draft, id: str) -> bool { if d.node_at.lookup_str(id) is .Some(i) { d.nodes[i].now is .Some(_) } else { true } }

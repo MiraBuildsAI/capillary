@@ -1,0 +1,202 @@
+/// Works out what a text changes: first it reads everything that its `MATCH` finds, and then it goes
+/// through the changes one after the other, each for every row.
+namespace capillary
+
+/// Which node or link a name stands for in one row.
+priv enum Held { Node(str), Link { from: str, kind: str, to: str } }
+
+/// What stays the same while the changes are worked out.
+priv struct Scribe {
+    priv text: str
+    priv things: Vec<Thing>
+    /// For each thing that the text makes, the id of the node.
+    priv ids: Vec<str>
+    /// For each thing that `MATCH` finds, where its cells are in a row.
+    priv cells: Vec<u64>
+    priv max: u64
+}
+
+/// Everything that this text would change, without changing it.
+priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Options) -> Vec<Change> needs { std.sys.Fs } fails { Error, TextError } {
+    check_dot_id(mut g, w.text, w.dot_id)?
+    let given = given_for(w.text, w.slots, params)?
+    let scribe = Scribe { text: w.text.clone(), things: w.things.clone(), ids: ["" for _ in w.things], cells: [0 for _ in w.things], max: options.max_visits }
+    let acts = acts_for(mut given, w.clauses, w.things)?
+    for act in acts {
+        match act {
+            .Create(lines) => for line in lines { note_ids(mut scribe.ids, line) }
+            .Merge { line, .. } => note_ids(mut scribe.ids, line)
+            _ => {}
+        }
+    }
+    let rows: Vec<Vec<Option<Value>>> = [[]]
+    if w.route is .Some(route) { rows = g.rows(found_question(mut given, route, w.things, mut scribe.cells)?, options)? }
+    let d = Draft {}
+    let done: u64 = 0
+    for act in acts {
+        for row in rows {
+            for _ in 0..times_of(row) {
+                done += work_in(act)
+                if done > options.max_visits { fail .TooManyVisits { max: options.max_visits } }
+                apply_act(mut g, mut d, scribe, act, row)?
+            }
+        }
+    }
+    check_doomed(mut g, d, w.text)?
+    changes_in(d, w.text)?
+}
+
+priv fn note_ids(mut ids: Vec<str>, line: Made) { for node in line.nodes { if node.is_new { ids[node.thing] = node.node.id.clone() } } }
+
+/// How many nodes and links an act looks at in each row.
+priv fn work_in(act: Act) -> u64 {
+    match act {
+        .Create(lines) => lines.fold(0u64) { n, line => n + line.nodes.len() + line.links.len() }
+        .Merge { line, made, found } => line.nodes.len() + line.links.len() + made.len() + found.len()
+        .Set(patches) => patches.len()
+        .Delete { things, .. } => things.len()
+    }
+}
+
+/// How often to go through the changes for a row. The last cell says how many ways lead to it, and that's 0
+/// when `MATCH` found nothing and nobody uses what it looked for. More than twice changes nothing new.
+priv fn times_of(row: [Option<Value>]) -> u64 { if row.len > 0 && row[row.len - 1] is .Some(.Int(n)) { std.num.clamp(n, 0, 2).to_u64() } else { 1 } }
+
+/// The question that finds the rows. Each one says which nodes and links the changes are about, and how
+/// many ways lead to them.
+priv fn found_question(mut given: Given, route: Route, things: [Thing], mut cells: Vec<u64>) -> Query fails { TextError } {
+    let q = Query { start: .Everything, steps: steps_for(mut given, route, things)? }
+    let last = route.stops[route.stops.len() - 1].thing
+    for stop in route.stops {
+        if !things[stop.thing].used { continue }
+        cells[stop.thing] = q.columns.len()
+        q.columns.push(Column { of: if stop.thing == last { "" } else { things[stop.thing].name.clone() } })
+    }
+    for step in route.moves {
+        if !things[step.thing].used { continue }
+        cells[step.thing] = q.columns.len()
+        for field in [Field.From, .Kind, .To] { q.columns.push(Column { of: things[step.thing].name.clone(), field: field.clone() }) }
+    }
+    q.columns.push(Column.count())
+    check_size(given, q)?
+    q
+}
+
+priv fn held(s: Scribe, row: [Option<Value>], thing: u64) -> Held {
+    let at = s.cells[thing]
+    match s.things[thing].origin {
+        .Node(_) => .Node(s.ids[thing].clone())
+        .Link { from, kind, to } => .Link { from: held_id(s, row, from), kind: kind.clone(), to: held_id(s, row, to) }
+        .Found => if s.things[thing].sort is .Node { .Node(cell_id(row, at)) } else { .Link { from: cell_id(row, at), kind: cell_id(row, at + 1), to: cell_id(row, at + 2) } }
+    }
+}
+
+priv fn held_id(s: Scribe, row: [Option<Value>], thing: u64) -> str { if held(s, row, thing) is .Node(id) { id.clone() } else { "" } }
+
+priv fn cell_id(row: [Option<Value>], at: u64) -> str { if row[at] is .Some(.Text(id)) { id.clone() } else { "" } }
+
+priv fn apply_act(mut g: Graph, mut d: Draft, s: Scribe, act: Act, row: [Option<Value>]) needs { std.sys.Fs } fails { Error, TextError } {
+    match act {
+        .Create(lines) => for line in lines { create_line(mut g, mut d, s, line, row)? }
+        .Merge { line, made, found } => {
+            let is_found = finds_line(mut g, mut d, s, line, row)?
+            if !is_found { create_line(mut g, mut d, s, line, row)? }
+            for patch in (if is_found { found } else { made }) { apply_patch(mut g, mut d, s, patch, row)? }
+        }
+        .Set(patches) => for patch in patches { apply_patch(mut g, mut d, s, patch, row)? }
+        .Delete { things, detach } => for doomed in things {
+            match held(s, row, doomed.thing) {
+                .Node(id) => {
+                    let i = draft_node(mut g, mut d, id)?
+                    drop_node(mut d, i, doomed.at, detach)
+                }
+                .Link { from, kind, to } => {
+                    let i = draft_link(mut g, mut d, from, kind, to)?
+                    d.links[i].now = .None
+                }
+            }
+        }
+    }
+}
+
+/// Makes everything that is new in a line. Fails when some of it is there already.
+priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Option<Value>]) needs { std.sys.Fs } fails { Error, TextError } {
+    for part in line.nodes {
+        let id = held_id(s, row, part.thing)
+        let i = draft_node(mut g, mut d, id)?
+        if !part.is_new {
+            if d.nodes[i].now is .None { fail wrong_at(s.text, part.at, deleted(s, part.thing)) }
+            continue
+        }
+        if d.nodes[i].now is .Some(_) {
+            fail wrong_at(s.text, part.at, if d.nodes[i].was is .Some(_) { "there's already a node with the id ${quoted(id)}. MERGE finds it when it has these labels and properties, and SET changes it" } else { "this makes the node ${quoted(id)} a second time. CREATE runs once for each row that MATCH finds" })
+        }
+        if d.nodes[i].gone { fail wrong_at(s.text, part.at, "the node ${quoted(id)} is deleted in the same text, so make the new one in a text of its own") }
+        d.nodes[i].now = .Some(part.node.clone())
+        d.nodes[i].at = part.at
+    }
+    for part in line.links {
+        let .Link { from, kind, to } = held(s, row, part.thing) else { continue }
+        let i = draft_link(mut g, mut d, from, kind, to)?
+        if d.links[i].now is .Some(_) { fail wrong_at(s.text, part.at, "${quoted(from)} already has a ${quoted(kind)} link to ${quoted(to)}, and there can be only one. MERGE finds it when it has these properties, and SET changes it") }
+        d.links[i].now = .Some(Link { from, kind, to, props: part.props.clone() })
+        d.links[i].at = part.at
+    }
+}
+
+/// Whether every node and link of the line is there, with these labels and properties.
+priv fn finds_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Option<Value>]) -> bool needs { std.sys.Fs } fails { Error } {
+    for part in line.nodes {
+        let i = draft_node(mut g, mut d, held_id(s, row, part.thing))?
+        let .Some(now) = d.nodes[i].now else { return false }
+        if !part.node.labels.all({ label => now.labels.contains(label) }) || !has_props(now.props, part.node.props)? { return false }
+    }
+    for part in line.links {
+        let .Link { from, kind, to } = held(s, row, part.thing) else { continue }
+        let i = draft_link(mut g, mut d, from, kind, to)?
+        let .Some(now) = d.links[i].now else { return false }
+        if !has_props(now.props, part.props)? { return false }
+    }
+    true
+}
+
+priv fn has_props(have: [Prop], want: [Prop]) -> bool fails { Error } {
+    for prop in want {
+        let i = have.find_index({ other => other.name == prop.name }) ?? return false
+        if !std.bytes.eq(sorted_value(have[i].value)?, sorted_value(prop.value)?) { return false }
+    }
+    true
+}
+
+priv fn deleted(s: Scribe, thing: u64) -> str { "${quoted(s.things[thing].name)} is deleted before this" }
+
+priv fn apply_patch(mut g: Graph, mut d: Draft, s: Scribe, patch: Patch, row: [Option<Value>]) needs { std.sys.Fs } fails { Error, TextError } {
+    match held(s, row, patch.thing) {
+        .Node(id) => {
+            let i = draft_node(mut g, mut d, id)?
+            let .Some(node) = std.mem.replace(mut d.nodes[i].now, .None) else { fail wrong_at(s.text, patch.at, deleted(s, patch.thing)) }
+            patch_props(mut node.props, patch)
+            for label in patch.add_labels { if !node.labels.contains(label) { node.labels.push(label.clone()) } }
+            node.labels = [label.clone() for label in node.labels if !patch.remove_labels.contains(label)]
+            d.nodes[i].now = .Some(move node)
+            d.nodes[i].at = patch.at
+        }
+        .Link { from, kind, to } => {
+            let i = draft_link(mut g, mut d, from, kind, to)?
+            let .Some(link) = std.mem.replace(mut d.links[i].now, .None) else { fail wrong_at(s.text, patch.at, deleted(s, patch.thing)) }
+            patch_props(mut link.props, patch)
+            d.links[i].now = .Some(move link)
+            d.links[i].at = patch.at
+        }
+    }
+}
+
+priv fn patch_props(mut props: Vec<Prop>, patch: Patch) {
+    if patch.clears { props.clear() }
+    for (name, value) in patch.props {
+        let at = props.find_index({ prop => prop.name == name })
+        if value is .Some(v) {
+            if at is .Some(i) { props[i].value = v.clone() } else { props.push(Prop { name: name.clone(), value: v.clone() }) }
+        } else if at is .Some(i) { let _ = props.try_remove(i) }
+    }
+}

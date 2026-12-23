@@ -1,0 +1,113 @@
+/// The changes in a text once every value in them is known.
+namespace capillary
+
+priv enum Act {
+    /// Makes nodes and links, one line after the other.
+    Create(Vec<Made>)
+    /// Finds everything in the line, or makes what is new in it.
+    Merge { line: Made, made: Vec<Patch>, found: Vec<Patch> }
+    Set(Vec<Patch>)
+    Delete { things: Vec<Doomed>, detach: bool }
+}
+
+/// A line of nodes and links to make or to find.
+priv struct Made { priv nodes: Vec<MadeNode> = [], priv links: Vec<MadeLink> = [] }
+
+priv struct MadeNode {
+    priv at: u64
+    priv thing: u64
+    priv is_new: bool
+    /// Empty when the node isn't new, because then it depends on the row.
+    priv node: Node
+}
+
+priv struct MadeLink { priv at: u64, priv thing: u64, priv props: Vec<Prop> }
+
+/// What to change about a node or a link.
+priv struct Patch {
+    priv at: u64
+    priv thing: u64
+    /// Takes away every property first.
+    priv clears: bool = false
+    /// The new values, with `.None` for a property to take away.
+    priv props: Vec<(str, Option<Value>)> = []
+    priv add_labels: Vec<str> = []
+    priv remove_labels: Vec<str> = []
+}
+
+/// Fills in the values of everything that the text changes.
+priv fn acts_for(mut given: Given, clauses: [Clause], things: [Thing]) -> Vec<Act> fails { TextError } {
+    let out: Vec<Act> = []
+    for clause in clauses {
+        out.push(match clause {
+            .Create(lines) => {
+                let made: Vec<Made> = []
+                for line in lines { made.push(made_line(mut given, line, things, false)?) }
+                .Create(move made)
+            }
+            .Merge { line, made, found } => .Merge { line: made_line(mut given, line, things, true)?, made: patches_for(mut given, made)?, found: patches_for(mut given, found)? }
+            .Set(settings) => .Set(patches_for(mut given, settings)?)
+            .Delete { things: doomed, detach } => .Delete { things: doomed.clone(), detach }
+        })
+    }
+    out
+}
+
+priv fn made_line(mut given: Given, line: Line, things: [Thing], is_merge: bool) -> Made fails { TextError } {
+    let out = Made {}
+    for part in line.nodes {
+        let node = Node { id: "", labels: part.labels.clone() }
+        if part.is_new {
+            for prop in part.props {
+                if prop.name == "id" { node.id = text_for(mut given, prop.value, "an id")? ?? fail wrong_at(given.text, prop.value.at, "a new node needs an id, and this is null") }
+            }
+            node.props = props_for(mut given, part.props, true, is_merge)?
+            try { check_node(node)? } catch { e => fail wrong_at(given.text, part.at, refusal_of(e)) }
+        }
+        out.nodes.push(MadeNode { at: part.at, thing: part.thing, is_new: part.is_new, node })
+    }
+    for part in line.links {
+        let props = props_for(mut given, part.props, false, is_merge)?
+        try { let _ = check_props(props)? } catch { e => fail wrong_at(given.text, part.at, refusal_of(e)) }
+        out.links.push(MadeLink { at: part.at, thing: part.thing, props })
+    }
+    out
+}
+
+/// Properties for something new. One that is `null` isn't there.
+priv fn props_for(mut given: Given, parts: [PropPart], on_node: bool, is_merge: bool) -> Vec<Prop> fails { TextError } {
+    let out: Vec<Prop> = []
+    for part in parts {
+        if on_node && part.name == "id" { continue }
+        if value_for(mut given, part.value)? is .Some(value) { out.push(Prop { name: part.name.clone(), value: value.clone() }) } else if is_merge { fail wrong_at(given.text, part.value.at, "MERGE can't look for null") }
+    }
+    out
+}
+
+priv fn patches_for(mut given: Given, settings: [Setting]) -> Vec<Patch> fails { TextError } {
+    let out: Vec<Patch> = []
+    for s in settings {
+        let patch = Patch { at: s.at, thing: s.thing }
+        match s.what {
+            .Prop { name, value } => patch.props.push((name.clone(), value_for(mut given, value)?))
+            .Props { props, keep } => {
+                patch.clears = !keep
+                for part in props { patch.props.push((part.name.clone(), value_for(mut given, part.value)?)) }
+            }
+            .Labels { labels, add } => if add { patch.add_labels = labels.clone() } else { patch.remove_labels = labels.clone() }
+        }
+        out.push(move patch)
+    }
+    out
+}
+
+/// Why the graph wouldn't take a node or a link, for an error with a place.
+@cold
+priv fn refusal_of(e: Error) -> str {
+    match e {
+        .BadValue { why } => why.clone()
+        .BadName { .. } => "an id or a name has to have 1 to $MAX_NAME bytes, and none of them can be zero"
+        .TooBig { .. } => "a node or link can't hold more than $MAX_RECORD bytes"
+        _ => std.text.show(e)
+    }
+}

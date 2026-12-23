@@ -1,0 +1,164 @@
+/// Reads the parts of a text that change a graph: `CREATE`, `MERGE`, `SET`, `REMOVE` and `DELETE`.
+namespace capillary
+
+priv enum Clause {
+    Create(Vec<Line>)
+    Merge { line: Line, made: Vec<Setting>, found: Vec<Setting> }
+    /// Also what comes after `REMOVE`.
+    Set(Vec<Setting>)
+    /// Which nodes and links to delete, and where the text says so.
+    Delete { things: Vec<Doomed>, detach: bool }
+}
+
+@derive(Copy)
+priv struct Doomed { priv thing: u64, priv at: u64 }
+
+/// One change to a node or link that is there.
+priv struct Setting { priv at: u64, priv thing: u64, priv what: SettingKind }
+
+priv enum SettingKind {
+    /// Gives a property a value, or takes it away when that is `null`.
+    Prop { name: str, value: Term }
+    Props { props: Vec<PropPart>, keep: bool }
+    Labels { labels: Vec<str>, add: bool }
+}
+
+/// Reads a text that changes a graph.
+priv fn read_change(text: str) -> WriteText fails { TextError } {
+    let p = parser_for(text)?
+    if is_word(p, "EXPLAIN") { fail wrong(p, p.now.from, "EXPLAIN only works for a question, with `Graph.read`") }
+    let route: Option<Route> = .None
+    if take_word(mut p, "MATCH")? { route = .Some(read_route(mut p)?) }
+    let clauses: Vec<Clause> = []
+    while read_clause(mut p)? is .Some(clause) { clauses.push(clause.clone()) }
+    if is_word(p, "RETURN") {
+        fail wrong(p, p.now.from, if clauses.is_empty() { "this only reads the graph, so ask it with `Graph.read`" } else { "a text that changes the graph can't have a RETURN. `Graph.write` gives back every change it made" })
+    }
+    if is_word(p, "MATCH") { fail wrong(p, p.now.from, "MATCH has to come first, before any change") }
+    if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE can only come after MATCH") }
+    let wanted = if route is .Some(found) && clauses.is_empty() && found.stops.len() == 1 { "a link, WHERE, " } else { "" }
+    if clauses.is_empty() { fail expected(p, "${wanted}CREATE, MERGE, SET, REMOVE, DELETE or DETACH DELETE") }
+    need_end(mut p, "a comma, another change or the end of the text")?
+    WriteText { text: text.clone(), slots: p.params.clone(), things: p.things.clone(), route, clauses, dot_id: p.dot_id }
+}
+
+priv fn read_clause(mut p: Parser) -> Option<Clause> fails { TextError } {
+    if take_word(mut p, "CREATE")? {
+        let lines: Vec<Line> = []
+        loop {
+            lines.push(read_made_line(mut p, "CREATE")?)
+            if !take_mark(mut p, ',')? { return .Some(.Create(move lines)) }
+        }
+    }
+    if take_word(mut p, "MERGE")? {
+        let line = read_made_line(mut p, "MERGE")?
+        if is_mark(p, ',') { fail wrong(p, p.now.from, "MERGE takes only one pattern, so write MERGE again for the next one") }
+        let made: Vec<Setting> = []
+        let found: Vec<Setting> = []
+        while take_word(mut p, "ON")? {
+            let is_made = take_word(mut p, "CREATE")?
+            if !is_made { need_word(mut p, "MATCH")? }
+            need_word(mut p, "SET")?
+            let settings = read_settings(mut p)?
+            if is_made { made.append_move(move settings) } else { found.append_move(move settings) }
+        }
+        return .Some(.Merge { line, made, found })
+    }
+    if take_word(mut p, "SET")? { return .Some(.Set(read_settings(mut p)?)) }
+    if take_word(mut p, "REMOVE")? { return .Some(.Set(read_removals(mut p)?)) }
+    let detach = take_word(mut p, "DETACH")?
+    if !detach && !is_word(p, "DELETE") { return .None }
+    need_word(mut p, "DELETE")?
+    let things: Vec<Doomed> = []
+    loop {
+        let at = p.now.from
+        let thing = need_changed(mut p)?
+        if is_mark(p, '.') { fail wrong(p, at, "DELETE takes away whole nodes and links. REMOVE takes away a property") }
+        things.push(Doomed { thing, at })
+        if !take_mark(mut p, ',')? { return .Some(.Delete { things, detach }) }
+    }
+}
+
+/// Reads a line whose new nodes and links can be made: each node has an id, and each link one kind and a
+/// direction.
+priv fn read_made_line(mut p: Parser, what: str) -> Line fails { TextError } {
+    let line = read_line(mut p, false)?
+    if line.links.is_empty() && !line.nodes[0].is_new { fail wrong(p, line.nodes[0].at, "${quoted(p.things[line.nodes[0].thing].name)} is there already, so there's nothing to make") }
+    for node in line.nodes {
+        if !node.is_new { continue }
+        let i = node.props.find_index({ prop => prop.name == "id" }) ?? fail wrong(p, node.at, "$what needs an id for a new node, like (:Person {id: 'sara'})")
+        p.things[node.thing].origin = .Node(node.props[i].value.clone())
+    }
+    for i in 0..line.links.len() {
+        let link: view LinkPart = line.links[i]
+        if link.hops is .Some(_) { fail wrong(p, link.at, "$what can't make a walk, so write each link") }
+        if link.kinds.len() != 1 { fail wrong(p, link.at, "$what needs one kind for a new link, like -[:knows]->") }
+        if link.way is .Both { fail wrong(p, link.at, "$what needs a direction for a new link, like -[:knows]->") }
+        let (from, to) = if link.way is .Out { (i, i + 1) } else { (i + 1, i) }
+        p.things[link.thing].origin = .Link { from: line.nodes[from].thing, kind: link.kinds[0].clone(), to: line.nodes[to].thing }
+    }
+    line
+}
+
+/// The node or link that the next token names, which a change is about.
+priv fn need_changed(mut p: Parser) -> u64 fails { TextError } {
+    if is_name(p) && find_thing(p, name_in(now_text(p))) is .Some(i) && p.things[i].sort is .Walk { fail wrong(p, p.now.from, "${now_shown(p)} stands for several links, and those can't be changed together") }
+    let thing = need_thing(mut p)?
+    p.things[thing].used = true
+    thing
+}
+
+/// Reads what comes after `SET`.
+priv fn read_settings(mut p: Parser) -> Vec<Setting> fails { TextError } {
+    let out: Vec<Setting> = []
+    loop {
+        let at = p.now.from
+        let thing = need_changed(mut p)?
+        let what: SettingKind = if is_mark(p, ':') { read_label_change(mut p, thing, at, true)? } else if take_mark(mut p, '.')? {
+            let name = need_changed_prop(mut p, thing)?
+            if p.now.sign is .PlusIs { fail wrong(p, p.now.from, "calculating isn't supported, so write the new value after =") }
+            need_mark(mut p, '=', "= and a value")?
+            .Prop { name, value: need_term(mut p)? }
+        } else {
+            let keep = p.now.sign is .PlusIs
+            if !keep && !is_mark(p, '=') { fail expected(p, "a property, a label, = or += after ${quoted(p.things[thing].name)}") }
+            advance(mut p)?
+            if !(p.now.sign is .Mark('{') | .Param) { fail wrong(p, p.now.from, "expected properties, like {age: 41}, not ${now_shown(p)}") }
+            let props = read_props_part(mut p)?
+            if p.things[thing].sort is .Node && props.find_index({ prop => prop.name == "id" }) is .Some(i) { fail wrong(p, props[i].at, fixed_id()) }
+            .Props { props, keep }
+        }
+        out.push(Setting { at, thing, what })
+        if !take_mark(mut p, ',')? { return out }
+    }
+}
+
+/// Reads what comes after `REMOVE`.
+priv fn read_removals(mut p: Parser) -> Vec<Setting> fails { TextError } {
+    let out: Vec<Setting> = []
+    loop {
+        let at = p.now.from
+        let thing = need_changed(mut p)?
+        let what: SettingKind = if is_mark(p, ':') { read_label_change(mut p, thing, at, false)? } else {
+            if !is_mark(p, '.') { fail wrong(p, at, "REMOVE takes away a property or a label. DELETE takes away the whole ${if p.things[thing].sort is .Node { "node" } else { "link" }}") }
+            advance(mut p)?
+            .Prop { name: need_changed_prop(mut p, thing)?, value: Term { at, what: .Null } }
+        }
+        out.push(Setting { at, thing, what })
+        if !take_mark(mut p, ',')? { return out }
+    }
+}
+
+priv fn read_label_change(mut p: Parser, thing: u64, at: u64, add: bool) -> SettingKind fails { TextError } {
+    if !(p.things[thing].sort is .Node) { fail wrong(p, at, "a link has no labels, and its kind can't change") }
+    .Labels { labels: read_labels_part(mut p)?, add }
+}
+
+priv fn need_changed_prop(mut p: Parser, thing: u64) -> str fails { TextError } {
+    let at = p.now.from
+    let name = need_name(mut p, "the name of a property")?
+    if name == "id" && p.things[thing].sort is .Node { fail wrong(p, at, fixed_id()) }
+    name
+}
+
+priv fn fixed_id() -> str { "the id of a node can't change" }
