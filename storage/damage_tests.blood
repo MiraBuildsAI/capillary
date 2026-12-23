@@ -259,6 +259,12 @@ test "a number that wasn't given out, or twice, is found when the graph is opene
     provide { std.sys.MemFs } {
         small_with("tb", [0, 0, 0, 2])?
         assert open_error("/g") is .None
+        // In an empty graph nothing else can tell. Number 0 isn't for anyone.
+        make_store("/empty", [("v", "\u{2}"), ("c", "\0\0\0\u{1}\0\0\0\u{1}")])?
+        assert open_error("/empty") is .None
+        make_store("/node", [("v", "\u{2}"), ("c", "\0\0\0\0\0\0\0\u{1}")])?
+        make_store("/kind", [("v", "\u{2}"), ("c", "\0\0\0\u{1}\0\0\0\0")])?
+        for dir in ["/node", "/kind"] { assert open_error(dir) is .Some(.Damaged { .. }) }
     }
 }
 
@@ -334,6 +340,25 @@ test "a wrong count of links stops saving and removing, and nothing is lost" {
         assert error_of(try g.apply(.Remove { id: "a" })) is .Some(.Damaged { .. })
         assert (try g.save_json("/out.jsonl")).err() is .Some(.Damaged { .. })
         assert g.targets("a", "k")? == ["a", "b", "c"]
+    }
+}
+
+test "an entry of the index that leads nowhere is an error" {
+    // Nodes 1 to 3 have the label T, and 4 isn't there. Then one entry without a number, and one without
+    // the zero before it.
+    for key in ["lT\0\0\0\0\u{4}", "lT\0\0", "lT\0\u{1}\0\0\0\u{1}"] {
+        provide { std.sys.MemFs } {
+            small_with(key, [])?
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            let range = label_range("T")
+            assert (try next_nodes(g, mut range, 10, mut [])).err() is .Some(.Damaged { .. })
+            assert (try g.labelled("T")).err() is .Some(.Damaged { .. })
+            assert (try g.ask(Query.all("T"))).err() is .Some(.Damaged { .. })
+            assert (try g.rows(Query.all("T").show([.count()]))).err() is .Some(.Damaged { .. })
+            // Whatever doesn't use the index still works.
+            assert g.ask(Query.everything())? == ["a", "b", "c"]
+        }
     }
 }
 
