@@ -30,7 +30,7 @@ priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Option
     }
     let rows: Vec<Vec<Option<Value>>> = [[]]
     if w.route is .Some(route) { rows = g.rows(found_question(mut given, route, w.things, mut scribe.cells)?, options)? }
-    let d = Draft { max_work: options.max_visits }
+    let d = Draft { work: work_for(g, options) }
     for act in acts {
         for row in rows {
             for _ in 0..times_of(row) { apply_act(mut g, mut d, scribe, act, row)? }
@@ -90,11 +90,11 @@ priv fn apply_act(mut g: Graph, mut d: Draft, s: Scribe, act: Act, row: [Option<
         }
         .Set(patches) => for patch in patches { apply_patch(mut g, mut d, s, patch, row)? }
         .Delete { things, detach } => for doomed in things {
-            count_work(mut d, 1)?
+            count_work(mut d.work, 1)?
             match held(s, row, doomed.thing) {
                 .Node(id) => {
                     let i = draft_node(mut g, mut d, id)?
-                    drop_node(mut d, i, doomed.at, detach)
+                    drop_node(mut g, mut d, i, doomed.at, detach)?
                 }
                 .Link { from, kind, to } => {
                     let i = draft_link(mut g, mut d, from, kind, to)?
@@ -107,7 +107,7 @@ priv fn apply_act(mut g: Graph, mut d: Draft, s: Scribe, act: Act, row: [Option<
 
 /// Makes everything that is new in a line. Fails when some of it is there already.
 priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Option<Value>], is_merge: bool) needs { std.sys.Fs } fails { Error, TextError } {
-    count_work(mut d, line.work)?
+    count_work(mut d.work, line.work)?
     for part in line.nodes {
         let id = held_id(s, row, part.thing)
         let i = draft_node(mut g, mut d, id)?
@@ -136,14 +136,14 @@ priv fn finds_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Opti
     for part in line.nodes {
         let i = draft_node(mut g, mut d, held_id(s, row, part.thing))?
         let .Some(now) = d.nodes[i].now else { return false }
-        count_work(mut d, (1 + part.node.labels.len() + part.node.props.len()) * work_for_each(now.labels.len() + now.props.len()))?
+        count_work(mut d.work, (1 + part.node.labels.len() + part.node.props.len()) * work_for_each(now.labels.len() + now.props.len()))?
         if !part.node.labels.all({ label => now.labels.contains(label) }) || !has_props(now.props, part.node.props)? { return false }
     }
     for part in line.links {
         let .Link { from, kind, to } = held(s, row, part.thing) else { continue }
         let i = draft_link(mut g, mut d, from, kind, to)?
         let .Some(now) = d.links[i].now else { return false }
-        count_work(mut d, (1 + part.props.len()) * work_for_each(now.props.len()))?
+        count_work(mut d.work, (1 + part.props.len()) * work_for_each(now.props.len()))?
         if !has_props(now.props, part.props)? { return false }
     }
     true
@@ -164,7 +164,7 @@ priv fn apply_patch(mut g: Graph, mut d: Draft, s: Scribe, patch: Patch, row: [O
         .Node(id) => {
             let i = draft_node(mut g, mut d, id)?
             let .Some(node) = std.mem.replace(mut d.nodes[i].now, .None) else { fail wrong_at(s.text, patch.at, deleted(s, patch.thing)) }
-            count_work(mut d, patch.work * work_for_each(node.labels.len() + node.props.len()))?
+            count_work(mut d.work, patch.work * work_for_each(node.labels.len() + node.props.len()))?
             // In a text, `id` always means the one that can't change, so nobody sees that this one would go.
             if patch.clears && node.props.any({ prop => prop.name == "id" }) { fail wrong_at(s.text, patch.at, "${quoted(id)} has a property that is called \"id\", and this would take it away. Write SET ${in_text(s.things[patch.thing].name)} += {...}, and it stays") }
             patch_props(mut node.props, patch)
@@ -176,7 +176,7 @@ priv fn apply_patch(mut g: Graph, mut d: Draft, s: Scribe, patch: Patch, row: [O
         .Link { from, kind, to } => {
             let i = draft_link(mut g, mut d, from, kind, to)?
             let .Some(link) = std.mem.replace(mut d.links[i].now, .None) else { fail wrong_at(s.text, patch.at, deleted(s, patch.thing)) }
-            count_work(mut d, patch.work * work_for_each(link.props.len()))?
+            count_work(mut d.work, patch.work * work_for_each(link.props.len()))?
             patch_props(mut link.props, patch)
             d.links[i].now = .Some(move link)
             d.links[i].at = patch.at

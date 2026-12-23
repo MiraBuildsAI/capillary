@@ -159,3 +159,40 @@ test "a change counts its work" {
         assert small == 100 && g.write("MATCH (p {id: 'big'}) SET p.p1 = 2", [], Options { max_visits: 22 })?.len() == 1
     }
 }
+
+/// The lowest limit with which this change is still made, on a graph that stays as it is.
+priv fn work_of(mut g: Graph, text: str) -> u64 needs { std.sys.Fs } fails { Error, TextError } {
+    let change = WriteText.parse(text)?
+    let n: u64 = 0
+    loop {
+        let is_enough = try {
+            let _ = change.to_changes(mut g, [], Options { max_visits: n })?
+            true
+        } catch {
+            Error.TooManyVisits { .. } => false
+            _ => ?
+        }
+        if is_enough { return n }
+        n += 1
+    }
+}
+
+test "deleting a node counts the links that go with it" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let changes: Vec<Change> = []
+        for i in 0..500 {
+            changes.push(person("fan$i", []))
+            changes.push(if i % 2 == 0 { link("fan$i", "likes", "acme", []) } else { link("acme", "thanks", "fan$i", []) })
+        }
+        g.apply_all(changes)?
+        // The company, the two people who work there, and the 500 others.
+        assert work_of(mut g, "MATCH (c {id: 'acme'}) DETACH DELETE c")? == 503
+        assert work_of(mut g, "MATCH (c {id: 'acme'}) DETACH DELETE c, c")? == 504
+        // Omar has a link from Ali and one to Globex.
+        assert work_of(mut g, "MATCH (p {id: 'omar'}) DETACH DELETE p")? == 3
+        assert work_of(mut g, "CREATE (a:Person {id: 'new'}) DETACH DELETE a")? == 3
+        assert g.write("MATCH (c {id: 'acme'}) DETACH DELETE c", [], Options { max_visits: 503 })? == [.Remove { id: "acme" }]
+    }
+}
