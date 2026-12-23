@@ -272,6 +272,30 @@ priv fn draw_index_order(mut t: std.Tape, names: [(str, bool)]) -> Vec<Order> {
     out
 }
 
+/// Sometimes the question goes on after some answer, which the graph may not even have.
+priv fn draw_page(mut t: std.Tape, p: Palette) -> Query {
+    let q = draw_query(mut t, p)
+    if !is_grouped(q) && is_once_each(q) && t.pick(3) > 0 { q.after = .Some(draw_after(mut t, p, q.order)) }
+    q
+}
+
+priv fn draw_after(mut t: std.Tape, p: Palette, order: [Order]) -> After {
+    let last = After { id: choose(mut t, node_ids()) }
+    for o in order {
+        last.values.push(match o.by.field {
+            .Prop(name) => if t.pick(4) == 0 { .None } else if name == "n" { .Some(draw_number(mut t)) } else { .Some(draw_value(mut t, p)) }
+            .Id => .Some(.Text(last.id.clone()))
+            .From | .To => .Some(.Text(choose(mut t, node_ids())))
+            .Kind => .Some(.Text(choose(mut t, kinds())))
+            .Labels => .Some(choose(mut t, label_lists()))
+        })
+    }
+    last
+}
+
+/// Every list of labels that a node can have, in order.
+priv fn label_lists() -> Vec<Value> { [.List([]), .List([.Text("T")]), .List([.Text("T"), .Text("U")]), .List([.Text("U")])] }
+
 /// One way of getting to a node, with what was named on the way.
 priv struct Trail { priv at: str, priv nodes: Map<str, str>, priv links: Map<str, Link> }
 
@@ -404,7 +428,7 @@ priv fn Oracle.place(o: Oracle, c: Column, cell: Option<Value>) -> f64 {
         .Prop(_) => return rung(o.steps, value)
         .Id | .From | .To => [.Text(id.clone()) for id in node_ids()]
         .Kind => [.Text(kind.clone()) for kind in kinds()]
-        .Labels => [.List([]), .List([.Text("T")]), .List([.Text("T"), .Text("U")]), .List([.Text("U")])]
+        .Labels => label_lists()
     }
     for i in 0..names.len() { if names[i] == value { return i.to_f64() } }
     -1.0
@@ -448,6 +472,15 @@ priv fn Oracle.table(o: Oracle, q: Query) -> Vec<Row> {
             key.push(o.place(Column.id(), .Some(.Text(trail.at.clone()))))
             out.push(Row { key, cells: [o.cell(trail, c) for c in columns] })
         }
+        if q.after is .Some(last) {
+            let bound: Vec<f64> = []
+            for i in 0..q.order.len() {
+                let place = o.place(q.order[i].by, last.values[i])
+                bound.push(if q.order[i].down { -place } else { place })
+            }
+            bound.push(o.place(Column.id(), .Some(.Text(last.id.clone()))))
+            out.retain { row => compare_keys(row.key, bound) is .Greater }
+        }
         return sort_rows(move out)
     }
     let keys: Vec<Vec<f64>> = []
@@ -486,12 +519,13 @@ priv fn Oracle.group_cell(o: Oracle, c: Column, group: [Trail]) -> Option<Value>
 priv fn is_grouped(q: Query) -> bool { q.distinct || q.columns.any({ c => c.tally is .Some(_) }) || q.order.any({ o => o.by.tally is .Some(_) }) }
 
 priv fn sort_rows(move rows: Vec<Row>) -> Vec<Row> {
-    rows.sort_by { a, b =>
-        let order: Ordering = .Equal
-        for i in 0..a.key.len() { if order is .Equal && a.key[i] != b.key[i] { order = if a.key[i] < b.key[i] { .Less } else { .Greater } } }
-        order
-    }
+    rows.sort_by { a, b => compare_keys(a.key, b.key) }
     rows
+}
+
+priv fn compare_keys(a: [f64], b: [f64]) -> std.Ordering {
+    for i in 0..a.len { if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } } }
+    .Equal
 }
 
 /// Whether two rows say the same. In a group, 1 and 1.0 are the same value, and either may be shown.
@@ -558,13 +592,14 @@ priv fn check_rows(mut t: std.Tape, mut g: Graph, o: Oracle, q: Query) -> Option
     if sizes_fit && o.same_rows(q, want, pages) { .None } else { .Some("pages $skip+$limit: ${std.text.show(pages)}") }
 }
 
-priv fn check_ids(mut t: std.Tape, mut g: Graph, o: Oracle, table: Query) -> Option<str> needs { std.sys.Fs } fails { Error } {
+priv fn check_ids(mut t: std.Tape, mut g: Graph, o: Oracle, p: Palette, table: Query) -> Option<str> needs { std.sys.Fs } fails { Error } {
     let q = table.clone()
     q.columns = []
     q.distinct = false
     let order: Vec<Order> = []
     for by in q.order { if by.by.of.is_empty() && by.by.tally is .None { order.push(by.clone()) } }
     q.order = order
+    q.after = if t.bool() { .Some(draw_after(mut t, p, q.order)) } else { .None }
     let want: Vec<str> = []
     for row in o.table(q) { if row.cells[0] is .Some(.Text(id)) && !want.contains(id) { want.push(id.clone()) } }
     let got = g.ask(q)?
@@ -692,14 +727,14 @@ priv fn random_questions(mut t: std.Tape) -> Option<str> needs { std.sys.Fs } fa
     for _ in 0..3 {
         if !edit(mut t, p, mut g, mut o.m)? { return .Some("edit") }
         for _ in 0..6 {
-            let q = draw_query(mut t, p)
+            let q = draw_page(mut t, p)
             let copy = try { std.json.decode<Query>(std.json.encode(q))? } catch { std.json.Bad { .. } => return .Some("a question as JSON") }
             if copy != q { return .Some("a question as JSON") }
-            let wrong = check_rows(mut t, mut g, o, q)? ?? check_ids(mut t, mut g, o, q)? ?? ""
+            let wrong = check_rows(mut t, mut g, o, q)? ?? check_ids(mut t, mut g, o, p, q)? ?? ""
             if !wrong.is_empty() { return .Some("$wrong\n${std.json.encode(q)}\n${std.text.show(o.m)}") }
         }
-        if check_visits(mut g, draw_query(mut t, p))? is .Some(wrong) { return .Some(wrong) }
-        for _ in 0..3 { if check_bytes(mut t, mut g, draw_query(mut t, p))? is .Some(wrong) { return .Some(wrong) } }
+        if check_visits(mut g, draw_page(mut t, p))? is .Some(wrong) { return .Some(wrong) }
+        for _ in 0..3 { if check_bytes(mut t, mut g, draw_page(mut t, p))? is .Some(wrong) { return .Some(wrong) } }
         for _ in 0..3 { if check_path(mut t, mut g, o)? is .Some(wrong) { return .Some(wrong) } }
     }
     .None

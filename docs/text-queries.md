@@ -297,6 +297,8 @@ MATCH (p:Person) RETURN p.name AS who ORDER BY p.age DESC, who SKIP 1 LIMIT 2
 
 Without `ORDER BY`, it's open which rows `LIMIT` gives. They don't have to be the first ones of the whole answer, and another `SKIP` can give some of them again. So going through an answer page by page needs `ORDER BY`.
 
+`SKIP` still looks at everything that it leaves out. In Blood, `Query.after` goes on after the last row of the page before.
+
 ## Parameters
 
 Don't put what a user typed into a text. Write `$name` instead, and give the value next to the text. It's never read as text, so it can't change what the text means. The examples here name the values in a comment.

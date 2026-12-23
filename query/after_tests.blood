@@ -1,0 +1,112 @@
+/// Checks questions that go on after the last row of the page before.
+namespace capillary
+
+/// Goes through the whole answer page by page, and returns the most visits that a page took. Fails when the pages
+/// together aren't the whole answer.
+priv fn most_for_a_page(mut g: Graph, q: Query, size: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    // The last cells say where to go on.
+    let table = q.clone().show([o.by.clone() for o in q.order])
+    table.columns.push(Column.id())
+    let all = g.rows(table)?
+    let ids = g.ask(q)?
+    let seen: u64 = 0
+    let most: u64 = 0
+    let page = table.limit(size)
+    loop {
+        let rows = g.rows(page)?
+        assert rows == all.slice(seen, std.num.min(seen + size, all.len()))
+        let same = page.clone()
+        same.columns = []
+        assert g.ask(same)? == ids.slice(seen, seen + rows.len())
+        most = std.num.max(most, (most_too_few(mut g, page)? ?? 0) + 1)
+        seen += rows.len()
+        if rows.len() < size { break }
+        let last = rows[size - 1].clone()
+        last.truncate(q.order.len())
+        page = page.after(move last, ids[seen - 1])
+    }
+    assert seen == all.len()
+    most
+}
+
+test "pages together are the whole answer" {
+    provide { std.sys.MemFs } {
+        let g = ranked()?
+        defer g.close_quiet()
+        let all = Query.all("All")
+        let has = all.clone().keep(.Has("rank"))
+        // A page reads as many entries of the index as it shows, and those with the same rank as its first or last.
+        assert most_for_a_page(mut g, has.clone().sort("rank"), 100)? == 127
+        assert most_for_a_page(mut g, has.clone().sort_down("rank"), 100)? == 127
+        assert most_for_a_page(mut g, has.clone().sort("rank").sort("text"), 100)? == 127
+        assert most_for_a_page(mut g, has.sort_down("rank").sort_down_by(.id()), 100)? == 127
+        assert most_for_a_page(mut g, Query.all("Some").sort_down("rank"), 20)? == 127
+        // 300 have no rank, and come after everyone who has. No index finds those.
+        assert most_for_a_page(mut g, all.clone().sort("rank"), 100)? == 3000
+        assert most_for_a_page(mut g, all.clone().sort_down("rank"), 100)? == 3000
+        // All of these share an entry in the index, or a value.
+        assert most_for_a_page(mut g, all.clone().sort("text"), 200)? == 3000
+        assert most_for_a_page(mut g, all.clone().sort_down("same"), 300)? == 3000
+        // Without an order they go by their ids, which no index is sorted by.
+        assert most_for_a_page(mut g, all, 500)? == 3000
+    }
+}
+
+test "a page can start where nothing is anymore" {
+    provide { std.sys.MemFs } {
+        let g = ranked()?
+        defer g.close_quiet()
+        let q = Query.all("All").sort("rank").limit(3)
+        assert g.explain(q)?[0] == in_index("rank", false)
+        let ids = g.ask(q)?
+        let after = q.clone().after([.Some(.Int(0))], ids[1])
+        let want = g.ask(after)?
+        assert want[0] == ids[2]
+        g.apply_all([.Remove { id: ids[0].clone() }, .Remove { id: ids[1].clone() }])?
+        assert g.ask(after)? == want
+        // Nobody ever had this rank or this id, and 1 is as good as 1.0.
+        assert g.ask(q.clone().after([.Some(.Float(0.5))], "nobody"))? == g.ask(q.clone().after([.Some(.Int(0))], "z"))?
+        assert g.ask(q.clone().after([.Some(.Float(1.0))], "n1100"))? == g.ask(q.clone().after([.Some(.Int(1))], "n1100"))?
+        // A date is less than any number, and a missing value comes last.
+        assert g.ask(q.clone().after([.Some(.Date(Date { year: 2020, month: 1, day: 1 }))], "z"))? == g.ask(q)?
+        assert g.ask(q.clone().after([.Some(.Float(1e300))], "z"))? == ["n1000", "n1010", "n1020"]
+        assert g.ask(q.clone().after([.None], "n1010"))? == ["n1020", "n1030", "n1040"]
+        assert g.ask(q.after([.None], "z"))? == []
+        assert g.ask(Query.all("All").sort_down("rank").after([.None], "n3990").limit(3))? == g.ask(Query.all("All").keep(.Has("rank")).sort_down("rank").limit(3))?
+        assert faults_in(g)? == ""
+    }
+}
+
+test "going on after an answer needs to know which one" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let q = Query.all("Person").sort("age")
+        let after = q.clone().after([.Some(.Int(30))], "sara")
+        let lines = g.explain(after.clone().limit(2))?
+        assert lines[lines.len() - 1] == "Gives a row for each way to get there, sorts them, goes on after \"sara\", and gives at most 2."
+        assert std.json.decode<Query>(std.json.encode(after))? == after
+        // Questions that were written down before this existed can still be read.
+        assert std.json.decode<Query>(std.json.encode(q).replace("\"after\":null,", ""))? == q
+        assert !std.json.encode(q).replace("\"after\":null,", "").contains("after")
+        let friends = Query.at("sara").out("knows").sort("age").after([.None], "ali")
+        assert (try g.rows(friends)).is_ok()
+        assert (try g.rows(Query.at("sara").reach("knows", 3).sort("age").after([.None], "ali"))).is_ok()
+        let two = Query.at("sara").out("knows").out("knows").sort("age").after([.None], "ali")
+        assert (try g.ask(two)).is_ok()
+        let wrong = [
+            two
+            Query.all("Person").out("knows").after([], "ali")
+            Query.at("sara").both("knows").after([], "ali")
+            Query.at("sara").follow(Follow {}).after([], "ali")
+            q.clone().show([.prop("age"), .count()]).after([.None], "ali")
+            q.clone().show([.prop("age")]).once().after([.None], "ali")
+            q.clone().after([], "ali")
+            q.clone().after([.None, .None], "ali")
+            q.clone().sort_by(.id()).after([.None, .Some(.Text("omar"))], "ali")
+        ]
+        for w in wrong { assert (try g.rows(w)).err() is .Some(.BadQuery { .. }) }
+        assert (try g.rows(q.clone().after([.None], ""))).err() is .Some(.BadName { .. })
+        assert (try g.rows(q.after([.Some(.List([.List([])]))], "ali"))).err() is .Some(.BadValue { .. })
+    }
+}

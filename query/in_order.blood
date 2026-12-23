@@ -56,6 +56,12 @@ priv fn in_order(mut g: Graph, plan: Plan) -> Option<InOrder> needs { std.sys.Fs
     }
     // Nodes without the property come first going down, and last going up.
     let is_all = is_needed || total == g.ids.nodes
+    if out.bound is .Some(bound) {
+        // After one of those, an index says nothing. Going down, all of them came before any other.
+        if bound.first[0] == MISSING { return .None }
+        narrow_after(mut range, name, bound, down)
+        is_all = is_all || down
+    }
     if !is_all && down {
         for t in plan.stages[0].tests { if t is .Labelled { label, .. } && !is_all { is_all = is_on_all(mut g, at, name, label)? } }
         if !is_all { return .None }
@@ -125,7 +131,7 @@ priv fn start_in_order(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder) -> boo
 
 priv fn go_in_order(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     // Nothing is between 5 and 3.
-    if is_done(s.range) { return true }
+    if is_done(s.range) { return s.is_all }
     let runs = Runs {}
     let value = std.bytes.Bytes.new()
     let is_open: bool = false
@@ -149,7 +155,9 @@ priv fn go_in_order(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Fo
                 q.entries += hits.len
                 if q.entries > s.most { return false }
                 count_work(mut w.work, hits.len)?
-                add_run(mut g, plan, mut w, s, mut q, hits)?
+                // Where the last page ended can only be in the first of them.
+                let is_bound = r == 0 && plan.output.bound is .Some(bound) && std.bytes.eq(if s.down { runs.high } else { runs.low }, bound.first.view_of()[..std.num.min(bound.first.len(), MAX_INDEXED)])
+                add_run(mut g, plan, mut w, s, mut q, hits, is_bound)?
             }
             if runs.starts.is_empty() { continue }
             value.clear()
@@ -186,10 +194,11 @@ priv fn read_runs(g: Graph, move range: Range, mut into: Runs) needs { std.sys.F
     check_hits(g, into.hits, 0)?
 }
 
-/// Adds nodes that share a value.
-priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found, hits: [Hit]) needs { std.sys.Fs, Patience } fails { Error } {
+/// Adds nodes that share a value. When that's the one where the last page ended, some of them were on it.
+priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found, hits: [Hit], is_bound: bool) needs { std.sys.Fs, Patience } fails { Error } {
     let need = plan.output.end.saturating_sub(w.answer.len.saturating_add(q.sure))
     for hit in hits {
+        if is_bound && hit.sure && s.by_id is .Some(down) && is_past(g, plan.output, hit.node, down) { continue }
         if s.is_free && !is_named_right(g, mut w.work, plan.stages[0].tests, s.answered, hit.node)? { continue }
         // Values that share a cut off key aren't the same.
         if s.is_free && hit.sure && s.by_id is .Some(down) {
@@ -199,11 +208,18 @@ priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found,
             if q.tied.len() >= need.saturating_mul(2).saturating_add(FEW_TIED) { keep_first(g, mut q, need, down)? }
         } else {
             q.waiting.push(hit)
-            if s.is_free && hit.sure { q.sure += 1 }
+            if s.is_free && hit.sure && !is_bound { q.sure += 1 }
         }
     }
     hold_most(mut w.work, mut q.held, (hits.len + q.waiting.len() + q.tied.len()) * HIT_ROOM)?
     if q.waiting.len() >= g.sizes.batch { look_at_found(mut g, plan, mut w, s, mut q)? }
+}
+
+/// Whether a node was on the last page, or on one before, if it has the value where that page ended.
+priv fn is_past(g: Graph, out: Output, node: NodeRef, down: bool) -> bool {
+    let .Some(bound) = out.bound else { return false }
+    let order = std.bytes.cmp(id_bytes(g.ids, node), bound.id)
+    !(if down { order is .Less } else { order is .Greater })
 }
 
 /// Whether a node passes the tests that nothing answered yet, all of them about ids and labels.
@@ -222,7 +238,8 @@ priv fn end_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found)
         q.tied.clear()
         q.worst = .None
     }
-    if !s.is_free && q.waiting.len() >= q.target {
+    // What isn't sure has to be looked at, once there might be enough of it.
+    if q.sure < q.waiting.len() && q.waiting.len() >= q.target {
         look_at_found(mut g, plan, mut w, s, mut q)?
         // Few of them were answers, so it looks at more of them next time.
         q.target = q.target.saturating_mul(2)

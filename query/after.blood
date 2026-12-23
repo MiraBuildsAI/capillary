@@ -1,0 +1,58 @@
+/// Goes on where the last page of an answer ended.
+///
+/// Every answer has a key to sort by, which ends with the id of its node. So the key of the last one on a page
+/// says where the next page starts, also when that node is gone by now. An index in the same order can be
+/// read from there on.
+namespace capillary
+
+/// The answer after which a page starts.
+priv struct Bound {
+    /// Its key, as [[add_kept]] makes them.
+    priv key: Vec<u8>
+    /// The sorted form of the first thing it was sorted by, or nothing when there is no order.
+    priv first: Vec<u8> = []
+    priv id: str
+}
+
+priv fn bound_for(q: Query, parts: [Part], order: [SortKey], shape: Shape) -> Option<Bound> fails { Error } {
+    let .Some(last) = q.after else { return .None }
+    if shape is .Groups { fail .BadQuery { why: "`after` goes by the id of a node, and a group of rows has none" } }
+    if shape is .Rows && !is_once_each(q) { fail .BadQuery { why: "`after` needs one row for each node, so only use `rows` with it for a question that follows no links, or one kind of link one way from one node. `ask` has each node once" } }
+    if last.values.len() != q.order.len() { fail .BadQuery { why: "`after` needs one value for each thing that the question sorts by" } }
+    check_name(last.id)?
+    let key = std.bytes.Bytes.new()
+    let first: Vec<u8> = []
+    for i in 0..order.len {
+        let sorted = std.bytes.Bytes.new()
+        if last.values[i] is .Some(value) {
+            check_value(value)?
+            sorted = sorted_value(value)?
+        } else { sorted.push_byte(MISSING) }
+        let part: view Part = parts[order[i].part]
+        if part.source == 0 && part.field is .Id && last.values[i] != .Some(.Text(last.id.clone())) { fail .BadQuery { why: "`after` has two different ids for the same node" } }
+        if i == 0 { first = sorted.view_of().to_vec() }
+        if order[i].down { turn_order(mut sorted, 0) }
+        key.push_bytes(sorted.view_of())
+    }
+    key.push_str(last.id)
+    .Some(Bound { key: std.bytes.Bytes.into_vec(move key), first: move first, id: last.id.clone() })
+}
+
+/// Whether a table has at most one row for each node, whatever is in the graph.
+priv fn is_once_each(q: Query) -> bool {
+    let follows: u64 = 0
+    for step in q.steps {
+        let .Follow(f) = step else { continue }
+        follows += 1
+        if f.hops is .None && (f.kinds.len() != 1 || f.way is .Both) { return false }
+    }
+    follows == 0 || follows == 1 && q.start is .Id(_)
+}
+
+/// Leaves out what an index has before the bound, except for the entries with the same value. Those go by
+/// something else.
+priv fn narrow_after(mut range: Range, name: str, bound: Bound, down: bool) {
+    let left = value_range(name, if down { .AtMost } else { .AtLeast }, bound.first)
+    if down { left.from = prop_range(name).from } else { left.to = prop_range(name).to }
+    narrow(mut range, left)
+}

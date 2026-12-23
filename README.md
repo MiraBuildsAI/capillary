@@ -52,6 +52,16 @@ g.ask(
 )?
 ```
 
+To show a long answer page by page, go on after the last row of the page before. With an index in that order, this doesn't look at the earlier pages again:
+
+```blood
+let page = people.clone().keep(.Has("age")).show([.id(), .prop("age")]).sort_down("age").limit(20)
+g.rows(page)?
+
+// The last one was Ali, who is 41.
+g.rows(page.after([.Some(.Int(41))], "ali"))?
+```
+
 [query.blood](query.blood) lists every filter and column, and says how values of different types compare.
 
 Load a whole graph from a file, or save it to one:
