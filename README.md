@@ -73,7 +73,7 @@ g.save_json("copy.jsonl")?
 - You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. When the graph is much bigger than that, more memory makes loading a lot faster.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
-- The ids of all things are kept in memory while a graph is open. IDSCOST
+- The ids of all things are kept in memory while a graph is open. With a million short ids that takes 38 MB, and opening the graph takes 0.2 s.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 
@@ -98,16 +98,23 @@ g.save_json("copy.jsonl")?
 
 | | |
 |---|---|
-| Load | 3.0 s, using 59 MB of memory |
-| Save | 0.3 s |
-| Friends of friends, for 1,000 people | 0.08 s |
-| Shortest way between two people, up to 6 links | 0.3 ms each |
+| Load | 1.7 s, using 183 MB of memory |
+| Size on disk | 34 MB |
+| Save | 0.23 s |
+| Open | 11 ms |
+| Friends of friends, for 1,000 people | 0.03 s |
+| Shortest way between two people, up to 6 links | 0.05 ms each |
 | Everyone over 80 in one city | 0.08 ms |
-| The 10 oldest people | 26 ms |
-| People and average age, for each of 1,000 cities | 24 ms |
-| Follow every link and count | 0.4 s |
+| The 10 oldest people | 20 ms |
+| People and average age, for each of 1,000 cities | 26 ms |
+| Follow every link and count | 0.12 s |
+| Follow every link backwards, and count the ones since 2015 | 0.16 s |
+| Add one link, and wait until the disk has it | 0.6 ms |
+| Remove a person with 100,000 links | 0.1 s |
 
-The middle one of three runs on 2026-12-23, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other work. Other runs were up to twice as fast or slow. A question about the whole graph used up to 135 MB of memory, which includes the parts of the database file that were read.
+The middle of six runs on 2026-12-23, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other work. Other runs were up to twice as fast or slow. The questions used up to 120 MB of memory, which includes the parts of the database files that were read. Opening takes 0.1 s when the last changes are still in the log.
+
+A bigger graph, with a million people and ten million links, took 85 s to load with the usual 128 MB for loading, and 34 s with 1 GB. That's one run each. The program used up to 620 MB and 1.4 GB, which includes the parts of the database files that were read.
 
 If your processor has fast and slow cores, keep the program on the fast ones (`taskset -c 0-15` here), or the times jump around.
 
