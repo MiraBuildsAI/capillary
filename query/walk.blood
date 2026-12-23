@@ -116,13 +116,22 @@ priv fn best_finder(g: Graph, finders: [Finder], early: bool, mut work: Work) ->
     while !early || look <= g.sizes.long_look {
         for i in 0..finders.len {
             let range = finders[i].range.clone()
-            let n = scan(g, mut range, allowed(work, look), { _, _ => .Ok(true) })?
-            spend(mut work, n)?
-            if n < look { return i }
+            if count_entries(g, mut work, mut range, look)? < look { return i }
         }
         look *= 4
     }
     0
+}
+
+/// Goes past the next entries of a range, at most `max`, and returns how many.
+priv fn count_entries(g: Graph, mut work: Work, mut range: Range, max: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let n: u64 = 0
+    while n < max && !is_done(range) {
+        let more = scan(g, mut range, allowed(work, std.num.min(max - n, g.sizes.entries)), { _, _ => .Ok(true) })?
+        spend(mut work, more)?
+        n += more
+    }
+    n
 }
 
 priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], move hits: Vec<Hit>, move records: Records, has_records: bool) -> bool needs { std.sys.Fs, Patience } fails { Error } {
@@ -216,7 +225,7 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
             continue
         }
         let fan = fan_at(hop.kinds, hop.way, place.at)
-        while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
+        while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? is .Some(_) {
             hold_most(mut w.work, mut held, props_read(links))?
             for k in 0..links.others.len() {
                 let next = Place { at: links.others[k], marks: place.marks.clone() }
@@ -265,7 +274,7 @@ priv fn spread(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, move fro
         let next: Vec<NodeRef> = []
         for at in edge {
             let fan = fan_at(hop.kinds, hop.way, at)
-            while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
+            while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? is .Some(_) {
                 hold_most(mut w.work, mut held, props_read(links))?
                 for other in links.others {
                     if !seen.insert(other) { continue }
@@ -296,10 +305,10 @@ priv fn fan_at(kinds: [Option<KindRef>], way: Way, node: NodeRef) -> Fan {
 }
 
 /// Reads the next links into `links`, and leaves out those that the hop doesn't want, so there may be
-/// none. Returns false when there was nothing left to read.
-priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64, mut links: Links) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+/// none. Returns how many it read, or `.None` when there was nothing left to read.
+priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64, mut links: Links) -> Option<u64> needs { std.sys.Fs, Patience } fails { Error } {
     while fan.at < fan.ranges.len() && is_over(fan.ranges[fan.at]) { fan.at += 1 }
-    if fan.at == fan.ranges.len() { return false }
+    if fan.at == fan.ranges.len() { return .None }
     fan.was = fan.at
     let filtered = hop.keep is .Some(_)
     let n = next_links(mut g, mut fan.ranges[fan.at], allowed(work, std.num.min(want, work.sizes.links)), hop.named, filtered, mut links)?
@@ -307,7 +316,7 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
     // Both ways, a link from a node to itself was already there going forwards.
     let skip_self = hop.way is .Both && is_back(fan.ranges[fan.at])
     if links.far > 0 { spend(mut work, links.far)? }
-    if !filtered && !skip_self { return true }
+    if !filtered && !skip_self { return .Some(n) }
     let kept: u64 = 0
     for k in 0..links.others.len() {
         if skip_self && links.others[k] == fan.node { continue }
@@ -321,7 +330,7 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
         kept += 1
     }
     links.others.truncate(kept)
-    true
+    .Some(n)
 }
 
 priv fn mark_link(fan: Fan, links: Links, k: u64) -> Mark {

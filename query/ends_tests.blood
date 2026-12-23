@@ -19,7 +19,6 @@ priv fn workers() -> Graph needs { std.sys.Fs } fails { Error } {
 priv fn explains(mut g: Graph, q: Query, start: str) -> bool needs { std.sys.Fs } fails { Error } {
     let lines = g.explain(q)?
     let said = if lines[0].starts_with("Starts where the question ends") { "turned: ${lines[1]}" } else { lines[0].clone() }
-    if said != start { dbg(std.text.join(lines, "\n")) }
     said == start
 }
 
@@ -90,5 +89,57 @@ test "says how a question will run" {
         assert g.explain(Query.at("x".repeat(100)))?[0] == "Starts at the node \"${"x".repeat(60)}…\"."
         // It says what it would refuse, too.
         assert (try g.explain(many_steps(101))).err() is .Some(.BadQuery { .. })
+    }
+}
+
+/// Whether a question starts from the end that takes fewer visits, and takes at most `most` for it.
+priv fn starts_well(mut g: Graph, q: Query, is_turned: bool, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let turned = g.explain(q)?[0].starts_with("Starts where the question ends")
+    let n = visits(mut g, q)
+    g.sizes.from_end = .Some(!is_turned)
+    let other = visits(mut g, q)
+    g.sizes.from_end = .None
+    if turned != is_turned || n > most || n > other { let _ = dbg((turned, n, other)) }
+    turned == is_turned && n <= most && n <= other
+}
+
+test "looks one link further before it starts at the end" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = []
+        for id in ["s", "t", "u"] { changes.push(.Put(Node { id: id.clone() })) }
+        for i in 0..3000 { changes.push(.Put(Node { id: "f$i" })) }
+        for i in 0..400 {
+            changes.push(.Put(Node { id: "m$i" }))
+            changes.push(link("s", "to", "m$i", []))
+        }
+        // The end has only five links, but they come from nodes with 3000 each.
+        for h in 0..5 {
+            changes.push(.Put(Node { id: "hub$h", labels: [if h == 3 { "Main" } else { "Side" }] }))
+            changes.push(link("hub$h", "to", "t", if h == 4 { [prop("main", .Bool(true))] } else { [] }))
+            for i in 0..3000 { changes.push(link("f$i", "to", "hub$h", [])) }
+        }
+        changes.push(link("m7", "to", "hub1", []))
+        // Twenty lead to this one, and a few to each of those.
+        for i in 0..20 {
+            changes.push(link("m$i", "to", "u", []))
+            changes.push(link("f$i", "to", "m$i", []))
+        }
+        g.apply_all(changes)?
+        let from_s = Query.at("s").out("to")
+        // From the start that's 403 visits.
+        let q = from_s.clone().out("to").out("to").keep(.Id("t")).show([.count()])
+        assert starts_well(mut g, q, false, 850)?
+        assert starts_well(mut g, q.clone().show([.id()]).limit(1), false, 850)?
+        // The same links can follow each other, too.
+        assert starts_well(mut g, Query.at("s").follow(Follow.out("to").up_to(4)).keep(.Id("t")).show([.id()]), false, 850)?
+        // What's clearly better one link further is worth turning for.
+        assert starts_well(mut g, Query.at("hub2").back("to").out("to").keep(.Id("nobody")), true, 10)?
+        assert starts_well(mut g, Query.at("hub2").back("to").out("to").out("to").keep(.Id("u")).show([.id()]), true, 850)?
+        assert starts_well(mut g, Query.everything().out("to").out("to").keep(.Id("u")).show([.id()]), true, 200)?
+        // Only one of the nodes in between counts, or one of the links to them.
+        assert starts_well(mut g, Query.everything().out("to").labelled("Nothing").out("to").keep(.Id("t")), true, 20)?
+        assert starts_well(mut g, Query.everything().out("to").follow(Follow.out("to").keep(.Is("main", .Bool(false)))).keep(.Id("t")), true, 20)?
     }
 }

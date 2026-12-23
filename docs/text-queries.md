@@ -441,7 +441,7 @@ Checks the id.
 Gives a row for each way to get there.
 ```
 
-A question starts at the end that looks like less work, which isn't always the end that is written first. The answers are the same. In a small graph like this one it makes no difference, so there it always starts where the text does.
+A question starts at the end that looks like less work, which isn't always the end that is written first. The answers are the same. It decides that from the number of nodes at both ends and the first two links from there, so it's a guess and can be wrong. In a small graph like this one it makes no difference, so there it always starts where the text does.
 
 ## Asking again
 
