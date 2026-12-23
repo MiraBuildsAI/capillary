@@ -25,8 +25,8 @@ priv struct Stage {
     priv hop: Option<Hop> = .None
 }
 
-/// Links to follow to the next stage.
-priv struct Hop { priv kinds: Vec<Option<str>>, priv way: Way, priv keep: Option<Test>, priv named: bool, priv hops: Option<u64> }
+/// Links to follow to the next stage. `.None` stands for any kind.
+priv struct Hop { priv kinds: Vec<Option<KindRef>>, priv way: Way, priv keep: Option<Test>, priv named: bool, priv hops: Option<u64> }
 
 /// Part of an index, and which of the first stage's tests it answers.
 priv struct Finder { priv range: Range, priv name: str, priv answers: Vec<u64> }
@@ -66,7 +66,7 @@ priv const MAX_STEPS: u64 = 100
 /// square of this.
 priv const MAX_PARTS: u64 = 1000
 
-priv fn plan_for(q: Query, shape: Shape) -> Plan fails { Error } {
+priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
     if q.steps.len() > MAX_STEPS { fail .BadQuery { why: "a question can't have more than $MAX_STEPS steps" } }
     let size = q.columns.len() + q.order.len()
     for step in q.steps {
@@ -94,7 +94,7 @@ priv fn plan_for(q: Query, shape: Shape) -> Plan fails { Error } {
             .Follow(f) => {
                 let named: u64 = if f.name is .Some(name) { add_name(mut names, mut marks, q, name, true)? } else { 0 }
                 if f.name is .Some(_) && f.hops is .Some(_) { fail .BadQuery { why: "links that are followed for several hops can't have a name" } }
-                stage.hop = .Some(hop_for(f, named == 1)?)
+                stage.hop = .Some(hop_for(g, f, named == 1)?)
                 end_stage(mut stages, std.mem.replace(mut stage, Stage {}))
             }
         }
@@ -135,14 +135,15 @@ priv fn add_name(mut names: Vec<Name>, mut marks: u64, q: Query, name: str, is_l
     if used { 1 } else { 0 }
 }
 
-priv fn hop_for(f: Follow, named: bool) -> Hop fails { Error } {
-    let kinds: Vec<Option<str>> = []
+priv fn hop_for(g: Graph, f: Follow, named: bool) -> Hop fails { Error } {
+    let kinds: Vec<Option<KindRef>> = []
     let seen: Set<str> = Set.new()
     for kind in f.kinds {
         if !seen.insert(kind.clone()) { fail .Repeated { name: kind.clone() } }
-        kinds.push(.Some(kind.clone()))
+        // No link has a kind that isn't in the graph.
+        if find_kind(g, kind) is .Some(known) { kinds.push(.Some(known)) }
     }
-    if kinds.is_empty() { kinds.push(.None) }
+    if f.kinds.is_empty() { kinds.push(.None) }
     let keep: Option<Test> = match compile(f.keep, true, 0)? {
         .All(ts) if ts.is_empty() => .None
         t => .Some(t)

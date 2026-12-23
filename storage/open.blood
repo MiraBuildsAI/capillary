@@ -1,0 +1,57 @@
+/// Reads what is kept in memory when a graph is opened, and checks that it's one of ours.
+namespace capillary
+
+/// Goes up with every change to the layout. The first layout kept no number, and counts as 1.
+priv const VERSION: u64 = 2
+
+priv fn store_config() -> kv.Config { kv.Config {} }
+
+/// Fails when the store was made by another version. A new store gets the number of this one.
+priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    key.push_byte('v')
+    let found = std.bytes.Bytes.new()
+    if fetch(mut g, key, mut found)? {
+        let at: u64 = 0
+        let version = read_count(found.view_of(), mut at)?
+        if version != VERSION { fail .OtherVersion { found: version, needed: VERSION } }
+        return
+    }
+    let is_empty: bool = true
+    let _ = try { g.db.scan_each_while(.None, .None, { _, _ => is_empty = false; false })? } catch { e => fail .Storage { cause: e } }
+    if !is_empty { fail .OtherVersion { found: 1, needed: VERSION } }
+    let batch = kv.WriteBatch.new()
+    let value = std.bytes.Bytes.new()
+    push_count(mut value, VERSION)
+    batch.put(key.view_of(), value.view_of())
+    try { g.db.write_batch(batch)? } catch { e => fail .Storage { cause: e } }
+}
+
+/// Reads the next numbers, the kinds of link, and the id of every node.
+priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    key.push_byte('c')
+    let found = std.bytes.Bytes.new()
+    if fetch(mut g, key, mut found)? {
+        if found.len() != 8 { fail damaged("counters") }
+        g.next_node = std.bytes.load_u32_be(found.view_of(), 0)
+        g.next_kind = std.bytes.load_u32_be(found.view_of(), 4)
+    }
+    let kinds = Kinds {}
+    each_record(g, everything_in('k'), { k, v =>
+        try {
+            let at: u64 = 0
+            let number = read_count(v, mut at)?.to_u32()
+            set_kind(mut kinds, text_of(k[1..k.len])?, LinkKind { number, links: read_count(v, mut at)? })
+            .None
+        } catch { e => .Some(e) }
+    })?
+    g.kinds = move kinds
+    let ids = Ids {}
+    each_record(g, all_ids(), { k, v =>
+        if v.len != 4 { return .Some(damaged("id")) }
+        add_id(mut ids, NodeRef { number: std.bytes.load_u32_be(v, 0) }, k[1..k.len])
+        .None
+    })?
+    g.ids = move ids
+}

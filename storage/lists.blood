@@ -1,0 +1,413 @@
+/// The links of a node, packed. All the numbers it links to with one kind of link are one sorted list,
+/// and so are all the numbers that link to it. A long list is cut into pieces.
+///
+/// The key of a piece ends with the highest number that may go into it, and the last piece always ends
+/// with [[LAST_PIECE]]. So an ordinary list is one lookup of a known key, and the piece for any number is the
+/// first one at or after it.
+///
+/// ```text
+/// head     1 when there's a record with properties, plus twice the number of earlier pieces. Only the
+///          last piece counts those, so whoever finds a 0 or a 1 there has the whole list.
+/// gaps     how much higher each number is than the one before it
+/// ```
+///
+/// The properties are apart from the numbers, so that walking the graph never reads them. There's no
+/// such record when none of the links in the piece has any:
+///
+/// ```text
+/// names    how many, and then each name, so that a name isn't repeated for every link
+/// links    in the same order, how many bytes the properties of each take, and then those. Each is the
+///          place of its name, counted from 1, and the value. 0 means that the name itself comes next.
+/// ```
+///
+/// Both ends of a link keep its properties, so that a filter on links costs the same both ways. Only
+/// long ones aren't kept twice: the end where the link arrives only says [[FAR]].
+namespace capillary
+
+/// Ends the key of the last piece. No node has this number.
+priv const LAST_PIECE: u32 = 0xffff_ffff
+
+/// Stands for the properties of a link that only the end where it starts keeps. Real ones never take
+/// just one byte.
+priv const FAR: u64 = 1
+
+/// Starts a key about the links of one node, one way and of one kind. Every piece of the list has a key
+/// that starts like this.
+priv fn start_list_key(mut key: std.bytes.Bytes, tag: u8, node: NodeRef, kind: KindRef) {
+    start_key(mut key, tag)
+    key.push_u32_be(node.number)
+    push_count(mut key, kind.number.to_u64())
+}
+
+priv fn set_list_key(mut key: std.bytes.Bytes, tag: u8, node: NodeRef, kind: KindRef, highest: u32) {
+    start_list_key(mut key, tag, node, kind)
+    key.push_u32_be(highest)
+}
+
+priv fn list_tag(back: bool) -> u8 { if back { 'i' } else { 'o' } }
+
+/// The tag of the properties that belong to a list.
+priv fn props_tag(tag: u8) -> u8 { if tag == 'i' { 'I' } else { 'O' } }
+
+/// Every piece of every list of a node, one way.
+priv fn lists_of(tag: u8, node: NodeRef) -> Range {
+    let key = std.bytes.Bytes.new()
+    key.push_byte(tag)
+    let to = key.clone()
+    key.push_u32_be(node.number)
+    to.push_u32_be(node.number + 1)
+    Range { from: move key, to: move to }
+}
+
+/// The kind of link that the key of a piece is about.
+priv fn kind_in(key: [u8]) -> KindRef fails { Error } {
+    let at: u64 = 5
+    KindRef { number: read_count(key, mut at)?.to_u32() }
+}
+
+/// Adds the numbers in a piece, from `at` on. Returns false when they can't be read.
+@overflow(wrap)
+priv fn unpack(piece: [u8], at: u64, mut into: Vec<NodeRef>) -> bool {
+    let number: u32 = 0
+    let i = at
+    while i < piece.len {
+        let b = piece[i].to_u32()
+        i += 1
+        let gap = b & 127
+        let shift: u32 = 7
+        while b >= 128 {
+            if i >= piece.len || shift > 28 { return false }
+            b = piece[i].to_u32()
+            i += 1
+            gap |= (b & 127) << shift
+            shift += 7
+        }
+        number += gap
+        into.push(NodeRef { number })
+    }
+    true
+}
+
+/// Where a number is in a piece, counted from 0.
+@overflow(wrap)
+priv fn place_in(piece: [u8], at: u64, node: NodeRef) -> Option<u64> fails { Error } {
+    let number: u64 = 0
+    let n: u64 = 0
+    let i = at
+    while i < piece.len {
+        number += read_count(piece, mut i)?
+        if number >= node.number { return if number == node.number { .Some(n) } else { .None } }
+        n += 1
+    }
+    .None
+}
+
+/// The properties that belong to a piece, while they're read one link after the other.
+priv struct PropsPiece {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    /// Where each name starts and ends.
+    priv names: Vec<(u64, u64)> = []
+}
+
+/// Goes to the first link. `p.bytes` holds the record.
+priv fn start_props(mut p: PropsPiece) fails { Error } {
+    p.names.clear()
+    p.at = 0
+    if p.bytes.is_empty() { return }
+    let at: u64 = 0
+    for _ in 0..read_count(p.bytes.view_of(), mut at)? {
+        let len = read_sized(p.bytes.view_of(), mut at)?.len
+        p.names.push((at - len, at))
+    }
+    p.at = at
+}
+
+/// Adds the properties of the next link, in the form that [[push_props]] makes. Returns false when only
+/// the other end of the link knows them.
+priv fn next_props(mut p: PropsPiece, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    if p.bytes.is_empty() { return true }
+    let len = read_count(p.bytes.view_of(), mut p.at)?
+    if len == FAR { return false }
+    let end = p.at + len
+    let src = cut(p.bytes.view_of(), 0, end)?
+    while p.at < end {
+        let name = read_count(src, mut p.at)?
+        if name == 0 {
+            push_sized(mut out, read_sized(src, mut p.at)?)
+        } else {
+            if name > p.names.len() { fail damaged("name") }
+            let (from, to) = p.names[name - 1]
+            push_sized(mut out, src[from..to])
+        }
+        let from = p.at
+        skip_value(src, mut p.at)?
+        out.push_bytes(src[from..p.at])
+    }
+    true
+}
+
+/// Moves past the properties of the next link.
+priv fn skip_props(mut p: PropsPiece) fails { Error } {
+    if p.bytes.is_empty() { return }
+    let len = read_count(p.bytes.view_of(), mut p.at)?
+    if len != FAR { p.at += len }
+}
+
+/// The links at one node, one way, of one kind or of any.
+priv struct LinkRange {
+    priv node: NodeRef
+    priv kind: Option<KindRef>
+    priv back: bool
+    priv started: bool = false
+    /// The pieces that weren't read yet.
+    priv left: Option<Range> = .None
+    priv over: bool = false
+}
+
+/// A piece whose numbers were read.
+@derive(Copy)
+priv struct Piece {
+    priv kind: KindRef
+    priv highest: u32
+    priv has_props: bool
+    /// Where its numbers end among all that were read.
+    priv end: u64
+}
+
+/// Some links of one node, with what was asked for about each of them.
+///
+/// It also holds what was read already but not given out yet, so it can only be used for another range
+/// once this one is over, or once nobody needs the rest of it.
+priv struct Links {
+    priv others: Vec<NodeRef> = []
+    priv kinds: Vec<KindRef> = []
+    priv props: Records = Records {}
+    /// How many links had their properties read from the other end.
+    priv far: u64 = 0
+    /// The numbers that were read. Those before `at` were given out.
+    priv read: Vec<NodeRef> = []
+    priv at: u64 = 0
+    /// The pieces they are in, and the one that `at` is in.
+    priv pieces: Vec<Piece> = []
+    priv on: u64 = 0
+    /// The properties of the links in that piece, if they were needed.
+    priv opened: PropsPiece = PropsPiece {}
+    priv is_open: bool = false
+    /// Room for a key and a record, so that they aren't allocated again for every node.
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv record: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn links_at(node: NodeRef, kind: Option<KindRef>, back: bool) -> LinkRange { LinkRange { node, kind, back } }
+
+priv fn is_over(r: LinkRange) -> bool { r.over }
+
+priv fn is_back(r: LinkRange) -> bool { r.back }
+
+/// Replaces the links in `into` with the next ones in the range, at most `max`, and returns how many.
+/// There may be none although the range isn't over yet. Leaves out their kinds and properties when
+/// nobody needs them. Stops early once the properties take a lot of memory.
+priv fn next_links(mut g: Graph, mut r: LinkRange, max: u64, with_kinds: bool, with_props: bool, mut into: Links) -> u64 needs { std.sys.Fs } fails { Error } {
+    into.others.clear()
+    into.kinds.clear()
+    clear_records(mut into.props)
+    into.far = 0
+    if !r.started || into.at == into.read.len() { read_pieces(mut g, mut r, max, mut into)? }
+    let end = into.at + std.num.min(into.read.len() - into.at, max)
+    if !with_props && into.at == 0 && end == into.read.len() {
+        std.mem.swap(mut into.others, mut into.read)
+        if with_kinds { for piece in into.pieces { while into.kinds.len() < piece.end { into.kinds.push(piece.kind) } } }
+        into.read.clear()
+    } else {
+        while into.at < end && into.props.bytes.len() < g.sizes.bytes {
+            while into.at == into.pieces[into.on].end {
+                into.on += 1
+                into.is_open = false
+            }
+            into.others.push(into.read[into.at])
+            if with_kinds { into.kinds.push(into.pieces[into.on].kind) }
+            if with_props { add_props(mut g, r, mut into)? }
+            into.at += 1
+        }
+    }
+    r.over = into.at == into.read.len() && r.left is .None
+    into.others.len()
+}
+
+/// Reads the next pieces, until they hold `want` links.
+priv fn read_pieces(mut g: Graph, mut r: LinkRange, want: u64, mut into: Links) needs { std.sys.Fs } fails { Error } {
+    into.read.clear()
+    into.at = 0
+    into.pieces.clear()
+    into.on = 0
+    into.is_open = false
+    let tag = list_tag(r.back)
+    if !r.started {
+        r.started = true
+        if r.kind is .Some(kind) {
+            set_list_key(mut into.key, tag, r.node, kind, LAST_PIECE)
+            if !fetch(mut g, into.key, mut into.record)? { return }
+            let at: u64 = 0
+            if read_count(into.record.view_of(), mut at)? < 2 { return read_numbers(mut into.read, mut into.pieces, kind, LAST_PIECE, into.record.view_of())? }
+            r.left = .Some(pieces_of(tag, r.node, kind))
+        } else { r.left = .Some(lists_of(tag, r.node)) }
+    }
+    let .Some(range) = std.mem.take(mut r.left) else { return }
+    let wrong: Option<Error> = .None
+    let _ = scan(g, mut range, std.u64.MAX, { k, v =>
+        try { read_numbers(mut into.read, mut into.pieces, kind_in(k)?, node_at_end(k).number, v)? } catch { e => wrong = .Some(e) }
+        wrong is .None && into.read.len() < want
+    })?
+    if wrong is .Some(e) { fail e }
+    if !is_done(range) { r.left = .Some(move range) }
+}
+
+/// Adds the numbers of one piece to `read`.
+priv fn read_numbers(mut read: Vec<NodeRef>, mut pieces: Vec<Piece>, kind: KindRef, highest: u32, piece: [u8]) fails { Error } {
+    let at: u64 = 0
+    let head = read_count(piece, mut at)?
+    if !unpack(piece, at, mut read) { fail damaged("list of links") }
+    pieces.push(Piece { kind, highest, has_props: head & 1 == 1, end: read.len() })
+}
+
+/// Adds the properties of the link at `into.at`.
+priv fn add_props(mut g: Graph, r: LinkRange, mut into: Links) needs { std.sys.Fs } fails { Error } {
+    let piece = into.pieces[into.on]
+    if !into.is_open {
+        into.opened.bytes.clear()
+        if piece.has_props {
+            set_list_key(mut into.key, props_tag(list_tag(r.back)), r.node, piece.kind, piece.highest)
+            if !fetch(mut g, into.key, mut into.opened.bytes)? { fail damaged("links") }
+        }
+        start_props(mut into.opened)?
+        // The first links of the piece may have been given out before anyone needed their properties.
+        let first = if into.on == 0 { 0 } else { into.pieces[into.on - 1].end }
+        for _ in first..into.at { skip_props(mut into.opened)? }
+        into.is_open = true
+    }
+    if !next_props(mut into.opened, mut into.props.bytes)? {
+        if !read_link(mut g, into.read[into.at], piece.kind, r.node, mut into.record)? { fail damaged("link") }
+        into.props.bytes.push_bytes(into.record.view_of())
+        into.far += 1
+    }
+    into.props.ends.push(into.props.bytes.len())
+}
+
+/// Every piece of one list.
+priv fn pieces_of(tag: u8, node: NodeRef, kind: KindRef) -> Range {
+    let from = std.bytes.Bytes.new()
+    start_list_key(mut from, tag, node, kind)
+    let to = std.bytes.Bytes.new()
+    set_list_key(mut to, tag, node, kind, LAST_PIECE)
+    to.push_byte(0)
+    Range { from: move from, to: move to }
+}
+
+/// Reads the piece that a link would be in, and its key. Returns false when there's no such list.
+priv fn find_piece(mut g: Graph, tag: u8, node: NodeRef, kind: KindRef, other: NodeRef, mut key: std.bytes.Bytes, mut piece: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    set_list_key(mut key, tag, node, kind, LAST_PIECE)
+    if !fetch(mut g, key, mut piece)? { return false }
+    let at: u64 = 0
+    if read_count(piece.view_of(), mut at)? < 2 { return true }
+    let range = pieces_of(tag, node, kind)
+    range.from.push_u32_be(other.number)
+    let _ = scan(g, mut range, 1, { k, v =>
+        key.clear()
+        key.push_bytes(k)
+        piece.clear()
+        piece.push_bytes(v)
+        false
+    })?
+    true
+}
+
+/// Reads the properties of a link into `out` and says whether the link is there.
+priv fn read_link(mut g: Graph, from: NodeRef, kind: KindRef, to: NodeRef, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.new()
+    if !find_piece(mut g, 'o', from, kind, to, mut key, mut piece)? { return false }
+    let at: u64 = 0
+    let head = read_count(piece.view_of(), mut at)?
+    let .Some(place) = place_in(piece.view_of(), at, to)? else { return false }
+    out.clear()
+    if head & 1 == 0 { return true }
+    key.set(0, 'O')
+    let props = PropsPiece {}
+    if !fetch(mut g, key, mut props.bytes)? { fail damaged("links") }
+    start_props(mut props)?
+    for _ in 0..place { skip_props(mut props)? }
+    if !next_props(mut props, mut out)? { fail damaged("link") }
+    true
+}
+
+priv fn has_link(mut g: Graph, from: NodeRef, kind: KindRef, to: NodeRef) -> bool needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.new()
+    if !find_piece(mut g, 'o', from, kind, to, mut key, mut piece)? { return false }
+    let at: u64 = 0
+    let _ = read_count(piece.view_of(), mut at)?
+    place_in(piece.view_of(), at, to)? is .Some(_)
+}
+
+/// How many links are read before their properties are.
+priv const LINKS_AT_ONCE: u64 = 65_536
+
+/// A piece that waits for its properties. Its numbers start at `from`.
+@derive(Copy)
+priv struct WaitingPiece { priv node: NodeRef, priv kind: KindRef, priv highest: u32, priv from: u64, priv to: u64, priv has_props: bool }
+
+/// Visits the links of every node, a piece at a time, with the properties ready for the first of them.
+/// The numbers and the properties are read by turns, both from beginning to end, which is much faster
+/// than looking up the properties of each piece.
+priv fn each_piece(g: Graph, visit: (NodeRef, KindRef, [NodeRef], mut PropsPiece) -> Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let range = everything_in('o')
+    let props_range = everything_in('O')
+    let numbers: Vec<NodeRef> = []
+    let pieces: Vec<WaitingPiece> = []
+    // The records with properties for some of those pieces, each after its key.
+    let records = Records {}
+    let used: u64 = 0
+    let key = std.bytes.Bytes.new()
+    let props = PropsPiece {}
+    while !is_done(range) {
+        numbers.clear()
+        pieces.clear()
+        read_waiting(g, mut range, mut numbers, mut pieces)?
+        for p in pieces {
+            props.bytes.clear()
+            if p.has_props {
+                if used == records.ends.len() {
+                    clear_records(mut records)
+                    used = 0
+                    let _ = scan(g, mut props_range, 1024, { k, v =>
+                        add_record(mut records, k)
+                        add_record(mut records, v)
+                        records.bytes.len() < g.sizes.bytes
+                    })?
+                }
+                set_list_key(mut key, 'O', p.node, p.kind, p.highest)
+                if records.ends.is_empty() || !std.bytes.eq(record(records, used), key) { fail damaged("links") }
+                props.bytes.push_bytes(record(records, used + 1))
+                used += 2
+            }
+            start_props(mut props)?
+            if visit(p.node, p.kind, numbers.view_of()[p.from..p.to], mut props) is .Some(e) { fail e }
+        }
+    }
+}
+
+priv fn read_waiting(g: Graph, mut range: Range, mut numbers: Vec<NodeRef>, mut pieces: Vec<WaitingPiece>) needs { std.sys.Fs } fails { Error } {
+    let wrong: Option<Error> = .None
+    let _ = scan(g, mut range, std.u64.MAX, { k, v =>
+        let from = numbers.len()
+        try {
+            let at: u64 = 0
+            let head = read_count(v, mut at)?
+            if !unpack(v, at, mut numbers) { fail damaged("list of links") }
+            pieces.push(WaitingPiece { node: NodeRef { number: std.bytes.load_u32_be(k, 1) }, kind: kind_in(k)?, highest: node_at_end(k).number, from, to: numbers.len(), has_props: head & 1 == 1 })
+        } catch { e => wrong = .Some(e) }
+        wrong is .None && numbers.len() < LINKS_AT_ONCE
+    })?
+    if wrong is .Some(e) { fail e }
+}

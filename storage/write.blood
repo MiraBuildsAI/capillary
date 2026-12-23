@@ -1,0 +1,198 @@
+/// Writes what waits, all of it or nothing, and then brings what is kept in memory up to date.
+namespace capillary
+
+/// One write to the store while it's put together.
+priv struct Builder {
+    priv batch: kv.WriteBatch = kv.WriteBatch.new()
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Links that go because the node at their other end goes: out of the lists of what a node links to,
+    /// and out of the lists of what links to it.
+    priv leaving: Vec<Edit> = []
+    priv arriving: Vec<Edit> = []
+    /// How many links of each kind are added and removed.
+    priv counts: Map<u32, (u64, u64)> = Map.new()
+    priv work: ListWork = ListWork {}
+}
+
+/// Writes everything that waits.
+priv fn write(mut g: Graph, p: Pending) needs { std.sys.Fs } fails { Error } {
+    let b = Builder {}
+    add_nodes(mut g, mut b, p)?
+    add_links(mut g, mut b, p, 0, p.links.len(), std.u64.MAX)?
+    add_counters(mut b, g, p)
+    commit(mut g, p, b, true)?
+}
+
+/// Writes what waits in several parts that take at most about `most` bytes each: first the nodes, and
+/// then the links in the order they came. Nothing that waits may remove a node. `saved` counts what is
+/// on disk for sure, also when this fails. Returns how many bytes it wrote.
+priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
+    let written: u64 = 0
+    if !p.nodes.is_empty() {
+        let b = Builder {}
+        add_nodes(mut g, mut b, p)?
+        add_counters(mut b, g, p)
+        commit(mut g, p, b, true)?
+        written += b.batch.byte_len()
+        saved.nodes += p.puts
+    }
+    let from: u64 = 0
+    let size = p.links.len()
+    while from < p.links.len() {
+        let to = std.num.min(from + size, p.links.len())
+        let b = Builder {}
+        add_links(mut g, mut b, p, from, to, if to - from == 1 { std.u64.MAX } else { most })?
+        // One link more can mean writing two whole pieces again, so it's hard to tell beforehand.
+        if b.batch.byte_len() > most && to - from > 1 {
+            size = (to - from + 1) / 2
+            continue
+        }
+        add_counters(mut b, g, p)
+        commit(mut g, p, b, false)?
+        written += b.batch.byte_len()
+        saved.links += to - from
+        from = to
+    }
+    written
+}
+
+/// Adds the nodes that waited. Whatever found them before goes first, so that something that stays the
+/// same is put back.
+priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs } fails { Error } {
+    let edits: [NodeEdit] = p.nodes.values_view()
+    let stored: Vec<NodeRef> = []
+    let places: Vec<u64> = []
+    for i in 0..edits.len {
+        if edits[i].stored == 0 { continue }
+        stored.push(NodeRef { number: edits[i].stored })
+        places.push(i)
+    }
+    let same = [false for _ in 0..edits.len]
+    let done: u64 = 0
+    let records = Records {}
+    while done < stored.len() {
+        clear_records(mut records)
+        let n = read_nodes(mut g, stored.view_of()[done..stored.len()], mut records)?
+        for i in 0..n {
+            let e = edits[places[done + i]]
+            let node = stored[done + i]
+            if e.number == e.stored && std.bytes.eq(record(records, i), p.records.view_range(e.from, e.to)) {
+                same[places[done + i]] = true
+                continue
+            }
+            index_node(mut b.batch, mut b.key, node, record(records, i), false)?
+            if e.number == e.stored { continue }
+            set_node_key(mut b.key, node)
+            b.batch.delete(b.key.view_of())
+            drop_lists(g, mut b, p, node)?
+        }
+        done += n
+    }
+    let ids: [str] = p.nodes.keys_view()
+    for i in 0..edits.len {
+        let e = edits[i]
+        if same[i] || (e.stored == 0 && e.number == 0) { continue }
+        set_id_key(mut b.key, ids[i])
+        if e.number == 0 {
+            b.batch.delete(b.key.view_of())
+            continue
+        }
+        let node = NodeRef { number: e.number }
+        if e.number != e.stored { b.batch.put(b.key.view_of(), number_bytes(node)) }
+        let new = p.records.view_range(e.from, e.to)
+        set_node_key(mut b.key, node)
+        b.batch.put(b.key.view_of(), new)
+        index_node(mut b.batch, mut b.key, node, new, true)?
+    }
+}
+
+priv fn number_bytes(node: NodeRef) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut out, 0, node.number)
+    out
+}
+
+/// Adds the waiting links from `from` up to `to` to the lists at both of their ends, and stops soon
+/// after `most` bytes.
+priv fn add_links(mut g: Graph, mut b: Builder, p: Pending, from: u64, to: u64, most: u64) needs { std.sys.Fs } fails { Error } {
+    let tags: [u8; 2] = b"oi"
+    for tag in tags {
+        let edits = std.mem.take(mut (if tag == 'o' { b.leaving } else { b.arriving }))
+        edits.reserve(to - from)
+        for i in from..to {
+            let l = p.links[i]
+            if !p.removed.is_empty() && (p.removed.contains(l.from.number) || p.removed.contains(l.to.number)) { continue }
+            edits.push(if tag == 'o' { edit_of(l.from, l.kind, l.to, i.to_u32()) } else { edit_of(l.to, l.kind, l.from, i.to_u32()) })
+        }
+        edits.sort_unstable()
+        change_lists(mut g, mut b, p, tag, edits, most)?
+    }
+}
+
+/// Adds how many links of each kind there will be, and the next numbers.
+priv fn add_counters(mut b: Builder, g: Graph, p: Pending) {
+    for (name, kind) in changed_kinds(b, g, p) {
+        set_kind_key(mut b.key, name)
+        if kind.links == 0 { b.batch.delete(b.key.view_of()) } else { b.batch.put(b.key.view_of(), kind_record(kind)) }
+    }
+    if p.next_node == g.next_node && p.next_kind == g.next_kind { return }
+    let next = std.bytes.Bytes.new()
+    next.push_u32_be(p.next_node)
+    next.push_u32_be(p.next_kind)
+    b.batch.put(b"c", next.view_of())
+}
+
+/// Every kind that will have more or fewer links than before.
+priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> {
+    let out: Vec<(str, LinkKind)> = []
+    b.counts.for_each { number, n =>
+        let (added, removed) = n
+        if added != removed {
+            let name = kind_name(g, KindRef { number })
+            if name.is_empty() { p.kinds.for_each { new, given => if given == number { name = new.clone() } } }
+            let links: u64 = if g.kinds.by_name.get_view_str(name) is .Some(kind) { kind.links } else { 0 }
+            out.push((name, LinkKind { number, links: links + added - removed }))
+        }
+    }
+    out
+}
+
+/// Writes the batch. Only when that worked does anything in memory change.
+priv fn commit(mut g: Graph, p: Pending, b: Builder, with_nodes: bool) needs { std.sys.Fs } fails { Error } {
+    if b.batch.len() == 0 { return }
+    try { g.db.write_batch(b.batch)? } catch { e => fail .Storage { cause: e } }
+    if with_nodes {
+        let edits: [NodeEdit] = p.nodes.values_view()
+        let ids: [str] = p.nodes.keys_view()
+        // An id can move to a new number, so the old ones go first.
+        for e in edits { if e.stored != 0 && e.number != e.stored { drop_id(mut g.ids, NodeRef { number: e.stored }) } }
+        for i in 0..edits.len { if edits[i].number != 0 && edits[i].number != edits[i].stored { add_id(mut g.ids, NodeRef { number: edits[i].number }, ids[i]) } }
+    }
+    for (name, kind) in changed_kinds(b, g, p) { set_kind(mut g.kinds, name, kind) }
+    g.next_node = p.next_node
+    g.next_kind = p.next_kind
+    map_new_tables(mut g)
+}
+
+/// Looking something up in a mapped file is several times faster, but `kv` doesn't map the files it
+/// makes until it's told to. It starts a new log each time it makes one.
+priv fn map_new_tables(mut g: Graph) needs { std.sys.Fs } {
+    let log = g.db.stats().wal_id
+    if log == g.log { return }
+    // The write itself worked. Without the map everything still works, only slower.
+    if (try g.db.remap_tables()).is_ok() { g.log = log }
+}
+
+/// Merges everything in the store into one sorted run, after `written` bytes were added to it. Only when
+/// that's a good part of the store, because this writes all of it again.
+priv fn tidy(mut g: Graph, written: u64) needs { std.sys.Fs } {
+    let stored: u64 = 0
+    for bytes in g.db.stats().level_bytes { stored += bytes }
+    if written < MIN_TIDY || written < stored / 4 { return }
+    // Nothing is lost when this fails, because all of it was written before.
+    let _ = try g.db.compact()
+    map_new_tables(mut g)
+}
+
+/// Writing less than this never leads to a merge.
+priv const MIN_TIDY: u64 = 4_194_304

@@ -2,18 +2,18 @@
 ///
 /// Nodes wait in front of each stage and go through it many at a time. Two ways that lead to the same
 /// node wait as one, with a count, so a walk never does the same work twice and loops can't make it
-/// explode. Only `finish` turns one place into a row for each way. A question with a limit lets only a few nodes wait at first, and more each time, so that
-/// it gets to the first answers soon.
+/// explode. Only `finish` turns one place into a row for each way. A question with a limit lets only a
+/// few nodes wait at first, and more each time, so that it gets to the first answers soon.
 namespace capillary
 
 /// Where a walk is, and the nodes and links on the way that have a name.
 @derive(Eq, Hash)
 priv struct Place { priv at: NodeRef, priv marks: Vec<Mark> }
 
-@derive(Eq, Hash)
+@derive(Copy, Eq, Hash)
 priv enum Mark {
     Node(NodeRef)
-    Link { from: NodeRef, kind: str, to: NodeRef }
+    Link { from: NodeRef, kind: KindRef, to: NodeRef }
 }
 
 /// Places that go through a stage together.
@@ -23,9 +23,12 @@ priv struct Batch {
     priv ways: Vec<u64> = []
     /// Tests that the index left open for some of the places.
     priv unsure: Vec<bool> = []
-    /// The record of each place's node, once they're read.
+    /// The records of the nodes, for the places from `from` up to `to`. That's all of them, unless they
+    /// take a lot of memory.
     priv records: Records = Records {}
     priv has_records: bool = false
+    priv from: u64 = 0
+    priv to: u64 = 0
 }
 
 priv struct Walk {
@@ -40,14 +43,14 @@ priv struct Walk {
 }
 
 priv fn answer_ids(mut g: Graph, q: Query, options: Options) -> Vec<str> needs { std.sys.Fs, Patience } fails { Error } {
-    let plan = plan_for(q, .Ids)?
+    let plan = plan_for(g, q, .Ids)?
     let out: Vec<str> = []
     for kept in move walk(mut g, plan, options)? { out.push(std.mem.take(mut kept.id)) }
     out
 }
 
 priv fn answer_rows(mut g: Graph, q: Query, options: Options) -> Vec<Vec<Option<Value>>> needs { std.sys.Fs, Patience } fails { Error } {
-    let plan = plan_for(q, .Rows)?
+    let plan = plan_for(g, q, .Rows)?
     let out: Vec<Vec<Option<Value>>> = []
     for kept in move walk(mut g, plan, options)? { out.push(std.mem.take(mut kept.cells)) }
     out
@@ -72,7 +75,7 @@ priv fn walk(mut g: Graph, plan: Plan, options: Options) -> Vec<Kept> needs { st
 priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     if plan.id is .Some(id) {
         spend(mut w.work, 1)?
-        let .Some(node) = find_node(mut g, id)? else { return true }
+        let .Some(node) = find_node(g, id) else { return true }
         return send(mut g, plan, mut w, [], [Hit { node, sure: true }], Records {}, false)? && search(mut g, plan, mut w, 0)?
     }
     let best = best_finder(g, plan, mut w)?
@@ -101,7 +104,7 @@ priv fn best_finder(g: Graph, plan: Plan, mut w: Walk) -> u64 needs { std.sys.Fs
     while !plan.early || look <= g.sizes.long_look {
         for i in 0..plan.finders.len() {
             let range = plan.finders[i].range.clone()
-            let n = scan(g, mut range, allowed(w.work, look), { _, _ => {} })?
+            let n = scan(g, mut range, allowed(w.work, look), { _, _ => true })?
             spend(mut w.work, n)?
             if n < look { return i }
         }
@@ -139,30 +142,37 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
 /// Tests a batch of places at stage `i`, and moves those that pass on to the next stage or to the
 /// answer. `answered` are tests that the index already answered, except for unsure places.
 priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], move batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    if batch.places.is_empty() { return true }
     let todo = Vec.with_capacity<bool>(plan.stages[i].tests.len())
     for t in 0..plan.stages[i].tests.len() { todo.push(!answered.any({ a => a == t })) }
     let reads = plan.stages[i].reads && batch.unsure.contains(true)
     for t in 0..todo.len() { reads = reads || todo[t] && needs_record(plan.stages[i].tests[t]) }
-    if reads && !batch.has_records {
-        spend(mut w.work, batch.places.len())?
-        let nodes = [p.at.clone() for p in batch.places]
-        read_nodes(mut g, nodes, mut batch.records)?
-        batch.has_records = true
+    reads = reads && !batch.has_records
+    let nodes: Vec<NodeRef> = if reads { [p.at for p in batch.places] } else { [] }
+    batch.has_records = batch.has_records || reads
+    while batch.to < batch.places.len() {
+        batch.from = batch.to
+        batch.to = batch.places.len()
+        if reads {
+            clear_records(mut batch.records)
+            batch.to = batch.from + read_nodes(mut g, nodes[batch.from..], mut batch.records)?
+            spend(mut w.work, batch.to - batch.from)?
+        }
+        let passed: Vec<u64> = []
+        for j in batch.from..batch.to { if passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) } }
+        for j in passed {
+            for _ in 0..plan.stages[i].names { batch.places[j].marks.push(.Node(batch.places[j].at)) }
+        }
+        let more = if plan.stages[i].hop is .Some(hop) { leave(mut g, plan, mut w, i, hop, batch, passed)? } else { add_answers(mut g, plan, mut w, batch, passed)? }
+        if !more { return false }
     }
-    let passed: Vec<u64> = []
-    for j in 0..batch.places.len() {
-        if passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) }
-    }
-    for j in passed {
-        for _ in 0..plan.stages[i].names { batch.places[j].marks.push(.Node(batch.places[j].at.clone())) }
-    }
-    if plan.stages[i].hop is .Some(hop) { return leave(mut g, plan, mut w, i, hop, batch, passed)? }
-    add_answers(mut g, plan, mut w, move batch, passed)?
+    true
 }
 
+/// The record of the node at place `j`, which has to be one of those that were read.
+priv fn node_record(batch: Batch, j: u64) -> [u8] { record(batch.records, j - batch.from) }
+
 priv fn passes(mut g: Graph, tests: [Test], todo: [bool], mut work: Work, batch: Batch, j: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let bytes: [u8] = if batch.has_records { record(batch.records, j) } else { b"" }
+    let bytes: [u8] = if batch.has_records { node_record(batch, j) } else { b"" }
     let props: [u8] = if batch.has_records { node_props(bytes)? } else { b"" }
     let s = Subject { record: bytes, props }
     for t in 0..tests.len {
@@ -178,14 +188,14 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
         let place: view Place = batch.places[j]
         if hop.hops is .Some(_) {
             if plan.counts || !place.marks.is_empty() {
-                if !spread(mut g, plan, mut w, i, hop, [place.at.clone()], place.marks, batch.ways[j])? { return false }
-            } else { w.pool[i].push(place.at.clone()) }
+                if !spread(mut g, plan, mut w, i, hop, [place.at], place.marks, batch.ways[j])? { return false }
+            } else { w.pool[i].push(place.at) }
             continue
         }
         let fan = fan_at(hop, place.at)
         while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
             for k in 0..links.others.len() {
-                let next = Place { at: links.others[k].clone(), marks: place.marks.clone() }
+                let next = Place { at: links.others[k], marks: place.marks.clone() }
                 if hop.named { next.marks.push(mark_link(fan, links, k)) }
                 await_stage(mut w, i + 1, move next, batch.ways[j], plan.counts)
             }
@@ -220,9 +230,9 @@ priv fn spread(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, move fro
             let fan = fan_at(hop, at)
             while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
                 for other in links.others {
-                    if !seen.insert(other.clone()) { continue }
-                    next.push(other.clone())
-                    await_stage(mut w, i + 1, Place { at: other.clone(), marks: marks.to_vec() }, ways, plan.counts)
+                    if !seen.insert(other) { continue }
+                    next.push(other)
+                    await_stage(mut w, i + 1, Place { at: other, marks: marks.to_vec() }, ways, plan.counts)
                 }
                 if w.waiting[i + 1].len() >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
             }
@@ -242,7 +252,7 @@ priv fn fan_at(hop: Hop, node: NodeRef) -> Fan {
         if !(hop.way is .Back) { ranges.push(links_at(node, kind, false)) }
         if !(hop.way is .Out) { ranges.push(links_at(node, kind, true)) }
     }
-    Fan { node: node.clone(), ranges }
+    Fan { node, ranges }
 }
 
 /// Reads the next links into `links`, and leaves out those that the hop doesn't want, so there may be
@@ -256,7 +266,7 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
     spend(mut work, n)?
     // Both ways, a link from a node to itself was already there going forwards.
     let skip_self = hop.way is .Both && is_back(fan.ranges[fan.at])
-    if filtered && is_back(fan.ranges[fan.at]) { spend(mut work, n)? }
+    if links.far > 0 { spend(mut work, links.far)? }
     if !filtered && !skip_self { return true }
     let kept: u64 = 0
     for k in 0..links.others.len() {
@@ -274,7 +284,7 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
 }
 
 priv fn mark_link(fan: Fan, links: Links, k: u64) -> Mark {
-    let other = links.others[k].clone()
-    let kind = links.kinds[k].clone()
-    if is_back(fan.ranges[fan.was]) { .Link { from: other, kind, to: fan.node.clone() } } else { .Link { from: fan.node.clone(), kind, to: other } }
+    let other = links.others[k]
+    let kind = links.kinds[k]
+    if is_back(fan.ranges[fan.was]) { .Link { from: other, kind, to: fan.node } } else { .Link { from: fan.node, kind, to: other } }
 }

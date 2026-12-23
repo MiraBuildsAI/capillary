@@ -30,10 +30,6 @@
 /// file, so properties come back in that order.
 namespace capillary
 
-/// A write to the graph happens each time this many rows, or this many bytes, have been read.
-priv const BATCH_ROWS: u64 = 10_000
-priv const BATCH_BYTES: u64 = 4_194_304
-
 /// The longest line that is read, in bytes. The biggest node or link needs less, whatever is in it: one
 /// byte of text takes at most 6 in JSON, and the marks around the shortest property another 6. This only
 /// stops a file that isn't made of lines from filling the memory.
@@ -53,46 +49,52 @@ pub struct Loaded { pub nodes: u64 = 0, pub links: u64 = 0 }
 @derive(Eq, Show)
 pub struct LoadError { pub line: u64, pub cause: Error, pub saved: Loaded }
 
-/// Rows waiting to be written.
+/// Choices for loading.
+@derive(Copy, Eq, Show)
+pub struct LoadOptions {
+    /// About how many bytes of memory loading may use, besides the ids of the graph. More is faster. A
+    /// row that doesn't fit is still loaded.
+    pub memory: u64 = 134_217_728
+}
+
+/// Rows that wait to be written.
 priv struct Loader {
-    priv changes: Vec<Change> = []
-    /// The line each change came from.
-    priv lines: Vec<u64> = []
-    priv bytes: u64 = 0
-    /// Nodes that links were already checked against. Loading never removes one.
-    priv known: Known = Known {}
+    priv p: Pending
+    /// The rows are written once they take this many bytes.
+    priv most: u64
+    /// How many bytes were written.
+    priv written: u64 = 0
     priv saved: Loaded = Loaded {}
+}
+
+priv fn loader_for(g: Graph, options: LoadOptions) -> Loader {
+    // The rows wait in memory while they're put in order, and then `kv` holds what it writes three times:
+    // as it was given, for its log, and in its table in memory.
+    Loader { p: nothing_pending(g), most: std.num.max(options.memory / 4, 1) }
 }
 
 priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { LoadError { line, cause: move cause, saved: l.saved } }
 
-priv fn add_row(mut l: Loader, mut g: Graph, move change: Change, line: u64, bytes: u64) needs { std.sys.Fs } fails { LoadError } {
-    l.changes.push(move change)
-    l.lines.push(line)
-    l.bytes += bytes
-    if l.changes.len() >= BATCH_ROWS || l.bytes >= BATCH_BYTES { l.write(mut g)? }
+/// Adds the row on this line. If it's refused, the rows before it are still written.
+priv fn add_row(mut l: Loader, mut g: Graph, change: Change, line: u64) needs { std.sys.Fs } fails { LoadError } {
+    try { stage(g, mut l.p, change)? } catch { e => fail l.refuse(mut g, line, e)? }
+    if waiting_bytes(l.p) >= l.most { l.write(mut g)? }
 }
 
-/// Writes the waiting rows. If one is refused, the rows before it are still written.
 priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
-    if l.changes.is_empty() { return }
-    let at: u64 = 0
-    try { write_all(mut g, l.changes, mut l.known, mut at)? } catch { e => {
-        if e is .Storage { .. } { fail l.stop(0, e) }
-        let line = l.lines[at]
-        l.changes.truncate(at)
-        l.write(mut g)?
-        fail l.stop(line, e)
-    } }
-    for change in l.changes { if change is .Put(_) { l.saved.nodes += 1 } else { l.saved.links += 1 } }
-    l.changes.clear()
-    l.lines.clear()
-    l.bytes = 0
+    try { l.written += write_parts(mut g, l.p, l.most, mut l.saved)? } catch { e => fail l.stop(0, e) }
+    l.p = nothing_pending(g)
 }
 
-/// Writes the rows before a line that can't be read, so that an earlier mistake is reported first.
-priv fn Loader.refuse(mut l: Loader, mut g: Graph, line: u64, move cause: Error) -> LoadError needs { std.sys.Fs } fails { LoadError } {
+/// Writes what still waits.
+priv fn Loader.finish(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
     l.write(mut g)?
+    tidy(mut g, l.written)
+}
+
+/// Writes the rows before a line that is refused.
+priv fn Loader.refuse(mut l: Loader, mut g: Graph, line: u64, move cause: Error) -> LoadError needs { std.sys.Fs } fails { LoadError } {
+    l.finish(mut g)?
     l.stop(line, move cause)
 }
 
@@ -109,10 +111,10 @@ priv fn read_more(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes, piece: u6
 priv fn skip_mark(data: [u8]) -> u64 { csv.bom_len(data) }
 
 /// Loads nodes and links from a JSON lines file. Empty lines are skipped.
-pub fn Graph.load_json(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_lines(mut g, path, PIECE)? }
+pub fn Graph.load_json(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_lines(mut g, path, options, PIECE)? }
 
-priv fn load_lines(mut g: Graph, path: str, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
-    let l = Loader {}
+priv fn load_lines(mut g: Graph, path: str, options: LoadOptions, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+    let l = loader_for(g, options)
     let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
     defer std.sys.Fs.close_quiet(move fd)
     let buf = std.bytes.Bytes.new()
@@ -127,7 +129,7 @@ priv fn load_lines(mut g: Graph, path: str, piece: u64) -> Loaded needs { std.sy
             // The last line may have no line break after it.
             if end == buf.len() && (got > 0 || from == end) { break }
             let row = try { json_row(buf.view_range(from, end))? } catch { e => fail l.refuse(mut g, line, e)? }
-            if row is .Some(change) { add_row(mut l, mut g, change.clone(), line, end - from)? }
+            if row is .Some(change) { add_row(mut l, mut g, change, line)? }
             line += 1
             from = if end < buf.len() { end + 1 } else { end }
         }
@@ -136,7 +138,7 @@ priv fn load_lines(mut g: Graph, path: str, piece: u64) -> Loaded needs { std.sy
         searched = buf.len()
         if searched > MAX_LINE { fail l.refuse(mut g, line, .BadRow { why: "the line is too long" })? }
     }
-    l.write(mut g)?
+    l.finish(mut g)?
     l.saved
 }
 
@@ -231,13 +233,13 @@ priv enum CsvColumn { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind }
 /// Loads nodes from a CSV file with an `id` column, and optionally `labels`, separated by `;`.
 ///
 /// An empty cell means the node doesn't have that property. Write `""` for an empty text.
-pub fn Graph.load_nodes(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true, PIECE)? }
+pub fn Graph.load_nodes(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true, options, PIECE)? }
 
 /// Loads links from a CSV file with the columns `from`, `kind` and `to`.
-pub fn Graph.load_links(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false, PIECE)? }
+pub fn Graph.load_links(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false, options, PIECE)? }
 
-priv fn load_csv(mut g: Graph, path: str, nodes: bool, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
-    let l = Loader {}
+priv fn load_csv(mut g: Graph, path: str, nodes: bool, options: LoadOptions, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+    let l = loader_for(g, options)
     let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
     defer std.sys.Fs.close_quiet(move fd)
     let rows = csv.StreamReader.new(csv.Options { strict_quotes: true, max_field_bytes: MAX_LINE, max_fields_per_row: MAX_RECORD })
@@ -255,7 +257,6 @@ priv fn load_csv(mut g: Graph, path: str, nodes: bool, piece: u64) -> Loaded nee
         if got == 0 { rows.finish() }
         loop {
             let line = rows.line()
-            let before = rows.consumed_bytes()
             let step = try { rows.next_row(mut spans)? } catch { e => fail l.refuse(mut g, csv_line(e), .BadRow { why: csv_why(e) })? }
             if !(step is .Row { .. }) { break }
             if spans.is_empty() { continue }
@@ -264,12 +265,12 @@ priv fn load_csv(mut g: Graph, path: str, nodes: bool, piece: u64) -> Loaded nee
                 continue
             }
             let change = try { csv_change(rows.buffer(), spans, columns, nodes)? } catch { e => fail l.refuse(mut g, line, e)? }
-            add_row(mut l, mut g, move change, line, rows.consumed_bytes() - before)?
+            add_row(mut l, mut g, change, line)?
         }
         if got == 0 { break }
     }
     if columns.is_empty() { fail l.stop(1, .BadRow { why: "the file has no line with column names" }) }
-    l.write(mut g)?
+    l.finish(mut g)?
     l.saved
 }
 

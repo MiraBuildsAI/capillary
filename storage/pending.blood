@@ -1,0 +1,113 @@
+/// Changes that passed their checks and wait to be written together.
+namespace capillary
+
+/// What becomes of a node.
+@derive(Copy)
+priv struct NodeEdit {
+    /// Its number in the store now, or 0 when it isn't there.
+    priv stored: u32
+    /// The number it will have, or 0 when it's removed.
+    priv number: u32
+    /// Where its new record is in `Pending.records`.
+    priv from: u64
+    priv to: u64
+}
+
+/// A link to add, or to remove when `len` is [[GONE]].
+@derive(Copy)
+priv struct LinkEdit {
+    priv from: NodeRef
+    priv kind: KindRef
+    priv to: NodeRef
+    /// Where its properties are in `Pending.props`.
+    priv len: u32
+    priv start: u64
+}
+
+/// Everything here is about the numbers that nodes and kinds will have after the write, so a node that
+/// is removed and added again counts as two. The graph itself doesn't change before the write.
+priv struct Pending {
+    priv nodes: Map<str, NodeEdit> = Map.new()
+    priv records: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Every number that was removed. Whatever links to one of them goes too.
+    priv removed: Set<u32> = Set.new()
+    /// In the order they came.
+    priv links: Vec<LinkEdit> = []
+    priv props: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Kinds of link that aren't in the store yet.
+    priv kinds: Map<str, u32> = Map.new()
+    priv next_node: u32
+    priv next_kind: u32
+    /// How many nodes were put, counting one that is put twice as two.
+    priv puts: u64 = 0
+}
+
+priv fn nothing_pending(g: Graph) -> Pending { Pending { next_node: g.next_node, next_kind: g.next_kind } }
+
+/// About how much memory the waiting changes take, and the bytes it takes to write them.
+priv fn waiting_bytes(p: Pending) -> u64 { p.records.len() + p.props.len() + p.nodes.len() * 128 + p.links.len() * 24 }
+
+/// The node as it will be, if it will be there.
+priv fn node_after(g: Graph, p: Pending, id: str) -> Option<NodeRef> {
+    if !p.nodes.is_empty() && p.nodes.get_view_str(id) is .Some(e) { return if e.number == 0 { .None } else { .Some(NodeRef { number: e.number }) } }
+    find_node(g, id)
+}
+
+/// Gives out the next number. The highest one isn't used, because [[LAST_PIECE]] means something else.
+priv fn take_number(mut next: u32, what: str) -> u32 fails { Error } {
+    if next == LAST_PIECE { fail .OutOfNumbers { what: what.clone() } }
+    next += 1
+    next - 1
+}
+
+/// Checks one change and adds it to those that wait. A change that is refused adds nothing.
+priv fn stage(g: Graph, mut p: Pending, change: Change) fails { Error } {
+    match change {
+        .Put(n) => {
+            check_node(n)?
+            let now = node_after(g, p, n.id)
+            let number = if now is .Some(node) { node.number } else { take_number(mut p.next_node, "node")? }
+            let from = p.records.len()
+            push_node(mut p.records, n)
+            set_node(mut p, g, n.id, number, from, p.records.len())
+            p.puts += 1
+        }
+        .Remove { id } => {
+            let .Some(node) = node_after(g, p, id) else { return }
+            let _ = p.removed.insert(node.number)
+            set_node(mut p, g, id, 0, 0, 0)
+        }
+        .Connect(l) => {
+            check_link(l.from, l.kind, l.to)?
+            let _ = check_props(l.props)?
+            let from = need_node(g, p, l.from)?
+            let to = need_node(g, p, l.to)?
+            let kind = if kind_after(g, p, l.kind) is .Some(kind) { kind } else {
+                let number = take_number(mut p.next_kind, "kind of link")?
+                p.kinds.insert(l.kind.clone(), number)
+                KindRef { number }
+            }
+            let start = p.props.len()
+            push_props(mut p.props, l.props)
+            p.links.push(LinkEdit { from, kind, to, len: (p.props.len() - start).to_u32(), start })
+        }
+        .Disconnect { from, kind, to } => {
+            check_link(from, kind, to)?
+            if node_after(g, p, from) is .Some(a) && node_after(g, p, to) is .Some(b) && kind_after(g, p, kind) is .Some(k) {
+                p.links.push(LinkEdit { from: a, kind: k, to: b, len: GONE, start: 0 })
+            }
+        }
+    }
+}
+
+priv fn set_node(mut p: Pending, g: Graph, id: str, number: u32, from: u64, to: u64) {
+    let stored = if p.nodes.get_view_str(id) is .Some(e) { e.stored } else if find_node(g, id) is .Some(node) { node.number } else { 0 }
+    p.nodes.insert(id.clone(), NodeEdit { stored, number, from, to })
+}
+
+priv fn need_node(g: Graph, p: Pending, id: str) -> NodeRef fails { Error } { node_after(g, p, id) ?? fail .NoSuchNode { id: id.clone() } }
+
+priv fn kind_after(g: Graph, p: Pending, name: str) -> Option<KindRef> {
+    if find_kind(g, name) is .Some(kind) { return .Some(kind) }
+    if p.kinds.lookup_str(name) is .Some(number) { .Some(KindRef { number }) } else { .None }
+}

@@ -21,56 +21,73 @@ priv struct Answer {
 }
 
 /// Adds the places in `passed` to the answer. Returns false when there are enough.
-priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, move batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let out: view Output = plan.output
-    let sources = read_sources(mut g, plan, mut w.work, batch, passed)?
     let cells = Records {}
     let key = std.bytes.Bytes.new()
-    for p in 0..passed.len {
-        let j = passed[p]
-        clear_records(mut cells)
-        for part in out.parts { add_cell(mut cells, part, batch.places[j], sources, p)? }
-        match out.shape {
-            .Groups => add_to_group(out, mut w.answer, cells, mut key, batch.ways[j])?
-            _ => add_kept(plan, mut w.answer, cells, mut key, batch.places[j], batch.ways[j], w.work.sizes.spare)?
+    let done: u64 = 0
+    let want = passed.len
+    while done < passed.len {
+        let (sources, n) = read_sources(mut g, plan, mut w.work, batch, passed[done..std.num.min(done.saturating_add(want), passed.len)])?
+        for p in 0..n {
+            let j = passed[done + p]
+            clear_records(mut cells)
+            for part in out.parts { add_cell(mut cells, g, part, batch.places[j], sources, p)? }
+            match out.shape {
+                .Groups => add_to_group(out, mut w.answer, cells, mut key, batch.ways[j])?
+                _ => add_kept(g, plan, mut w.answer, cells, mut key, batch.places[j], batch.ways[j], w.work.sizes.spare)?
+            }
+            if plan.early && (if out.shape is .Groups { w.answer.groups.len() } else { w.answer.len }) >= out.end { return false }
         }
-        if plan.early && (if out.shape is .Groups { w.answer.groups.len() } else { w.answer.len }) >= out.end { return false }
+        done += n
+        // Records that are read for one source are of no use when another one can't keep up.
+        want = n * 2
     }
     true
 }
 
-/// The records that the columns need, for each source and then for each place in `passed`.
-priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, passed: [u64]) -> Vec<Records> needs { std.sys.Fs, Patience } fails { Error } {
+/// The records that the columns need, for each source and then for the first places in `passed`, and how
+/// many places those are. That's all of them, unless the records take a lot of memory.
+priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, passed: [u64]) -> (Vec<Records>, u64) needs { std.sys.Fs, Patience } fails { Error } {
     let out: Vec<Records> = []
+    let n = passed.len
+    let charged: u64 = 0
     for source in 0..plan.output.sources {
         let records = Records {}
         if plan.output.parts.any({ p => p.source == source && (p.field is .Prop(_) | .Labels) }) {
             if source == 0 && batch.has_records {
-                for j in passed { add_record(mut records, record(batch.records, j)) }
+                for j in passed[..n] { add_record(mut records, node_record(batch, j)) }
             } else {
-                spend(mut work, passed.len)?
-                let nodes: Vec<NodeRef> = []
-                let props = std.bytes.Bytes.new()
-                for j in passed {
-                    if source == 0 { nodes.push(batch.places[j].at.clone()); continue }
-                    match batch.places[j].marks[source - 1] {
-                        .Node(node) => nodes.push(node.clone())
-                        .Link { from, kind, to } => {
-                            if !read_link(mut g, from, kind, to, mut props)? { fail damaged("link") }
-                            add_record(mut records, props.view_of())
-                        }
-                    }
-                }
-                read_nodes(mut g, nodes, mut records)?
+                charged += 1
+                n = read_source(mut g, batch, passed[..n], source, mut records)?
             }
         }
         out.push(move records)
     }
-    out
+    spend(mut work, charged * n)?
+    (move out, n)
+}
+
+/// Reads the records of one source, and returns for how many places.
+priv fn read_source(mut g: Graph, batch: Batch, passed: [u64], source: u64, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+    let nodes: Vec<NodeRef> = []
+    let props = std.bytes.Bytes.new()
+    for j in passed {
+        if source == 0 { nodes.push(batch.places[j].at); continue }
+        match batch.places[j].marks[source - 1] {
+            .Node(node) => nodes.push(node)
+            .Link { from, kind, to } => {
+                if records.bytes.len() >= g.sizes.bytes { break }
+                if !read_link(mut g, from, kind, to, mut props)? { fail damaged("link") }
+                add_record(mut records, props.view_of())
+            }
+        }
+    }
+    if nodes.is_empty() { records.ends.len() } else { read_nodes(mut g, nodes, mut records)? }
 }
 
 /// The node behind a name. `plan_for` made sure that nobody asks for the id of a link.
-priv fn marked_node(m: Mark) -> view NodeRef from { m } {
+priv fn marked_node(m: Mark) -> NodeRef {
     match m {
         .Node(node) => node
         .Link { from, .. } => from
@@ -78,14 +95,14 @@ priv fn marked_node(m: Mark) -> view NodeRef from { m } {
 }
 
 /// Adds the stored value of one cell, or nothing at all when it has none.
-priv fn add_cell(mut cells: Records, part: Part, place: Place, sources: [Records], p: u64) fails { Error } {
+priv fn add_cell(mut cells: Records, g: Graph, part: Part, place: Place, sources: [Records], p: u64) fails { Error } {
     let is_link = part.source > 0 && place.marks[part.source - 1] is .Link { .. }
     match part.field {
         .Id => {
-            let node: view NodeRef = if part.source == 0 { place.at } else { marked_node(place.marks[part.source - 1]) }
-            add_value(mut cells, .Text(id_of(node)))
+            let node = if part.source == 0 { place.at } else { marked_node(place.marks[part.source - 1]) }
+            add_value(mut cells, .Text(id_of(g, node)))
         }
-        .Kind => if place.marks[part.source - 1] is .Link { kind, .. } { add_value(mut cells, .Text(kind.clone())) }
+        .Kind => if place.marks[part.source - 1] is .Link { kind, .. } { add_value(mut cells, .Text(kind_name(g, kind))) }
         .Labels => add_value(mut cells, .List([.Text(label.clone()) for label in read_labels(record(sources[part.source], p))?]))
         .Prop(name) => {
             let bytes = record(sources[part.source], p)
@@ -121,36 +138,36 @@ priv fn push_order(mut key: std.bytes.Bytes, order: [SortKey], cells: Records) f
     }
 }
 
-priv fn add_kept(plan: Plan, mut a: Answer, cells: Records, mut key: std.bytes.Bytes, place: Place, ways: u64, spare: u64) fails { Error } {
+priv fn add_kept(g: Graph, plan: Plan, mut a: Answer, cells: Records, mut key: std.bytes.Bytes, place: Place, ways: u64, spare: u64) fails { Error } {
     let out: view Output = plan.output
-    if out.shape is .Ids && plan.early && !a.seen.insert(place.at.clone()) { return }
+    if out.shape is .Ids && plan.early && !a.seen.insert(place.at) { return }
     key.clear()
     // What stops early isn't sorted.
     if !plan.early {
         push_order(mut key, out.order, cells)?
         // Ties go by the id of the node, and then by everything that has a name.
-        push_id(mut key, place.at)
-        for mark in place.marks { push_mark(mut key, mark) }
+        push_id(mut key, g, place.at)
+        for mark in place.marks { push_mark(mut key, g, mark) }
         if a.worst is .Some(worst) && !(std.bytes.cmp(key.view_of(), worst) is .Less) { return }
     }
     let values: Vec<Option<Value>> = []
     if out.shape is .Rows { for i in 0..out.shown { values.push(cell_value(record(cells, i))?) } }
     let times: u64 = if plan.counts { ways } else { 1 }
-    a.kept.push(Kept { key: key.view_of().to_vec(), id: id_of(place.at), cells: values, ways: times })
+    a.kept.push(Kept { key: key.view_of().to_vec(), id: id_of(g, place.at), cells: values, ways: times })
     a.len = a.len.saturating_add(times)
     if !plan.early && a.len / 2 > out.end.saturating_add(spare) { drop_worst(mut a, out.end) }
 }
 
-priv fn push_mark(mut key: std.bytes.Bytes, mark: Mark) {
+priv fn push_mark(mut key: std.bytes.Bytes, g: Graph, mark: Mark) {
     key.push_byte(0)
     match mark {
-        .Node(node) => push_id(mut key, node)
+        .Node(node) => push_id(mut key, g, node)
         .Link { from, kind, to } => {
-            push_id(mut key, from)
+            push_id(mut key, g, from)
             key.push_byte(0)
-            key.push_str(kind)
+            key.push_str(kind_name(g, kind))
             key.push_byte(0)
-            push_id(mut key, to)
+            push_id(mut key, g, to)
         }
     }
 }
