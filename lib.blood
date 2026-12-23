@@ -47,6 +47,10 @@ pub enum Error {
     NoSuchNode { id: str }
     /// A stored record can't be read.
     Damaged { what: str }
+    /// A row in a file isn't a node or a link, and why.
+    BadRow { why: str }
+    /// A file to load from or save to can't be read or written.
+    File { path: str, kind: std.sys.IoKind }
     Storage { cause: kv.Error }
 }
 
@@ -186,51 +190,117 @@ pub fn Graph.targets(g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.F
 /// Which nodes point at `id` with a link of this kind, sorted.
 pub fn Graph.sources(g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { tails(g, "i\0$id\0$kind\0")? }
 
-priv fn need_node(mut g: Graph, id: str) needs { std.sys.Fs } fails { Error } {
-    if g.node(id)? is .None { fail .NoSuchNode { id: id.clone() } }
+priv const MAX_KNOWN: u64 = 250_000
+
+/// Changes that passed their checks and wait to be written together.
+priv struct Pending {
+    batch: kv.WriteBatch
+    /// The last change to each node, as a place in the list of changes.
+    nodes: Map<str, u64>
+    /// The links added to each node. Only kept when the list also removes nodes, which has to find them.
+    links: Option<Map<str, Vec<u64>>>
 }
 
 /// Writes one change, completely or not at all. Removing something that isn't there does nothing.
-pub fn Graph.apply(mut g: Graph, change: Change) needs { std.sys.Fs } fails { Error } {
-    let batch = kv.WriteBatch.new()
-    match change {
+pub fn Graph.apply(mut g: Graph, change: Change) needs { std.sys.Fs } fails { Error } { g.apply_all([change.clone()])? }
+
+/// Writes many changes at once: all of them, or none if one is refused. Later changes see earlier
+/// ones, so a list can add two nodes and then link them.
+///
+/// Every write waits for the disk, so one call with many changes is much faster than many calls.
+pub fn Graph.apply_all(mut g: Graph, changes: [Change]) needs { std.sys.Fs } fails { Error } {
+    let at: u64 = 0
+    let known: Set<str> = Set.new()
+    write_all(mut g, changes, mut known, mut at)?
+}
+
+/// `at` ends up at the change that was refused. `known` collects nodes that are stored, so that they're
+/// looked up only once. It can be used for the next list too, as long as no list removes a node.
+priv fn write_all(mut g: Graph, changes: [Change], mut known: Set<str>, mut at: u64) needs { std.sys.Fs } fails { Error } {
+    let removes = changes.any({ c => c is .Remove { .. } })
+    let p = Pending { batch: kv.WriteBatch.new(), nodes: Map.new(), links: if removes { .Some(Map.new()) } else { .None } }
+    for i in 0..changes.len {
+        at = i
+        stage(mut g, mut p, mut known, changes, i)?
+    }
+    write(mut g, p.batch)?
+}
+
+/// The node as it will be once the pending changes are written.
+priv fn node_after(mut g: Graph, p: Pending, changes: [Change], id: str) -> Option<Node> needs { std.sys.Fs } fails { Error } {
+    let .Some(i) = p.nodes.lookup(id) else { return g.node(id)? }
+    if changes[i] is .Put(n) { .Some(n.clone()) } else { .None }
+}
+
+priv fn need_node(mut g: Graph, p: Pending, mut known: Set<str>, changes: [Change], id: str) needs { std.sys.Fs } fails { Error } {
+    let there = match p.nodes.lookup(id) {
+        .Some(i) => changes[i] is .Put(_)
+        .None => known.contains(id) || is_stored(mut g, mut known, id)?
+    }
+    if !there { fail .NoSuchNode { id: id.clone() } }
+}
+
+priv fn is_stored(mut g: Graph, mut known: Set<str>, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if !(try { g.db.contains(node_key(id))? } catch { e => fail .Storage { cause: e } }) { return false }
+    // A huge graph mustn't fill the memory with ids.
+    if known.len() >= MAX_KNOWN { known = Set.new() }
+    let _ = known.insert(id.clone())
+    true
+}
+
+priv fn stage(mut g: Graph, mut p: Pending, mut known: Set<str>, changes: [Change], i: u64) needs { std.sys.Fs } fails { Error } {
+    match changes[i] {
         .Put(n) => {
             check_node(n)?
-            if g.node(n.id)? is .Some(old) { forget(mut batch, old) }
-            batch.put(node_key(n.id), std.bytes.of_str(std.json.encode(n)))
-            for label in n.labels { batch.put(label_key(label, n.id), []) }
-            for p in n.props { batch.put(prop_key(p, n.id), []) }
+            if node_after(mut g, p, changes, n.id)? is .Some(old) { forget(mut p.batch, old) }
+            p.batch.put(node_key(n.id), std.bytes.of_str(std.json.encode(n)))
+            for label in n.labels { p.batch.put(label_key(label, n.id), []) }
+            for prop in n.props { p.batch.put(prop_key(prop, n.id), []) }
+            p.nodes.insert(n.id.clone(), i)
         }
         .Remove { id } => {
-            let .Some(old) = g.node(id)? else { return }
-            batch.delete(node_key(id))
-            forget(mut batch, old)
+            let .Some(old) = node_after(mut g, p, changes, id)? else { return }
+            p.batch.delete(node_key(id))
+            forget(mut p.batch, old)
             for rest in tails(g, "o\0$id\0")? {
                 let (kind, other) = split_tail(rest)?
-                batch.delete(out_key(id, kind, other))
-                batch.delete(in_key(id, kind, other))
+                unlink(mut p.batch, id, kind, other)
             }
             for rest in tails(g, "i\0$id\0")? {
                 let (kind, other) = split_tail(rest)?
-                batch.delete(in_key(other, kind, id))
-                batch.delete(out_key(other, kind, id))
+                unlink(mut p.batch, other, kind, id)
             }
+            if p.links is .Some(links) && links.lookup(id) is .Some(added) {
+                for j in added { if changes[j] is .Connect(l) { unlink(mut p.batch, l.from, l.kind, l.to) } }
+            }
+            p.nodes.insert(id.clone(), i)
         }
         .Connect(l) => {
             check_link(l.from, l.kind, l.to)?
             check_props(l.props)?
-            need_node(mut g, l.from)?
-            need_node(mut g, l.to)?
-            batch.put(out_key(l.from, l.kind, l.to), std.bytes.of_str(std.json.encode(l)))
-            batch.put(in_key(l.from, l.kind, l.to), [])
+            need_node(mut g, p, mut known, changes, l.from)?
+            need_node(mut g, p, mut known, changes, l.to)?
+            p.batch.put(out_key(l.from, l.kind, l.to), std.bytes.of_str(std.json.encode(l)))
+            p.batch.put(in_key(l.from, l.kind, l.to), [])
+            note_link(mut p, l, i)
         }
         .Disconnect { from, kind, to } => {
             check_link(from, kind, to)?
-            batch.delete(out_key(from, kind, to))
-            batch.delete(in_key(from, kind, to))
+            unlink(mut p.batch, from, kind, to)
         }
     }
-    write(mut g, batch)?
+}
+
+priv fn note_link(mut p: Pending, l: Link, i: u64) {
+    let .Some(links) = std.mem.take(mut p.links) else { return }
+    links.push_entry(l.from.clone(), i)
+    links.push_entry(l.to.clone(), i)
+    p.links = .Some(move links)
+}
+
+priv fn unlink(mut batch: kv.WriteBatch, from: str, kind: str, to: str) {
+    batch.delete(out_key(from, kind, to))
+    batch.delete(in_key(from, kind, to))
 }
 
 /// Drops everything that finds this node by label or property.

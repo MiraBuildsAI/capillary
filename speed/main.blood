@@ -1,0 +1,132 @@
+/// `speed FOLDER NODES LINKS` makes a graph of people who know each other, loads it into a new
+/// database in FOLDER, and times that and a few questions. The same numbers always make the same graph.
+///
+/// A few people are known by very many, as in real networks.
+namespace speed
+
+/// A small, repeatable source of random numbers (splitmix64).
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state + 0x9e37_79b9_7f4a_7c15
+    let z: u64 = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    (z ^ (z >> 31)) % below
+}
+
+/// Low numbers come up much more often, so those people are known by many.
+priv fn Dice.known(mut d: Dice, nodes: u64) -> u64 {
+    let top = d.roll(nodes) + 1
+    d.roll(top)
+}
+
+priv fn write_graph(path: str, nodes: u64, links: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let d = Dice { state: 1 }
+    let out = std.bytes.Bytes.new()
+    for i in 0..nodes {
+        out.push_str("{\"id\":\"p$i\",\"labels\":[\"Person\"],\"props\":{\"city\":\"c${d.roll(1000)}\",\"age\":${d.roll(90)}}}\n")
+        if out.len() > 1_000_000 { std.sys.Fs.write_all(fd, out.view_of())?; out.clear() }
+    }
+    for _ in 0..links {
+        out.push_str("{\"from\":\"p${d.roll(nodes)}\",\"kind\":\"knows\",\"to\":\"p${d.known(nodes)}\",\"props\":{\"since\":${1990 + d.roll(35)}}}\n")
+        if out.len() > 1_000_000 { std.sys.Fs.write_all(fd, out.view_of())?; out.clear() }
+    }
+    std.sys.Fs.write_all(fd, out.view_of())?
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn ms(from: u64) -> str {
+    let us = (std.perf.now_ns() - from) / 1000
+    "${us / 1000}.${us / 100 % 10} ms"
+}
+
+/// The most memory this program has used so far. Only Linux says.
+priv fn peak_memory() -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch { std.sys.IoError { .. } => return "unknown", Malformed { .. } => return "unknown" }
+    for line in text.lines() {
+        if line.starts_with("VmHWM:") {
+            let number: str = line.replace("VmHWM:", "").replace("kB", "").trim().clone()
+            let kb = try { std.num.parse_u64(number)? } catch { Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            return "${kb / 1000} MB"
+        }
+    }
+    "unknown"
+}
+
+priv fn run(dir: str, nodes: u64, links: u64) needs { std.sys.Fs, std.sys.Stdio } fails { capillary.Error, capillary.LoadError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let db = "$dir/graph"
+    if std.sys.Fs.exists(db)? {
+        say("$db is already there. Give an empty folder.")?
+        return
+    }
+    let file = "$dir/graph.jsonl"
+    write_graph(file, nodes, links)?
+    say("file          ${std.sys.Fs.stat(file)?.len / 1_000_000} MB")?
+
+    let g = capillary.Graph.open(db)?
+    defer g.close_quiet()
+    let t = std.perf.now_ns()
+    let loaded = g.load_json(file)?
+    let took = (std.perf.now_ns() - t) / 1_000_000
+    say("load          ${loaded.nodes} nodes and ${loaded.links} links in $took ms, ${(loaded.nodes + loaded.links) * 1000 / std.num.max(took, 1)} a second")?
+    say("memory so far ${peak_memory()}")?
+
+    t = std.perf.now_ns()
+    g.save_json("$dir/saved.jsonl")?
+    say("save          ${ms(t)}")?
+
+    // Many different people for each question, so one lucky answer doesn't decide the time.
+    let d = Dice { state: 2 }
+    let found: u64 = 0
+    t = std.perf.now_ns()
+    for _ in 0..1000 { found += g.targets("p${d.roll(nodes)}", "knows")?.len() }
+    say("1000 x who does X know             ${ms(t)}, $found found")?
+
+    found = 0
+    t = std.perf.now_ns()
+    for _ in 0..1000 { found += g.ask(capillary.Query.at("p${d.roll(nodes)}").out("knows").out("knows"))?.len() }
+    say("1000 x friends of friends          ${ms(t)}, $found found")?
+
+    found = 0
+    t = std.perf.now_ns()
+    for i in 0..100 { found += g.find("city", .Text("c$i"))?.len() }
+    say("100 x who lives in city X          ${ms(t)}, $found found")?
+
+    t = std.perf.now_ns()
+    let most = g.sources("p0", "knows")?.len()
+    say("everyone who knows the most known  ${ms(t)}, $most found")?
+
+    found = 0
+    t = std.perf.now_ns()
+    for _ in 0..10 { if g.path("p${d.roll(nodes)}", "knows", "p${d.roll(nodes)}", 6)? is .Some(way) { found += way.len() - 1 } }
+    say("10 x shortest way, up to 6 links   ${ms(t)}, $found steps in all")?
+    say("most memory   ${peak_memory()}")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let numbers: Option<(u64, u64)> = if args.len() == 3 {
+            try { .Some((std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?)) } catch { Malformed { .. } => .None, std.Overflow { .. } => .None }
+        } else { .None }
+        let .Some((nodes, links)) = numbers else {
+            std.sys.Stdio.eprintln("usage: speed FOLDER NODES LINKS")
+            return 2
+        }
+        if nodes == 0 {
+            std.sys.Stdio.eprintln("NODES has to be at least 1")
+            return 2
+        }
+        try { run(args[0], nodes, links)?; 0 } catch {
+            capillary.LoadError { line, cause, .. } => { std.sys.Stdio.eprintln("line $line: ${std.text.show(cause)}"); 1 }
+            std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("$path: ${std.text.show(kind)}"); 1 }
+            e => { std.sys.Stdio.eprintln(std.text.show(e)); 1 }
+        }
+    }
+}

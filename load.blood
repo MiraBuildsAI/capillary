@@ -1,0 +1,310 @@
+/// Loading a graph from files, a piece at a time, so a file can be much bigger than memory.
+///
+/// JSON lines hold one node or link per line, and one file can hold both:
+///
+/// ```json
+/// {"id":"ali","labels":["Person"],"props":{"city":"Leeds","age":41}}
+/// {"from":"sara","kind":"knows","to":"ali","props":{"since":2019}}
+/// ```
+///
+/// CSV needs one file for nodes and one for links. The first line names the columns. Columns other
+/// than these are properties, and are text unless the name ends in `:int` or `:bool`:
+///
+/// ```csv
+/// id,labels,city,age:int
+/// ali,Person;Doctor,Leeds,41
+/// ```
+///
+/// ```csv
+/// from,kind,to,since:int
+/// sara,knows,ali,2019
+/// ```
+///
+/// Put nodes before the links that need them. Loading the same file twice changes nothing.
+namespace capillary
+
+/// A write to the graph happens each time this many rows, or this many bytes, have been read.
+priv const BATCH_ROWS: u64 = 10_000
+priv const BATCH_BYTES: u64 = 4_194_304
+
+/// The longest line in a JSON lines file, in bytes.
+pub const MAX_LINE: u64 = 16_777_216
+
+/// How many rows were read. A row that replaces an earlier one counts too.
+@derive(Eq, Show, Copy)
+pub struct Loaded { pub nodes: u64 = 0, pub links: u64 = 0 }
+
+/// Loading stopped at `line`, counted from 1, or 0 when it isn't about a line. The rows counted in
+/// `saved` are in the graph and nothing after them is, so fix the line and load the file again.
+@derive(Eq, Show)
+pub struct LoadError { pub line: u64, pub cause: Error, pub saved: Loaded }
+
+/// Rows waiting to be written.
+priv struct Loader {
+    changes: Vec<Change> = []
+    /// The line each change came from.
+    lines: Vec<u64> = []
+    bytes: u64 = 0
+    /// Nodes that links were already checked against. Loading never removes one.
+    known: Set<str> = Set.new()
+    saved: Loaded = Loaded {}
+}
+
+priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { LoadError { line, cause: move cause, saved: l.saved } }
+
+priv fn Loader.add(mut l: Loader, mut g: Graph, move change: Change, line: u64, bytes: u64) needs { std.sys.Fs } fails { LoadError } {
+    l.changes.push(move change)
+    l.lines.push(line)
+    l.bytes += bytes
+    if l.changes.len() >= BATCH_ROWS || l.bytes >= BATCH_BYTES { l.write(mut g)? }
+}
+
+priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
+    if l.changes.is_empty() { return }
+    let at: u64 = 0
+    try { write_all(mut g, l.changes, mut l.known, mut at)? } catch { e => fail l.stop(l.lines[at], e) }
+    for change in l.changes { if change is .Put(_) { l.saved.nodes += 1 } else { l.saved.links += 1 } }
+    l.changes.clear()
+    l.lines.clear()
+    l.bytes = 0
+}
+
+priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.open(path, how)? } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
+}
+
+/// Adds the next piece of the file to `into`, and returns 0 at the end.
+priv fn read_more(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_some(fd, mut into)? } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
+}
+
+/// Some editors put these three bytes at the start of a text file. They aren't part of the text.
+priv fn skip_mark(data: [u8]) -> u64 { csv.bom_len(data) }
+
+/// Loads nodes and links from a JSON lines file. Empty lines are skipped.
+pub fn Graph.load_json(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+    let l = Loader {}
+    let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let line: u64 = 1
+    loop {
+        let got = try { read_more(fd, path, mut buf)? } catch { e => fail l.stop(0, e) }
+        let from: u64 = if line == 1 { skip_mark(buf.view_of()) } else { 0 }
+        loop {
+            let end = std.bytes.find_byte(buf.view_of(), from, buf.len(), '\n')
+            // The last line may have no line break after it.
+            if end == buf.len() && (got > 0 || from == end) { break }
+            if end - from > MAX_LINE { fail l.stop(line, .BadRow { why: "the line is too long" }) }
+            let row = try { json_row(buf.view_range(from, end))? } catch { e => fail l.stop(line, e) }
+            if row is .Some(change) { l.add(mut g, change.clone(), line, end - from)? }
+            line += 1
+            from = if end < buf.len() { end + 1 } else { end }
+        }
+        if got == 0 { break }
+        if line > 1 { buf.consume(from) }
+        if buf.len() > MAX_LINE { fail l.stop(line, .BadRow { why: "the line is too long" }) }
+    }
+    l.write(mut g)?
+    l.saved
+}
+
+/// The node or link on one line, or `.None` for an empty line.
+priv fn json_row(text: [u8]) -> Option<Change> fails { Error } {
+    try { json_change(text)? } catch {
+        std.json.Bad { at, expected, .. } => fail .BadRow { why: "expected $expected at byte $at of the line" }
+        e => fail e
+    }
+}
+
+priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } {
+    let row = std.json.Cursor.new(text)
+    if row.at_end() { return .None }
+    let names: Map<str, str> = Map.new()
+    let labels: Vec<str> = []
+    let props: Vec<Prop> = []
+    let has_labels: bool = false
+    let seen: Set<str> = Set.new()
+    while row.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !seen.insert(key.clone()) { fail Error.Repeated { name: key } }
+        match key {
+            "id" | "from" | "kind" | "to" => names.insert(key.clone(), f.value.as_str()?)
+            "labels" => {
+                has_labels = true
+                let list = f.value
+                while list.next_elem()? is .Some(label) { labels.push(label.as_str()?) }
+            }
+            "props" => {
+                let object = f.value
+                while object.next_field()? is .Some(p) { props.push(Prop { name: p.key_str()?, value: json_value(p.value)? }) }
+            }
+            _ => fail Error.BadRow { why: "unknown field \"$key\"" }
+        }
+    }
+    if !row.at_end() { fail Error.BadRow { why: "something follows the closing brace" } }
+    if names.len() == 1 && names.lookup("id") is .Some(id) { return .Some(.Put(Node { id, labels, props })) }
+    if names.len() == 3 && !has_labels && names.lookup("from") is .Some(from) && names.lookup("kind") is .Some(kind) && names.lookup("to") is .Some(to) {
+        return .Some(.Connect(Link { from, kind, to, props }))
+    }
+    fail Error.BadRow { why: "a node has \"id\", and a link has \"from\", \"kind\" and \"to\"" }
+}
+
+priv fn json_value(c: std.json.Cursor) -> Value fails { Error, std.json.Bad } {
+    match c.kind()? {
+        .Str => .Text(c.as_str()?)
+        .Bool => .Bool(c.as_bool()?)
+        .Number => .Int(try { c.as_i64()? } catch { std.json.Bad { .. } => fail Error.BadRow { why: "a number that isn't a whole 64-bit number" } })
+        _ => fail Error.BadRow { why: "a property has to be text, a whole number, true or false" }
+    }
+}
+
+@derive(Eq, Show, Copy)
+priv enum Kind { Text, Int, Bool }
+
+@derive(Eq, Show)
+priv enum Column { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind } }
+
+/// Loads nodes from a CSV file with an `id` column, and optionally `labels`, separated by `;`.
+///
+/// An empty cell means the node doesn't have that property. Write `""` for an empty text.
+pub fn Graph.load_nodes(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true)? }
+
+/// Loads links from a CSV file with the columns `from`, `kind` and `to`.
+pub fn Graph.load_links(mut g: Graph, path: str) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false)? }
+
+priv fn load_csv(mut g: Graph, path: str, nodes: bool) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+    let l = Loader {}
+    let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let rows = csv.StreamReader.new(csv.Options { strict_quotes: true })
+    let spans: Vec<csv.FieldSpan> = []
+    let columns: Vec<Column> = []
+    let piece = std.bytes.Bytes.new()
+    let started: bool = false
+    loop {
+        let got = try { read_more(fd, path, mut piece)? } catch { e => fail l.stop(0, e) }
+        // The mark at the start is three bytes, and the first read could stop inside it.
+        if !started && piece.len() < 3 && got > 0 { continue }
+        rows.feed(piece.view_of()[(if started { 0 } else { skip_mark(piece.view_of()) })..piece.len()])
+        started = true
+        piece.clear()
+        if got == 0 { rows.finish() }
+        loop {
+            let line = rows.line()
+            let before = rows.consumed_bytes()
+            let step = try { rows.next_row(mut spans)? } catch { e => fail l.stop(csv_line(e), .BadRow { why: csv_why(e) }) }
+            if !(step is .Row { .. }) { break }
+            if spans.is_empty() { continue }
+            if columns.is_empty() {
+                columns = try { read_header(rows.buffer(), spans, nodes)? } catch { e => fail l.stop(line, e) }
+                continue
+            }
+            let change = try { csv_change(rows.buffer(), spans, columns, nodes)? } catch { e => fail l.stop(line, e) }
+            l.add(mut g, move change, line, rows.consumed_bytes() - before)?
+        }
+        if got == 0 { break }
+    }
+    if columns.is_empty() { fail l.stop(1, .BadRow { why: "the file has no line with column names" }) }
+    l.write(mut g)?
+    l.saved
+}
+
+priv fn csv_line(e: csv.Error) -> u64 {
+    match e {
+        .UnclosedQuote { line, .. } | .BareQuote { line, .. } | .TrailingAfterQuote { line, .. } | .FieldTooLarge { line, .. } | .TooManyFields { line, .. } => line
+    }
+}
+
+priv fn csv_why(e: csv.Error) -> str {
+    match e {
+        .UnclosedQuote { .. } => "a quote is never closed"
+        .BareQuote { .. } => "a quote in the middle of a cell"
+        .TrailingAfterQuote { .. } => "text after a closing quote"
+        .FieldTooLarge { .. } => "a cell is too long"
+        .TooManyFields { .. } => "too many cells"
+    }
+}
+
+priv fn cell(data: [u8], span: csv.FieldSpan) -> str fails { Error } {
+    let raw = span.slice(data)
+    try {
+        if !(span.quoting is .Escaped) { return std.text.from_utf8_slice(raw)? }
+        let out = std.bytes.Bytes.new()
+        csv.unescape_into(data, csv.Options.rfc4180(), span.start, span.end, mut out)
+        out.to_str()?
+    } catch { Malformed { .. } => fail .BadRow { why: "the text isn't valid UTF-8" } }
+}
+
+priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<Column> fails { Error } {
+    let out: Vec<Column> = []
+    for span in spans {
+        let name = cell(data, span)?
+        let column: Column = match name {
+            "id" if nodes => .Id
+            "labels" if nodes => .Labels
+            "from" if !nodes => .From
+            "kind" if !nodes => .Kind
+            "to" if !nodes => .To
+            _ => prop_column(name)
+        }
+        if out.contains(column) { fail .Repeated { name } }
+        out.push(move column)
+    }
+    let needed: Vec<Column> = if nodes { [.Id] } else { [.From, .Kind, .To] }
+    if !needed.all({ c => out.contains(c) }) {
+        fail .BadRow { why: if nodes { "the first line has to name an \"id\" column" } else { "the first line has to name \"from\", \"kind\" and \"to\" columns" } }
+    }
+    out
+}
+
+/// Splits `age:int` into its name and type. Only a known type counts, so `a:b` is a whole name.
+priv fn prop_column(name: str) -> Column {
+    for (end, kind) in [(":text", Kind.Text), (":int", Kind.Int), (":bool", Kind.Bool)] {
+        if name.ends_with(end) { return .Prop { name: name[0..name.len() - end.len()].clone(), kind } }
+    }
+    .Prop { name: name.clone(), kind: .Text }
+}
+
+priv fn csv_change(data: [u8], spans: [csv.FieldSpan], columns: [Column], nodes: bool) -> Change fails { Error } {
+    if spans.len != columns.len { fail .BadRow { why: "the line has ${spans.len} cells, but there are ${columns.len} columns" } }
+    let n = Node { id: "" }
+    let l = Link { from: "", kind: "", to: "" }
+    let props: Vec<Prop> = []
+    for i in 0..spans.len {
+        let text = cell(data, spans[i])?
+        match columns[i] {
+            .Id => n.id = text
+            .Labels => if !text.is_empty() { n.labels = text.split(";") }
+            .From => l.from = text
+            .Kind => l.kind = text
+            .To => l.to = text
+            .Prop { name, kind } => {
+                if text.is_empty() && spans[i].quoting is .Plain { continue }
+                props.push(Prop { name: name.clone(), value: csv_value(text, name, kind)? })
+            }
+        }
+    }
+    if nodes {
+        n.props = move props
+        .Put(move n)
+    } else {
+        l.props = move props
+        .Connect(move l)
+    }
+}
+
+priv fn csv_value(text: str, name: str, kind: Kind) -> Value fails { Error } {
+    match kind {
+        .Text => .Text(text.clone())
+        .Int => .Int(try { std.num.parse_i64(text)? } catch {
+            Malformed { .. } => fail .BadRow { why: "\"$name\" has to be a whole number, not \"$text\"" }
+            std.Overflow { .. } => fail .BadRow { why: "\"$name\" is too big: $text" }
+        })
+        .Bool => match text {
+            "true" => .Bool(true)
+            "false" => .Bool(false)
+            _ => fail .BadRow { why: "\"$name\" has to be true or false, not \"$text\"" }
+        }
+    }
+}

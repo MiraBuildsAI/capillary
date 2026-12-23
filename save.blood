@@ -1,0 +1,260 @@
+/// Saving a graph to files that `Graph.load_json`, `Graph.load_nodes` and `Graph.load_links` can read
+/// back. The file appears only once it's complete, so a failed save leaves an older one untouched.
+namespace capillary
+
+/// Text goes to the file each time this many bytes are ready.
+priv const SAVE_BYTES: u64 = 65_536
+
+/// Saves everything to one JSON lines file, nodes first.
+pub fn Graph.save_json(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
+    let file = create(path)?
+    let out = std.bytes.Bytes.new()
+    try {
+        each_node(g, { n =>
+            json_node(mut out, n)
+            write_ready(file, path, mut out)
+        })?
+        each_link(g, { l =>
+            json_link(mut out, l)
+            write_ready(file, path, mut out)
+        })?
+    } catch { e => {
+        file.abort()
+        fail e
+    } }
+    finish(move file, path, out)?
+}
+
+/// Saves the nodes to a CSV file, with one column for each property.
+///
+/// Fails with `BadName` for a label that contains `;`, which separates labels in a cell.
+/// `Graph.save_json` can save those.
+pub fn Graph.save_nodes(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
+    let props: Vec<Column> = []
+    let seen: Set<str> = Set.new()
+    each_node(g, { n =>
+        add_columns(mut props, mut seen, n.props)
+        for label in n.labels { if label.contains(";") { return .Some(.BadName { name: label.clone() }) } }
+        .None
+    })?
+    let columns = all_columns([.Id, .Labels], move props)
+    let file = create(path)?
+    let out = std.bytes.Bytes.new()
+    csv_header(mut out, columns)
+    try {
+        each_node(g, { n =>
+            for i in 0..columns.len() {
+                if i > 0 { out.push_byte(',') }
+                match columns[i] {
+                    .Id => csv_cell(mut out, n.id)
+                    .Labels => if !n.labels.is_empty() { csv_cell(mut out, std.text.join(n.labels, ";")) }
+                    .Prop { name, kind } => csv_prop(mut out, n.props, name, kind)
+                    _ => {}
+                }
+            }
+            out.push_byte('\n')
+            write_ready(file, path, mut out)
+        })?
+    } catch { e => {
+        file.abort()
+        fail e
+    } }
+    finish(move file, path, out)?
+}
+
+/// Saves the links to a CSV file, with one column for each property.
+pub fn Graph.save_links(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
+    let props: Vec<Column> = []
+    let seen: Set<str> = Set.new()
+    each_link(g, { l =>
+        add_columns(mut props, mut seen, l.props)
+        .None
+    })?
+    let columns = all_columns([.From, .Kind, .To], move props)
+    let file = create(path)?
+    let out = std.bytes.Bytes.new()
+    csv_header(mut out, columns)
+    try {
+        each_link(g, { l =>
+            for i in 0..columns.len() {
+                if i > 0 { out.push_byte(',') }
+                match columns[i] {
+                    .From => csv_cell(mut out, l.from)
+                    .Kind => csv_cell(mut out, l.kind)
+                    .To => csv_cell(mut out, l.to)
+                    .Prop { name, kind } => csv_prop(mut out, l.props, name, kind)
+                    _ => {}
+                }
+            }
+            out.push_byte('\n')
+            write_ready(file, path, mut out)
+        })?
+    } catch { e => {
+        file.abort()
+        fail e
+    } }
+    finish(move file, path, out)?
+}
+
+priv fn stored<T: std.Json>(bytes: [u8]) -> Option<T> {
+    try { .Some(std.json.decode<T>(std.text.from_utf8_slice(bytes)?)?) } catch {
+        Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Visits every node in order of id. The visitor stops the walk by returning a failure.
+priv fn each_node(g: Graph, visit: |Node| -> Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let wrong: Option<Error> = .None
+    let _ = try {
+        g.db.scan_prefix_each_while(std.bytes.of_str("n\0"), { _, v =>
+            wrong = if stored<Node>(v) is .Some(n) { visit(n) } else { .Some(.Damaged { what: "node" }) }
+            wrong is .None
+        })?
+    } catch { e => fail .Storage { cause: e } }
+    if wrong is .Some(e) { fail e }
+}
+
+/// Visits every link, in order of where it starts.
+priv fn each_link(g: Graph, visit: |Link| -> Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let wrong: Option<Error> = .None
+    let _ = try {
+        g.db.scan_prefix_each_while(std.bytes.of_str("o\0"), { _, v =>
+            wrong = if stored<Link>(v) is .Some(l) { visit(l) } else { .Some(.Damaged { what: "link" }) }
+            wrong is .None
+        })?
+    } catch { e => fail .Storage { cause: e } }
+    if wrong is .Some(e) { fail e }
+}
+
+priv fn create(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Error } {
+    try { std.sys.AtomicFile.create(path, 0o644)? } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
+}
+
+priv fn write_out(file: std.sys.AtomicFile, path: str, mut out: std.bytes.Bytes) -> Option<Error> needs { std.sys.Fs } {
+    let done: Result<(), std.sys.IoError> = try file.write_all(out.view_of())
+    out.clear()
+    match done {
+        .Ok(_) => .None
+        .Err(e) => .Some(.File { path: path.clone(), kind: e.kind })
+    }
+}
+
+priv fn write_ready(file: std.sys.AtomicFile, path: str, mut out: std.bytes.Bytes) -> Option<Error> needs { std.sys.Fs } {
+    if out.len() < SAVE_BYTES { .None } else { write_out(file, path, mut out) }
+}
+
+priv fn finish(move file: std.sys.AtomicFile, path: str, move out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if write_out(file, path, mut out) is .Some(e) {
+        file.abort()
+        fail e
+    }
+    try { file.commit_with(.Some(.Stable))? } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
+}
+
+priv fn json_node(mut out: std.bytes.Bytes, n: Node) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, n.id)
+    if !n.labels.is_empty() {
+        out.push_str(",\"labels\":[")
+        for i in 0..n.labels.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, n.labels[i])
+        }
+        out.push_byte(']')
+    }
+    json_props(mut out, n.props)
+    out.push_str("}\n")
+}
+
+priv fn json_link(mut out: std.bytes.Bytes, l: Link) {
+    out.push_str("{\"from\":")
+    std.json.push_str(mut out, l.from)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, l.kind)
+    out.push_str(",\"to\":")
+    std.json.push_str(mut out, l.to)
+    json_props(mut out, l.props)
+    out.push_str("}\n")
+}
+
+priv fn json_props(mut out: std.bytes.Bytes, props: [Prop]) {
+    if props.is_empty() { return }
+    out.push_str(",\"props\":{")
+    for i in 0..props.len {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, props[i].name)
+        out.push_byte(':')
+        match props[i].value {
+            .Text(s) => std.json.push_str(mut out, s)
+            .Int(n) => out.push_i64(n)
+            .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn kind_of(value: Value) -> Kind {
+    match value {
+        .Text(_) => .Text
+        .Int(_) => .Int
+        .Bool(_) => .Bool
+    }
+}
+
+/// The name a column gets on the first line, written so that loading reads the same column back.
+priv fn column_name(c: Column) -> str {
+    match c {
+        .Id => "id"
+        .Labels => "labels"
+        .From => "from"
+        .Kind => "kind"
+        .To => "to"
+        .Prop { name, kind: .Int } => "$name:int"
+        .Prop { name, kind: .Bool } => "$name:bool"
+        .Prop { name, kind: .Text } => {
+            let taken = match name {
+                "id" | "labels" | "from" | "kind" | "to" => true
+                _ => false
+            }
+            if taken || name.contains(":") { "$name:text" } else { name.clone() }
+        }
+    }
+}
+
+priv fn add_columns(mut columns: Vec<Column>, mut seen: Set<str>, props: [Prop]) {
+    for p in props {
+        let c: Column = .Prop { name: p.name.clone(), kind: kind_of(p.value) }
+        if seen.insert(column_name(c)) { columns.push(move c) }
+    }
+}
+
+priv fn all_columns(move first: Vec<Column>, move props: Vec<Column>) -> Vec<Column> {
+    props.sort_by({ a, b => column_name(a).cmp(column_name(b)) })
+    for c in props { first.push(c.clone()) }
+    first
+}
+
+priv fn csv_header(mut out: std.bytes.Bytes, columns: [Column]) {
+    for i in 0..columns.len {
+        if i > 0 { out.push_byte(',') }
+        csv_cell(mut out, column_name(columns[i]))
+    }
+    out.push_byte('\n')
+}
+
+priv fn csv_cell(mut out: std.bytes.Bytes, text: str) {
+    // Quotes tell an empty text apart from a missing one.
+    if text.is_empty() { out.push_str("\"\"") } else { csv.write_field(mut out, text, csv.Options.rfc4180()) }
+}
+
+priv fn csv_prop(mut out: std.bytes.Bytes, props: [Prop], name: str, kind: Kind) {
+    for p in props {
+        if p.name != name || kind_of(p.value) != kind { continue }
+        match p.value {
+            .Text(s) => csv_cell(mut out, s)
+            .Int(n) => out.push_i64(n)
+            .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        }
+    }
+}

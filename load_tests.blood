@@ -1,0 +1,280 @@
+namespace capillary
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Everything in the graph, as text that can be compared.
+priv fn whole(g: Graph) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, Malformed } {
+    g.save_json("/whole")?
+    std.sys.Fs.read_text("/whole")?
+}
+
+test "a list of changes is written together, or not at all" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([
+            .Put(Node { id: "sara", labels: ["Person"] })
+            .Put(Node { id: "ali", labels: ["Person"] })
+            .Connect(Link { from: "sara", kind: "knows", to: "ali" })
+        ])?
+        assert g.targets("sara", "knows")? == ["ali"]
+        let refused: Option<Error> = (try g.apply_all([
+            .Put(Node { id: "mina" })
+            .Remove { id: "sara" }
+            .Connect(Link { from: "mina", kind: "knows", to: "sara" })
+        ])).err()
+        assert refused == .Some(.NoSuchNode { id: "sara" })
+        assert g.node("mina")? is .None
+        assert g.targets("sara", "knows")? == ["ali"]
+        // The link is added and its node removed in the same list, so nothing of it may stay.
+        g.apply_all([
+            .Connect(Link { from: "ali", kind: "knows", to: "sara" })
+            .Remove { id: "sara" }
+            .Put(Node { id: "sara", labels: ["Robot"] })
+        ])?
+        assert g.targets("ali", "knows")?.is_empty()
+        assert g.sources("ali", "knows")?.is_empty()
+        assert g.labelled("Person")? == ["ali"]
+    }
+}
+
+test "loads nodes and links from JSON lines" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // The odd start is a byte order mark, and the last line has no line break.
+        let text = "\u{FEFF}{\"id\":\"sara\",\"labels\":[\"Person\"]}\n\n{\"id\":\"ali\",\"labels\":[\"Person\",\"Doctor\"],\"props\":{\"city\":\"Leeds\",\"age\":-41,\"member\":true}}\r\n{\"from\":\"sara\",\"kind\":\"knows\",\"to\":\"ali\",\"props\":{\"since\":2019}}"
+        put_file("/in", text)?
+        assert g.load_json("/in")? == Loaded { nodes: 2, links: 1 }
+        assert g.labelled("Doctor")? == ["ali"]
+        assert g.find("age", .Int(-41))? == ["ali"]
+        assert g.find("member", .Bool(true))? == ["ali"]
+        assert g.targets("sara", "knows")? == ["ali"]
+        let before = whole(g)?
+        let _ = g.load_json("/in")?
+        assert whole(g)? == before
+    }
+}
+
+test "loads nodes and links from CSV" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        put_file("/n", "\u{FEFF}id,labels,city,age:int,member:bool,note:x\r\nali,Person;Doctor,\"Leeds, \"\"UK\"\"\",41,true,\r\n\r\nmina,,,,,\"\"\r\n")?
+        put_file("/l", "to,kind,from,since:int\nali,knows,mina,2019\nmina,knows,ali,")?
+        assert g.load_nodes("/n")? == Loaded { nodes: 2, links: 0 }
+        assert g.load_links("/l")? == Loaded { nodes: 0, links: 2 }
+        assert g.node("ali")? == .Some(Node {
+            id: "ali", labels: ["Person", "Doctor"],
+            props: [Prop { name: "city", value: .Text("Leeds, \"UK\"") }, Prop { name: "age", value: .Int(41) }, Prop { name: "member", value: .Bool(true) }]
+        })
+        // An empty cell is a missing property. Quotes make it an empty text.
+        assert g.node("mina")? == .Some(Node { id: "mina", props: [Prop { name: "note:x", value: .Text("") }] })
+        assert g.link("mina", "knows", "ali")? == .Some(Link { from: "mina", kind: "knows", to: "ali", props: [Prop { name: "since", value: .Int(2019) }] })
+        assert g.link("ali", "knows", "mina")? == .Some(Link { from: "ali", kind: "knows", to: "mina" })
+    }
+}
+
+priv enum Way { Json, Nodes, Links }
+
+/// Which line of the text is refused, and the reason in words.
+priv fn refusal(way: Way, text: str) -> (u64, str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    put_file("/bad", text)?
+    let got: Result<Loaded, LoadError> = match way {
+        .Json => try g.load_json("/bad")
+        .Nodes => try g.load_nodes("/bad")
+        .Links => try g.load_links("/bad")
+    }
+    match got {
+        .Ok(_) => (0, "accepted")
+        .Err(e) => match e.cause {
+            .BadRow { why } => (e.line, why.clone())
+            other => (e.line, std.text.show(other))
+        }
+    }
+}
+
+test "says which line is wrong, and why" {
+    provide { std.sys.MemFs } {
+        let bad: Vec<(Way, str, u64, str)> = [
+            (.Json, "{\"id\":\"a\"}\n{\"id\":\"b\",\"props\":{\"x\":1.5}}", 2, "whole 64-bit")
+            (.Json, "{\"id\":\"a\"}\n{\"id\":\"b\",\"props\":{\"x\":99999999999999999999}}", 2, "whole 64-bit")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":[1]}}", 1, "a property has to be")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":null}}", 1, "a property has to be")
+            (.Json, "{\"id\":\"b\",\"props\":{\"x\":1,\"x\":2}}", 1, "Repeated")
+            (.Json, "{\"id\":\"b\",\"id\":\"c\"}", 1, "Repeated")
+            (.Json, "{\"id\":\"b\",\"label\":\"T\"}", 1, "unknown field \"label\"")
+            (.Json, "{\"from\":\"a\",\"to\":\"b\"}", 1, "a node has")
+            (.Json, "{\"id\":\"b\",\"from\":\"a\"}", 1, "a node has")
+            (.Json, "{\"id\":\"b\"} {\"id\":\"c\"}", 1, "follows")
+            (.Json, "{\"id\":\"b\"", 1, "expected")
+            (.Json, "[1]", 1, "expected")
+            (.Json, "{\"id\":7}", 1, "expected")
+            (.Json, "{\"id\":\"\"}", 1, "BadName")
+            (.Json, "\n\n{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\"}", 3, "NoSuchNode")
+            (.Nodes, "name\nali", 1, "\"id\"")
+            (.Nodes, "id,id\na,b", 1, "Repeated")
+            (.Nodes, "id,x\na,1\nb", 3, "1 cells")
+            (.Nodes, "id,x:int\na,1\nb,one", 3, "whole number")
+            (.Nodes, "id,x:int\na,99999999999999999999", 2, "too big")
+            (.Nodes, "id,x:bool\na,yes", 2, "true or false")
+            (.Nodes, "id,x,x:int\na,1,1", 2, "Repeated")
+            (.Nodes, "id,x\na,\"two\nlines\"\nb,\"open", 4, "never closed")
+            (.Nodes, "id\nb\"c", 2, "middle of a cell")
+            (.Nodes, "id,labels\na,T;;U", 2, "BadName")
+            (.Nodes, "", 1, "no line with column names")
+            (.Links, "from,to\na,b", 1, "\"from\", \"kind\"")
+            (.Links, "from,kind,to\nq,k,q", 2, "NoSuchNode")
+        ]
+        let wrong: Vec<str> = []
+        for (way, text, line, why) in bad {
+            let (at, said) = refusal(way, text)?
+            if at != line || !said.contains(why) { wrong.push("$text gave line $at: $said") }
+        }
+        assert wrong == []
+    }
+}
+
+test "text that isn't UTF-8 and files that aren't there are refused" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        std.sys.Fs.write("/n", [105, 100, 10, 255, 10])?
+        assert (try g.load_nodes("/n")).err() is .Some(LoadError { line: 2, cause: .BadRow { .. }, .. })
+        std.sys.Fs.write("/j", [123, 34, 105, 100, 34, 58, 34, 255, 34, 125])?
+        assert (try g.load_json("/j")).err() is .Some(LoadError { line: 1, cause: .BadRow { .. }, .. })
+        assert (try g.load_json("/none")).err() is .Some(LoadError { line: 0, cause: .File { .. }, .. })
+        assert (try g.load_links("/none")).err() is .Some(LoadError { line: 0, cause: .File { .. }, .. })
+    }
+}
+
+test "a big file is written in parts, and a bad line keeps the parts before it" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let text = std.bytes.Bytes.new()
+        for i in 1..=25_000 { text.push_str(if i == 15_000 { "{}\n" } else { "{\"id\":\"n$i\",\"labels\":[\"T\"]}\n" }) }
+        std.sys.Fs.write("/in", std.bytes.Bytes.into_vec(move text))?
+        let e = (try g.load_json("/in")).err()
+        assert e is .Some(LoadError { line: 15_000, cause: .BadRow { .. }, saved: Loaded { nodes: 10_000, links: 0 } })
+        assert g.labelled("T")?.len() == 10_000
+    }
+}
+
+/// Names that are easy to get wrong in a file.
+priv fn odd() -> Vec<str> {
+    ["a", "id", "labels", "x:int", "x:text", "é,\"q\"", "two\nlines\r", " space ", "\\n", "true", "7", "\u{1}\u{FEFF}", "'"]
+}
+
+priv fn odd_props(mut t: std.Tape) -> Vec<Prop> {
+    let props: Vec<Prop> = []
+    let used: Set<str> = Set.new()
+    for _ in 0..t.pick(4) {
+        let name = choose(mut t, odd())
+        if !used.insert(name.clone()) { continue }
+        let value: Value = match t.pick(5) {
+            0 => .Text("")
+            1 => .Int(std.i64.MIN)
+            2 => .Int(7)
+            3 => .Bool(t.bool())
+            _ => .Text(choose(mut t, odd()))
+        }
+        props.push(Prop { name, value })
+    }
+    // Columns come back sorted by name, so start that way.
+    props.sort_by({ a, b => column_name(.Prop { name: a.name.clone(), kind: kind_of(a.value) }).cmp(column_name(.Prop { name: b.name.clone(), kind: kind_of(b.value) })) })
+    props
+}
+
+priv fn there_and_back(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error, LoadError, std.sys.IoError, Malformed } {
+    let changes: Vec<Change> = []
+    for id in odd() {
+        let labels: Vec<str> = []
+        for label in odd() { if t.pick(8) == 0 { labels.push(label.clone()) } }
+        changes.push(.Put(Node { id: id.clone(), labels, props: odd_props(mut t) }))
+    }
+    for _ in 0..t.pick(10) {
+        changes.push(.Connect(Link { from: choose(mut t, odd()), kind: choose(mut t, odd()), to: choose(mut t, odd()), props: odd_props(mut t) }))
+    }
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    g.apply_all(changes)?
+    let want = whole(g)?
+
+    std.sys.Fs.write("/in", std.bytes.of_str(want))?
+    let from_json = Graph.open("/json")?
+    defer from_json.close_quiet()
+    let _ = from_json.load_json("/in")?
+    if whole(from_json)? != want { return false }
+
+    g.save_nodes("/n")?
+    g.save_links("/l")?
+    let from_csv = Graph.open("/csv")?
+    defer from_csv.close_quiet()
+    let _ = from_csv.load_nodes("/n")?
+    let _ = from_csv.load_links("/l")?
+    whole(from_csv)? == want
+}
+
+test "any graph comes back the same from JSON lines and from CSV" {
+    let proof = verify.check(name: "there_and_back", seed: 20261223, trials: 100, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs } { (try there_and_back(mut t)).ok() == .Some(true) }
+    }
+    proof.assert_ok()
+}
+
+test "a save that fails leaves the older file alone" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "one;two")?
+        std.sys.Fs.make_dir_all("/out")?
+        put_file("/out/n", "older")?
+        assert (try g.save_nodes("/out/n")).err() == .Some(.BadName { name: "one;two" })
+        assert std.sys.Fs.read_text("/out/n")? == "older"
+        assert (try g.save_json("/nowhere/n")).err() is .Some(.File { .. })
+        g.save_json("/out/n")?
+        assert std.sys.Fs.read_text("/out/n")? == "{\"id\":\"a\",\"labels\":[\"one;two\"]}\n"
+        assert std.sys.Fs.list("/out")?.len() == 1
+    }
+}
+
+priv fn save_on(at: u64) -> Option<bool> needs { std.sys.Fs, std.sim.Disk } fails { Error, std.sys.IoError, Malformed } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+    let saved = (try g.save_json("/out/n")).err() is .None
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let text = std.sys.Fs.read_text("/out/n")?
+    // Either the older file or the whole new one, and no half-written file beside it.
+    if std.sys.Fs.list("/out")?.len() != 1 { return .None }
+    if text == "older" && !saved { return .Some(false) }
+    if text.lines().len() == 1_500 && text.ends_with("}\n") { .Some(true) } else { .None }
+}
+
+test "a disk that fails while saving never leaves half a file" {
+    let kept: u64 = 0
+    let replaced: u64 = 0
+    // Counted from the first write to the disk. The save's own three are 22 to 24.
+    for at in 20..=30 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            {
+                let g = Graph.open("/g")?
+                defer g.close_quiet()
+                let changes: Vec<Change> = []
+                for i in 0..1_500 { changes.push(.Put(Node { id: "node number $i", labels: ["Label", "Other"] })) }
+                g.apply_all(changes)?
+                std.sys.Fs.make_dir_all("/out")?
+                std.sys.Fs.write("/out/n", std.bytes.of_str("older"))?
+            }
+            let state = save_on(at)?
+            assert state is .Some(_)
+            if state == .Some(true) { replaced += 1 } else { kept += 1 }
+        }
+    }
+    assert kept > 0 && replaced > 0
+}
