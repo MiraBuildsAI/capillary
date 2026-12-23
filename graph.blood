@@ -6,7 +6,30 @@
 namespace capillary
 
 /// An open graph. One program can hold a folder open at a time.
-pub linear struct Graph { priv db: kv.KvDb }
+pub linear struct Graph {
+    priv db: kv.KvDb
+    priv sizes: Sizes = Sizes {}
+}
+
+/// How much to do at once. None of these can change an answer, except which answers a question with a
+/// limit finds first. Tests make them tiny.
+@derive(Copy)
+priv struct Sizes {
+    /// How many nodes go through one step of a question together.
+    priv batch: u64 = 1024
+    /// The same at the start of a question that may stop early.
+    priv first_batch: u64 = 16
+    /// How many links to read before looking at the limits again.
+    priv links: u64 = 4096
+    /// How many index entries to look at first when choosing an index.
+    priv look: u64 = 64
+    /// When a question may stop early, it takes the first index that is longer than this.
+    priv long_look: u64 = 1000
+    /// How many nodes a sweep has to find to be worth its start.
+    priv sweep: u64 = 32
+    /// How many answers may wait beyond those that were asked for, before the worst are dropped.
+    priv spare: u64 = 512
+}
 
 /// Opens the graph in this folder, or starts an empty one.
 pub fn Graph.open(dir: str) -> Graph needs { std.sys.Fs } fails { Error } {
@@ -17,20 +40,20 @@ pub fn Graph.open(dir: str) -> Graph needs { std.sys.Fs } fails { Error } {
 
 /// Closes the graph and says when that fails.
 pub fn Graph.close(move g: Graph) needs { std.sys.Fs } fails { Error } {
-    let Graph { db } = move g
+    let Graph { db, .. } = move g
     try { kv.KvDb.close(move db)? } catch { e => fail .Storage { cause: e } }
 }
 
 /// Closes the graph and ignores a failure. For `defer`.
 pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } {
-    let Graph { db } = move g
+    let Graph { db, .. } = move g
     kv.KvDb.close_quiet(move db)
 }
 
 /// The node with this id, or `.None`.
 pub fn Graph.node(mut g: Graph, id: str) -> Option<Node> needs { std.sys.Fs } fails { Error } {
     let found = std.bytes.Bytes.new()
-    if !fetch(mut g, key_of("n", id), mut found)? { return .None }
+    if !read_node(mut g, id, mut found)? { return .None }
     .Some(to_node(id, found.view_of())?)
 }
 

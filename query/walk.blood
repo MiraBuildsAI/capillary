@@ -6,15 +6,6 @@
 /// it gets to the first answers soon.
 namespace capillary
 
-/// How many nodes go through a stage at once.
-priv const BATCH: u64 = 1024
-/// The same for a question that may stop early, at the start.
-priv const FIRST_BATCH: u64 = 16
-/// How many links to read before looking at the limits again.
-priv const MAX_LINKS: u64 = 4096
-/// How much of the indexes to look at when choosing one, for a question that may stop early.
-priv const EARLY_LOOK: u64 = 1000
-
 /// Where a walk is, and the nodes and links on the way that have a name.
 @derive(Eq, Hash)
 priv struct Place { priv at: NodeRef, priv marks: Vec<Mark> }
@@ -63,10 +54,10 @@ priv fn answer_rows(mut g: Graph, q: Query, options: Options) -> Vec<Vec<Option<
 }
 
 priv fn walk(mut g: Graph, plan: Plan, options: Options) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
-    let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: work_for(options) }
+    let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: work_for(g, options) }
     for _ in plan.stages {
         w.waiting.push(Map.new())
-        w.room.push(if plan.early { FIRST_BATCH } else { std.u64.MAX })
+        w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
         w.pool.push([])
     }
     if plan.output.end > plan.output.skip && start(mut g, plan, mut w)? {
@@ -87,7 +78,7 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
     let all = best == plan.finders.len()
     let range = if all { all_nodes() } else { plan.finders[best].range.clone() }
     let answered: Vec<u64> = if all { [] } else { plan.finders[best].answers.clone() }
-    let size = if plan.early { FIRST_BATCH } else { BATCH }
+    let size = if plan.early { g.sizes.first_batch } else { g.sizes.batch }
     while !is_done(range) {
         let hits: Vec<Hit> = []
         let records = Records {}
@@ -96,7 +87,7 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
         spend(mut w.work, n)?
         if !send(mut g, plan, mut w, answered, move hits, move records, all)? { return false }
         if plan.early && !search(mut g, plan, mut w, 0)? { return false }
-        size = std.num.min(size * 2, BATCH)
+        size = std.num.min(size * 2, g.sizes.batch)
     }
     search(mut g, plan, mut w, 0)?
 }
@@ -105,8 +96,8 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
 /// that finding out never costs much more than the best one does.
 priv fn best_finder(g: Graph, plan: Plan, mut w: Walk) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
     if plan.finders.len() < 2 { return 0 }
-    let look: u64 = 64
-    while !plan.early || look <= EARLY_LOOK {
+    let look = g.sizes.look
+    while !plan.early || look <= g.sizes.long_look {
         for i in 0..plan.finders.len() {
             let range = plan.finders[i].range.clone()
             let n = scan(g, mut range, allowed(w.work, look), { _, _ => {} })?
@@ -137,7 +128,7 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
         batch.places.push(move place)
         batch.ways.push(ways)
         batch.unsure.push(false)
-        if batch.places.len() == BATCH {
+        if batch.places.len() == g.sizes.batch {
             if !pass(mut g, plan, mut w, i, [], std.mem.replace(mut batch, Batch {}))? { return false }
         }
     }
@@ -191,7 +182,7 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
             continue
         }
         let fan = fan_at(hop, place.at)
-        while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { MAX_LINKS }, mut links)? {
+        while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
             for k in 0..links.others.len() {
                 let next = Place { at: links.others[k].clone(), marks: place.marks.clone() }
                 if hop.named { next.marks.push(mark_link(fan, links, k)) }
@@ -226,7 +217,7 @@ priv fn spread(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, move fro
         let next: Vec<NodeRef> = []
         for at in edge {
             let fan = fan_at(hop, at)
-            while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { MAX_LINKS }, mut links)? {
+            while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
                 for other in links.others {
                     if !seen.insert(other.clone()) { continue }
                     next.push(other.clone())
@@ -260,7 +251,7 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
     if fan.at == fan.ranges.len() { return false }
     fan.was = fan.at
     let filtered = hop.keep is .Some(_)
-    let n = next_links(mut g, mut fan.ranges[fan.at], allowed(work, std.num.min(want, MAX_LINKS)), hop.named, filtered, mut links)?
+    let n = next_links(mut g, mut fan.ranges[fan.at], allowed(work, std.num.min(want, work.sizes.links)), hop.named, filtered, mut links)?
     spend(mut work, n)?
     // Both ways, a link from a node to itself was already there going forwards.
     let skip_self = hop.way is .Both && is_back(fan.ranges[fan.at])
