@@ -96,7 +96,7 @@ g.save_json("copy.jsonl")?
 - You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
-- The ids of all things are kept in memory while a graph is open. With a million short ids that takes 38 MB, and opening the graph takes 0.2 s. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB. For each property that a question sorts by, it also keeps up to 4,096 places in its index, and at most 64 MB for all of them.
+- The ids of all things are kept in memory while a graph is open. With a million short ids that takes 38 MB, and opening the graph takes 0.07 s. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB. For each property that a question sorts by, it also keeps up to 4,096 places in its index, and at most 64 MB for all of them.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 
@@ -120,26 +120,26 @@ g.save_json("copy.jsonl")?
 
 | | |
 |---|---|
-| Load | 1.7 s, using 183 MB of memory |
+| Load | 0.8 s, using 185 MB of memory |
 | Size on disk | 34 MB |
-| Save | 0.23 s |
-| Open | 11 ms |
-| Friends of friends, for 1,000 people | 0.03 s |
-| Shortest way between two people, up to 6 links | 0.05 ms each |
-| Everyone over 80 in one city | 0.08 ms |
-| Someone's friends under 40, sorted, as a `Query` | 0.011 ms |
-| The same as text that was read before | 0.011 ms |
-| Reading that text | 0.003 ms |
-| The 10 oldest people | 20 ms |
-| People and average age, for each of 1,000 cities | 26 ms |
-| Follow every link and count | 0.12 s |
-| Follow every link backwards, and count the ones since 2015 | 0.16 s |
-| Add one link, and wait until the disk has it | 0.6 ms |
-| Remove a person with 100,000 links | 0.1 s |
+| Save | 0.14 s |
+| Open | 6 ms |
+| Friends of friends, for 1,000 people | 0.015 s |
+| Shortest way between two people, up to 6 links | 0.02 ms each |
+| Everyone over 80 in one city | 0.04 ms |
+| Someone's friends under 40, sorted, as a `Query` | 0.004 ms |
+| The same as text that was read before | 0.004 ms |
+| Reading that text | 0.002 ms |
+| The 10 oldest people | 0.7 ms the first time, then 0.03 ms |
+| People and average age, for each of 1,000 cities | 5 ms |
+| Follow every link and count | 5 ms |
+| Follow every link backwards, and count the ones since 2015 | 15 ms |
+| Add one link, and wait until the disk has it | 0.5 ms |
+| Remove a person with 100,000 links | 0.08 s |
 
-The middle of six runs on 2026-12-23, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other work. Other runs were up to twice as fast or slow. The questions used up to 120 MB of memory, which includes the parts of the database files that were read. Opening takes 0.1 s when the last changes are still in the log.
+The middle of six runs on 2026-12-23, on the fast cores of a desktop PC (Core i9-14900K) with little else to do. The questions used up to 135 MB of memory, which includes the parts of the database files that were read. Opening takes longer when the last changes are still in the log.
 
-A bigger graph, with a million people and ten million links, took 85 s to load with the usual 128 MB for loading, and 34 s with 1 GB. That's one run each. The program used up to 620 MB and 1.4 GB, which includes the parts of the database files that were read.
+A bigger graph, with a million people and ten million links, took 58 s to load with the usual 128 MB for loading, and 11 s with 1 GB. With the usual 128 MB, the program used up to 642 MB, which includes the parts of the database files that were read.
 
 If your processor has fast and slow cores, keep the program on the fast ones (`taskset -c 0-15` here), or the times jump around.
 
