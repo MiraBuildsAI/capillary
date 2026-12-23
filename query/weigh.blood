@@ -1,0 +1,59 @@
+/// Counts links without following them, where a question doesn't ask what is at their other end.
+namespace capillary
+
+/// Whether a part counts rows, so that it's the same wherever it reads from.
+priv fn is_row_count(p: Part) -> bool { p.tally is .Some(.Count) && !p.distinct && p.field is .Id }
+
+/// Takes the first or the last stage out of a plan when nobody wants to know which nodes are there. Then it's
+/// enough to know how many links lead there, which each list says without being unpacked.
+///
+/// This is for questions that follow every link anyway. One that stops early may never get to most of them.
+priv fn weigh_ends(mut plan: Plan) {
+    if plan.early { return }
+    let last = plan.stages.len() - 1
+    let is_counted = plan.output.shape is .Groups && plan.output.parts.all({ p => p.source > 0 || is_row_count(p) })
+    if last > 0 && is_counted && is_anything(plan.stages[last]) && is_plain(plan.stages[last - 1].hop) {
+        let _ = plan.stages.pop() catch { NotFound {} => return }
+        last -= 1
+        plan.after = std.mem.take(mut plan.stages[last].hop)
+    }
+    if last > 0 && is_anything(plan.stages[0]) && is_plain(plan.stages[0].hop) {
+        if std.mem.take(mut plan.stages[0].hop) is .Some(hop) { plan.ahead = .Some(Hop { way: turned(hop.way), ..hop }) }
+        let rest = std.mem.take(mut plan.stages)
+        for i in 1..=last { plan.stages.push(std.mem.replace(mut rest[i], Stage {})) }
+        plan.entry = entry_for(plan.stages[0].tests)
+    }
+}
+
+/// Whether any node will do at a stage, and nobody needs to know which one it was.
+priv fn is_anything(s: Stage) -> bool { s.tests.is_empty() && s.names == 0 }
+
+priv fn is_plain(hop: Option<Hop>) -> bool { hop is .Some(h) && h.keep is .None && !h.named && h.hops is .None }
+
+/// How many of these links each node has. Every piece of a list is one visit, unless it only has the link that
+/// was already there.
+priv fn weigh(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef]) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let links = Vec.filled(nodes.len, 0u64)
+    for back in [false, true] {
+        if hop.way is .Out && back || hop.way is .Back && !back { continue }
+        // Both ways, a link from a node to itself was already there going forwards.
+        let skip_self = back && hop.way is .Both
+        let lists = scan_lists(g, hop.kinds, back)
+        while lists.at < nodes.len {
+            let most = allowed(work, work.sizes.pieces)
+            let seen: u64 = 0
+            let visits: u64 = 0
+            next_pieces(mut g, mut lists, nodes, { at, p, piece => try {
+                let n = count_packed(piece, p.at, p.low, p.high)?
+                if skip_self && p.low <= nodes[at].number && nodes[at].number <= p.high && place_in(piece, p.at, nodes[at])? is .Some(_) { n -= 1 }
+                links.items.set(at, links[at] + n)
+                seen += 1
+                if n > 0 { visits += 1 }
+                seen < most
+            } })?
+            spend(mut work, visits)?
+            work.weighed += visits
+        }
+    }
+    links
+}

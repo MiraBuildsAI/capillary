@@ -12,6 +12,10 @@ priv struct Plan {
     priv counts: bool
     /// The walk starts where the question ends, and follows it back to its beginning.
     priv is_turned: bool = false
+    /// Links from the nodes of the first and of the last stage that only count, however many there are of
+    /// them. See [[weigh_ends]].
+    priv ahead: Option<Hop> = .None
+    priv after: Option<Hop> = .None
 }
 
 /// How to find the nodes for which some tests are true, or a few more than those. When it's empty, all
@@ -147,11 +151,15 @@ priv fn add_test(mut tests: Vec<Test>, move t: Test) {
 priv fn add_name(mut names: Vec<Name>, mut marks: u64, q: Query, name: str, is_link: bool) -> u64 fails { Error } {
     check_name(name)?
     if names.any({ n => n.text == name }) { fail .BadQuery { why: "the name ${quoted(name)} is used twice" } }
-    let used = q.columns.any({ c => c.of == name }) || q.order.any({ o => o.by.of == name })
+    let used = q.columns.any({ c => c.of == name && !counts_rows(c) }) || q.order.any({ o => o.by.of == name && !counts_rows(o.by) })
     if used { marks += 1 }
     names.push(Name { text: name.clone(), is_link, source: if used { marks } else { 0 } })
     if used { 1 } else { 0 }
 }
+
+/// Whether a column only says how many rows there are. A node always has an id, and a link has a kind and two
+/// ends.
+priv fn counts_rows(c: Column) -> bool { c.tally is .Some(.Count) && !c.distinct && !(c.field is .Prop(_)) }
 
 priv fn hop_for(g: Graph, f: Follow, named: bool) -> Hop fails { Error } {
     let kinds: Vec<Option<KindRef>> = []
@@ -216,6 +224,8 @@ priv fn part_for(c: Column, names: [Name]) -> Part fails { Error } {
         .Kind | .From | .To => if !on_link { fail .BadQuery { why: "only a link has a kind and two ends" } }
     }
     if c.tally is .Some(.Sum | .Average) && !(c.field is .Prop(_)) { fail .BadQuery { why: "only a property can be added up" } }
+    // It doesn't matter then what has this name.
+    if counts_rows(c) { return Part { source: 0, field: .Id, tally: .Some(.Count), distinct: false } }
     Part { source, field: c.field.clone(), tally: c.tally, distinct: c.distinct }
 }
 

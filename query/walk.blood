@@ -52,6 +52,7 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
     let work = work_for(g, options)
     let plan = plan_for(g, q, shape)?
     know_labels(mut g, mut plan)?
+    if g.sizes.weighs { weigh_ends(mut plan) }
     plan = choose_end(mut g, move plan, mut work)?
     let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
     for _ in plan.stages {
@@ -115,10 +116,18 @@ priv fn nodes_named(g: Graph, entry: Entry) -> Vec<NodeRef> {
 
 priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], move hits: Vec<Hit>, move batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let all_sure = hits.all({ hit => hit.sure })
-    for hit in hits {
-        batch.nodes.push(hit.node)
-        batch.ways.push(1)
-        if !all_sure { batch.unsure.push(!hit.sure) }
+    let links: Vec<u64> = []
+    if plan.ahead is .Some(hop) {
+        let nodes: Vec<NodeRef> = [hit.node for hit in hits]
+        links = weigh(mut g, mut w.work, hop, nodes)?
+    }
+    for i in 0..hits.len() {
+        let ways = if links.is_empty() { 1 } else { links[i] }
+        // Nodes without such links are out before anything looks at them. But records stay in their places.
+        if ways == 0 && !batch.has_records { continue }
+        batch.nodes.push(hits[i].node)
+        batch.ways.push(ways)
+        if !all_sure { batch.unsure.push(!hits[i].sure) }
     }
     pass(mut g, plan, mut w, 0, answered, move batch)?
 }
@@ -168,12 +177,28 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         let held = batch.records.bytes.len()
         hold(mut w.work, held)?
         let passed: Vec<u64> = []
-        for j in batch.from..batch.to { if passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) } }
+        for j in batch.from..batch.to { if batch.ways[j] > 0 && passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) } }
+        if i == plan.stages.len() - 1 && plan.after is .Some(hop) { passed = keep_linked(mut g, plan, mut w, hop, mut batch, passed)? }
         let more = if plan.stages[i].hop is .Some(hop) { leave(mut g, plan, mut w, i, hop, batch, passed)? } else { add_answers(mut g, plan, mut w, batch, passed)? }
         free(mut w.work, held)
         if !more { return false }
     }
     true
+}
+
+/// Leaves out the places that have none of these links, and multiplies the ways to each of the others by how
+/// many it has.
+priv fn keep_linked(mut g: Graph, plan: Plan, mut w: Walk, hop: Hop, mut batch: Batch, passed: [u64]) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let nodes: Vec<NodeRef> = [batch.nodes[j] for j in passed]
+    let links = weigh(mut g, mut w.work, hop, nodes)?
+    let out: Vec<u64> = []
+    for p in 0..passed.len {
+        let j = passed[p]
+        if links[p] == 0 { continue }
+        out.push(j)
+        batch.ways.items.set(j, batch.ways[j].saturating_mul(links[p]))
+    }
+    out
 }
 
 /// The record of the node at place `j`, which has to be one of those that were read.

@@ -32,6 +32,14 @@ priv struct Answer {
 priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let out: view Output = plan.output
     let row = OpenRow {}
+    if out.shape is .Groups && out.parts.all({ p => is_row_count(p) }) {
+        if passed.is_empty() { return true }
+        let rows: u64 = 0
+        for j in passed { rows = rows.saturating_add(batch.ways[j]) }
+        let at = find_group(out, mut w.work, mut w.answer, row)?
+        for t in mut w.answer.groups[at].totals { t.count = t.count.saturating_add(rows) }
+        return true
+    }
     defer free(mut w.work, row.held)
     let done: u64 = 0
     let want = passed.len
@@ -89,7 +97,9 @@ priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, pas
         hold(mut work, records.bytes.len())?
         out.push(move records)
     }
-    spend(mut work, charged * n)?
+    // Counting the links of these places was a visit to each of them already.
+    let is_weighed = plan.after is .Some(_) || plan.stages.len() == 1 && plan.ahead is .Some(_)
+    if !is_weighed { spend(mut work, charged * n)? }
     (move out, n)
 }
 
@@ -284,19 +294,8 @@ priv fn add_to_group(out: Output, mut work: Work, mut a: Answer, mut row: OpenRo
         push_sorted_cell(mut row.key, record(row.cells, i))?
         row_grew(mut work, mut row, before)?
     }
+    let at = find_group(out, mut work, mut a, row)?
     let before = work.bytes_left
-    let at = a.index.index_of_slice_opt(row.key.view_of()) ?? a.groups.len()
-    if at == a.groups.len() {
-        hold(mut work, GROUP_ROOM + row.key.len())?
-        a.index.insert(row.key.view_of().to_vec(), at)
-        a.groups.push(new_group(mut work, out)?)
-        let n: u64 = 0
-        for i in 0..out.parts.len() {
-            if out.parts[i].tally is .Some(_) { continue }
-            set_cell(mut work, mut a.groups[at].cells[n], record(row.cells, i))?
-            n += 1
-        }
-    }
     let (cells, totals): (u64, u64) = (0, 0)
     for i in 0..out.parts.len() {
         let cell = record(row.cells, i)
@@ -311,6 +310,24 @@ priv fn add_to_group(out: Output, mut work: Work, mut a: Answer, mut row: OpenRo
         cells += 1
     }
     a.groups[at].held = a.groups[at].held + before - work.bytes_left
+}
+
+/// The place of the group that a row belongs to, which may be a new one.
+priv fn find_group(out: Output, mut work: Work, mut a: Answer, row: OpenRow) -> u64 fails { Error } {
+    if a.index.index_of_slice_opt(row.key.view_of()) is .Some(at) { return at }
+    let at = a.groups.len()
+    let before = work.bytes_left
+    hold(mut work, GROUP_ROOM + row.key.len())?
+    a.index.insert(row.key.view_of().to_vec(), at)
+    a.groups.push(new_group(mut work, out)?)
+    let n: u64 = 0
+    for i in 0..out.parts.len() {
+        if out.parts[i].tally is .Some(_) { continue }
+        set_cell(mut work, mut a.groups[at].cells[n], record(row.cells, i))?
+        n += 1
+    }
+    a.groups[at].held = before - work.bytes_left
+    at
 }
 
 priv fn set_cell(mut work: Work, mut into: Vec<u8>, cell: [u8]) fails { Error } {
@@ -335,9 +352,10 @@ priv fn finish(plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { 
     if out.shape is .Groups { groups_to_rows(out, mut work, mut a)? }
     if !plan.early { sort_kept(mut work, mut a.kept)? }
     // One answer stands for a row for each way, and there can be far more ways than things to look at.
-    // So the limits count those rows too, before there is any memory for them.
+    // So the limits count those rows too, before there is any memory for them. A piece of a list whose links
+    // were counted stands for a row at least, and was a visit already.
     let rows = std.num.min(a.kept.fold(0u64) { n, kept => n.saturating_add(kept.ways) }, out.end).saturating_sub(out.skip)
-    spend(mut work, rows.saturating_sub(a.kept.len()))?
+    spend(mut work, rows.saturating_sub(std.num.max(a.kept.len(), work.weighed)))?
     if out.skip == 0 && a.len == a.kept.len() {
         a.kept.truncate(out.end)
         return move a.kept
