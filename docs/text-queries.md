@@ -284,7 +284,7 @@ MATCH (p:Person) RETURN count(p.city), count(DISTINCT p.city), sum(p.age)
 |---|---|---|
 | 3 | 2 | 105 |
 
-`ORDER BY` sorts, by columns or by anything else that `RETURN` could show. After `RETURN DISTINCT`, only what it shows can be sorted by. `null` comes last, or first with `DESC`. `SKIP` and `LIMIT` cut a piece out of the answer.
+`ORDER BY` sorts, by columns or by anything else that `RETURN` could show. After `RETURN DISTINCT`, only what it shows can be sorted by. `null` comes last, or first with `DESC`. `SKIP` and `LIMIT` cut a piece out of the sorted answer.
 
 ```cypher
 MATCH (p:Person) RETURN p.name AS who ORDER BY p.age DESC, who SKIP 1 LIMIT 2
@@ -294,6 +294,8 @@ MATCH (p:Person) RETURN p.name AS who ORDER BY p.age DESC, who SKIP 1 LIMIT 2
 |---|
 | Sara |
 | Ali |
+
+Without `ORDER BY`, it's open which rows `LIMIT` gives. They don't have to be the first ones of the whole answer, and another `SKIP` can give some of them again. So going through an answer page by page needs `ORDER BY`.
 
 ## Parameters
 
