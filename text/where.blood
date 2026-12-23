@@ -73,6 +73,7 @@ priv fn read_one(mut p: Parser) -> Cond fails { TextError } {
     let at = p.now.from
     if is_mark(p, '(') {
         if is_pattern(p)? { return read_linked(mut p)? }
+        refuse_brackets(p, true)?
         advance(mut p)?
         nest(mut p)?
         let inner = read_cond(mut p)?
@@ -97,6 +98,42 @@ priv fn read_one(mut p: Parser) -> Cond fails { TextError } {
         left = move right
     }
     if all.is_empty() { read_words(mut p, move left)? } else { every_one(at, move all) }
+}
+
+/// Fails when these brackets are around one side of a comparison, like in `(p.age) > 30`. On the left,
+/// that only shows once the brackets are closed.
+priv fn refuse_brackets(p: Parser, is_left: bool) fails { TextError } {
+    let opened: Vec<u64> = []
+    let t = p.now
+    while t.sign == .Mark('(') {
+        opened.push(t.from)
+        t = next_token(p.text, t.to)?
+    }
+    let from = t.from
+    let end = side_end(p, t)? ?? return
+    t = next_token(p.text, end)?
+    let closed: u64 = 0
+    while t.sign == .Mark(')') && closed < opened.len() {
+        closed += 1
+        t = next_token(p.text, t.to)?
+    }
+    let word = p.text[t.from..t.to]
+    let is_compared = t.sign is .Mark('=' | '<' | '>') | .AtMost | .AtLeast | .IsNot || (t.sign is .Word && ["IN", "IS", "CONTAINS", "STARTS", "ENDS"].any({ other => std.text.eq_ignore_ascii_case(word, other) }))
+    if closed == 0 || (is_left && !is_compared) { return }
+    fail wrong(p, opened[opened.len() - closed], "leave out the brackets around ${quoted(p.text[from..end])}, because only a whole condition can have them")
+}
+
+/// Where a value, a property or a function of one node ends that starts with this token, or `.None` when
+/// it's anything else.
+priv fn side_end(p: Parser, t: Token) -> Option<u64> fails { TextError } {
+    if t.sign is .Whole | .Decimal | .Text | .Param { return .Some(t.to) }
+    if !(t.sign is .Word | .Name) { return .None }
+    let mark = next_token(p.text, t.to)?
+    let name = next_token(p.text, mark.to)?
+    if !(name.sign is .Word | .Name) { return .None }
+    if mark.sign == .Mark('.') { return .Some(name.to) }
+    let last = next_token(p.text, name.to)?
+    if mark.sign == .Mark('(') && last.sign == .Mark(')') { .Some(last.to) } else { .None }
 }
 
 /// Reads what comes after one side when it isn't a sign like `<`: `IN`, `IS NULL` and so on, or nothing.
@@ -194,6 +231,7 @@ priv fn not_a_value(p: Parser, side: Operand) fails { TextError } {
 
 priv fn read_operand(mut p: Parser) -> Operand fails { TextError } {
     let at = p.now.from
+    if is_mark(p, '(') { refuse_brackets(p, false)? }
     if !is_name(p) || is_word(p, "true") || is_word(p, "false") || is_word(p, "null") || (is_word(p, "date") && is_before(p, '(')?) {
         return Operand { at, what: .Value(need_term(mut p)?) }
     }
