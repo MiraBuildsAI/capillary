@@ -7,9 +7,12 @@ priv const MAX_DEPTH: u64 = 64
 @derive(Copy)
 priv enum TextOp { StartsWith, EndsWith, Contains }
 
-/// A [[Filter]] whose values are already in their sorted form.
+/// A value from a question, in each form that something is compared with.
+priv struct AskedValue { priv sorted: std.bytes.Bytes, priv stored: std.bytes.Bytes, priv whole: Option<i64> }
+
+/// A [[Filter]] whose values are ready to be compared.
 priv enum Test {
-    Compare { name: str, op: Op, value: std.bytes.Bytes }
+    Compare { name: str, op: Op, value: AskedValue }
     Text { name: str, op: TextOp, text: str }
     Includes { name: str, value: std.bytes.Bytes }
     Has(str)
@@ -77,7 +80,13 @@ priv fn compile_all(fs: [Filter], on_link: bool, depth: u64) -> Vec<Test> fails 
 priv fn compile_compare(name: str, op: Op, value: Value) -> Test fails { Error } {
     check_name(name)?
     check_value(value)?
-    .Compare { name: name.clone(), op, value: sorted_value(value)? }
+    .Compare { name: name.clone(), op, value: asked_value(value)? }
+}
+
+priv fn asked_value(value: Value) -> AskedValue fails { Error } {
+    let stored = std.bytes.Bytes.new()
+    push_value(mut stored, value)
+    AskedValue { sorted: sorted_value(value)?, stored, whole: if value is .Int(n) { .Some(n) } else { .None } }
 }
 
 priv fn compile_text(name: str, op: TextOp, text: str) -> Test fails { Error } {
@@ -113,16 +122,54 @@ priv struct Subject { priv record: [u8], priv props: [u8] }
 /// What the tests see of a node with this record.
 priv fn subject_of(record: [u8]) -> Subject from { record } fails { Error } { Subject { record, props: node_props(record)? } }
 
+/// Whether a test looks at the links of a node.
+priv fn needs_links(t: Test) -> bool {
+    match t {
+        .Linked { .. } => true
+        .All(ts) | .Any(ts) => ts.any({ inner => needs_links(inner) })
+        .Not(inner) => needs_links(inner)
+        _ => false
+    }
+}
+
 /// True, false, or `.None` when it can't be known. `Not`, `All` and `Any` treat unknown the way Cypher
 /// and SQL do.
 priv fn eval(mut g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
+    match t {
+        .Linked { kind, to } => {
+            spend(mut w, 1)?
+            let .Some(k) = find_kind(g, kind) else { return .Some(false) }
+            let .Some(other) = find_node(g, to) else { return .Some(false) }
+            .Some(has_link(mut g, node, k, other)?)
+        }
+        .Not(inner) => if eval(mut g, mut w, inner, node, s)? is .Some(yes) { .Some(!yes) } else { .None }
+        .All(ts) => eval_all(mut g, mut w, ts, node, s, false)?
+        .Any(ts) => eval_all(mut g, mut w, ts, node, s, true)?
+        _ => look(g, mut w, t, node, s)?
+    }
+}
+
+/// The first answer that is `decisive` is the answer for the whole list.
+priv fn eval_all(mut g: Graph, mut w: Work, ts: [Test], node: NodeRef, s: Subject, decisive: bool) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
+    let unknown: bool = false
+    for t in ts {
+        match eval(mut g, mut w, t, node, s)? {
+            .None => unknown = true
+            .Some(yes) => if yes == decisive { return .Some(decisive) }
+        }
+    }
+    if unknown { .None } else { .Some(!decisive) }
+}
+
+/// The same for tests that don't need the links, so it reads nothing and works in the middle of a scan.
+priv fn look(g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> Option<bool> needs { Patience } fails { Error } {
     match t {
         .Compare { name, op, value } => {
             let read: u64 = 0
             let found = find_prop(s.props, name, mut read)?
             count_read(mut w, read + len_of(found))?
             let .Some(stored) = found else { return .None }
-            compare(mut w.scratch, stored, op, value.view_of())?
+            compare(mut w.scratch, stored, op, value)?
         }
         .Text { name, op, text } => {
             let read: u64 = 0
@@ -155,26 +202,20 @@ priv fn eval(mut g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> O
         .Labelled { label, known } => {
             if known != .Nothing { return .Some(is_labelled(g, known, node)) }
             busy(mut w, s.record.len - s.props.len)?
-            g.labels.looked += 1
+            w.looked += 1
             .Some(has_label(s.record, label)?)
         }
-        .Linked { kind, to } => {
-            spend(mut w, 1)?
-            let .Some(k) = find_kind(g, kind) else { return .Some(false) }
-            let .Some(other) = find_node(g, to) else { return .Some(false) }
-            .Some(has_link(mut g, node, k, other)?)
-        }
-        .Not(inner) => if eval(mut g, mut w, inner, node, s)? is .Some(yes) { .Some(!yes) } else { .None }
-        .All(ts) => eval_all(mut g, mut w, ts, node, s, false)?
-        .Any(ts) => eval_all(mut g, mut w, ts, node, s, true)?
+        .Linked { .. } => fail .BadQuery { why: "links can't be read here" }
+        .Not(inner) => if look(g, mut w, inner, node, s)? is .Some(yes) { .Some(!yes) } else { .None }
+        .All(ts) => look_all(g, mut w, ts, node, s, false)?
+        .Any(ts) => look_all(g, mut w, ts, node, s, true)?
     }
 }
 
-/// The first answer that is `decisive` is the answer for the whole list.
-priv fn eval_all(mut g: Graph, mut w: Work, ts: [Test], node: NodeRef, s: Subject, decisive: bool) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
+priv fn look_all(g: Graph, mut w: Work, ts: [Test], node: NodeRef, s: Subject, decisive: bool) -> Option<bool> needs { Patience } fails { Error } {
     let unknown: bool = false
     for t in ts {
-        match eval(mut g, mut w, t, node, s)? {
+        match look(g, mut w, t, node, s)? {
             .None => unknown = true
             .Some(yes) => if yes == decisive { return .Some(decisive) }
         }
@@ -231,13 +272,23 @@ priv fn has_long_part(mut w: Work, have: [u8], part: [u8]) -> bool needs { Patie
 
 priv fn len_of(found: Option<[u8]>) -> u64 { if found is .Some(stored) { stored.len } else { 0 } }
 
-priv fn compare(mut have: std.bytes.Bytes, stored: [u8], op: Op, value: [u8]) -> Option<bool> fails { Error } {
-    have.clear()
-    let at: u64 = 0
-    push_sorted(mut have, stored, mut at)?
-    if op is .Is { return .Some(std.bytes.eq(have, value)) }
-    if !same_type(have.view_of(), value) { return .None }
-    let order = std.bytes.cmp(have, value)
+priv fn compare(mut have: std.bytes.Bytes, stored: [u8], op: Op, value: AskedValue) -> Option<bool> fails { Error } {
+    let tag = stored[0]
+    let same = tag == value.stored.view_of()[0] && !has_same(stored)
+    if op is .Is && same { return .Some(std.bytes.eq(stored, value.stored)) }
+    let inside: u64 = 1
+    let order = if tag == INT && value.whole is .Some(n) { stored_int(stored, mut inside)?.cmp(n) } else if same && tag == TEXT {
+        let other: u64 = 1
+        std.bytes.cmp(read_sized(stored, mut inside)?, read_sized(value.stored.view_of(), mut other)?)
+    } else if same && tag == DATE { std.bytes.cmp(stored, value.stored) } else {
+        // Only the sorted forms say how a whole number and a decimal one compare, or two lists.
+        have.clear()
+        inside = 0
+        push_sorted(mut have, stored, mut inside)?
+        if op is .Is { return .Some(std.bytes.eq(have, value.sorted)) }
+        if !same_type(have.view_of(), value.sorted.view_of()) { return .None }
+        std.bytes.cmp(have, value.sorted)
+    }
     .Some(match op {
         .Less => order is .Less
         .AtMost => !(order is .Greater)

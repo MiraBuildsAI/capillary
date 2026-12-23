@@ -7,12 +7,13 @@ priv fn stored(props: [u8], name: str) -> [u8] from { props } fails { Error } {
 
 /// Checks the same stored properties many times, as a question does with every node it looks at.
 @budget(max_heap_allocs: 0)
-priv fn count_matches(mut scratch: std.bytes.Bytes, props: [u8], value: [u8], text: [u8]) -> u64 fails { Error } {
+priv fn count_matches(mut scratch: std.bytes.Bytes, props: [u8], value: AskedValue, whole: AskedValue, text: AskedValue) -> u64 fails { Error } {
     let n: u64 = 0
     for _ in 0..1000 {
         if compare(mut scratch, stored(props, "age")?, .More, value)? == .Some(true) { n += 1 }
+        if compare(mut scratch, stored(props, "age")?, .AtMost, whole)? == .Some(true) { n += 1 }
         if compare(mut scratch, stored(props, "name")?, .Is, text)? == .Some(true) { n += 1 }
-        if includes(mut scratch, stored(props, "tags")?, text)? == .Some(true) { n += 1 }
+        if includes(mut scratch, stored(props, "tags")?, text.sorted.view_of())? == .Some(true) { n += 1 }
     }
     n
 }
@@ -23,7 +24,32 @@ test "checking a property doesn't use new memory for each node" {
     push_props(mut props, [prop("name", .Text(long.clone())), prop("tags", .List([.Int(1), .Text(long.clone())])), prop("age", .Int(41))])
     // The first check makes room, and the others use it again.
     let scratch = std.bytes.Bytes.with_capacity(256)
-    let value = sorted_value(.Float(40.5))?
-    let text = sorted_value(.Text(long))?
-    assert count_matches(mut scratch, props.view_of(), value.view_of(), text.view_of())? == 3000
+    assert count_matches(mut scratch, props.view_of(), asked_value(.Float(40.5))?, asked_value(.Int(41))?, asked_value(.Text(long))?)? == 4000
+}
+
+test "comparing stored values goes the same way as comparing their sorted forms" {
+    let texts: Vec<str> = ["", "a", "a\0", "a\0b", "ab", "b", "\0", "ä", "a name that is too long to fit inside of a small text value"]
+    let values: Vec<Value> = [.Int(0), .Int(-1), .Int(1), .Int(300), .Int(std.i64.MAX), .Int(std.i64.MAX - 1), .Int(std.i64.MIN), .Float(0.0), .Float(-0.0), .Float(1.0), .Float(0.5), .Float(9223372036854775807.0), .Bool(true), .Bool(false), .List([]), .List([.Int(1)]), .List([.Float(1.0)]), .Date(Date { year: 2024, month: 2, day: 29 }), .Date(Date { year: 2025, month: 1, day: 1 }), .Date(Date { year: 0, month: 1, day: 1 })]
+    for text in texts { values.push(.Text(text.clone())) }
+    let scratch = std.bytes.Bytes.new()
+    for a in values {
+        let stored = std.bytes.Bytes.new()
+        push_value(mut stored, a)
+        let have = sorted_value(a)?
+        for b in values {
+            let want = asked_value(b)?
+            let order = std.bytes.cmp(have, want.sorted)
+            let is_same = same_type(have.view_of(), want.sorted.view_of())
+            for op in [Op.Is, .Less, .AtMost, .More, .AtLeast] {
+                let is_so = match op {
+                    .Is => order is .Equal
+                    .Less => order is .Less
+                    .AtMost => !(order is .Greater)
+                    .More => order is .Greater
+                    .AtLeast => !(order is .Less)
+                }
+                assert compare(mut scratch, stored.view_of(), op, want)? == (if is_same || op is .Is { .Some(is_so) } else { .None })
+            }
+        }
+    }
 }
