@@ -1,0 +1,158 @@
+/// Numbers that rise, packed as the steps between them: seven bits in each byte, the lowest first, and the
+/// highest bit says that the number goes on. So the last byte of every number is below 128, and small steps
+/// take one byte.
+namespace capillary
+
+/// Adds the numbers that are packed in a piece, from `at` on. They have to rise, from `low` up to `highest`.
+@overflow(wrap)
+priv fn unpack(piece: [u8], at: u64, low: u32, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
+    let first = into.len()
+    // Even the longest record can't make this go past 64 bits.
+    let number: u64 = 0
+    let i = at
+    while i < piece.len {
+        let step: u64 = 0
+        if i + 4 <= piece.len {
+            // Nearly all numbers take up to three bytes.
+            let word = std.bytes.load_u32_le(piece, i).to_u64()
+            step = word & 0x7f
+            i += 1
+            if word & 0x80 != 0 {
+                step |= word >> 1 & 0x3f80
+                i += 1
+                if word & 0x8000 != 0 {
+                    step |= word >> 2 & 0x1f_c000
+                    i += 1
+                    if word & 0x80_0000 != 0 {
+                        i -= 3
+                        step = long_step(piece, mut i)?
+                    }
+                }
+            }
+        } else { step = long_step(piece, mut i)? }
+        if step == 0 { fail damaged("list of links") }
+        number += step
+        into.push(NodeRef { number: number.to_u32() })
+    }
+    if number > highest.to_u64() || (into.len() > first && into[first].number < low) { fail damaged("list of links") }
+}
+
+/// The next number, or rather how far it is from the one before it. It takes at most five bytes.
+@overflow(wrap)
+priv fn long_step(piece: [u8], mut i: u64) -> u64 fails { Error } {
+    let step: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if i >= piece.len || shift > 28 { fail damaged("list of links") }
+        let b = piece[i].to_u64()
+        i += 1
+        step |= (b & 127) << shift
+        if b < 128 { return step }
+        shift += 7
+    }
+}
+
+/// How many numbers are packed in a piece, from `at` on. It checks the same things as [[unpack]], but looks at
+/// about 32 bytes at once.
+@overflow(wrap)
+priv fn count_packed(piece: [u8], at: u64, low: u32, highest: u32) -> u64 fails { Error } {
+    if low > 1 && at < piece.len && long_step(piece[at..], mut 0)? < low.to_u64() { fail damaged("list of links") }
+    let i = at
+    let number: u64 = 0
+    let n: u64 = 0
+    while i < piece.len {
+        let left = piece.len - i
+        let bytes = if left >= 32 { std.simd.u8x32.load(piece, i) } else { last_bytes(piece, i) }
+        if count_block(bytes, std.num.min(left, 32)) is .Some(block) {
+            number += block.sum
+            n += block.numbers
+            i += block.bytes
+            continue
+        }
+        // Something in this block needs a closer look, so this goes past one number.
+        let step = long_step(piece, mut i)?
+        if step == 0 { fail damaged("list of links") }
+        number += step
+        n += 1
+    }
+    if number > highest.to_u64() { fail damaged("list of links") }
+    n
+}
+
+/// Less than 32 bytes from the end of a piece, and then zeros.
+@overflow(wrap)
+priv fn last_bytes(piece: [u8], at: u64) -> simd<u8, 32> {
+    let out: [u8; 32] = [0u8; 32]
+    let n = piece.len - at
+    if n >= 8 {
+        // The last eight bytes write some of the others again.
+        for i in 0..n / 8 { std.bytes.store_u64_le_slice(mut out, i * 8, std.bytes.load_u64_le(piece, at + i * 8)) }
+        std.bytes.store_u64_le_slice(mut out, n - 8, std.bytes.load_u64_le(piece, piece.len - 8))
+    } else { for i in 0..n { out[i] = piece[at + i] } }
+    std.simd.u8x32.from_array(out)
+}
+
+/// What the numbers in some bytes add up to, how many there are, and how many bytes they take.
+@derive(Copy)
+priv struct PackedBlock { priv sum: u64, priv numbers: u64, priv bytes: u64 }
+
+/// Adds up the numbers that end within the first `len` of these bytes, where one begins. Returns nothing when
+/// one of them is longer than three bytes, or may be 0, so that somebody has to look at each.
+@inline
+@overflow(wrap)
+priv fn count_block(bytes: simd<u8, 32>, len: u64) -> Option<PackedBlock> {
+    let zeros = std.simd.u8x32.splat(0)
+    let high = std.simd.u8x32.splat(128)
+    // Which bytes have another one after them, and which come after one or two or three such bytes.
+    let goes_on = bytes & high
+    let second = std.simd.u8x32.alignr(zeros, goes_on, 31)
+    let third = second & std.simd.u8x32.alignr(zeros, second, 31)
+    let fourth = third & std.simd.u8x32.alignr(zeros, third, 31)
+    let used = ~0u32 >> (32 - len).to_u32()
+    let ends = (goes_on == zeros).bitmask() & used
+    if ((bytes == zeros).bitmask() & used) | (fourth == high).bitmask() != 0 || ends == 0 { return .None }
+    // What comes after the last end belongs to the next block.
+    let last = 31 - ends.leading_zeros().to_u64()
+    let all = bytes & std.simd.u8x32.splat(127) & std.simd.u8x32.load(BLOCK_MASKS, 31 - last)
+    // Seven bits further is 128 times as much.
+    let in_second = sum_bytes(std.simd.boolx32.select_u8(second == high, 255, 0) & all)
+    let in_third = sum_bytes(std.simd.boolx32.select_u8(third == high, 255, 0) & all)
+    .Some(PackedBlock { sum: sum_bytes(all) + in_second * 127 + in_third * (16_384 - 128), numbers: ends.popcount().to_u64(), bytes: last + 1 })
+}
+
+/// 32 bytes with all bits, and then 31 without any. So there's a mask for every number of bytes to keep.
+priv const BLOCK_MASKS: [u8; 63] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+/// All 32 bytes added up. Each is at most 127, so four pairs of them fit in 16 bits.
+@inline
+@overflow(wrap)
+priv fn sum_bytes(v: simd<u8, 32>) -> u64 {
+    let bytes: [u8; 32] = std.simd.u8x32.to_array(v)
+    let all: [u8] = bytes
+    let mask: u64 = 0x00ff_00ff_00ff_00ff
+    let sum: u64 = 0
+    for i in 0..4 {
+        let w = std.bytes.load_u64_le(all, i * 8)
+        sum += (w & mask) + (w >> 8 & mask)
+    }
+    sum * 0x0001_0001_0001_0001 >> 48
+}
+
+/// Where a number is among those that are packed in a piece from `at` on, counted from 0.
+@overflow(wrap)
+priv fn place_in(piece: [u8], at: u64, node: NodeRef) -> Option<u64> fails { Error } {
+    let number: u64 = 0
+    let n: u64 = 0
+    let i = at
+    while i < piece.len {
+        number += long_step(piece, mut i)?
+        if number >= node.number.to_u64() { return if number == node.number.to_u64() { .Some(n) } else { .None } }
+        n += 1
+    }
+    .None
+}
