@@ -38,7 +38,7 @@ priv fn edit_model(mut m: Model, changes: [Change]) -> bool {
     true
 }
 
-priv fn ids() -> Vec<str> { ["a", "b", "ab", "c"] }
+priv fn ids() -> Vec<str> { ["a", "b", "ab", "c", "d", "e", "f", "an id that is much longer than the others"] }
 priv fn kinds() -> Vec<str> { ["k", "kk"] }
 priv fn labels() -> Vec<str> { ["T", "U"] }
 
@@ -61,13 +61,41 @@ priv fn draw_node(mut t: std.Tape) -> Node {
     n
 }
 
+/// Properties of a link: none, the same names as others have or new ones, and sometimes a long text.
+priv fn draw_props(mut t: std.Tape) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    if t.bool() { out.push(Prop { name: "since", value: .Int(t.pick(300).to_i64()) }) }
+    if t.pick(4) == 0 { out.push(Prop { name: "n${t.pick(40)}", value: .Bool(true) }) }
+    if t.pick(4) == 0 { out.push(Prop { name: "note", value: .Text("x".repeat(t.pick(100))) }) }
+    out
+}
+
+priv fn draw_link_change(mut t: std.Tape) -> Change {
+    let from = choose(mut t, ids())
+    let kind = choose(mut t, kinds())
+    let to = choose(mut t, ids())
+    if t.pick(3) == 0 { .Disconnect { from, kind, to } } else { .Connect(Link { from, kind, to, props: draw_props(mut t) }) }
+}
+
 priv fn draw_change(mut t: std.Tape) -> Change {
-    match t.pick(6) {
+    match t.pick(8) {
         0 | 1 => .Put(draw_node(mut t))
-        2 | 3 => .Connect(Link { from: choose(mut t, ids()), kind: choose(mut t, kinds()), to: choose(mut t, ids()) })
-        4 => .Disconnect { from: choose(mut t, ids()), kind: choose(mut t, kinds()), to: choose(mut t, ids()) }
+        2 | 3 | 4 | 5 | 6 => draw_link_change(mut t)
         _ => .Remove { id: choose(mut t, ids()) }
     }
+}
+
+/// A list of changes. Often some of them are about the same links or nodes.
+priv fn draw_changes(mut t: std.Tape) -> Vec<Change> {
+    let out: Vec<Change> = []
+    if t.pick(3) == 0 { for id in ids() { out.push(.Put(Node { id: id.clone() })) } }
+    for _ in 0..=t.pick(12) { out.push(draw_change(mut t)) }
+    out
+}
+
+/// So small that lists are cut and joined all the time.
+priv fn tiny_sizes(mut t: std.Tape) -> Sizes {
+    Sizes { batch: 1 + t.pick(4), first_batch: 1 + t.pick(3), links: 1 + t.pick(3), look: 1 + t.pick(3), long_look: t.pick(6), sweep: 1 + t.pick(3), spare: t.pick(3), bytes: 1 + t.pick(200), piece: 1 + t.pick(8), piece_bytes: 1 + t.pick(100), far_props: t.pick(20) }
 }
 
 /// Every answer the graph gives, compared with the model's.
@@ -101,27 +129,73 @@ priv fn agrees(mut g: Graph, m: Model) -> bool needs { std.sys.Fs } fails { Erro
     true
 }
 
-priv fn random_run(mut t: std.Tape, mut m: Model) -> bool needs { std.sys.Fs } fails { Error } {
+/// What is wrong with the graph, or nothing.
+priv fn trouble(mut g: Graph, m: Model) -> str needs { std.sys.Fs } fails { Error } {
+    let wrong = faults_in(g)?
+    if !wrong.is_empty() { return wrong }
+    let got = picture_of(g)?
+    let want = picture(m)
+    if got != want { return "the graph holds\n$got\nand not\n$want" }
+    if agrees(mut g, m)? { "" } else { "an answer is wrong" }
+}
+
+priv fn random_run(mut t: std.Tape, mut m: Model) -> str needs { std.sys.Fs } fails { Error } {
     let g = Graph.open("/g")?
     defer g.close_quiet()
-    if !agrees(mut g, m)? { return false }
+    g.sizes = tiny_sizes(mut t)
+    let wrong = trouble(mut g, m)?
+    if !wrong.is_empty() { return "after opening: $wrong" }
     for _ in 0..12 {
-        let changes: Vec<Change> = []
-        for _ in 0..=t.pick(6) { changes.push(draw_change(mut t)) }
+        let changes = draw_changes(mut t)
         // Linking to a missing node refuses the whole list, in the graph and in the model.
         let refused: Option<Error> = (try g.apply_all(changes)).err()
         if refused is .Some(e) && !(e is .NoSuchNode { .. }) { fail e.clone() }
-        if edit_model(mut m, changes) != (refused is .None) { return false }
-        if !agrees(mut g, m)? { return false }
+        if edit_model(mut m, changes) != (refused is .None) { return "refused ${std.text.show(changes)}" }
+        wrong = trouble(mut g, m)?
+        if !wrong.is_empty() { return "$wrong\nafter ${std.text.show(changes)}" }
     }
-    true
+    ""
+}
+
+/// Two random runs on the same folder. In the end every node goes, and then nothing may be left but the
+/// version and the counters.
+priv fn random_life(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error } {
+    let m = Model { nodes: Map.new(), links: [] }
+    for _ in 0..2 {
+        let wrong = random_run(mut t, mut m)?
+        if !wrong.is_empty() { return wrong }
+    }
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    g.sizes = tiny_sizes(mut t)
+    if t.bool() {
+        for id in m.nodes.keys_view() { g.apply(.Remove { id: id.clone() })? }
+    } else {
+        let all: Vec<Change> = [.Remove { id: id.clone() } for id in m.nodes.keys_view()]
+        g.apply_all(all)?
+    }
+    let left = tags_in(g)?
+    if left == "v" || left == "cv" { faults_in(g)? } else { "an empty graph still has $left" }
+}
+
+/// Whether a run found nothing wrong. Prints what it did find.
+priv fn is_fine(got: Result<str, Error>) -> bool {
+    match got {
+        .Ok(wrong) => {
+            if !wrong.is_empty() { dbg(wrong.clone()) }
+            wrong.is_empty()
+        }
+        .Err(e) => {
+            dbg(std.text.show(e))
+            false
+        }
+    }
 }
 
 test "random edits match a simple model, also after reopening" {
     let proof = verify.check(name: "random_edits", seed: 20261223, trials: 60, shrink_replays: 300) { mut t =>
         provide { std.sys.MemFs } {
-            let m = Model { nodes: Map.new(), links: [] }
-            (try random_run(mut t, mut m)).ok() == .Some(true) && (try random_run(mut t, mut m)).ok() == .Some(true)
+            is_fine(try random_life(mut t))
         }
     }
     proof.assert_ok()
