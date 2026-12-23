@@ -105,33 +105,37 @@ test "lists in a text have a limit too" {
     }
 }
 
-test "the limit on visits holds for every way to use a text" {
+test "the limits hold for every way to use a text" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let g = town()?
         defer g.close_quiet()
-        let few = Options { max_visits: 3 }
-        let too_many = "Error.TooManyVisits { max: 3 }"
         // This has to look at all six nodes, and finds none.
-        let all = "MATCH (p) WHERE NOT p.name <= $$z"
-        let params: Vec<Param> = [.new("z", .Text("z"))]
+        let none = "MATCH (p) WHERE NOT p.name <= $$z"
         let plain = "MATCH (p) WHERE NOT p.name <= 'z' RETURN p.name"
-        let stopped: Vec<str> = []
-        for way in 0..5 {
-            stopped.push(try {
-                let _ = match way {
-                    0 => g.read(plain, [], few)?.rows.len()
-                    1 => g.read("$all RETURN p.name", params, few)?.rows.len()
-                    2 => g.read_within(plain, std.time.millis(1000), [], few)?.rows.len()
-                    3 => g.read_within("$all RETURN p.name", std.time.millis(1000), params, few)?.rows.len()
-                    _ => g.write("$all SET p.x = 1", params, few)?.len()
-                }
-                "way $way ran"
-            } catch {
-                TextError { why, .. } => why.clone()
-                e => std.text.show(e)
-            })
+        let all = "MATCH (p) WHERE p.name <= $$z"
+        let params: Vec<Param> = [.new("z", .Text("z"))]
+        let long = std.time.millis(1000)
+        for (limits, said) in [(Options { max_visits: 3 }, "Error.TooManyVisits { max: 3 }"), (Options { max_bytes: 300 }, "Error.TooManyBytes { max: 300 }")] {
+            let stopped: Vec<str> = []
+            for way in 0..5 {
+                let text = if limits.max_bytes == 300 { all } else { none }
+                let alone = if limits.max_bytes == 300 { "MATCH (p) RETURN p.name" } else { plain }
+                stopped.push(try {
+                    let _ = match way {
+                        0 => g.read(alone, [], limits)?.rows.len()
+                        1 => g.read("$text RETURN p.name", params, limits)?.rows.len()
+                        2 => g.read_within(alone, long, [], limits)?.rows.len()
+                        3 => g.read_within("$text RETURN p.name", long, params, limits)?.rows.len()
+                        _ => g.write("$text SET p.x = 1", params, limits)?.len()
+                    }
+                    "way $way ran"
+                } catch {
+                    TextError { why, .. } => why.clone()
+                    e => std.text.show(e)
+                })
+            }
+            assert stopped == [said.clone() for _ in 0..5]
         }
-        assert stopped == [too_many.clone() for _ in 0..5]
     }
 }
 
@@ -194,5 +198,66 @@ test "deleting a node counts the links that go with it" {
         assert work_of(mut g, "MATCH (p {id: 'omar'}) DETACH DELETE p")? == 3
         assert work_of(mut g, "CREATE (a:Person {id: 'new'}) DETACH DELETE a")? == 3
         assert g.write("MATCH (c {id: 'acme'}) DETACH DELETE c", [], Options { max_visits: 503 })? == [.Remove { id: "acme" }]
+    }
+}
+
+/// About how much memory this change takes, on a graph that stays as it is.
+priv fn bytes_for(mut g: Graph, text: str, params: Vec<Param> = []) -> u64 needs { std.sys.Fs } fails { Error, TextError } {
+    let change = WriteText.parse(text)?
+    let (low, high): (u64, u64) = (0, 1 << 26)
+    while high - low > 1 + high / 1000 {
+        let max = (low + high) / 2
+        let is_enough = try {
+            let _ = change.to_changes(mut g, params, Options { max_bytes: max })?
+            true
+        } catch {
+            Error.TooManyBytes { .. } => false
+            _ => ?
+        }
+        if is_enough { high = max } else { low = max }
+    }
+    high
+}
+
+test "a change counts the memory that it needs" {
+    provide { std.sys.MemFs } {
+        let g = town()?
+        defer g.close_quiet()
+        let long = again("x", 100_000)
+        let params: Vec<Param> = [.new("long", .Text(long))]
+        let changes: Vec<Change> = []
+        for i in 0..500 { changes.push(.Put(Node { id: "fan$i", labels: ["Fan"], props: [prop("n", .Int(1))] })) }
+        for i in 0..500 { changes.push(link("fan$i", "likes", "fan${(i + 1) % 500}", [])) }
+        g.apply_all(changes)?
+        g.write("MATCH (s {id: 'sara'})-[r:knows]->(a {id: 'ali'}) SET s.bio = $$long, r.note = $$long", params)?
+        let cases: Vec<(str, u64)> = [
+            // A long text, once as it is and once as it will be.
+            ("MATCH (s {id: 'sara'}) SET s.x = 1", 200_000)
+            ("MATCH (s {id: 'sara'}) DETACH DELETE s", 200_000)
+            ("MATCH (:Person)-[r:knows]->({id: 'ali'}) SET r.x = 1", 400_000)
+            // A new value is there before the old one goes.
+            ("MATCH (s {id: 'sara'}) SET s.bio = $$long", 300_000)
+            ("MATCH (s {id: 'sara'}) SET s.bio = $$long SET s.bio = $$long SET s.bio = $$long", 300_000)
+            ("MATCH (s {id: 'sara'}) SET s.a = $$long, s.b = $$long", 400_000)
+            ("MATCH (s {id: 'sara'}) SET s.a = $$long SET s.a = null SET s.b = $$long", 300_000)
+            ("MATCH (s {id: 'sara'}) SET s = {b: $$long}", 200_000)
+            ("MATCH (s {id: 'sara'}) DETACH DELETE s CREATE (:Fan {id: 'new', bio: $$long})", 200_000)
+            ("CREATE (:Fan {id: 'new', bio: $$long})", 100_000)
+            ("MERGE (:Fan {id: 'new', bio: $$long})", 100_000)
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) CREATE (a)-[:likes {why: $$long}]->(b)", 102_000)
+            // Many small ones. When nothing changes in the end, there are no changes to hold.
+            ("MATCH (f:Fan) SET f.n = 2", 503_000)
+            ("MATCH (f:Fan) SET f:Friend", 522_000)
+            ("MATCH (f:Fan) SET f.n = 1", 423_000)
+            ("MATCH (f:Fan) DETACH DELETE f", 431_000)
+            ("MATCH (:Fan)-[r:likes]->() DELETE r", 806_000)
+            ("MATCH (a:Fan)-[:likes]->(b) CREATE (b)-[:thanks]->(a)", 772_000)
+        ]
+        let wrong: Vec<str> = []
+        for (text, want) in cases {
+            let n = bytes_for(mut g, text, params)?
+            if !is_about(n, want) { wrong.push("$n for $text") }
+        }
+        assert wrong == []
     }
 }

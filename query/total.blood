@@ -23,7 +23,7 @@ priv struct Total {
     priv seen: Set<Vec<u8>> = Set.new()
 }
 
-priv fn add_total(mut t: Total, tally: Tally, part: Part, stored: [u8], ways: u64) fails { Error } {
+priv fn add_total(mut work: Work, mut t: Total, tally: Tally, part: Part, stored: [u8], ways: u64) fails { Error } {
     if stored.len == 0 { return }
     let adds = tally is .Sum | .Average
     if adds && stored[0] != INT && stored[0] != FLOAT { fail .BadValue { why: "only numbers can be added up, not ${shown_value(value_of(stored)?)} in ${field_name(part.field)}" } }
@@ -34,8 +34,13 @@ priv fn add_total(mut t: Total, tally: Tally, part: Part, stored: [u8], ways: u6
         let sorted = std.bytes.Bytes.new()
         let at: u64 = 0
         push_sorted(mut sorted, stored, mut at)?
-        if tally is .Smallest | .Largest { return keep_best(mut t, tally is .Largest, sorted.view_of(), stored) }
-        if !t.seen.insert(std.bytes.Bytes.into_vec(move sorted)) { return }
+        if tally is .Smallest | .Largest { return keep_best(mut work, mut t, tally is .Largest, sorted.view_of(), stored)? }
+        let held = SEEN_ROOM + sorted.len()
+        hold(mut work, held)?
+        if !t.seen.insert(std.bytes.Bytes.into_vec(move sorted)) {
+            free(mut work, held)
+            return
+        }
     }
     t.count = t.count.saturating_add(times)
     if !adds { return }
@@ -45,13 +50,15 @@ priv fn add_total(mut t: Total, tally: Tally, part: Part, stored: [u8], ways: u6
         return
     }
     let x = stored_float(stored, inside)?
-    if x.trunc() == x && x < TWO_63 && x >= -TWO_63 { add_whole(mut t, x.to_i64(), times) } else { t.floats.push((x, times)) }
+    if x.trunc() == x && x < TWO_63 && x >= -TWO_63 { return add_whole(mut t, x.to_i64(), times) }
+    hold(mut work, FLOAT_ROOM)?
+    t.floats.push((x, times))
 }
 
 priv fn field_name(f: Field) -> str { if f is .Prop(name) { quoted(name) } else { "the id" } }
 
 /// Values that are equal but not the same, like 1 and 1.0, go by their stored form.
-priv fn keep_best(mut t: Total, largest: bool, sorted: [u8], stored: [u8]) {
+priv fn keep_best(mut work: Work, mut t: Total, largest: bool, sorted: [u8], stored: [u8]) fails { Error } {
     if t.best is .Some((old, old_stored)) {
         let better = match std.bytes.cmp(sorted, old) {
             .Less => !largest
@@ -59,7 +66,9 @@ priv fn keep_best(mut t: Total, largest: bool, sorted: [u8], stored: [u8]) {
             .Equal => std.bytes.cmp(stored, old_stored) is .Less
         }
         if !better { return }
+        free(mut work, old.len() + old_stored.len())
     }
+    hold(mut work, sorted.len + stored.len)?
     t.best = .Some((sorted.to_vec(), stored.to_vec()))
 }
 

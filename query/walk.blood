@@ -90,7 +90,7 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
         let hits: Vec<Hit> = []
         let records = Records {}
         let want = allowed(w.work, size)
-        let n = if all { next_records(g, mut range, want, mut hits, mut records)? } else { next_nodes(g, mut range, want, mut hits)? }
+        let n = if all { next_records(g, mut range, want, read_ahead(w.work), mut hits, mut records)? } else { next_nodes(g, mut range, want, mut hits)? }
         spend(mut w.work, n)?
         if !send(mut g, plan, mut w, answered, move hits, move records, all)? { return false }
         if plan.early && !search(mut g, plan, mut w, 0)? { return false }
@@ -138,6 +138,8 @@ priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], move hits: 
 /// Sends everything that waits for stage `i` through it.
 priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let places = std.mem.replace(mut w.waiting[i], Map.new()).into_entries()
+    let held: u64 = if places.is_empty() { 0 } else { places.len() * place_room(places[0].0) }
+    defer free(mut w.work, held)
     if plan.early { w.room[i] = std.num.min(w.room[i] * 2, 1 << 32) }
     let batch = Batch {}
     for (place, ways) in move places {
@@ -166,15 +168,18 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         batch.to = batch.places.len()
         if reads {
             clear_records(mut batch.records)
-            batch.to = batch.from + read_nodes(mut g, nodes[batch.from..], mut batch.records)?
+            batch.to = batch.from + read_nodes(mut g, nodes[batch.from..], read_ahead(w.work), mut batch.records)?
             spend(mut w.work, batch.to - batch.from)?
         }
+        let held = batch.records.bytes.len()
+        hold(mut w.work, held)?
         let passed: Vec<u64> = []
         for j in batch.from..batch.to { if passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) } }
         for j in passed {
             for _ in 0..plan.stages[i].names { batch.places[j].marks.push(.Node(batch.places[j].at)) }
         }
         let more = if plan.stages[i].hop is .Some(hop) { leave(mut g, plan, mut w, i, hop, batch, passed)? } else { add_answers(mut g, plan, mut w, batch, passed)? }
+        free(mut w.work, held)
         if !more { return false }
     }
     true
@@ -195,21 +200,27 @@ priv fn passes(mut g: Graph, tests: [Test], todo: [bool], mut work: Work, batch:
 
 /// Follows the links of the places that passed stage `i`.
 priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let links = Links {}
+    let links = Links { most: read_ahead(w.work) }
+    let held: u64 = 0
+    defer free(mut w.work, held)
     for j in passed {
         let place: view Place = batch.places[j]
         if hop.hops is .Some(_) {
             if plan.counts || !place.marks.is_empty() {
                 if !spread(mut g, plan, mut w, i, hop, [place.at], place.marks, batch.ways[j])? { return false }
-            } else { w.pool[i].push(place.at) }
+            } else {
+                hold(mut w.work, NODE_ROOM)?
+                w.pool[i].push(place.at)
+            }
             continue
         }
         let fan = fan_at(hop.kinds, hop.way, place.at)
         while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
+            hold_most(mut w.work, mut held, props_read(links))?
             for k in 0..links.others.len() {
                 let next = Place { at: links.others[k], marks: place.marks.clone() }
                 if hop.named { next.marks.push(mark_link(fan, links, k)) }
-                await_stage(mut w, i + 1, move next, batch.ways[j], plan.counts)
+                await_stage(mut w, i + 1, move next, batch.ways[j], plan.counts)?
             }
             if w.waiting[i + 1].len() >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
         }
@@ -217,8 +228,16 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
     true
 }
 
-priv fn await_stage(mut w: Walk, i: u64, move place: Place, ways: u64, counts: bool) {
+/// How many bytes of properties `links` has in memory.
+priv fn props_read(links: Links) -> u64 { links.props.bytes.len() + links.opened.bytes.len() }
+
+priv fn place_room(place: Place) -> u64 { PLACE_ROOM + place.marks.len() * MARK_ROOM }
+
+priv fn await_stage(mut w: Walk, i: u64, move place: Place, ways: u64, counts: bool) fails { Error } {
+    let room = place_room(place)
+    let n = w.waiting[i].len()
     let at = w.waiting[i].ensure(move place, 0)
+    if at == n { hold(mut w.work, room)? }
     if counts { w.waiting[i].with_value_mut(at) { mut n => n = n.saturating_add(ways) } }
 }
 
@@ -227,6 +246,8 @@ priv fn search(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { st
     if w.pool[i].is_empty() { return true }
     let .Some(hop) = plan.stages[i].hop else { return true }
     let from = std.mem.replace(mut w.pool[i], [])
+    let held = from.len() * NODE_ROOM
+    defer free(mut w.work, held)
     spread(mut g, plan, mut w, i, hop, move from, [], 1)?
 }
 
@@ -235,16 +256,22 @@ priv fn search(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { st
 priv fn spread(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, move from: Vec<NodeRef>, marks: [Mark], ways: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let seen: Set<NodeRef> = Set.new()
     let edge = move from
-    let links = Links {}
+    let links = Links { most: read_ahead(w.work) }
+    let held: u64 = 0
+    let nodes: u64 = 0
+    defer free(mut w.work, held + nodes)
     for _ in 0..hop.hops ?? 1 {
         let next: Vec<NodeRef> = []
         for at in edge {
             let fan = fan_at(hop.kinds, hop.way, at)
             while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? {
+                hold_most(mut w.work, mut held, props_read(links))?
                 for other in links.others {
                     if !seen.insert(other) { continue }
+                    hold(mut w.work, NODE_ROOM)?
+                    nodes += NODE_ROOM
                     next.push(other)
-                    await_stage(mut w, i + 1, Place { at: other, marks: marks.to_vec() }, ways, plan.counts)
+                    await_stage(mut w, i + 1, Place { at: other, marks: marks.to_vec() }, ways, plan.counts)?
                 }
                 if w.waiting[i + 1].len() >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
             }

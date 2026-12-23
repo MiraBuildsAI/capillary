@@ -36,8 +36,10 @@ priv struct DraftLink { priv was: Option<Link>, priv now: Option<Link>, priv at:
 priv fn draft_node(mut g: Graph, mut d: Draft, id: str) -> u64 needs { std.sys.Fs } fails { Error } {
     if d.node_at.lookup_str(id) is .Some(i) { return i }
     let node = g.node(id)?
+    let held: u64 = if node is .Some(n) { node_room(n) } else { 0 }
+    hold(mut d.work, DRAFT_ROOM + 2 * id.len() + 2 * held)?
     d.node_at.insert(id.clone(), d.nodes.len())
-    d.nodes.push(DraftNode { id: id.clone(), was: node.clone(), now: node })
+    d.nodes.push(DraftNode { id: id.clone(), was: node.clone(), now: move node })
     d.nodes.len() - 1
 }
 
@@ -49,7 +51,10 @@ priv fn draft_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str) ->
     let (a, b) = (draft_node(mut g, mut d, from)?, draft_node(mut g, mut d, to)?)
     let was = g.link(from, kind, to)?
     let i = d.links.len()
-    d.links.push(DraftLink { was: was.clone(), now: if d.nodes[a].detached || d.nodes[b].detached { .None } else { was } })
+    let held: u64 = if was is .Some(l) { link_room(l) } else { 0 }
+    hold(mut d.work, DRAFT_ROOM + key.len() + 2 * held)?
+    d.links.push(DraftLink { was: was.clone(), now: move was })
+    if d.nodes[a].detached || d.nodes[b].detached { drop_link(mut d, i) }
     d.link_at.insert(key, i)
     d.nodes[a].links.push(i)
     if a != b { d.nodes[b].links.push(i) }
@@ -58,16 +63,31 @@ priv fn draft_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str) ->
 
 /// Deletes a node, and with `detach` its links too. Deleting it again does nothing.
 priv fn drop_node(mut g: Graph, mut d: Draft, i: u64, at: u64, detach: bool) needs { std.sys.Fs } fails { Error } {
-    if d.nodes[i].now is .Some(_) {
-        d.nodes[i].now = .None
+    if std.mem.replace(mut d.nodes[i].now, .None) is .Some(node) {
+        free(mut d.work, node_room(node))
         d.nodes[i].gone = true
         if !detach { d.doomed.push((i, at)) }
     }
     if !detach || d.nodes[i].detached { return }
     d.nodes[i].detached = true
     if d.nodes[i].was is .Some(_) && find_node(g, d.nodes[i].id) is .Some(stored) { count_links_of(mut g, mut d.work, stored)? }
-    for link in d.nodes[i].links.clone() { d.links[link].now = .None }
+    for link in d.nodes[i].links.clone() { drop_link(mut d, link) }
 }
+
+priv fn drop_link(mut d: Draft, i: u64) { if std.mem.replace(mut d.links[i].now, .None) is .Some(link) { free(mut d.work, link_room(link)) } }
+
+/// How much memory a node takes, and a link. They are counted as they come, change and go.
+priv fn node_room(node: Node) -> u64 { NODE_PARTS + node.id.len() + labels_room(node.labels) + props_room(node.props) }
+
+priv fn link_room(link: Link) -> u64 { NODE_PARTS + link.from.len() + link.kind.len() + link.to.len() + props_room(link.props) }
+
+priv fn labels_room(labels: Vec<str>) -> u64 { labels.fold(0u64) { n, label => n + label_room(label) } }
+
+priv fn label_room(label: str) -> u64 { ITEM_ROOM + label.len() }
+
+priv fn props_room(props: Vec<Prop>) -> u64 { props.fold(0u64) { n, prop => n + prop_room(prop) } }
+
+priv fn prop_room(prop: Prop) -> u64 { PROP_ROOM + prop.name.len() + value_room(prop.value) }
 
 /// Counts every link of a node, a few at a time, so that a node with very many is soon too much.
 priv fn count_links_of(mut g: Graph, mut w: Work, node: NodeRef) needs { std.sys.Fs } fails { Error } {
@@ -116,24 +136,37 @@ priv fn has_more_links(mut g: Graph, d: Draft, node: DraftNode) -> bool needs { 
 
 /// Everything that is different now, in an order in which the graph can change: what goes, then nodes,
 /// and then links.
-priv fn changes_in(d: Draft, text: str) -> Vec<Change> fails { TextError } {
+priv fn changes_in(move d: Draft, text: str) -> Vec<Change> fails { Error, TextError } {
     let out: Vec<Change> = []
-    for node in d.nodes { if node.was is .Some(was) && node.now is .None { out.push(.Remove { id: was.id.clone() }) } }
     for node in d.nodes {
-        let .Some(now) = node.now else { continue }
-        if node.was is .Some(was) && same_labels(was.labels, now.labels) && same_props(was.props, now.props) { continue }
-        try { check_node(now)? } catch { e => fail wrong_at(text, node.at, refusal_of(e)) }
-        out.push(.Put(now.clone()))
+        if node.was is .Some(was) && node.now is .None {
+            hold(mut d.work, CHANGE_ROOM + was.id.len())?
+            out.push(.Remove { id: was.id.clone() })
+        }
     }
+    let cut: Vec<Change> = []
     for link in d.links {
         // A link goes together with the nodes at its ends.
-        if link.was is .Some(was) && link.now is .None && is_kept(d, was.from) && is_kept(d, was.to) { out.push(.Disconnect { from: was.from.clone(), kind: was.kind.clone(), to: was.to.clone() }) }
+        if link.was is .Some(was) && link.now is .None && is_kept(d, was.from) && is_kept(d, was.to) {
+            hold(mut d.work, CHANGE_ROOM + was.from.len() + was.kind.len() + was.to.len())?
+            cut.push(.Disconnect { from: was.from.clone(), kind: was.kind.clone(), to: was.to.clone() })
+        }
     }
-    for link in d.links {
-        let .Some(now) = link.now else { continue }
-        if link.was is .Some(was) && same_props(was.props, now.props) { continue }
-        try { let _ = check_props(now.props)? } catch { e => fail wrong_at(text, link.at, refusal_of(e)) }
-        out.push(.Connect(now.clone()))
+    // What is new moves out of the draft, so that nothing long is there once more.
+    for i in 0..d.nodes.len() {
+        let .Some(now) = std.mem.replace(mut d.nodes[i].now, .None) else { continue }
+        if d.nodes[i].was is .Some(was) && same_labels(was.labels, now.labels) && same_props(was.props, now.props) { continue }
+        try { check_node(now)? } catch { e => fail wrong_at(text, d.nodes[i].at, refusal_of(e)) }
+        hold(mut d.work, CHANGE_ROOM)?
+        out.push(.Put(move now))
+    }
+    out.append_move(move cut)
+    for i in 0..d.links.len() {
+        let .Some(now) = std.mem.replace(mut d.links[i].now, .None) else { continue }
+        if d.links[i].was is .Some(was) && same_props(was.props, now.props) { continue }
+        try { let _ = check_props(now.props)? } catch { e => fail wrong_at(text, d.links[i].at, refusal_of(e)) }
+        hold(mut d.work, CHANGE_ROOM)?
+        out.push(.Connect(move now))
     }
     out
 }
@@ -141,16 +174,24 @@ priv fn changes_in(d: Draft, text: str) -> Vec<Change> fails { TextError } {
 /// Whether both hold the same, in any order.
 priv fn same_props(a: Vec<Prop>, b: Vec<Prop>) -> bool {
     if a.len() != b.len() || same_in_order(a, b) { return a.len() == b.len() }
-    let (x, y) = (a.clone(), b.clone())
-    x.sort_by { p, q => p.name.cmp(q.name) }
-    y.sort_by { p, q => p.name.cmp(q.name) }
-    same_in_order(x, y)
+    // Only the places are sorted, because the values can be long.
+    let (x, y) = (by_name(a), by_name(b))
+    for i in 0..a.len() { if !same_prop(a[x[i]], b[y[i]]) { return false } }
+    true
+}
+
+priv fn by_name(props: Vec<Prop>) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..props.len()]
+    out.sort_by { i, j => props[i].name.cmp(props[j].name) }
+    out
 }
 
 priv fn same_in_order(a: Vec<Prop>, b: Vec<Prop>) -> bool {
-    for i in 0..a.len() { if a[i].name != b[i].name || !same_value(a[i].value, b[i].value) { return false } }
+    for i in 0..a.len() { if !same_prop(a[i], b[i]) { return false } }
     true
 }
+
+priv fn same_prop(a: Prop, b: Prop) -> bool { a.name == b.name && same_value(a.value, b.value) }
 
 /// `==` thinks that 0.0 and -0.0 are the same, but the graph keeps them apart.
 priv fn same_value(a: Value, b: Value) -> bool {

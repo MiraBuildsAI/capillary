@@ -31,13 +31,14 @@ priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Option
     let rows: Vec<Vec<Option<Value>>> = [[]]
     if w.route is .Some(route) { rows = g.rows(found_question(mut given, route, w.things, mut scribe.cells)?, options)? }
     let d = Draft { work: work_for(g, options) }
+    for row in rows { hold(mut d.work, row.fold(ITEM_ROOM) { n, cell => n + CELL_ROOM + (if cell is .Some(value) { value_room(value) } else { 0 }) })? }
     for act in acts {
         for row in rows {
             for _ in 0..times_of(row) { apply_act(mut g, mut d, scribe, act, row)? }
         }
     }
     check_doomed(mut g, d, w.text)?
-    changes_in(d, w.text)?
+    changes_in(move d, w.text)?
 }
 
 priv fn note_ids(mut ids: Vec<str>, line: Made) { for node in line.nodes { if node.is_new { ids[node.thing] = node.node.id.clone() } } }
@@ -98,7 +99,7 @@ priv fn apply_act(mut g: Graph, mut d: Draft, s: Scribe, act: Act, row: [Option<
                 }
                 .Link { from, kind, to } => {
                     let i = draft_link(mut g, mut d, from, kind, to)?
-                    d.links[i].now = .None
+                    drop_link(mut d, i)
                 }
             }
         }
@@ -119,6 +120,7 @@ priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Opt
             fail wrong_at(s.text, part.at, if is_merge { "there's already a node with the id ${quoted(id)}, but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first" } else if d.nodes[i].was is .Some(_) { "there's already a node with the id ${quoted(id)}. MERGE finds it when it has these labels and properties, and SET changes it" } else { "this makes the node ${quoted(id)} a second time. CREATE runs once for each row that MATCH finds" })
         }
         if d.nodes[i].gone { fail wrong_at(s.text, part.at, "the node ${quoted(id)} is deleted in the same text, so make the new one in a text of its own") }
+        hold(mut d.work, node_room(part.node))?
         d.nodes[i].now = .Some(part.node.clone())
         d.nodes[i].at = part.at
     }
@@ -126,6 +128,7 @@ priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, row: [Opt
         let .Link { from, kind, to } = held(s, row, part.thing) else { continue }
         let i = draft_link(mut g, mut d, from, kind, to)?
         if d.links[i].now is .Some(_) { fail wrong_at(s.text, part.at, "${quoted(from)} already has a ${quoted(kind)} link to ${quoted(to)}, and there can be only one. ${if is_merge { "Its properties are different, and SET changes those" } else { "MERGE finds it when it has these properties, and SET changes it" }}") }
+        hold(mut d.work, NODE_PARTS + from.len() + kind.len() + to.len() + props_room(part.props))?
         d.links[i].now = .Some(Link { from, kind, to, props: part.props.clone() })
         d.links[i].at = part.at
     }
@@ -167,9 +170,17 @@ priv fn apply_patch(mut g: Graph, mut d: Draft, s: Scribe, patch: Patch, row: [O
             count_work(mut d.work, patch.work * work_for_each(node.labels.len() + node.props.len()))?
             // In a text, `id` always means the one that can't change, so nobody sees that this one would go.
             if patch.clears && node.props.any({ prop => prop.name == "id" }) { fail wrong_at(s.text, patch.at, "${quoted(id)} has a property that is called \"id\", and this would take it away. Write SET ${in_text(s.things[patch.thing].name)} += {...}, and it stays") }
-            patch_props(mut node.props, patch)
-            for label in patch.add_labels { if !node.labels.contains(label) { node.labels.push(label.clone()) } }
-            node.labels = [label.clone() for label in node.labels if !patch.remove_labels.contains(label)]
+            patch_props(mut d.work, mut node.props, patch)?
+            for label in patch.add_labels {
+                if node.labels.contains(label) { continue }
+                hold(mut d.work, label_room(label))?
+                node.labels.push(label.clone())
+            }
+            for label in patch.remove_labels {
+                let .Some(at) = node.labels.find_index({ other => other == label }) else { continue }
+                free(mut d.work, label_room(label))
+                let _ = node.labels.try_remove(at)
+            }
             d.nodes[i].now = .Some(move node)
             d.nodes[i].at = patch.at
         }
@@ -177,19 +188,32 @@ priv fn apply_patch(mut g: Graph, mut d: Draft, s: Scribe, patch: Patch, row: [O
             let i = draft_link(mut g, mut d, from, kind, to)?
             let .Some(link) = std.mem.replace(mut d.links[i].now, .None) else { fail wrong_at(s.text, patch.at, deleted(s, patch.thing)) }
             count_work(mut d.work, patch.work * work_for_each(link.props.len()))?
-            patch_props(mut link.props, patch)
+            patch_props(mut d.work, mut link.props, patch)?
             d.links[i].now = .Some(move link)
             d.links[i].at = patch.at
         }
     }
 }
 
-priv fn patch_props(mut props: Vec<Prop>, patch: Patch) {
-    if patch.clears { props.clear() }
+priv fn patch_props(mut work: Work, mut props: Vec<Prop>, patch: Patch) fails { Error } {
+    if patch.clears {
+        free(mut work, props_room(props))
+        props.clear()
+    }
     for (name, value) in patch.props {
         let at = props.find_index({ prop => prop.name == name })
         if value is .Some(v) {
-            if at is .Some(i) { props[i].value = v.clone() } else { props.push(Prop { name: name.clone(), value: v.clone() }) }
-        } else if at is .Some(i) { let _ = props.try_remove(i) }
+            if at is .Some(i) {
+                hold(mut work, value_room(v))?
+                free(mut work, value_room(props[i].value))
+                props[i].value = v.clone()
+            } else {
+                hold(mut work, PROP_ROOM + name.len() + value_room(v))?
+                props.push(Prop { name: name.clone(), value: v.clone() })
+            }
+        } else if at is .Some(i) {
+            free(mut work, prop_room(props[i]))
+            let _ = props.try_remove(i)
+        }
     }
 }

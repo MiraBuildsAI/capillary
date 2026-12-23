@@ -1,16 +1,21 @@
-/// How much a question may do, and how much it has done.
+/// How much a question may do and keep, and how much it has done.
 namespace capillary
 
-/// Counts what a question looks at, like index entries, nodes and links, or what a text changes.
+/// Counts what a question looks at, like index entries, nodes and links, or what a text changes. Also
+/// counts the memory that this takes.
 priv struct Work {
     priv left: u64
     priv max: u64
+    priv bytes_left: u64
+    priv max_bytes: u64
     /// Room for a value while a filter looks at it, so that it isn't allocated again for each node.
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
     priv sizes: Sizes
 }
 
-priv fn work_for(g: Graph, options: Options) -> Work { Work { left: options.max_visits, max: options.max_visits, sizes: g.sizes.clone() } }
+priv fn work_for(g: Graph, options: Options) -> Work {
+    Work { left: options.max_visits, max: options.max_visits, bytes_left: options.max_bytes, max_bytes: options.max_bytes, sizes: g.sizes.clone() }
+}
 
 /// How much to ask for at once. That's at most one more than what is left, so that finding exactly as
 /// much as the limit allows doesn't fail.
@@ -25,4 +30,79 @@ priv fn spend(mut w: Work, visits: u64) needs { Patience } fails { Error } {
 priv fn count_work(mut w: Work, visits: u64) fails { Error } {
     if visits > w.left { fail .TooManyVisits { max: w.max } }
     w.left -= visits
+}
+
+/// Counts memory that is about to be used.
+@inline
+priv fn hold(mut w: Work, bytes: u64) fails { Error } {
+    if bytes > w.bytes_left { fail .TooManyBytes { max: w.max_bytes } }
+    w.bytes_left -= bytes
+}
+
+/// Gives back memory that was counted before.
+@inline
+priv fn free(mut w: Work, bytes: u64) { w.bytes_left += bytes }
+
+/// The same for something that is used again and again, and keeps the most room it ever needed. `held` is
+/// what was counted for it so far.
+@inline
+priv fn hold_most(mut w: Work, mut held: u64, bytes: u64) fails { Error } {
+    if bytes <= held { return }
+    hold(mut w, bytes - held)?
+    held = bytes
+}
+
+/// Records are read ahead until they have this many bytes. One more record can come on top, and there's
+/// always at least one.
+priv fn read_ahead(w: Work) -> u64 { std.num.max(std.num.min(w.sizes.bytes, w.bytes_left / 8), 1) }
+
+// About how much memory something takes, without the bytes of its texts. That includes its place in a
+// list or a map, which can be half empty, and what every piece of memory costs on top.
+
+/// An answer, while all of them are sorted.
+priv const KEPT_ROOM: u64 = 240
+/// A cell of an answer.
+priv const CELL_ROOM: u64 = 48
+/// A value in a list.
+priv const ITEM_ROOM: u64 = 32
+/// A group, and each column that is added up.
+priv const GROUP_ROOM: u64 = 300
+priv const TOTAL_ROOM: u64 = 300
+/// A value that may count only once.
+priv const SEEN_ROOM: u64 = 112
+/// A decimal number that waits to be added up.
+priv const FLOAT_ROOM: u64 = 40
+/// A node that was reached, and that may have to go on from there.
+priv const NODE_ROOM: u64 = 40
+/// A place in front of a stage, and each of its marks.
+priv const PLACE_ROOM: u64 = 104
+priv const MARK_ROOM: u64 = 16
+
+/// A node or a link in a draft, with where to find it.
+priv const DRAFT_ROOM: u64 = 400
+/// The parts of a node or a link that don't grow, and each property.
+priv const NODE_PARTS: u64 = 48
+priv const PROP_ROOM: u64 = 60
+priv const CHANGE_ROOM: u64 = 160
+
+/// How much memory a stored value takes as a cell.
+priv fn cell_room(stored: [u8]) -> u64 fails { Error } {
+    if stored.len == 0 { return CELL_ROOM }
+    match stored[0] {
+        TEXT => CELL_ROOM + stored.len
+        LIST => {
+            let at: u64 = 1
+            CELL_ROOM + stored.len + read_count(stored, mut at)?.saturating_mul(ITEM_ROOM)
+        }
+        _ => CELL_ROOM
+    }
+}
+
+/// How much memory a value takes besides its own place.
+priv fn value_room(value: Value) -> u64 {
+    match value {
+        .Text(s) => s.len()
+        .List(items) => items.fold(0u64) { n, item => n + ITEM_ROOM + (if item is .Text(s) { s.len() } else { 0 }) }
+        _ => 0
+    }
 }

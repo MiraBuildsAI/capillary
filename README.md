@@ -76,7 +76,7 @@ g.save_json("copy.jsonl")?
 - Questions can filter, sort, skip, limit, count, add up, average and group. Filters work on things and on links.
 - Comparing, like `age > 80`, uses an index, so it doesn't look at everything.
 - A question with a limit and no order stops as soon as it has enough.
-- A question can be given a limit on how much it may look at, or on time. It then fails with an error that says which limit it was.
+- A question can be given a limit on how much it may look at, on memory, or on time. It then fails with an error that says which limit it was. Without one, sorting or grouping a big graph keeps the whole answer in memory.
 - Questions and changes can be written as text. Values are passed next to it, so what a user types can't change a question. What isn't supported is refused with an error that points at the place.
 - `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question will run.
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
@@ -97,7 +97,6 @@ g.save_json("copy.jsonl")?
 - Compare two things in one question with each other, like "friends who are older than Sara".
 - Go on from a thing that an earlier step named, so a question is always one line of steps.
 - Dates with a time of day, and lists inside lists.
-- Limit how much memory a question uses. Sorting or grouping a big graph without a `limit` keeps the whole answer in memory.
 - Sort by an index. Sorting looks at everything that matches, also with a `limit`.
 - Open a graph that another version of capillary made.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
