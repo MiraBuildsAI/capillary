@@ -1,0 +1,211 @@
+/// Cuts the power at every disk write, one after the other, and checks what is left.
+namespace capillary
+
+/// Pieces of two links, and about as little memory for loading as there can be.
+priv fn few_links() -> Sizes { Sizes { piece: 2, piece_bytes: 60, far_props: 12, bytes: 50, sweep: 2 } }
+
+priv fn since(year: i64) -> Vec<Prop> { [Prop { name: "since", value: .Int(year) }] }
+
+priv fn noted(note: str) -> Vec<Prop> { [Prop { name: "note", value: .Text(note.clone()) }] }
+
+/// `hub` has seven links each way, so its lists have several pieces.
+priv fn star() -> Vec<Change> {
+    let out: Vec<Change> = [.Put(Node { id: "hub", labels: ["Star"] })]
+    for i in 0..8 { out.push(.Put(Node { id: "p$i", labels: ["Person"], props: [Prop { name: "n", value: .Int(i.to_i64()) }] })) }
+    for i in 0..7 {
+        out.push(.Connect(Link { from: "hub", kind: "k", to: "p$i", props: since(2000 + i.to_i64()) }))
+        out.push(.Connect(Link { from: "p$i", kind: "k", to: "hub", props: if i % 2 == 0 { noted("longer than what is kept twice") } else { [] } }))
+    }
+    out
+}
+
+/// Edits that cut lists, join them, make them empty, and touch every kind of record.
+priv fn edits() -> Vec<Vec<Change>> {
+    let fill: Vec<Change> = []
+    for i in 0..5 { fill.push(.Put(Node { id: "new$i" })) }
+    for i in 0..5 { fill.push(.Connect(Link { from: "hub", kind: "k", to: "new$i", props: since(1990) })) }
+    fill.push(.Connect(Link { from: "p1", kind: "another", to: "p1" }))
+    let less: Vec<Change> = [.Disconnect { from: "hub", kind: "k", to: "p$i" } for i in 1..6]
+    [
+        move fill
+        [
+            .Put(Node { id: "hub", labels: ["Person", "Moon"], props: [Prop { name: "n", value: .Text("x") }] })
+            .Connect(Link { from: "hub", kind: "k", to: "p3", props: noted("this one is also longer than that") })
+            .Connect(Link { from: "p0", kind: "k", to: "hub" })
+        ]
+        move less
+        [.Remove { id: "hub" }]
+        [
+            .Remove { id: "p2" }
+            .Put(Node { id: "p2", labels: ["Robot"] })
+            .Connect(Link { from: "p2", kind: "k", to: "hub", props: since(1) })
+            .Disconnect { from: "p2", kind: "k", to: "hub" }
+            .Connect(Link { from: "p2", kind: "k", to: "p7", props: since(2) })
+            .Remove { id: "p7" }
+        ]
+    ]
+}
+
+priv fn empty_model() -> Model { Model { nodes: Map.new(), links: [] } }
+
+priv fn seed_star() needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    g.sizes = few_links()
+    g.apply_all(star())?
+}
+
+/// Makes the changes on a disk that is about to fail, or merges the store when there are none. Returns
+/// what went wrong with a graph that stayed open, and whether the changes were reported as written.
+priv fn edit_star(changes: [Change], before: str) -> (bool, str) needs { std.sys.Fs } {
+    let opened = try Graph.open("/g")
+    let g = match move opened {
+        .Ok(g) => move g
+        .Err(_) => return (false, "")
+    }
+    defer g.close_quiet()
+    g.sizes = few_links()
+    let done = if changes.len == 0 {
+        tidy(mut g, std.u64.MAX)
+        let s = g.db.stats()
+        s.mem_entries == 0 && s.level_counts[0] == 0
+    } else { (try g.apply_all(changes)).is_ok() }
+    if done { return (true, "") }
+    // The disk works again. The graph refuses to write now, but it must still know what it knew.
+    let said = match (try faults_in(g)) {
+        .Ok(wrong) => if (try picture_of(g)).ok() == .Some(before.clone()) { wrong.clone() } else { "the open graph changed" }
+        .Err(e) => std.text.show(e)
+    }
+    (false, said)
+}
+
+/// What is in the folder now, after checking all of it.
+priv fn left_behind() -> str needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    let wrong = faults_in(g)?
+    if wrong.is_empty() { picture_of(g)? } else { wrong }
+}
+
+test "power loss at any disk write leaves every kind of edit whole or undone" (seed: u64) {
+    let all = edits()
+    // A merge, which changes nothing that anyone can see.
+    all.push([])
+    for changes in all {
+        let m = empty_model()
+        assert edit_model(mut m, star())
+        let before = picture(m)
+        assert edit_model(mut m, changes)
+        let after = picture(m)
+        let whole: u64 = 0
+        let undone: u64 = 0
+        let finished: u64 = 0
+        // Filling the graph takes about 20 disk writes, an edit 3, and a merge about 15.
+        for at in 16..=45 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                seed_star()?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let (done, wrong) = edit_star(changes, before)
+                assert wrong == ""
+                std.sim.Disk.crash(seed * 100 + at)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let left = left_behind()?
+                assert left == before || left == after
+                assert !done || left == after
+                if done { finished += 1 } else if left == after { whole += 1 } else { undone += 1 }
+            }
+        }
+        // Some were stopped, and in the end the disk failed too late to matter.
+        assert finished > 0 && whole + undone > 0
+    }
+}
+
+/// Rows that need several writes: nodes and links by turns, some of them twice.
+priv fn rows() -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..4 { out.push(.Put(Node { id: "a$i", labels: ["T"], props: since(i.to_i64()) })) }
+    for i in 0..4 { out.push(.Connect(Link { from: "a0", kind: "k", to: "a$i", props: since(i.to_i64()) })) }
+    for i in 0..3 {
+        out.push(.Put(Node { id: "b$i" }))
+        out.push(.Connect(Link { from: "b$i", kind: "k${i % 2}", to: "a0", props: noted("a text that is longer than what is kept twice") }))
+        out.push(.Connect(Link { from: "a0", kind: "k", to: "a1", props: since(1900 + i.to_i64()) }))
+        out.push(.Connect(Link { from: "a0", kind: "k", to: "b$i" }))
+    }
+    out.push(.Put(Node { id: "a0", labels: ["U"] }))
+    out.push(.Connect(Link { from: "a3", kind: "k", to: "a0" }))
+    out
+}
+
+priv fn rows_as_file() -> str {
+    let text = std.bytes.Bytes.new()
+    for row in rows() {
+        match row {
+            .Put(n) => json_node(mut text, n)
+            .Connect(l) => json_link(mut text, l)
+            _ => {}
+        }
+    }
+    text.to_str() ?? ""
+}
+
+/// What the graph can hold after some of the rows, and how many nodes and links those are. A write puts
+/// all nodes that wait before the links, so any number of the first nodes can go with any number of the
+/// first links.
+priv fn some_rows() -> Vec<(str, Loaded)> {
+    let nodes: Vec<Change> = []
+    let links: Vec<Change> = []
+    for row in rows() { if row is .Put(_) { nodes.push(row.clone()) } else { links.push(row.clone()) } }
+    let out: Vec<(str, Loaded)> = []
+    for i in 0..=nodes.len() {
+        let m = empty_model()
+        let _ = edit_model(mut m, nodes.view_of()[0..i])
+        out.push((picture(m), Loaded { nodes: i, links: 0 }))
+        for j in 0..links.len() {
+            if !edit_model(mut m, [links[j].clone()]) { break }
+            out.push((picture(m), Loaded { nodes: i, links: j + 1 }))
+        }
+    }
+    out
+}
+
+/// Loads the file and says how many rows are in the graph for sure, and whether all of it worked.
+priv fn load_rows() -> (Loaded, bool) needs { std.sys.Fs } {
+    let opened = try Graph.open("/g")
+    let g = match move opened {
+        .Ok(g) => move g
+        .Err(_) => return (Loaded {}, false)
+    }
+    defer g.close_quiet()
+    g.sizes = few_links()
+    let got = try load_lines(mut g, "/rows", LoadOptions { memory: 1000 }, 64)
+    match got {
+        .Ok(n) => (n, true)
+        .Err(e) => (e.saved, false)
+    }
+}
+
+test "power loss at any disk write while loading keeps the first rows, and loading again finishes" (seed: u64) {
+    let text = rows_as_file()
+    let all = some_rows()
+    let (whole, every_row) = all[all.len() - 1].clone()
+    let stopped: Set<str> = Set.new()
+    let finished: u64 = 0
+    for at in 1..=90 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.write_text("/rows", text)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let (saved, done) = load_rows()
+            std.sim.Disk.crash(seed * 100 + at)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if !std.sys.Fs.exists("/rows")? { continue }
+            let left = left_behind()?
+            // Rows that are there twice can lead to the same picture in several ways.
+            assert all.any({ some => some.0 == left && some.1.nodes >= saved.nodes && some.1.links >= saved.links })
+            if done { finished += 1 } else { let _ = stopped.insert(left) }
+            assert load_rows() == (every_row, true)
+            assert left_behind()? == whole
+        }
+    }
+    // It was stopped after several different numbers of rows, and not at all in the end.
+    assert stopped.len() > 3 && finished > 0
+}
