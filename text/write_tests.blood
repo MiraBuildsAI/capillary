@@ -19,7 +19,8 @@ priv enum Tweak {
 priv enum Deed {
     Create(Vec<Chain>)
     Merge { chain: Chain, made: Vec<Tweak>, found: Vec<Tweak> }
-    Set(Vec<Tweak>)
+    /// One clause, `SET` or `REMOVE`, that does all of this for a row before it goes on to the next one.
+    Set { tweaks: Vec<Tweak>, removes: bool }
     Delete { names: Vec<str>, detach: bool }
 }
 
@@ -72,8 +73,17 @@ priv fn draw_chain(mut t: std.Tape, p: Palette, mut cast: Cast) -> Chain {
     chain
 }
 
-/// `adds` is for `MERGE`, where labels can't be taken away.
-priv fn draw_tweak(mut t: std.Tape, p: Palette, cast: Cast, adds: bool) -> Tweak {
+/// What `REMOVE` can do that is most like this.
+priv fn taking_away(tweak: Tweak) -> Tweak {
+    match tweak {
+        .Prop { name, prop, .. } => .Prop { name: name.clone(), prop: prop.clone(), value: .None }
+        .Props { name, .. } => .Prop { name: name.clone(), prop: "p", value: .None }
+        .Labels { name, labels, .. } => .Labels { name: name.clone(), labels: labels.clone(), add: false }
+    }
+}
+
+/// Something that `SET` can do.
+priv fn draw_tweak(mut t: std.Tape, p: Palette, cast: Cast) -> Tweak {
     let on_link = !cast.links.is_empty() && (cast.nodes.is_empty() || t.pick(3) == 0)
     let name = if on_link { choose(mut t, cast.links) } else { choose(mut t, cast.nodes) }
     match t.pick(if on_link { 4 } else { 6 }) {
@@ -83,7 +93,7 @@ priv fn draw_tweak(mut t: std.Tape, p: Palette, cast: Cast, adds: bool) -> Tweak
             for prop in ["p", "q"] { if t.bool() { props.push((prop.clone(), if t.pick(3) == 0 { .None } else { .Some(draw_value(mut t, p)) })) } }
             .Props { name, props, keep: t.bool() }
         }
-        _ => .Labels { name, labels: choose(mut t, [["T"], ["U"], ["U", "T"]]), add: adds || t.bool() }
+        _ => .Labels { name, labels: choose(mut t, [["T"], ["U"], ["U", "T"]]), add: true }
     }
 }
 
@@ -96,11 +106,19 @@ priv fn draw_deed(mut t: std.Tape, p: Palette, mut cast: Cast) -> Deed {
     }
     if way < 4 {
         let chain = draw_chain(mut t, p, mut cast)
-        let made: Vec<Tweak> = [draw_tweak(mut t, p, cast, true) for _ in 0..t.pick(2)]
-        let found: Vec<Tweak> = [draw_tweak(mut t, p, cast, true) for _ in 0..t.pick(2)]
+        let made: Vec<Tweak> = [draw_tweak(mut t, p, cast) for _ in 0..t.pick(2)]
+        let found: Vec<Tweak> = [draw_tweak(mut t, p, cast) for _ in 0..t.pick(2)]
         return .Merge { chain, made, found }
     }
-    if way < 7 { return .Set([draw_tweak(mut t, p, cast, false) for _ in 0..1 + t.pick(2)]) }
+    if way < 7 {
+        let removes = t.pick(3) == 0
+        let tweaks: Vec<Tweak> = []
+        for _ in 0..1 + t.pick(3) {
+            let tweak = draw_tweak(mut t, p, cast)
+            if removes { tweaks.push(taking_away(tweak)) } else { tweaks.push(move tweak) }
+        }
+        return .Set { tweaks, removes }
+    }
     let all: Vec<str> = cast.nodes.clone()
     all.append_move(cast.links.clone())
     .Delete { names: [choose(mut t, all) for _ in 0..1 + t.pick(2)], detach: t.bool() }
@@ -138,30 +156,21 @@ priv fn maybe_text(mut t: std.Tape, mut pen: Pen, value: Option<Value>) -> str {
     "$$$name"
 }
 
-/// The tweaks after `SET`. One that only takes something away can be written with `REMOVE` instead.
-priv fn tweaks_text(mut t: std.Tape, mut pen: Pen, tweaks: [Tweak], in_merge: bool) -> str {
-    let out = ""
-    let last = ""
+/// Everything that one `SET` or `REMOVE` does.
+priv fn tweaks_text(mut t: std.Tape, mut pen: Pen, tweaks: [Tweak], removes: bool) -> str {
+    let parts: Vec<str> = []
     for tweak in tweaks {
-        let removes = match tweak {
-            .Prop { value, .. } => !in_merge && value is .None && t.bool()
-            .Props { .. } => false
-            .Labels { add, .. } => !add
-        }
-        let clause = if removes { "REMOVE" } else { "SET" }
-        out.push(if clause == last && t.bool() { ", " } else { " $clause " })
-        last = clause.clone()
-        out.push(match tweak {
+        parts.push(match tweak {
             .Prop { name, prop, value } => if removes { "$name.$prop" } else { "$name.$prop = ${maybe_text(mut t, mut pen, value)}" }
             .Props { name, props, keep } => {
-                let parts: Vec<str> = []
-                for (prop, value) in props { parts.push("$prop: ${maybe_text(mut t, mut pen, value)}") }
-                "$name ${if keep { "+=" } else { "=" }} {${std.text.join(parts, ", ")}}"
+                let items: Vec<str> = []
+                for (prop, value) in props { items.push("$prop: ${maybe_text(mut t, mut pen, value)}") }
+                "$name ${if keep { "+=" } else { "=" }} {${std.text.join(items, ", ")}}"
             }
             .Labels { name, labels, .. } => "$name:${std.text.join(labels, ":")}"
         })
     }
-    out
+    " ${if removes { "REMOVE" } else { "SET" }} ${std.text.join(parts, ", ")}"
 }
 
 priv fn deed_text(mut t: std.Tape, mut pen: Pen, deed: Deed) -> str {
@@ -173,11 +182,11 @@ priv fn deed_text(mut t: std.Tape, mut pen: Pen, deed: Deed) -> str {
         }
         .Merge { chain, made, found } => {
             let out = " MERGE ${chain_text(mut t, mut pen, chain)}"
-            for tweak in made { out.push(" ON CREATE${tweaks_text(mut t, mut pen, [tweak.clone()], true)}") }
-            for tweak in found { out.push(" ON MATCH${tweaks_text(mut t, mut pen, [tweak.clone()], true)}") }
+            for tweak in made { out.push(" ON CREATE${tweaks_text(mut t, mut pen, [tweak.clone()], false)}") }
+            for tweak in found { out.push(" ON MATCH${tweaks_text(mut t, mut pen, [tweak.clone()], false)}") }
             out
         }
-        .Set(tweaks) => tweaks_text(mut t, mut pen, tweaks, false)
+        .Set { tweaks, removes } => tweaks_text(mut t, mut pen, tweaks, removes)
         .Delete { names, detach } => " ${if detach { "DETACH " } else { "" }}DELETE ${std.text.join(names, ", ")}"
     }
 }
@@ -299,7 +308,7 @@ priv fn do_deed(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, deed: Deed) 
             if !is_there && !make_chain(mut s, b, chain) { return false }
             for tweak in (if is_there { found } else { made }) { if !do_tweak(mut s, b, tweak) { return false } }
         }
-        .Set(tweaks) => for tweak in tweaks { if !do_tweak(mut s, b, tweak) { return false } }
+        .Set { tweaks, .. } => for tweak in tweaks { if !do_tweak(mut s, b, tweak) { return false } }
         .Delete { names, detach } => for name in names {
             if b.links.lookup(name) is .Some(key) { cut_link(mut s.m, key); continue }
             let id = known_id(b, name)
@@ -363,14 +372,33 @@ priv fn named_route(mut t: std.Tape, p: Palette, mut cast: Cast) -> Query {
 priv struct Wanted {
     /// Every outcome for the orders that were tried, with `.None` when the text has to be refused.
     priv outcomes: Vec<Option<Model>>
-    /// All orders were tried.
+    /// There can be no other outcome.
     priv is_all: bool
 }
 
+/// Whether something else could happen when the rows come in another order. It says yes when in doubt.
+priv fn needs_order(deeds: [Deed]) -> bool {
+    deeds.any { deed =>
+        match deed {
+            .Merge { .. } => true
+            .Set { tweaks, .. } => tweaks.len() > 1
+            _ => false
+        }
+    }
+}
+
+/// The rows in every order, or in a few when there are too many.
 priv fn orders_of(rows: Vec<Bindings>) -> Vec<Vec<Bindings>> {
     let n = rows.len()
-    let places: Vec<Vec<u64>> = if n == 2 { [[0, 1], [1, 0]] } else if n == 3 { [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] } else { [[i for i in 0..n], [n - 1 - i for i in 0..n], [(i + 1) % n for i in 0..n], [(i + n / 2) % n for i in 0..n]] }
-    if n < 2 { return [rows.clone()] }
+    let places: Vec<Vec<u64>> = [[]]
+    if n > 4 { places = [[i for i in 0..n], [n - 1 - i for i in 0..n], [(i + 1) % n for i in 0..n], [(i + n / 2) % n for i in 0..n]] } else {
+        for i in 0..n {
+            let longer: Vec<Vec<u64>> = []
+            // The next row can go anywhere between the others.
+            for order in places { for at in 0..=i { longer.push([if j < at { order[j] } else if j == at { i } else { order[j - 1] } for j in 0..=i]) } }
+            places = longer
+        }
+    }
     let out: Vec<Vec<Bindings>> = []
     for order in places { out.push([rows[i].clone() for i in order]) }
     out
@@ -394,7 +422,8 @@ priv fn draw_writing(mut t: std.Tape, p: Palette, o: Oracle, mut pen: Pen) -> (s
         text.push(deed_text(mut t, mut pen, deed))
         deeds.push(move deed)
     }
-    (text, Wanted { outcomes: [do_all(o.steps, o.m, order, deeds) for order in orders_of(rows)], is_all: rows.len() < 4 })
+    if !needs_order(deeds) { return (text, Wanted { outcomes: [do_all(o.steps, o.m, rows, deeds)], is_all: true }) }
+    (text, Wanted { outcomes: [do_all(o.steps, o.m, order, deeds) for order in orders_of(rows)], is_all: rows.len() < 5 })
 }
 
 priv fn links_of(trail: Trail) -> Map<str, (str, str, str)> {
@@ -443,12 +472,10 @@ priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> need
         let pen = Pen {}
         let (text, wanted) = draw_writing(mut t, p, o, mut pen)
         let said = "$text\n${std.text.show(pen.params)}\n${std.text.show(o.m)}"
-        // With many rows and different outcomes, there may be others that weren't tried.
         let first = calm_or_not(wanted.outcomes[0])
-        let is_sure = wanted.is_all || wanted.outcomes.all({ outcome => calm_or_not(outcome) == first })
         let changes: Option<Vec<Change>> = try { .Some(g.write(text, pen.params)?) } catch {
             TextError { why, .. } => {
-                if is_sure && !wanted.outcomes.any({ outcome => outcome is .None }) { return .Some("refused: $why\n$said") }
+                if wanted.is_all && !wanted.outcomes.any({ outcome => outcome is .None }) { return .Some("refused: $why\n$said") }
                 .None
             }
             e => fail e
@@ -457,7 +484,7 @@ priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> need
             let copy = o.m.clone()
             if !edit_model(mut copy, list) { return .Some("changes that don't work: ${std.text.show(list)}\n$said") }
             let got = calm(copy)
-            if is_sure && !wanted.outcomes.any({ outcome => calm_or_not(outcome) == got }) { return .Some("got: ${more_in(got, first)}\nnot: ${more_in(first, got)}\n$said") }
+            if wanted.is_all && !wanted.outcomes.any({ outcome => calm_or_not(outcome) == got }) { return .Some("got: ${more_in(got, first)}\nnot: ${more_in(first, got)}\n$said") }
             if list.is_empty() != (calm(o.m) == got) { return .Some("${list.len()} changes\n$said") }
             o.m = copy
             counts[if list.is_empty() { 1 } else { 0 }] += 1
