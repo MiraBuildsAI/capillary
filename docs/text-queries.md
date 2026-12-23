@@ -443,6 +443,8 @@ Gives a row for each way to get there.
 
 A question starts at the end that looks like less work, which isn't always the end that is written first. The answers are the same. It decides that from the number of nodes at both ends and the first two links from there, so it's a guess and can be wrong. In a small graph like this one it makes no difference, so there it always starts where the text does.
 
+A question that sorts by a property and has a `LIMIT` can go through the index of that property in order. Then the first line says so, like `Goes through the index of "age" in order, until there are enough answers.`
+
 ## Asking again
 
 A text that is used often can be read once:

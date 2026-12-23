@@ -1,0 +1,276 @@
+/// Goes through the nodes in the order of an index, when a question sorts by that property and only wants the first
+/// few answers. Then it can stop as soon as nothing that comes later can be among them.
+namespace capillary
+
+/// How a question can do that.
+priv struct InOrder {
+    /// The property, its place among those whose index is known, and the part of the index to go through.
+    priv name: str
+    priv at: u64
+    priv range: Range
+    priv down: bool
+    /// The tests of the first stage that this part of the index answers.
+    priv answered: Vec<u64>
+    /// Every node that the question may want has the property.
+    priv is_all: bool
+    /// Nothing else has to be read to know that a node is an answer.
+    priv is_free: bool
+    /// Whether nodes with the same value go by their ids then, and if they do that backwards.
+    priv by_id: Option<bool>
+    /// After so many entries without enough answers, reading all nodes takes less time.
+    priv most: u64
+}
+
+/// The property that a question sorts by before anything else, and whether it goes down. Nothing when the
+/// question can't use its index, whatever is in the graph.
+priv fn sorts_first(plan: Plan) -> Option<(str, bool)> {
+    let out: view Output = plan.output
+    if plan.early || out.order.is_empty() || out.end == std.u64.MAX || out.shape is .Groups || plan.is_turned || plan.ahead is .Some(_) { return .None }
+    let first: view Part = out.parts[out.order[0].part]
+    let .Prop(name) = first.field else { return .None }
+    // It has to be a property of the nodes that the walk starts from.
+    let is_first = if plan.stages.len() == 1 { first.source == 0 } else { first.source == 1 && plan.stages[0].names > 0 }
+    if !is_first || plan.entry.named_by is .Some(_) || plan.entry.finders.any({ f => !f.name.is_empty() && f.name != name }) { return .None }
+    .Some((name.clone(), out.order[0].down))
+}
+
+/// Finds out whether going through an index is less work, or possible at all.
+priv fn in_order(mut g: Graph, plan: Plan) -> Option<InOrder> needs { std.sys.Fs, Patience } fails { Error } {
+    if g.sizes.by_index == .Some(false) { return .None }
+    let .Some((name, down)) = sorts_first(plan) else { return .None }
+    let out: view Output = plan.output
+    // The label that the fewest nodes have says how many there are to choose from.
+    let nodes = g.ids.nodes
+    for t in plan.stages[0].tests { if t is .Labelled { label, known } { nodes = std.num.min(nodes, if known is .Nothing { count_labelled(g, known_label(g, label)) } else { count_labelled(g, known) }) } }
+    if g.sizes.by_index is .None && out.end.saturating_mul(8) > nodes { return .None }
+    let .Some(at) = learn_stretches(mut g, name)? else { return .None }
+    let total = g.sorted.by_name.values_view()[at].total
+    let range = prop_range(name)
+    let answered: Vec<u64> = []
+    let is_needed: bool = false
+    for f in plan.entry.finders {
+        if f.name != name { continue }
+        range = f.range.clone()
+        answered = f.answers.clone()
+        is_needed = true
+    }
+    // Nodes without the property come first going down, and last going up.
+    let is_all = is_needed || total == g.ids.nodes
+    if !is_all && down {
+        for t in plan.stages[0].tests { if t is .Labelled { label, .. } && !is_all { is_all = is_on_all(mut g, at, name, label)? } }
+        if !is_all { return .None }
+    }
+    if !is_all && total < out.end { return .None }
+    let is_quick: bool = plan.stages.len() == 1 && plan.after is .None
+    let is_free = is_quick
+    for t in 0..plan.stages[0].tests.len() {
+        if answered.contains(t) { continue }
+        is_quick = is_quick && is_about_names(plan.stages[0].tests[t])
+        is_free = is_free && is_about_names(plan.stages[0].tests[t]) && !needs_record(plan.stages[0].tests[t])
+    }
+    let by_id: Option<bool> = if out.order.len() == 1 { .Some(false) } else if out.parts[out.order[1].part].field is .Id && out.parts[out.order[1].part].source == 0 { .Some(out.order[1].down) } else { .None }
+    .Some(InOrder { name, at, range, down, answered, is_all, is_free, by_id, most: if is_quick { nodes } else { nodes / g.sizes.few_sorted } })
+}
+
+/// Whether a test only asks for ids and labels, which are in memory unless there's too much of them.
+priv fn is_about_names(t: Test) -> bool {
+    match t {
+        .Id(_) | .Labelled { .. } => true
+        .All(ts) | .Any(ts) => ts.all({ inner => is_about_names(inner) })
+        .Not(inner) => is_about_names(inner)
+        _ => false
+    }
+}
+
+/// Entries in a stretch of the index, with the place where each other value begins.
+priv struct Runs {
+    priv hits: Vec<Hit> = []
+    priv starts: Vec<u64> = []
+    /// The lowest and the highest value, which can go on in the stretch before this one or after it.
+    priv low: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv high: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The nodes that were found and wait to be looked at.
+priv struct Found {
+    priv waiting: Vec<Hit> = []
+    /// How many of those are answers for sure.
+    priv sure: u64 = 0
+    /// Nodes that share the value it's at, when only the first of them by id can be answers, and the last of those
+    /// that are still needed.
+    priv tied: Vec<IdStart> = []
+    priv worst: Option<IdStart> = .None
+    /// How many entries went by.
+    priv entries: u64 = 0
+    /// How many nodes to look at together, when that says whether they are answers.
+    priv target: u64
+    priv held: u64 = 0
+}
+
+/// Goes through the index until there are enough answers. Returns false when that would take too long, or when
+/// nodes without the property are among them. Then nothing has happened, and the question starts again. The
+/// visits so far don't count in that case, because there were fewer than it takes now.
+priv fn start_in_order(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let (left, bytes_left) = (w.work.left, w.work.bytes_left)
+    let q = Found { target: plan.output.end }
+    if go_in_order(mut g, plan, mut w, s, mut q)? {
+        free(mut w.work, q.held)
+        return true
+    }
+    w.answer = Answer {}
+    w.work.left = left
+    w.work.bytes_left = bytes_left
+    false
+}
+
+priv fn go_in_order(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    // Nothing is between 5 and 3.
+    if is_done(s.range) { return true }
+    let runs = Runs {}
+    let value = std.bytes.Bytes.new()
+    let is_open: bool = false
+    let first = stretch_of(g.sorted.by_name.values_view()[s.at], s.range.from.view_of())
+    let last = stretch_of(g.sorted.by_name.values_view()[s.at], s.range.to.view_of())
+    for n in 0..=last - first {
+        let i = if s.down { last - n } else { first + n }
+        if g.sorted.by_name.values_view()[s.at].counts[i] == 0 { continue }
+        let ranges = stretch_ranges(g, s.name, g.sorted.by_name.values_view()[s.at], i)?
+        if s.down { ranges.reverse() }
+        for range in move ranges {
+            narrow(mut range, s.range)
+            read_runs(g, move range, mut runs)?
+            hold_most(mut w.work, mut q.held, (runs.hits.len() + q.waiting.len() + q.tied.len()) * HIT_ROOM)?
+            for r in 0..runs.starts.len() {
+                let at = if s.down { runs.starts.len() - 1 - r } else { r }
+                let goes_on = is_open && r == 0 && std.bytes.eq(value, if s.down { runs.high } else { runs.low })
+                if is_open && !goes_on && end_run(mut g, plan, mut w, s, mut q)? { return true }
+                is_open = true
+                let hits = runs.hits.view_of()[runs.starts[at]..if at + 1 < runs.starts.len() { runs.starts[at + 1] } else { runs.hits.len() }]
+                q.entries += hits.len
+                if q.entries > s.most { return false }
+                count_work(mut w.work, hits.len)?
+                add_run(mut g, plan, mut w, s, mut q, hits)?
+            }
+            if runs.starts.is_empty() { continue }
+            value.clear()
+            value.push_bytes(if s.down { runs.low.view_of() } else { runs.high.view_of() })
+            Patience.check()?
+        }
+    }
+    if is_open && end_run(mut g, plan, mut w, s, mut q)? { return true }
+    look_at_found(mut g, plan, mut w, s, mut q)?
+    s.is_all || w.answer.len >= plan.output.end
+}
+
+/// Reads the entries of a range.
+priv fn read_runs(g: Graph, move range: Range, mut into: Runs) needs { std.sys.Fs } fails { Error } {
+    into.hits.clear()
+    into.starts.clear()
+    into.low.clear()
+    into.high.clear()
+    let head = range.value_at
+    let end = range.to.clone()
+    let _ = sweep(g, mut range, end.view_of(), std.u64.MAX, { k, _ => try {
+        let node = node_found(k)?
+        if k.len < head + AFTER_VALUE { fail damaged("index") }
+        let value = k[head..k.len - AFTER_VALUE]
+        if into.starts.is_empty() || !std.bytes.eq(into.high, value) {
+            if into.starts.is_empty() { into.low.push_bytes(value) }
+            into.starts.push(into.hits.len())
+            into.high.clear()
+            into.high.push_bytes(value)
+        }
+        into.hits.push(Hit { node, sure: value.len < MAX_INDEXED })
+        true
+    } })?
+    check_hits(g, into.hits, 0)?
+}
+
+/// Adds nodes that share a value.
+priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found, hits: [Hit]) needs { std.sys.Fs, Patience } fails { Error } {
+    let need = plan.output.end.saturating_sub(w.answer.len.saturating_add(q.sure))
+    for hit in hits {
+        if s.is_free && !is_named_right(g, mut w.work, plan.stages[0].tests, s.answered, hit.node)? { continue }
+        // Values that share a cut off key aren't the same.
+        if s.is_free && hit.sure && s.by_id is .Some(down) {
+            let start = IdStart { start: eight_bytes(id_bytes(g.ids, hit.node), 0), node: hit.node }
+            if q.worst is .Some(worst) && !(by_ids(g, start, worst, down) is .Less) { continue }
+            q.tied.push(start)
+            if q.tied.len() >= need.saturating_mul(2).saturating_add(FEW_TIED) { keep_first(g, mut q, need, down)? }
+        } else {
+            q.waiting.push(hit)
+            if s.is_free && hit.sure { q.sure += 1 }
+        }
+    }
+    hold_most(mut w.work, mut q.held, (hits.len + q.waiting.len() + q.tied.len()) * HIT_ROOM)?
+    if q.waiting.len() >= g.sizes.batch { look_at_found(mut g, plan, mut w, s, mut q)? }
+}
+
+/// Whether a node passes the tests that nothing answered yet, all of them about ids and labels.
+priv fn is_named_right(g: Graph, mut work: Work, tests: [Test], answered: [u64], node: NodeRef) -> bool needs { Patience } fails { Error } {
+    for t in 0..tests.len { if !answered.any({ a => a == t }) && look(g, mut work, tests[t], node, only_props(b""))? != .Some(true) { return false } }
+    true
+}
+
+/// Called after the last node with some value. Returns true when no other node can be among the first answers.
+priv fn end_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let end = plan.output.end
+    if !q.tied.is_empty() {
+        keep_first(g, mut q, end.saturating_sub(w.answer.len.saturating_add(q.sure)), s.by_id == .Some(true))?
+        q.sure += q.tied.len()
+        for tied in q.tied { q.waiting.push(Hit { node: tied.node, sure: true }) }
+        q.tied.clear()
+        q.worst = .None
+    }
+    if !s.is_free && q.waiting.len() >= q.target {
+        look_at_found(mut g, plan, mut w, s, mut q)?
+        // Few of them were answers, so it looks at more of them next time.
+        q.target = q.target.saturating_mul(2)
+    }
+    if w.answer.len.saturating_add(q.sure) < end { return false }
+    look_at_found(mut g, plan, mut w, s, mut q)?
+    true
+}
+
+/// Keeps only the first `n` of the nodes that share a value.
+priv fn keep_first(g: Graph, mut q: Found, n: u64, down: bool) needs { Patience } fails { Error } {
+    if q.tied.len() <= n { return }
+    Patience.check()?
+    q.tied.sort_by { a, b => by_ids(g, a, b, down) }
+    q.tied.truncate(n)
+    if n > 0 { q.worst = .Some(q.tied[n - 1]) }
+}
+
+@inline
+priv fn by_ids(g: Graph, a: IdStart, b: IdStart, down: bool) -> std.Ordering {
+    let order = if a.start != b.start { a.start.cmp(b.start) } else { std.bytes.cmp(id_bytes(g.ids, a.node), id_bytes(g.ids, b.node)) }
+    if down { order.reverse() } else { order }
+}
+
+/// How many nodes with the same value may wait beyond twice as many as are needed.
+priv const FEW_TIED: u64 = 64
+
+/// Sends the nodes that wait through the whole question. An entry in the index and the record of its node are
+/// one visit together.
+priv fn look_at_found(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found) needs { std.sys.Fs, Patience } fails { Error } {
+    let order = Vec.with_capacity<u64>(q.waiting.len())
+    for hit in q.waiting { order.push(hit.node.number.to_u64() << 1 | (if hit.sure { 1 } else { 0 })) }
+    order.sort_u64()
+    q.waiting.clear()
+    q.sure = 0
+    let from: u64 = 0
+    while from < order.len() {
+        let to = std.num.min(from + g.sizes.batch, order.len())
+        let batch = Batch { is_counted: true }
+        for n in order.view_of()[from..to] {
+            batch.nodes.push(NodeRef { number: (n >> 1).to_u32() })
+            batch.ways.push(1)
+            batch.unsure.push(n & 1 == 0)
+        }
+        if batch.unsure.all({ is_unsure => !is_unsure }) { batch.unsure.clear() }
+        let _ = pass(mut g, plan, mut w, 0, s.answered, move batch)?
+        from = to
+    }
+    let _ = search(mut g, plan, mut w, 0)?
+    for i in 1..plan.stages.len() { let _ = drain(mut g, plan, mut w, i)? }
+}

@@ -256,7 +256,20 @@ priv fn draw_query(mut t: std.Tape, p: Palette) -> Query {
         let by = if !in_groups { draw_column(mut t, names, false) } else if t.bool() || q.columns.is_empty() { draw_column(mut t, names, true) } else { choose(mut t, q.columns) }
         q.order.push(Order { by, down: t.bool() })
     }
+    // An index can only help when a question sorts by a property of its first node, so that comes up more often.
+    if !in_groups && t.pick(3) == 0 { q.order = draw_index_order(mut t, names) }
     q
+}
+
+priv fn draw_index_order(mut t: std.Tape, names: [(str, bool)]) -> Vec<Order> {
+    let of = if names.len > 0 && !names[0].1 && t.pick(3) > 0 { names[0].0.clone() } else { "" }
+    let out = [Order { by: Column { of: of.clone(), field: .Prop(choose(mut t, ["p", "p", "n", "pp"])) }, down: t.bool() }]
+    match t.pick(4) {
+        0 => out.push(Order { by: Column { of, field: .Id }, down: t.bool() })
+        1 => out.push(Order { by: draw_column(mut t, names, false), down: t.bool() })
+        _ => {}
+    }
+    out
 }
 
 /// One way of getting to a node, with what was named on the way.
@@ -614,11 +627,19 @@ priv fn check_visits(mut g: Graph, q: Query) -> Option<str> needs { std.sys.Fs }
     let all = most_too_few(mut g, q)?
     g.sizes.weighs = weighs
     if (few ?? 0) > (all ?? 0) { return .Some("${std.text.show(few)} visits are too few, but ${std.text.show(all)} by following: ${std.json.encode(q)}") }
-    // It takes as many the first time that it asks for a label.
+    // Neither does going through an index in order.
+    let by_index = g.sizes.by_index
+    g.sizes.by_index = .Some(false)
+    let slow = most_too_few(mut g, q)?
+    g.sizes.by_index = by_index
+    if (few ?? 0) > (slow ?? 0) { return .Some("${std.text.show(few)} visits are too few, but ${std.text.show(slow)} without an index: ${std.json.encode(q)}") }
+    // It takes as many the first time that it asks for a label, or sorts by a property.
     g.labels = Labels {}
+    g.sorted = Sorted {}
     let first = try g.rows(q, Options { max_visits: few ?? 0 })
     if few is .Some(_) && first.is_ok() { return .Some("${std.text.show(few)} visits are enough the first time: ${std.json.encode(q)}") }
     g.labels = Labels {}
+    g.sorted = Sorted {}
     first = try g.rows(q, Options { max_visits: (few ?? 0) + 1 })
     if first is .Err(_) { return .Some("${std.text.show(few)} and one more visits are too few the first time: ${std.json.encode(q)}") }
     let .Some(max) = few else { return .None }

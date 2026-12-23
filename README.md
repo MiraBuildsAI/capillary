@@ -75,6 +75,7 @@ g.save_json("copy.jsonl")?
 - Links have a kind and properties, and can be followed forwards, backwards or both at once.
 - Questions can filter, sort, skip, limit, count, add up, average and group. Filters work on things and on links.
 - Comparing, like `age > 80`, uses an index, so it doesn't look at everything.
+- Sorting by a property and asking for the first few uses that index too, and stops once it has enough. Things without the property come first when sorting down, so ask for those that have it, with `.Has("age")` or `p.age IS NOT NULL`, unless all have it.
 - A question with a limit and no order stops as soon as it has enough.
 - A question can be given a limit on how much it may look at, on memory, or on time. It then fails with an error that says which limit it was. Without one, sorting or grouping a big graph keeps the whole answer in memory.
 - Questions and changes can be written as text. Values are passed next to it, so what a user types can't change a question. What isn't supported is refused with an error that points at the place.
@@ -85,7 +86,7 @@ g.save_json("copy.jsonl")?
 - You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
-- The ids of all things are kept in memory while a graph is open. With a million short ids that takes 38 MB, and opening the graph takes 0.2 s. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
+- The ids of all things are kept in memory while a graph is open. With a million short ids that takes 38 MB, and opening the graph takes 0.2 s. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB. For each property that a question sorts by, it also keeps up to 4,096 places in its index, and at most 64 MB for all of them.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 
@@ -97,7 +98,6 @@ g.save_json("copy.jsonl")?
 - Compare two things in one question with each other, like "friends who are older than Sara".
 - Go on from a thing that an earlier step named, so a question is always one line of steps.
 - Dates with a time of day, and lists inside lists.
-- Sort by an index. Sorting looks at everything that matches, also with a `limit`.
 - Open a graph that another version of capillary made.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files.

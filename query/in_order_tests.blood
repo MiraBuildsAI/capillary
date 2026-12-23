@@ -1,0 +1,175 @@
+/// Checks questions that go through an index in order. What they find is compared with reading every node, and
+/// how much they look at is counted.
+namespace capillary
+
+/// 3000 nodes. Nine in ten have a rank, and 21 share each one. Those with `Some` all have one. The texts are too long
+/// for the index, and only differ after the part that fits.
+priv fn ranked() -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    let start = "x".repeat(300)
+    let changes: Vec<Change> = []
+    for i in 0..3000 {
+        let n = Node { id: "n${1000 + i}", labels: if i % 5 == 3 { ["All", "Some"] } else { ["All"] } }
+        if i % 10 != 0 { n.props.push(prop("rank", .Int((i * 7 % 129).to_i64()))) }
+        n.props.push(prop("text", .Text("$start${i * 11 % 100}")))
+        n.props.push(prop("same", .Int(1)))
+        changes.push(.Put(move n))
+    }
+    g.apply_all(changes)?
+    g
+}
+
+/// How many visits the question needs, once its answer is the same as without an index.
+priv fn visits_in_order(mut g: Graph, q: Query) -> u64 needs { std.sys.Fs } fails { Error } {
+    let got = g.rows(q)?
+    let was = g.sizes.by_index
+    g.sizes.by_index = .Some(false)
+    assert g.rows(q)? == got
+    g.sizes.by_index = was
+    (most_too_few(mut g, q)? ?? 0) + 1
+}
+
+priv fn in_index(name: str, down: bool) -> str { "Goes through the index of \"$name\" ${if down { "backwards" } else { "in order" }}, until there are enough answers." }
+
+test "the first few come from the index" {
+    provide { std.sys.MemFs } {
+        let g = ranked()?
+        defer g.close_quiet()
+        let all = Query.all("All")
+        // Everyone with the same rank goes by, and nothing after them.
+        assert visits_in_order(mut g, all.clone().sort("rank").limit(5))? == 21
+        assert visits_in_order(mut g, all.clone().sort("rank").skip(20).limit(5))? == 42
+        assert visits_in_order(mut g, all.clone().sort("rank").sort_down_by(.id()).limit(5))? == 21
+        assert visits_in_order(mut g, all.clone().sort("rank").sort("text").limit(5))? == 21
+        // Those without a rank would come first.
+        assert visits_in_order(mut g, all.clone().sort_down("rank").limit(5))? == 3000
+        assert visits_in_order(mut g, all.clone().keep(.Has("rank")).sort_down("rank").limit(5))? == 20
+        assert visits_in_order(mut g, all.clone().keep(.AtMost("rank", .Int(50))).sort_down("rank").limit(5))? == 21
+        // Nothing is between these.
+        assert visits_in_order(mut g, all.clone().keep(Filter.between("rank", .Int(50), .Int(40))).sort("rank").limit(5))? == 1
+        // All of these share an entry in the index, but the texts aren't the same.
+        assert visits_in_order(mut g, all.clone().sort("text").limit(5))? == 3000
+        assert visits_in_order(mut g, all.sort_down("same").limit(5))? == 3000
+        assert faults_in(g)? == ""
+    }
+}
+
+test "a label can say that nobody comes before the index" {
+    provide { std.sys.MemFs } {
+        let g = ranked()?
+        defer g.close_quiet()
+        let some = Query.all("Some").sort_down("rank").limit(5)
+        assert g.explain(some)?[0] == in_index("rank", true)
+        assert visits_in_order(mut g, some)? == 41
+        assert faults_in(g)? == ""
+        g.apply(.Put(Node { id: "n1003", labels: ["Some"] }))?
+        assert g.explain(some)?[0] == "Finds 600 nodes by their label."
+        assert g.ask(some)?[0] == "n1003"
+        g.apply(.Put(Node { id: "n1003", labels: ["All"] }))?
+        assert g.explain(some)?[0] == in_index("rank", true)
+        assert faults_in(g)? == ""
+        // Labels that no node has aren't kept, and of the others only so many.
+        let labels: Vec<str> = ["L$i" for i in 0..100]
+        g.apply(.Put(Node { id: "n1001", labels: labels.clone(), props: [prop("rank", .Int(5))] }))?
+        for i in 0..100 { assert g.ask(Query.all("none $i").sort_down("rank").limit(1))? == [] }
+        g.sizes.by_index = .Some(true)
+        for label in labels { assert g.ask(Query.all(label).sort_down("rank").limit(1))? == ["n1001"] }
+        assert g.sorted.by_name.values_view()[0].among.len() == MOST_AMONG
+        assert faults_in(g)? == ""
+    }
+}
+
+test "a question sorts by an index only when that says enough" {
+    provide { std.sys.MemFs } {
+        let g = ranked()?
+        defer g.close_quiet()
+        let links: Vec<Change> = [link("n${1000 + i}", "likes", "n1001", []) for i in 0..3000]
+        g.apply_all(links)?
+        let all = Query.all("All")
+        assert g.explain(all.clone().sort("rank").limit(5))? == [in_index("rank", false), "Gives a row for each way to get there, sorts them, and gives at most 5."]
+        // Many are asked for, nothing says how many, or it sorts by something else.
+        for q in [all.clone().sort("rank").limit(400), all.clone().sort("rank"), all.clone().sort("none").limit(5), all.clone().sort_by(.id()).sort("rank").limit(5)] {
+            assert g.explain(q)?[0] == "Reads all 3000 nodes."
+        }
+        // Most nodes have one of these texts, so the first few are found soon.
+        assert visits_in_order(mut g, all.clone().keep(.Not(.Contains("text", "x7"))).sort("rank").limit(5))? == 21
+        // One in a hundred has this one. It gives up then, and that doesn't count.
+        let rare = all.clone().keep(.Contains("text", "x77")).sort("rank").limit(5)
+        assert g.explain(rare)?[0] == in_index("rank", false)
+        assert visits_in_order(mut g, rare)? == 3000
+        // The rows for one node come one after the other, however many there are.
+        let likes = all.named("a").out("likes").sort_by(Column { of: "a", field: .Prop("rank") }).limit(5)
+        assert g.explain(likes)?[0] == in_index("rank", false)
+        assert visits_in_order(mut g, likes)? < 100
+        assert faults_in(g)? == ""
+    }
+}
+
+test "reading an index goes on where the time ran out" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = ranked()?
+        defer g.close_quiet()
+        g.sizes.entries = 100
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let q = Query.all("Some").sort_down("rank").limit(5)
+        let tries: u64 = 0
+        while (try g.rows_within(q, std.time.millis(8))) is .Err(e) {
+            assert e is .OutOfTime { .. }
+            tries += 1
+            assert tries < 30
+            // What a write does to the part that wasn't read yet is found when that's read.
+            g.apply(.Put(Node { id: "n${1000 + tries * 5}", labels: ["All"], props: [prop("rank", .Int((tries * 50 % 129).to_i64()))] }))?
+            g.apply(.Remove { id: "n${1001 + tries * 5}" })?
+            assert faults_in(g)? == ""
+        }
+        assert tries > 3
+        std.sys.Clock.Test.set_step(std.time.millis(0))
+        let got = g.rows(q)?
+        g.sizes.by_index = .Some(false)
+        assert g.rows(q)? == got
+    }
+}
+
+test "what is known about an index takes only so much memory" {
+    provide { std.sys.MemFs } {
+        let g = ranked()?
+        defer g.close_quiet()
+        g.sizes.by_index = .Some(true)
+        g.sizes.entries = 50
+        g.sizes.stretch = 10
+        g.sizes.stretches = 100
+        let first = Query.all("All").sort("rank").limit(3)
+        let visits = visits_in_order(mut g, first)?
+        assert g.sorted.by_name.values_view()[0].starts.len() <= 100
+        assert g.sorted.by_name.values_view()[0].starts.len() > 30
+        // Both have to make do with less then. One long stretch is read in several parts.
+        g.sizes.stretch_bytes = 100
+        assert visits_in_order(mut g, Query.all("All").sort("same").limit(3))? == 3000
+        for s in g.sorted.by_name.values_view() { assert s.starts.len() == 1 }
+        assert visits_in_order(mut g, first)? == visits
+        assert visits_in_order(mut g, Query.all("Some").sort_down("rank").limit(5))? == 41
+        assert faults_in(g)? == ""
+    }
+}
+
+test "stretches of an index that got long are cut again" {
+    provide { std.sys.MemFs } {
+        let g = ranked()?
+        defer g.close_quiet()
+        let q = Query.all("All").keep(.Has("rank")).sort_down("rank").limit(5)
+        assert visits_in_order(mut g, q)? == 20
+        let before = g.sorted.by_name.values_view()[0].starts.len()
+        let more: Vec<Change> = [.Put(Node { id: "m$i", labels: ["All"], props: [prop("rank", .Int((i % 5).to_i64()))] }) for i in 0..5000]
+        g.apply_all(more)?
+        assert g.sorted.by_name.values_view()[0].is_uneven
+        assert faults_in(g)? == ""
+        assert visits_in_order(mut g, q)? == 20
+        assert g.sorted.by_name.values_view()[0].starts.len() > before + 9
+        assert faults_in(g)? == ""
+        let gone: Vec<Change> = [.Remove { id: "m$i" } for i in 0..5000]
+        g.apply_all(gone)?
+        assert visits_in_order(mut g, q)? == 20
+        assert faults_in(g)? == ""
+    }
+}
