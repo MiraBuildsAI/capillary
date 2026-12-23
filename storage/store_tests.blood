@@ -1,0 +1,297 @@
+namespace capillary
+
+priv fn error_of(move got: Result<(), Error>) -> Option<Error> { got.err() }
+
+priv fn number_of(g: Graph, id: str) -> u32 { if find_node(g, id) is .Some(node) { node.number } else { 0 } }
+
+test "a number is never given out twice, also after closing" {
+    provide { std.sys.MemFs } {
+        let last: u32 = 0
+        let kind: u32 = 0
+        for _ in 0..4 {
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            // The same id each time, so nothing else could tell an old node from a new one.
+            for _ in 0..2 {
+                g.apply_all([.Put(Node { id: "a" }), .Put(Node { id: "b" }), .Connect(Link { from: "a", kind: "k", to: "b" })])?
+                assert number_of(g, "a") > last && number_of(g, "b") > number_of(g, "a")
+                last = number_of(g, "b")
+                let .Some(k) = find_kind(g, "k") else { assert false; return }
+                assert k.number > kind
+                kind = k.number
+                g.apply_all([.Remove { id: "a" }, .Remove { id: "b" }])?
+                assert faults_in(g)? == "" && tags_in(g)? == "cv"
+            }
+        }
+    }
+}
+
+test "removing a node and adding it again in one list gives it a new number" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "a" }), .Put(Node { id: "b" }), .Connect(Link { from: "a", kind: "k", to: "b" })])?
+        let before = number_of(g, "a")
+        g.apply_all([.Remove { id: "a" }, .Put(Node { id: "a" }), .Connect(Link { from: "b", kind: "k", to: "a" })])?
+        assert number_of(g, "a") > before
+        assert g.targets("a", "k")?.is_empty() && g.sources("a", "k")? == ["b"]
+        assert faults_in(g)? == ""
+    }
+}
+
+test "running out of numbers is an error, and changes nothing" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        g.next_node = LAST_PIECE - 2
+        g.next_kind = LAST_PIECE - 1
+        // The highest numbers work like any other.
+        g.apply_all([.Put(Node { id: "x" }), .Put(Node { id: "y" }), .Connect(Link { from: "x", kind: "last", to: "y", props: since(1) }), .Connect(Link { from: "a", kind: "last", to: "y" })])?
+        assert number_of(g, "y") == LAST_PIECE - 1
+        assert g.sources("y", "last")? == ["a", "x"]
+        let before = picture_of(g)?
+        assert error_of(try g.put("z", "T")) == .Some(.OutOfNumbers { what: "node" })
+        assert error_of(try g.connect("a", "more", "x")) == .Some(.OutOfNumbers { what: "kind of link" })
+        assert error_of(try g.apply_all([.Remove { id: "x" }, .Put(Node { id: "x" })])) == .Some(.OutOfNumbers { what: "node" })
+        assert picture_of(g)? == before && faults_in(g)? == ""
+        // What needs no new number still works.
+        g.put("a", "U")?
+        g.connect("y", "last", "a")?
+        g.apply(.Remove { id: "y" })?
+        assert faults_in(g)? == ""
+    }
+    // The first number that doesn't fit isn't forgotten either.
+    provide { std.sys.MemFs } {
+        {
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            g.next_node = LAST_PIECE - 1
+            g.put("last", "T")?
+        }
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        assert error_of(try g.put("more", "T")) == .Some(.OutOfNumbers { what: "node" })
+    }
+}
+
+/// Makes a store that isn't ours, or not of this version.
+priv fn make_store(dir: str, records: [(str, str)]) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    defer db.close_quiet()
+    for (key, value) in records { db.put(key, value)? }
+}
+
+priv fn open_error(dir: str) -> Option<Error> needs { std.sys.Fs } {
+    match (try Graph.open(dir)) {
+        .Ok(g) => {
+            g.close_quiet()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "a graph of another version isn't opened, and isn't changed" {
+    provide { std.sys.MemFs } {
+        // The first layout had no version. Its keys had a zero byte after the first one.
+        make_store("/first", [("n\0ali", "\0"), ("l\0Person\0ali", "")])?
+        make_store("/newer", [("v", "\u{3}"), ("n\0ali", "\0")])?
+        make_store("/much_newer", [("v", "\u{ac}\u{2}")])?
+        for (dir, found) in [("/first", 1u64), ("/newer", 3u64)] {
+            assert open_error(dir) == .Some(.OtherVersion { found, needed: VERSION })
+            // Whoever made it can still open it: nothing was written, and it isn't locked.
+            let db = kv.KvDb.open(dir)?
+            defer db.close_quiet()
+            assert db.contains("n\0ali")?
+            assert db.contains("v")? == (found == 3)
+        }
+        assert open_error("/much_newer") is .Some(.OtherVersion { .. })
+        // An empty folder and an empty store are both new graphs.
+        make_store("/empty", [])?
+        for dir in ["/empty", "/new"] {
+            assert open_error(dir) is .None
+            assert open_error(dir) is .None
+        }
+    }
+}
+
+test "a node with 100,000 links can be changed one link at a time, in lists, and removed" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "hub" })]
+        let n: u64 = 60_000
+        for i in 0..n { changes.push(.Put(Node { id: "p$i" })) }
+        for i in 0..n {
+            changes.push(.Connect(Link { from: "p$i", kind: "k", to: "hub", props: if i % 3 == 0 { since(i.to_i64()) } else { [] } }))
+            if i % 3 > 0 { changes.push(.Connect(Link { from: "hub", kind: "k", to: "p$i" })) }
+        }
+        g.apply_all(changes)?
+        assert g.sources("hub", "k")?.len() == n && g.targets("hub", "k")?.len() == n / 3 * 2
+        // One at a time: the first, the last, and some around the ends of pieces.
+        let gone: Vec<u64> = [0, 1, 254, 255, 256, 257, 30_000, n - 2, n - 1]
+        for i in gone { g.apply(.Disconnect { from: "p$i", kind: "k", to: "hub" })? }
+        assert g.sources("hub", "k")?.len() == n - gone.len()
+        for i in gone { g.apply(.Connect(Link { from: "p$i", kind: "k", to: "hub", props: since(7) }))? }
+        assert g.sources("hub", "k")?.len() == n
+        for i in gone { assert g.link("p$i", "k", "hub")? is .Some(l) && l.props == since(7) }
+        assert g.link("p3", "k", "hub")? is .Some(l) && l.props == since(3)
+        assert faults_in(g)? == ""
+        // Most of them in one list, and then everything.
+        let less: Vec<Change> = [.Disconnect { from: "p$i", kind: "k", to: "hub" } for i in 100..n - 100]
+        g.apply_all(less)?
+        assert g.sources("hub", "k")?.len() == 200
+        assert faults_in(g)? == ""
+        g.apply(.Remove { id: "hub" })?
+        assert g.targets("p1", "k")?.is_empty() && g.sources("p1", "k")?.is_empty()
+        assert tags_in(g)? == "cntv" && faults_in(g)? == ""
+    }
+}
+
+test "many kinds of link between the same nodes stay apart" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.sizes.piece = 2
+        for id in ["a", "b", "c", "d"] { g.put(id, "T")? }
+        let changes: Vec<Change> = []
+        // Numbers up to 127 take one byte in a key, and higher ones two.
+        for i in 0..300 { for to in ["b", "c", "d"] { changes.push(.Connect(Link { from: "a", kind: "kind$i", to: to.clone(), props: since(i.to_i64()) })) } }
+        g.apply_all(changes)?
+        assert faults_in(g)? == ""
+        for i in 0..150 { g.apply(.Disconnect { from: "a", kind: "kind${i * 2}", to: "b" })? }
+        assert g.targets("a", "kind128")? == ["c", "d"] && g.targets("a", "kind129")? == ["b", "c", "d"]
+        assert g.link("a", "kind299", "d")? is .Some(l) && l.props == since(299)
+        // A question that names no kind follows all of them.
+        let count = Query.at("a").follow(Follow {}).show([.count()])
+        assert g.rows(count)? == [[.Some(.Int(750))]]
+        assert faults_in(g)? == ""
+        g.apply(.Remove { id: "a" })?
+        assert tags_in(g)? == "clntv" && faults_in(g)? == "" && g.kinds.by_name.len() == 0
+    }
+}
+
+test "long properties of links are kept once, and read from both ends" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let m = empty_model()
+        let changes: Vec<Change> = []
+        for i in 0..6 { changes.push(.Put(Node { id: "n$i" })) }
+        // From a few bytes up to a million.
+        for i in 0..6 { for j in 0..6 { changes.push(.Connect(Link { from: "n$i", kind: "k", to: "n$j", props: noted("x".repeat(if i == j { 1_000_000 } else { 1 << (i + j) }))})) } }
+        g.apply_all(changes)?
+        assert edit_model(mut m, changes)
+        assert picture_of(g)? == picture(m) && faults_in(g)? == ""
+        // The long ones only once.
+        let bytes: u64 = 0
+        for r in every_record(g)? { bytes += r.value.len() }
+        assert bytes > 6_000_000 && bytes < 6_100_000
+        let long = Filter.StartsWith("note", "x".repeat(999_999))
+        for way in [Way.Out, .Back] { assert g.ask(Query.at("n3").follow(Follow { kinds: ["k"], way, keep: long.clone() }))? == ["n3"] }
+        // One of them in the middle of a list becomes short.
+        let short: Vec<Change> = [.Connect(Link { from: "n2", kind: "k", to: "n2", props: noted("y") })]
+        g.apply_all(short)?
+        assert edit_model(mut m, short)
+        assert picture_of(g)? == picture(m) && faults_in(g)? == ""
+    }
+}
+
+test "records that are read together stop at a few megabytes" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let big = "x".repeat(3_000_000)
+        let nodes: Vec<NodeRef> = []
+        for i in 0..6 {
+            g.apply(.Put(Node { id: "n$i", labels: ["Big"], props: [Prop { name: "text", value: .Text("$big$i") }] }))?
+            g.apply(.Connect(Link { from: "n0", kind: "k", to: "n$i", props: noted("$big$i") }))?
+            nodes.push(NodeRef { number: number_of(g, "n$i") })
+        }
+        // One record goes past the limit of 4 MB, and then it stops.
+        let hits: Vec<Hit> = []
+        let records = Records {}
+        let range = all_nodes()
+        assert next_records(g, mut range, 1024, mut hits, mut records)? == 2 && records.bytes.len() < 8_000_000
+        clear_records(mut records)
+        assert read_nodes(mut g, nodes, mut records)? == 2
+        g.sizes.sweep = 2
+        clear_records(mut records)
+        assert read_nodes(mut g, nodes, mut records)? == 2
+        let links = Links {}
+        for back in [false, true] {
+            let at = links_at(nodes[if back { 5 } else { 0 }], .None, back)
+            let seen: u64 = 0
+            while !is_over(at) {
+                let n = next_links(mut g, mut at, 1024, false, true, mut links)?
+                assert n <= 2
+                seen += n
+            }
+            assert seen == (if back { 1 } else { 6 })
+        }
+        // And whole questions still see all of them.
+        assert g.ask(Query.all("Big").keep(.EndsWith("text", "x5")))? == ["n5"]
+        assert g.ask(Query.everything().keep(.Contains("text", "xx")))?.len() == 6
+        assert g.ask(Query.at("n0").follow(Follow { keep: .EndsWith("note", "x4") }))? == ["n4"]
+        assert g.ask(Query.at("n0").out("k").keep(.Not(.EndsWith("text", "x4"))))?.len() == 5
+        assert g.rows(Query.at("n0").out("k").show([.id()]).sort_down("text").limit(1))? == [[.Some(.Text("n5"))]]
+        assert faults_in(g)? == ""
+    }
+}
+
+/// A file with many links in no order at all, and each of them twice.
+priv fn put_many_rows(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    for i in 0..200 { json_node(mut text, Node { id: "n$i", labels: ["T"] }) }
+    for i in 0..4000 {
+        let row = i * 7919 % 2000
+        json_link(mut text, Link { from: "n${row % 200}", kind: "k${row % 3}", to: "n${row * 31 % 197}", props: since(i.to_i64()) })
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move text))?
+}
+
+test "less memory for loading gives the same graph" {
+    provide { std.sys.MemFs } {
+        put_many_rows("/rows")?
+        let first: str = ""
+        for memory in [LoadOptions {}.memory, 1_000_000, 50_000, 2_000, 0] {
+            let g = Graph.open("/g$memory")?
+            defer g.close_quiet()
+            assert g.load_json("/rows", LoadOptions { memory })? == Loaded { nodes: 200, links: 4000 }
+            assert faults_in(g)? == ""
+            let now = picture_of(g)?
+            assert first.is_empty() || now == first
+            first = now
+        }
+    }
+}
+
+/// How many files from the folder this program has mapped.
+priv fn uses_of(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let n: u64 = 0
+    for line in std.sys.Fs.read_text("/proc/self/maps")?.lines() { if line.contains(dir) { n += 1 } }
+    n
+}
+
+test "nothing stays mapped or locked after closing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("capillary")?
+        defer dir.close_quiet()
+        let file = dir.join("rows")?
+        let folder = dir.join("graph")?
+        put_many_rows(file)?
+        let linux = std.sys.Fs.exists("/proc/self/maps")?
+        for _ in 0..2 {
+            let g = Graph.open(folder)?
+            defer g.close_quiet()
+            let _ = g.load_json(file)?
+            tidy(mut g, std.u64.MAX)
+            // The new files are mapped right after the merge, and those from before it no longer.
+            assert !linux || uses_of(folder)? == 1
+            assert g.targets("n1", "k1")?.len() > 0 && faults_in(g)? == ""
+        }
+        assert !linux || uses_of(folder)? == 0
+        assert open_error(folder) is .None
+    }
+}

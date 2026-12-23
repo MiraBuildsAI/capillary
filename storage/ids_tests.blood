@@ -1,0 +1,53 @@
+namespace capillary
+
+/// Ids that are close to the length where they no longer fit in a page's entry, and much longer ones.
+priv fn draw_id(mut t: std.Tape) -> str {
+    let lengths: Vec<u64> = [1, 2, 14, 15, 16, 17, 127, 128, 1000]
+    "${"x".repeat(choose(mut t, lengths) - 1)}${t.pick(10)}"
+}
+
+/// Adds and drops ids, and looks up all of them each time.
+priv fn random_ids(mut t: std.Tape) -> str {
+    let ids = Ids {}
+    let model: Map<str, u32> = Map.new()
+    let next: u32 = 1
+    for _ in 0..60 {
+        let id = draw_id(mut t)
+        if model.lookup(id) is .Some(number) {
+            drop_id(mut ids, NodeRef { number })
+            let _ = model.remove(id)
+            if find_id(ids, id) is .Some(_) || id_bytes(ids, NodeRef { number }).len > 0 { return "$id is still there" }
+        } else {
+            // Often far away from the one before, on another page.
+            next += if t.pick(4) == 0 { t.pick(3000).to_u32() } else { 1 }
+            add_id(mut ids, NodeRef { number: next }, id)
+            model.insert(id, next)
+        }
+        if ids.nodes != model.len() { return "${ids.nodes} ids instead of ${model.len()}" }
+        for known in model.keys_view() {
+            let number = model.lookup(known) ?? 0
+            if find_id(ids, known) != .Some(NodeRef { number }) { return "$known isn't found" }
+            if !std.bytes.eq(id_bytes(ids, NodeRef { number }), known) { return "$number isn't $known" }
+        }
+    }
+    for number in model.values_view() { drop_id(mut ids, NodeRef { number }) }
+    for page in ids.pages { if page.bytes.len() > 0 { return "an empty page still takes memory" } }
+    if ids.slots.any({ slot => slot != 0 }) { "a slot is still taken" } else { "" }
+}
+
+test "ids are found by number and numbers by id, whatever comes and goes" {
+    let proof = verify.check(name: "random_ids", seed: 20261223, trials: 200, shrink_replays: 300) { mut t => is_fine(.Ok(random_ids(mut t))) }
+    proof.assert_ok()
+}
+
+test "ids that come and go over and over don't fill the memory" {
+    let ids = Ids {}
+    let long = "x".repeat(1000)
+    add_id(mut ids, NodeRef { number: 1 }, "stays")
+    for i in 2u32..1000 {
+        add_id(mut ids, NodeRef { number: i }, "$long$i")
+        drop_id(mut ids, NodeRef { number: i })
+    }
+    assert find_id(ids, "stays") == .Some(NodeRef { number: 1 })
+    assert ids.pages[0].bytes.len() < 40_000 && ids.slots.len() <= 16
+}
