@@ -29,6 +29,7 @@ priv fn strip_props(i: u64, seed: u64) -> Vec<Prop> {
     out
 }
 
+/// Every block of this graph is as it was written in one go.
 priv fn strip_graph() -> Graph needs { std.sys.Fs } fails { Error } {
     let g = Graph.open("/g")?
     errdefer g.close_quiet()
@@ -36,15 +37,18 @@ priv fn strip_graph() -> Graph needs { std.sys.Fs } fails { Error } {
     for i in 0..STRIP_NODES { changes.push(.Put(Node { id: strip_name(i), labels: if i % 4 == 0 { ["Any", "Fourth"] } else { ["Any"] }, props: strip_props(i, 1) })) }
     g.apply_all(changes)?
     g.tidy()?
-    // Some are gone, some changed since then, and one is too big for a block.
-    changes.clear()
+    g
+}
+
+/// Now some nodes are gone, some changed since then, and one is too big for a block.
+priv fn change_strips(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
     for i in 0..20 { changes.push(.Remove { id: strip_name(i * 71 + 9) }) }
     for i in 0..60 { changes.push(.Put(Node { id: strip_name(i * 23 + 1), labels: ["Any"], props: strip_props(i * 23 + 1, 2) })) }
     let big = strip_props(700, 1)
     for i in 0..200 { big.push(prop("p$i", .Text("something that takes some room $i"))) }
     changes.push(.Put(Node { id: strip_name(700), labels: ["Any"], props: move big }))
     g.apply_all(changes)?
-    g
 }
 
 /// Something random below `below`.
@@ -83,6 +87,7 @@ priv fn strip_question(mut seed: u64) -> Query {
     if strip_pick(mut seed, 4) == 0 { q = q.keep(.More("n", .Int(strip_pick(mut seed, 40).to_i64() - 20))) }
     if strip_pick(mut seed, 6) == 0 { q = q.keep(.Contains("text", "${strip_pick(mut seed, 10)}")) }
     let columns: Vec<Column> = []
+    if strip_pick(mut seed, 10) == 0 { return q.show([strip_column(mut seed, false)]).once().limit(1 + strip_pick(mut seed, 40)) }
     for _ in 0..strip_pick(mut seed, 3) { columns.push(strip_column(mut seed, false)) }
     for _ in 0..1 + strip_pick(mut seed, 3) { columns.push(strip_column(mut seed, true)) }
     q.show(columns)
@@ -94,9 +99,58 @@ test "whole strips add up to the same as records" {
         defer g.close_quiet()
         let seed: u64 = 5
         let wrong: Vec<str> = []
-        for i in 0..500u64 {
+        for i in 0..800u64 {
+            if i == 200 { change_strips(mut g)? }
+            if i == 600 { g.tidy()? }
             if !same_both_ways(mut g, strip_question(mut seed)) { wrong.push("$i") }
         }
         assert std.text.join(wrong, " ") == ""
+    }
+}
+
+test "only numbers are added up, whatever strip they are in" {
+    provide { std.sys.MemFs } {
+        let g = strip_graph()?
+        defer g.close_quiet()
+        g.apply_all([.Connect(Link { from: strip_name(i), kind: "to", to: strip_name(i * 7 + 1), props: strip_props(i, 3) }) for i in 0..STRIP_NODES])?
+        g.tidy()?
+        let added: Vec<str> = []
+        for name in ["day", "flag", "kind", "text", "town", "list", "note", "any"] {
+            for how in [Tally.Sum, .Average] {
+                let column = Column { field: .Prop(name.clone()), tally: .Some(how) }
+                let links = Query.everything().named("a").follow(Follow { name: .Some("r") })
+                for q in [Query.everything().show([column.clone()]), Query.everything().show([Column.prop("n"), column.clone()]), links.clone().show([column.clone().of("r")]), links.clone().show([column.clone().of("a")])] {
+                    if !((try g.rows(q)).err() is .Some(.BadValue { .. })) { added.push(std.json.encode(q)) }
+                }
+            }
+        }
+        assert added == []
+    }
+}
+
+test "texts that look alike are in groups of their own" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // The first two are the third one together. Then there are texts with an end that looks like nothing at all, and long ones
+        // that only differ in the middle.
+        let texts: Vec<str> = ["a", "b", "ab", "", "\0", "\0\0", "a\0", "a\0\0", "1234567", "12345678", "1234567\0"]
+        for i in 0..60 { texts.push("the town with number ${100 + i} is here") }
+        let counts: Map<str, i64> = Map.new()
+        let changes: Vec<Change> = []
+        for i in 0..2000u64 {
+            let text = texts[if i < 2 { i } else { std.hash.wyhash(b"alike", i) % texts.len() }].clone()
+            changes.push(.Put(Node { id: "n${10_000 + i}", props: [prop("text", .Text(text.clone()))] }))
+            if i > 0 { counts.insert(text.clone(), (counts.lookup(text) ?? 0) + 1) }
+        }
+        // So that a block has too few of them for a list.
+        g.sizes.block_bytes = 512
+        g.apply_all(changes)?
+        g.tidy()?
+        let q = Query.everything().keep(.Not(.Id("n10000"))).show([.prop("text"), .count()])
+        assert same_both_ways(mut g, q)
+        let wrong: Vec<str> = []
+        for row in g.rows(q)? { if row[0] is .Some(.Text(text)) && row[1] != .Some(.Int(counts.lookup(text) ?? 0)) { wrong.push(std.json.encode(text)) } }
+        assert wrong == []
     }
 }
