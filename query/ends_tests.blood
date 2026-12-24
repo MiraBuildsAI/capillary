@@ -185,6 +185,41 @@ test "looks one link further before it starts at the end" {
     }
 }
 
+test "looking for the better end is soon over in a circle" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "first" }), .Put(Node { id: "last" })]
+        for i in 0..100 { changes.push(.Put(Node { id: "n$i" })) }
+        for i in 0..100 { changes.append_move([link("first", "to", "n$i", []), link("n$i", "next", "n${(i + 1) % 100}", [])]) }
+        for i in 0..10 { changes.push(link("n$i", "to", "last", [])) }
+        g.apply_all(changes)?
+        // The last one has few links, so it looks at those in the middle too. Whoever follows them goes round forever.
+        for hops in [2u64, 3, std.u64.MAX] {
+            let q = Query.at("first").out("to").follow(Follow.out("next").up_to(hops)).out("to").keep(.Id("last"))
+            assert g.ask(q)? == ["last"]
+            assert g.rows(q.show([.count()]))? == [[.Some(.Int(10 * std.num.min(hops, 100).to_i64()))]]
+        }
+    }
+}
+
+test "the first links from one end can be several in a row, and the second ones from the other" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "last" })]
+        for i in 0..206 { changes.push(.Put(Node { id: "n$i", labels: ["Any"] })) }
+        // One leads to the last one, five lead to that one, and 200 to those.
+        for i in 1..206 { changes.push(link("n$i", "next", "n${if i < 6 { 0 } else { 1 + i % 5 }}", [])) }
+        changes.push(link("n0", "to", "last", []))
+        g.apply_all(changes)?
+        // From the last one it's one link and then up to three. From the others it's up to three at once.
+        let q = Query.all("Any").follow(Follow.out("next").up_to(3)).out("to").keep(.Id("last"))
+        assert g.rows(q.show([.count()]))? == [[.Some(.Int(205))]]
+        assert g.rows(Query.at("last").back("to").follow(Follow.back("next").up_to(3)).labelled("Any").show([.count()]))? == [[.Some(.Int(205))]]
+    }
+}
+
 test "looking for the better end has limits of its own" {
     provide { std.sys.MemFs } {
         let g = Graph.open("/g")?
