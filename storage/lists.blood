@@ -38,6 +38,8 @@ priv struct ListScan {
     priv run_to: u64 = 0
     priv place: u64 = OWN
     priv of: RowOf = .Nothing
+    /// [[Memory.moves]] when it was there.
+    priv moves: u64 = 0
     priv first: u32 = 0
     /// The row of a list that changed, or a piece of a long one.
     priv own: HeldRow = HeldRow {}
@@ -103,7 +105,7 @@ priv fn kinds_of(g: Graph, kinds: [Option<KindRef>]) -> Vec<KindRef> {
 }
 
 /// The row that a list is in.
-@inline
+@inline(always)
 priv fn row_at(g: Graph, s: ListScan, place: u64) -> view HeldRow from { g, s } { if place == OWN { s.own } else { g.nodes.memory.rows[place] } }
 
 /// Goes to the next nodes whose lists are in one row. Returns false when there are none.
@@ -116,8 +118,7 @@ priv fn next_run(mut g: Graph, mut s: ListScan, nodes: [NodeRef]) -> bool needs 
                 s.at = if s.kinds.is_empty() { nodes.len } else { s.until }
                 if s.at == nodes.len { return false }
                 s.page = page_of(g.sizes, nodes[s.at]).0
-                s.until = s.at + 1
-                while s.until < nodes.len && page_of(g.sizes, nodes[s.until]).0 == s.page { s.until += 1 }
+                s.until = near_until(nodes, s.at + 1, nodes.len, part_first(g.sizes, s.page, 1, 0), size)
                 s.kind_at = 0
             }
             s.next = s.at
@@ -141,20 +142,34 @@ priv fn next_run(mut g: Graph, mut s: ListScan, nodes: [NodeRef]) -> bool needs 
             return true
         }
         let part = slot / (size / cut)
-        let first = part * (size / cut)
-        s.run_to = s.next + 1
-        let has_changes = page > 0 && g.nodes.links.pages[page].changes > 0
-        while s.run_to < s.until {
-            let other = page_of(g.sizes, nodes[s.run_to]).1
-            if other.wrapping_sub(first) >= size / cut || has_changes && is_own(g.nodes.links, page, other) { break }
-            s.run_to += 1
+        s.first = part_first(g.sizes, s.page, cut, part)
+        s.run_to = near_until(nodes, s.next + 1, s.until, s.first, size / cut)
+        if page > 0 && g.nodes.links.pages[page].changes > 0 {
+            // Those that changed aren't in this row.
+            for i in s.next + 1..s.run_to { if is_own(g.nodes.links, page, page_of(g.sizes, nodes[i]).1) { s.run_to = i; break } }
         }
         s.place = hold_links(mut g, table, s.page, page, cut, part, s.sweep)?
         s.of = .Links { table, page: s.page.to_u32(), part: part.to_u32() }
-        s.first = part_first(g.sizes, s.page, cut, part)
+        s.moves = g.nodes.memory.moves
         s.rows += 1
         return true
     }
+}
+
+/// The place of the next node from `from` on that isn't one of the `size` ones from number `first` on, or else `to`.
+@overflow(wrap)
+priv fn near_until(nodes: [NodeRef], from: u64, to: u64, first: u32, size: u64) -> u64 {
+    let i = from
+    // Many at once, as long as all of them are.
+    while i < to {
+        let end = std.num.min(i + 64, to)
+        let farthest: u32 = 0
+        for node in nodes[i..end] { farthest = std.num.max(farthest, node.number - first) }
+        if farthest.to_u64() >= size { break }
+        i = end
+    }
+    while i < to && (nodes[i].number - first).to_u64() < size { i += 1 }
+    i
 }
 
 /// Reads the row of a single list.
@@ -167,10 +182,13 @@ priv fn read_own(mut g: Graph, key: std.bytes.Bytes, mut row: HeldRow) needs { s
 /// Makes sure that the row of a scan is still in memory, because something else may have pushed it out.
 @inline
 priv fn keep_row(mut g: Graph, mut s: ListScan) needs { std.sys.Fs } fails { Error } {
-    if s.place == OWN || g.nodes.memory.rows[s.place].of == s.of { return }
+    if s.place == OWN || g.nodes.memory.moves == s.moves { return }
+    s.moves = g.nodes.memory.moves
+    if g.nodes.memory.rows[s.place].of == s.of { return }
     let .Links { table, page, part } = s.of else { fail damaged("links") }
     let (cut, place) = find_lists(g.nodes.links, g.sizes, table, page.to_u64())
     s.place = hold_links(mut g, table, page.to_u64(), place, cut, part.to_u64(), s.sweep)?
+    s.moves = g.nodes.memory.moves
 }
 
 /// Goes to the next list that has links, or to the next piece of a long one. Its row stays where it is until something
@@ -249,7 +267,7 @@ priv fn next_piece(mut g: Graph, mut s: ListScan, node: NodeRef) -> FoundList ne
     if s.is_part { if is_last { s.pieces = 0 } } else if is_last != (s.pieces == 0) || is_last && s.links > 0 { fail damaged("links") }
     s.rows += 1
     // The row that the list belongs to may be this one until now, but then there are no other nodes in it.
-    FoundList { at: s.long_at, node, kind: s.kinds[s.kind_at], place: OWN, span: ListSpan { from: 0, to: links, start: s.own.list.numbers, stop: s.own.list.numbers + s.own.list.bytes } }
+    FoundList { at: s.long_at, node, kind: s.kinds[s.kind_at], place: OWN, span: whole_span(s.own.list) }
 }
 
 /// Whether what was found is a piece of a long list.
@@ -280,13 +298,7 @@ priv fn next_counts(mut g: Graph, mut s: ListScan, nodes: [NodeRef], mut links: 
     if s.next >= s.run_to && !next_run(mut g, mut s, nodes)? { return .None }
     keep_row(mut g, mut s)?
     let row: view HeldRow = row_at(g, s, s.place)
-    let bytes = row.bytes.view_of()
-    let lists: u64 = 0
-    for i in s.next..s.run_to {
-        let n = links_in(bytes, row.list, (nodes[i].number - s.first).to_u64())?
-        lists += if n > 0 { 1 } else { 0 }
-        links.items.set(i, links[i].saturating_add(n))
-    }
+    let lists = add_counts(row.bytes.view_of(), row.list, s.first, nodes[s.next..s.run_to], mut links.items.slice_mut(s.next, s.run_to))?
     s.next = s.run_to
     .Some(lists)
 }
@@ -320,18 +332,12 @@ priv fn find_link(mut g: Graph, mut s: ListScan, from: NodeRef, kind: KindRef, t
 /// The place and the number of the first link to a node with at least this number, and whether the list goes on after all
 /// links to that node.
 priv fn place_in(row: HeldRow, span: ListSpan, to: NodeRef, number: u64) -> (Option<(u64, u64)>, bool) fails { Error } {
-    let bytes = row.bytes.view_of()
-    let numbers = bytes[..span.stop]
-    let other: u64 = 0
-    let at = span.start
-    for i in span.from..span.to {
-        other += next_step(numbers, mut at)?
-        if other < to.number.to_u64() { continue }
-        if other > to.number.to_u64() { return (.None, true) }
-        let n = link_number(bytes, row.list, row.block, i)
+    let (first, end) = links_to(row.bytes.view_of(), row.list, span, to)?
+    for i in first..end {
+        let n = link_number(row.bytes.view_of(), row.list, row.block, i)
         if n >= number { return (.Some((i, n)), false) }
     }
-    (.None, false)
+    (.None, end < span.to)
 }
 
 /// Reads the properties of a link into `out` and says whether the link is there.
@@ -362,14 +368,9 @@ priv fn numbers_between(mut g: Graph, mut s: ListScan, from: NodeRef, kind: Kind
         // The others are right after it, or else at the start of the next piece.
         let row: view HeldRow = row_at(g, s, f.place)
         let bytes = row.bytes.view_of()
-        let others: Vec<NodeRef> = []
-        read_others(bytes, row.list, f.span, g.next_node - 1, mut others)?
-        let i = place
-        while i < f.span.to && others[i - f.span.from] == to {
-            into.push(link_number(bytes, row.list, row.block, i))
-            i += 1
-        }
-        if !is_piece_of(s, f) || i < f.span.to || into[into.len() - 1] == std.u64.MAX { return }
+        let (_, end) = links_to(bytes, row.list, f.span, to)?
+        for i in place..end { into.push(link_number(bytes, row.list, row.block, i)) }
+        if !is_piece_of(s, f) || end < f.span.to || into[into.len() - 1] == std.u64.MAX { return }
         next = into[into.len() - 1] + 1
     }
 }

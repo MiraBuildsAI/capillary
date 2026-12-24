@@ -1,0 +1,162 @@
+/// Checks that the links of some lists come out of a row as they went in, and that a damaged row can't do harm.
+namespace capillary
+
+/// Lists, and the row with all of them.
+priv struct RowSample {
+    priv src: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv items: Vec<LinkItem> = []
+    priv lists: Vec<ListItems> = []
+    priv slots: u64 = 1
+    priv row: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn draw_lists(mut t: std.Tape, mut w: BlockWriter) -> RowSample fails { Error } {
+    let s = RowSample {}
+    let slot: u64 = 0
+    // How far the other ends are from each other, and where the first ones are.
+    let step = choose(mut t, [1u64, 3, 200, 60_000, 9_000_000])
+    let least = choose(mut t, [1u64, 1000, 3_000_000_000])
+    let with_numbers = t.pick(3) == 0
+    let with_props = t.bool()
+    let is_alone = t.pick(5) == 0
+    for _ in 0..if is_alone { 1 } else { choose(mut t, [t.pick(4), t.pick(30), t.pick(200)]) } {
+        if !is_alone { slot += choose(mut t, [0u64, 0, 0, t.pick(3), t.pick(60)]) }
+        if t.pick(20) == 0 && !is_alone {
+            s.lists.push(ListItems { slot, pieces: 1 + t.pick(300), links: 300 + t.pick(100_000) })
+            slot += 1
+            continue
+        }
+        let other = least
+        let number: u64 = 0
+        let links = 1 + choose(mut t, [0u64, t.pick(4), t.pick(40)])
+        for _ in 0..links {
+            if with_numbers && t.bool() && number < std.u64.MAX { number += choose(mut t, [1u64, 1, std.u64.MAX - number]) } else {
+                other += 1 + t.pick(step)
+                number = if with_numbers && t.pick(4) == 0 { t.pick(300) } else { 0 }
+            }
+            let from = s.src.len()
+            if with_props && t.pick(8) > 0 {
+                if t.pick(20) == 0 { s.src.push_byte(ALL_LONG) } else {
+                    for name in ["since", "kind"] {
+                        if t.pick(3) == 0 { continue }
+                        push_sized(mut s.src, name)
+                        s.src.push_bytes(draw_like(mut t, Taste { sort: if name == "since" { 0 } else { 8 }, spread: 200, often: 1 }).view_of())
+                    }
+                }
+            }
+            s.items.push(LinkItem { number, other: other.to_u32(), from: from.to_u32(), to: s.src.len().to_u32() })
+        }
+        s.lists.push(ListItems { slot, pieces: 0, links })
+        slot += 1
+    }
+    s.slots = std.num.max(slot, 1)
+    push_list_row(mut w, s.src.view_of(), s.items, s.lists, s.slots, mut s.row)?
+    s
+}
+
+/// Reads all of it again, and says what is wrong.
+priv fn row_trouble(s: RowSample, mut forms: [u64; 6]) -> str fails { Error } {
+    let row = s.row.view_of()
+    let (h, b) = (ListHead {}, NodeBlock {})
+    read_list_row(row, mut h, mut b)?
+    forms[h.other_bytes] += 1
+    if h.few > 0 { forms[5] += 1 }
+    let picks = [true for _ in b.strips]
+    let counts = [1u64 for _ in 0..s.slots + 2]
+    let nodes: Vec<NodeRef> = [NodeRef { number: 50 + slot.to_u32() } for slot in 0..s.slots + 2]
+    let with_links = add_counts(row, h, 50, nodes, mut counts)?
+    if with_links != s.lists.len() { return "$with_links lists have links, not ${s.lists.len()}" }
+    let (next, item): (u64, u64) = (0, 0)
+    for slot in 0..s.slots + 2 {
+        let list = if next < s.lists.len() && s.lists[next].slot == slot { s.lists[next] } else { ListItems { slot, pieces: 0, links: 0 } }
+        if list.links > 0 { next += 1 }
+        if links_in(row, h, slot)? != list.links || counts[slot] != 1 + list.links { return "slot $slot has another count" }
+        let long = long_at(h, slot)
+        if long != (if list.pieces > 0 { Option.Some(LongList { slot, pieces: list.pieces, links: list.links }) } else { .None }) { return "slot $slot isn't as long as before" }
+        let span = list_span(row, h, slot)?
+        if list.pieces > 0 || list.links == 0 {
+            if span.from != span.to { return "slot $slot has links here" }
+            continue
+        }
+        let items = s.items.view_of()[item..item + list.links]
+        item += list.links
+        let others: Vec<NodeRef> = [NodeRef { number: 9 }]
+        read_others(row, h, span, items[items.len - 1].other, mut others)?
+        if others.len() != items.len + 1 { return "slot $slot has ${others.len() - 1} other ends" }
+        for i in 0..items.len {
+            let at = span.from + i
+            let to = NodeRef { number: items[i].other }
+            if others[i + 1] != to || link_number(row, h, b, at) != items[i].number { return "slot $slot has another link" }
+            let raw = std.bytes.Bytes.new()
+            if push_link(mut raw, row, h, b, picks, at)? is .OwnRecord { raw.push_byte(ALL_LONG) }
+            if !std.bytes.eq(raw, s.src.view_range(items[i].from.to_u64(), items[i].to.to_u64())) { return "slot $slot has another property" }
+            let first = for k in 0..items.len { if items[k].other >= to.number { break k } } else { items.len }
+            let end = for k in first..items.len { if items[k].other > to.number { break k } } else { items.len }
+            if links_to(row, h, span, to)? != (span.from + first, span.from + end) { return "slot $slot leads to ${to.number} elsewhere" }
+            // The one after it leads there too, or nothing does.
+            let after = if end < items.len { items[end].other } else { std.u32.MAX }
+            if to.number + 1 < after && links_to(row, h, span, NodeRef { number: to.number + 1 })? != (span.from + end, span.from + end) { return "slot $slot leads where it shouldn't" }
+        }
+        if !((try read_others(row, h, span, items[items.len - 1].other - 1, mut others)) is .Err(.Damaged { .. })) { return "slot $slot leads too far" }
+    }
+    if next != s.lists.len() || item != s.items.len() { return "some lists are missing" }
+    ""
+}
+
+/// Reads whatever a wrong row still says. That has to be an error or no more than the row can hold.
+priv fn read_wrong(row: [u8]) -> bool {
+    let (h, b) = (ListHead {}, NodeBlock {})
+    let read = try {
+        read_list_row(row, mut h, mut b)?
+        if h.links > row.len || h.long.len() > row.len || b.strips.len() > row.len { return false }
+        let others: Vec<NodeRef> = []
+        let picks = [true for _ in b.strips]
+        for slot in 0..std.num.min(h.slots, 300) {
+            let _ = try links_in(row, h, slot)
+            let span = (try list_span(row, h, slot)).ok() ?? ListSpan {}
+            if span.to > h.links || span.from > span.to { return false }
+            others.clear()
+            let _ = try read_others(row, h, span, 0xffff_fffe, mut others)
+            if others.len() > row.len { return false }
+            let _ = try links_to(row, h, span, NodeRef { number: 7 })
+            for i in span.from..span.to {
+                let _ = link_number(row, h, b, i)
+                let raw = std.bytes.Bytes.new()
+                let _ = try push_link(mut raw, row, h, b, picks, i)
+            }
+        }
+        let counts = [std.u64.MAX - 5 for _ in 0..4]
+        let _ = try add_counts(row, h, 1, [NodeRef { number: 1 }, NodeRef { number: 2 }, NodeRef { number: 3 }, NodeRef { number: 900 }], mut counts)
+    }
+    read is .Ok(_) || read is .Err(.Damaged { .. })
+}
+
+test "links come out of a row as they went in" {
+    let forms: [u64; 6] = [0; 6]
+    let proof = verify.check(name: "link_rows", seed: 20261224, trials: 1500, shrink_replays: 300) { mut t =>
+        let w = BlockWriter {}
+        let is_right: bool = true
+        for _ in 0..2 {
+            let got = try {
+                let s = draw_lists(mut t, mut w)?
+                let wrong = row_trouble(s, mut forms)?
+                if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
+                let bytes = s.row.view_of().to_vec()
+                for _ in 0..6 {
+                    let at = if t.bool() { t.pick(std.num.min(bytes.len(), 12)) } else { t.pick(bytes.len()) }
+                    let was = bytes[at]
+                    bytes[at] = choose(mut t, [0u8, 1, 2, 127, 128, 255, was ^ 1, t.pick(256).to_u8()])
+                    is_right = is_right && read_wrong(bytes)
+                    if t.bool() { bytes[at] = was }
+                }
+                is_right = is_right && read_wrong(bytes[..t.pick(bytes.len())])
+                wrong.is_empty()
+            }
+            is_right = is_right && got is .Ok(true)
+        }
+        is_right
+    }
+    proof.assert_ok()
+    // Every width of the other ends came up often, and so did steps and rows that only mention some slots.
+    assert forms.all { n => n > 50 }
+}

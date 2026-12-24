@@ -2,19 +2,26 @@
 ///
 /// ```text
 /// slots           how many nodes it has room for, up to the last one with a list
-/// links, bytes    how many links are in it, and how many bytes the numbers at their other ends take
-/// marks           what else is in it: HAS_PROPS, HAS_NUMBERS and FEW_LISTS
+/// links, bytes    how many links are in it, and how many bytes the nodes at their other ends take
+/// marks           what else is in it: HAS_PROPS, HAS_NUMBERS, FEW_LISTS and STEPS
+/// lowest          without STEPS, the lowest number of a node at an other end
 /// long            the lists that are too long for this row: how many, and for each how far its slot is from the one
 ///                 before, how many pieces it has, and how many links
 /// few             with FEW_LISTS, how many lists there are, and the slot of each in two bytes
-/// ends, stops     for each list, where its links end, and where their numbers end
-/// numbers         as in `storage/packed.blood`. Every list starts again from 0
+/// ends            for each list, where its links end
+/// stops           with STEPS, where the bytes of its nodes end
+/// others          the nodes at the other ends: how far each number is above the lowest one, in one to four bytes. With
+///                 STEPS as in `storage/packed.blood`, where every list starts again from 0
 /// shapes, names   with HAS_PROPS, as in `storage/node_blocks.blood`
 /// lines           what each strip looks like: the numbers of the links, the shapes, and then each property
 /// data            the strips themselves, with a value for each link
 /// ```
 ///
-/// So how many links a node has is known without reading any of them, and following them never reads a property.
+/// So how many links a node has is known without reading any of them, and following them never reads a property. STEPS
+/// take longer to read, so they're only for rows where they save half of the bytes: when the other ends are near
+/// each other, as in the list of a hub.
+///
+/// Three bytes are read as four, so there's one more byte after the last of them.
 ///
 /// A list that changed and a piece of a long one are rows like this with a single slot. Those have no ends and stops.
 namespace capillary
@@ -24,6 +31,8 @@ priv const HAS_PROPS: u64 = 1
 priv const HAS_NUMBERS: u64 = 2
 /// Only some slots have a list, and the others aren't mentioned.
 priv const FEW_LISTS: u64 = 4
+/// The other ends are packed as steps.
+priv const STEPS: u64 = 8
 
 /// How many bytes a slot takes with FEW_LISTS.
 priv const SLOT_WIDTH: u64 = 2
@@ -43,15 +52,18 @@ priv struct ListHead {
     /// Where the slots are with FEW_LISTS, or 0. How many lists there are, or else one for each slot.
     priv few: u64 = 0
     priv lists: u64 = 0
-    /// Where the ends, the stops and the numbers start, and how many bytes one end and one stop take.
+    /// Where the ends, the stops and the other ends start, and how many bytes one of each takes. With STEPS that's 0 for
+    /// the other ends.
     priv ends: u64 = 0
     priv end_bytes: u64 = 0
     priv stops: u64 = 0
     priv stop_bytes: u64 = 0
-    priv numbers: u64 = 0
+    priv others: u64 = 0
+    priv other_bytes: u64 = 0
+    priv lowest: u64 = 0
 }
 
-/// Where the links of one node are in a row, and where their numbers are.
+/// Where the links of one node are in a row, and where the bytes of their other ends are.
 @derive(Copy, Eq)
 priv struct ListSpan { priv from: u64 = 0, priv to: u64 = 0, priv start: u64 = 0, priv stop: u64 = 0 }
 
@@ -66,7 +78,14 @@ priv fn read_list_row(row: [u8], mut h: ListHead, mut b: NodeBlock) fails { Erro
     h.bytes = read_count(row, mut at)?
     let marks = read_count(row, mut at)?
     // Every link takes at least one byte.
-    if h.slots == 0 || h.slots > 1 << (8 * SLOT_WIDTH) || h.links > h.bytes || h.bytes > row.len || marks > (HAS_PROPS | HAS_NUMBERS | FEW_LISTS) { fail damaged("links") }
+    if h.slots == 0 || h.slots > 1 << (8 * SLOT_WIDTH) || h.links > h.bytes || h.bytes > row.len || marks > (HAS_PROPS | HAS_NUMBERS | FEW_LISTS | STEPS) { fail damaged("links") }
+    h.lowest = 0
+    h.other_bytes = 0
+    if marks & STEPS == 0 && h.links > 0 {
+        h.lowest = read_count(row, mut at)?
+        h.other_bytes = h.bytes / h.links
+        if h.other_bytes > 4 || h.bytes != other_len(h.links, h.other_bytes) || h.lowest > LAST_NUMBER.to_u64() { fail damaged("links") }
+    }
     h.has_props = marks & HAS_PROPS != 0
     h.has_numbers = marks & HAS_NUMBERS != 0
     let slot: u64 = 0
@@ -89,12 +108,12 @@ priv fn read_list_row(row: [u8], mut h: ListHead, mut b: NodeBlock) fails { Erro
         at += h.lists * SLOT_WIDTH
     }
     h.end_bytes = if h.slots == 1 { 0 } else { packed_width(h.links) }
-    h.stop_bytes = if h.slots == 1 { 0 } else { packed_width(h.bytes) }
+    h.stop_bytes = if h.slots == 1 || marks & STEPS == 0 { 0 } else { packed_width(h.bytes) }
     h.ends = at
     h.stops = at + h.lists * h.end_bytes
-    h.numbers = h.stops + h.lists * h.stop_bytes
-    at = h.numbers + h.bytes
-    if at > row.len || h.links == 0 && marks & (HAS_PROPS | HAS_NUMBERS) != 0 { fail damaged("links") }
+    h.others = h.stops + h.lists * h.stop_bytes
+    at = h.others + h.bytes
+    if at > row.len || h.links == 0 && (h.bytes > 0 || marks & (HAS_PROPS | HAS_NUMBERS | STEPS) != 0) { fail damaged("links") }
     b.slots = h.links
     let names: u64 = if h.has_props { read_shapes(row, mut at, mut b)? } else { 0 }
     b.strips.push(if h.has_numbers { read_strip(row, mut at, b.slots, false, mut b.listed)? } else { Strip {} })
@@ -107,6 +126,10 @@ priv fn read_list_row(row: [u8], mut h: ListHead, mut b: NodeBlock) fails { Erro
     if at != row.len { fail damaged("links") }
 }
 
+/// How many bytes so many other ends take when each takes `width`.
+@inline
+priv fn other_len(links: u64, width: u64) -> u64 { links * width + (if width == 3 { 1 } else { 0 }) }
+
 /// The strip with the numbers of the links has the place that the labels have in a block of nodes.
 priv const LINK_STRIP: u64 = SET_STRIP
 
@@ -114,24 +137,38 @@ priv const LINK_STRIP: u64 = SET_STRIP
 @inline
 @overflow(wrap)
 priv fn list_span(row: [u8], h: ListHead, slot: u64) -> ListSpan fails { Error } {
-    if h.slots == 1 { return if slot == 0 { ListSpan { from: 0, to: h.links, start: h.numbers, stop: h.numbers + h.bytes } } else { ListSpan {} } }
-    let i = slot
-    if h.few > 0 {
-        i = place_of_slot(row, h, slot)
-        if i == h.lists { return ListSpan {} }
-    }
+    if h.slots == 1 { return if slot == 0 { whole_span(h) } else { ListSpan {} } }
+    let i = if h.few > 0 { place_of_slot(row, h, slot) } else { slot }
     if i >= h.lists { return ListSpan {} }
-    let from: u64 = 0
-    let start: u64 = 0
-    if i > 0 {
-        from = packed_number(row, h.ends, h.end_bytes, i - 1)
-        start = packed_number(row, h.stops, h.stop_bytes, i - 1)
-    }
-    let to = packed_number(row, h.ends, h.end_bytes, i)
+    let (from, to) = ends_at(row, h, i)
+    if from > to || to > h.links { fail damaged("links") }
+    if h.other_bytes > 0 { return ListSpan { from, to, start: h.others + from * h.other_bytes, stop: h.others + to * h.other_bytes } }
+    let start = if i == 0 { 0 } else { packed_number(row, h.stops, h.stop_bytes, i - 1) }
     let stop = packed_number(row, h.stops, h.stop_bytes, i)
-    if from > to || to > h.links || start > stop || stop > h.bytes { fail damaged("links") }
-    ListSpan { from, to, start: h.numbers + start, stop: h.numbers + stop }
+    if start > stop || stop > h.bytes { fail damaged("links") }
+    ListSpan { from, to, start: h.others + start, stop: h.others + stop }
 }
+
+/// Where the links of the list at place `i` start, and where they end. A list starts where the one before it ends, so
+/// both are read together.
+@inline(always)
+@overflow(wrap)
+priv fn ends_at(row: [u8], h: ListHead, i: u64) -> (u64, u64) {
+    let width = h.end_bytes
+    if i == 0 { return (0, packed_number(row, h.ends, width, 0)) }
+    let at = h.ends + (i - 1) * width
+    if width == 2 {
+        let both = std.bytes.load_u32_le(row, at)
+        return ((both & 0xffff).to_u64(), (both >> 16).to_u64())
+    }
+    if width == 1 { return (row[at].to_u64(), row[at + 1].to_u64()) }
+    if width == 0 { return (0, 0) }
+    let both = std.bytes.load_u64_le(row, at)
+    (both & 0xffff_ffff, both >> 32)
+}
+
+/// All links of a row with a single slot.
+priv fn whole_span(h: ListHead) -> ListSpan { ListSpan { from: 0, to: h.links, start: h.others, stop: h.others + h.bytes } }
 
 /// How many links a slot has, wherever they are. This is what [[list_span]] and [[long_at]] say together.
 @inline
@@ -142,8 +179,7 @@ priv fn links_in(row: [u8], h: ListHead, slot: u64) -> u64 fails { Error } {
     if h.slots == 1 { if slot == 0 { count = h.links } } else {
         if h.few > 0 { i = place_of_slot(row, h, slot) }
         if i < h.lists {
-            let from = if i == 0 { 0 } else { packed_number(row, h.ends, h.end_bytes, i - 1) }
-            let to = packed_number(row, h.ends, h.end_bytes, i)
+            let (from, to) = ends_at(row, h, i)
             if from > to || to > h.links { fail damaged("links") }
             count = to - from
         }
@@ -152,15 +188,83 @@ priv fn links_in(row: [u8], h: ListHead, slot: u64) -> u64 fails { Error } {
     if long_at(h, slot) is .Some(long) { long.links } else { 0 }
 }
 
+/// Adds how many links each of these nodes has, each at its place in `links`, and returns how many of them have any. All
+/// of the nodes have a slot in this row, and `first` is the number of its first one.
+@overflow(wrap)
+priv fn add_counts(row: [u8], h: ListHead, first: u32, nodes: [NodeRef], mut links: [u64]) -> u64 fails { Error } {
+    if nodes.len > 1 && h.slots > 1 && is_stretch(nodes) { return add_all_counts(row, h, (nodes[0].number - first).to_u64(), mut links)? }
+    let lists: u64 = 0
+    for i in 0..nodes.len {
+        let n = links_in(row, h, (nodes[i].number - first).to_u64())?
+        lists += if n > 0 { 1 } else { 0 }
+        links[i] = links[i].saturating_add(n)
+    }
+    lists
+}
+
+/// Whether the numbers of these nodes follow each other without a gap.
+@overflow(wrap)
+priv fn is_stretch(nodes: [NodeRef]) -> bool {
+    let start = nodes[0].number
+    let others: u32 = 0
+    for i in 0..nodes.len { others |= nodes[i].number - i.to_u32() ^ start }
+    others == 0
+}
+
+/// The same as [[add_counts]] for all slots from `start` on.
+@overflow(wrap)
+priv fn add_all_counts(row: [u8], h: ListHead, start: u64, mut links: [u64]) -> u64 fails { Error } {
+    // Nearly all rows are like the first or the second one, so they get a loop of their own.
+    let lists = if h.end_bytes == 2 { if h.few == 0 { add_ends(row, h, start, mut links, false, 2)? } else { add_ends(row, h, start, mut links, true, 2)? } } else { add_ends(row, h, start, mut links, h.few > 0, h.end_bytes)? }
+    for long in h.long {
+        if long.slot - start >= links.len { continue }
+        lists += 1
+        links[long.slot - start] = links[long.slot - start].saturating_add(long.links)
+    }
+    lists
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_ends(row: [u8], h: ListHead, start: u64, mut links: [u64], is_few: bool, width: u64) -> u64 fails { Error } {
+    let i = if is_few { few_before(row, h, start) } else { start }
+    let from = if i == 0 || i > h.lists { 0 } else { packed_number(row, h.ends, width, i - 1) }
+    let to = if is_few { h.lists } else { std.num.min(h.lists, start + links.len) }
+    let most = h.links
+    let lists: u64 = 0
+    while i < to {
+        let at = (if is_few { slot_at(row, h, i) } else { i }) - start
+        if at >= links.len { break }
+        let end = packed_number(row, h.ends, width, i)
+        let n = end - from
+        if n > most { fail damaged("links") }
+        lists += if n > 0 { 1 } else { 0 }
+        links[at] = links[at].saturating_add(n)
+        from = end
+        i += 1
+    }
+    lists
+}
+
+/// The slot of a list, with FEW_LISTS.
+@inline(always)
+priv fn slot_at(row: [u8], h: ListHead, i: u64) -> u64 { packed_number(row, h.few, SLOT_WIDTH, i) }
+
 /// The place of a slot with FEW_LISTS, or `h.lists` when it isn't there.
 priv fn place_of_slot(row: [u8], h: ListHead, slot: u64) -> u64 {
+    let i = few_before(row, h, slot)
+    if i < h.lists && slot_at(row, h, i) == slot { i } else { h.lists }
+}
+
+/// How many of the lists with FEW_LISTS are before this slot.
+priv fn few_before(row: [u8], h: ListHead, slot: u64) -> u64 {
     let low: u64 = 0
     let high = h.lists
     while low < high {
         let middle = (low + high) / 2
-        if packed_number(row, h.few, SLOT_WIDTH, middle) < slot { low = middle + 1 } else { high = middle }
+        if slot_at(row, h, middle) < slot { low = middle + 1 } else { high = middle }
     }
-    if low < h.lists && packed_number(row, h.few, SLOT_WIDTH, low) == slot { low } else { h.lists }
+    low
 }
 
 /// The list of a slot, when it's long.
@@ -174,12 +278,71 @@ priv fn long_at(h: ListHead, slot: u64) -> Option<LongList> {
     if low < h.long.len() && h.long[low].slot == slot { .Some(h.long[low]) } else { .None }
 }
 
-/// Adds where the links of a list lead. They have to be from 1 up to `highest`.
-@inline
+/// Adds where the links of a list lead. They have to be from 1 up to `highest`, and rise.
+@overflow(wrap)
 priv fn read_others(row: [u8], h: ListHead, s: ListSpan, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
     let first = into.len()
-    unpack(row[..s.stop], s.start, highest, h.has_numbers, mut into)?
-    if into.len() - first != s.to - s.from { fail damaged("links") }
+    if h.other_bytes == 0 {
+        unpack(row[..s.stop], s.start, highest, h.has_numbers, mut into)?
+        if into.len() - first != s.to - s.from { fail damaged("links") }
+        return
+    }
+    if s.from == s.to { return }
+    let at = h.others + s.from * h.other_bytes
+    let last: u64 = 0
+    let wrong: u64 = 0
+    // Only links with other numbers may lead to the same node.
+    let least: u64 = if h.has_numbers { 0 } else { 1 }
+    match h.other_bytes {
+        3 => for i in 0..s.to - s.from {
+            let n = h.lowest + (std.bytes.load_u32_le(row, at + 3 * i) & 0xff_ffff).to_u64()
+            wrong |= if n < last + least { 1 } else { 0 }
+            last = n
+            into.push(NodeRef { number: n.to_u32() })
+        }
+        width => for i in 0..s.to - s.from {
+            let n = h.lowest + packed_number(row, at, width, i)
+            wrong |= if n < last + least { 1 } else { 0 }
+            last = n
+            into.push(NodeRef { number: n.to_u32() })
+        }
+    }
+    // They rise, so this is about all of them.
+    if wrong > 0 || into[first].number == 0 || last > highest.to_u64() { fail damaged("links") }
+}
+
+/// The places of the links in a list that lead to this node, from the first number up to the second. When there are none,
+/// that's where they would be.
+priv fn links_to(row: [u8], h: ListHead, s: ListSpan, node: NodeRef) -> (u64, u64) fails { Error } {
+    let to = node.number.to_u64()
+    if h.other_bytes == 0 {
+        let others = row[..s.stop]
+        let other: u64 = 0
+        let at = s.start
+        let first = s.from
+        for i in s.from..s.to {
+            other += next_step(others, mut at)?
+            if other > to { return (first, i) }
+            if other < to { first = i + 1 }
+        }
+        return (first, s.to)
+    }
+    let first = s.from
+    let high = s.to
+    while first < high {
+        let middle = (first + high) / 2
+        if other_at(row, h, middle) < to { first = middle + 1 } else { high = middle }
+    }
+    let end = first
+    while end < s.to && other_at(row, h, end) == to { end += 1 }
+    (first, end)
+}
+
+/// Where the link at place `i` leads, in a row without STEPS.
+@inline
+priv fn other_at(row: [u8], h: ListHead, i: u64) -> u64 {
+    if h.other_bytes == 3 { return h.lowest + (std.bytes.load_u32_le(row, h.others + 3 * i) & 0xff_ffff).to_u64() }
+    h.lowest + packed_number(row, h.others, h.other_bytes, i)
 }
 
 /// The number of the link at place `i` in a row.
@@ -212,51 +375,36 @@ priv struct LinkItem { priv number: u64, priv other: u32, priv from: u32, priv t
 @derive(Copy)
 priv struct ListItems { priv slot: u64, priv pieces: u64, priv links: u64 }
 
-/// How many bytes the numbers of these links take.
-@overflow(wrap)
-priv fn packed_len(items: [LinkItem]) -> u64 {
-    let bytes: u64 = 0
-    let before: u32 = 0
-    for item in items {
-        bytes += count_len((item.other - before).to_u64())
-        before = item.other
-    }
-    bytes
-}
-
 /// Puts a row together from lists in the order of their slots, and adds it to `out`. The links of all of them follow each
 /// other in `items`.
 priv fn push_list_row(mut w: BlockWriter, src: [u8], items: [LinkItem], lists: [ListItems], slots: u64, mut out: std.bytes.Bytes) fails { Error } {
     clear_writer(mut w)
-    w.numbers.clear()
-    w.ends.clear()
-    w.stops.clear()
-    let i: u64 = 0
     let long: u64 = 0
+    w.ends.clear()
     for list in lists {
-        if list.pieces > 0 {
-            long += 1
-            continue
-        }
-        let before: u32 = 0
-        for _ in 0..list.links {
-            push_count(mut w.numbers, (items[i].other - before).to_u64())
-            before = items[i].other
-            i += 1
-        }
-        w.ends.push(i)
-        w.stops.push(w.numbers.len())
+        if list.pieces > 0 { long += 1 } else { w.ends.push((if w.ends.is_empty() { 0 } else { w.ends[w.ends.len() - 1] }) + list.links) }
     }
+    if !w.ends.is_empty() && w.ends[w.ends.len() - 1] != items.len || w.ends.is_empty() && items.len > 0 { fail damaged("links") }
+    let lowest: u32 = LAST_NUMBER
+    let highest: u32 = 0
+    for item in items {
+        lowest = std.num.min(lowest, item.other)
+        highest = std.num.max(highest, item.other)
+    }
+    let other_bytes = if items.len == 0 { 0 } else { width_of_others(highest - lowest, items.len) }
     let end_bytes = packed_width(items.len)
-    let stop_bytes = packed_width(w.numbers.len())
+    let is_steps = push_steps(mut w, items, slots, other_len(items.len, other_bytes) / 2)
+    let bytes = if is_steps { w.numbers.len() } else { other_len(items.len, other_bytes) }
+    let stop_bytes = if is_steps { packed_width(bytes) } else { 0 }
     let here = lists.len - long
     let is_few = slots > 1 && here * (SLOT_WIDTH + end_bytes + stop_bytes) < slots * (end_bytes + stop_bytes)
     let has_numbers = items.any({ item => item.number != 0 })
     let has_props = items.any({ item => item.to > item.from })
     push_count(mut out, slots)
     push_count(mut out, items.len)
-    push_count(mut out, w.numbers.len())
-    push_count(mut out, (if has_props { HAS_PROPS } else { 0 }) | (if has_numbers { HAS_NUMBERS } else { 0 }) | (if is_few { FEW_LISTS } else { 0 }))
+    push_count(mut out, bytes)
+    push_count(mut out, (if has_props { HAS_PROPS } else { 0 }) | (if has_numbers { HAS_NUMBERS } else { 0 }) | (if is_few { FEW_LISTS } else { 0 }) | (if is_steps { STEPS } else { 0 }))
+    if !is_steps && items.len > 0 { push_count(mut out, lowest.to_u64()) }
     push_count(mut out, long)
     let next: u64 = 0
     for list in lists {
@@ -272,9 +420,9 @@ priv fn push_list_row(mut w: BlockWriter, src: [u8], items: [LinkItem], lists: [
     }
     if slots > 1 {
         push_places(mut out, lists, w.ends, is_few, slots, end_bytes)
-        push_places(mut out, lists, w.stops, is_few, slots, stop_bytes)
+        if is_steps { push_places(mut out, lists, w.stops, is_few, slots, stop_bytes) }
     }
-    out.push_bytes(w.numbers.view_of())
+    if is_steps { out.push_bytes(w.numbers.view_of()) } else { push_others(mut out, items, lowest, other_bytes) }
     if has_numbers {
         w.set_codes.clear()
         for item in items { w.set_codes.push(item.number) }
@@ -291,6 +439,55 @@ priv fn push_list_row(mut w: BlockWriter, src: [u8], items: [LinkItem], lists: [
     }
     out.push_bytes(w.strips.lines.view_of())
     out.push_bytes(w.strips.data.view_of())
+}
+
+/// How many bytes one other end takes when all of them are at most this far above the lowest one. Even when they're all
+/// the same it's one, so that a damaged row can't say that it has more links than bytes. A single one never takes three,
+/// because it would take four with the byte after it.
+priv fn width_of_others(highest: u32, links: u64) -> u64 {
+    if highest < 1 << 8 { 1 } else if highest < 1 << 16 { 2 } else if highest < 1 << 24 && links > 1 { 3 } else { 4 }
+}
+
+/// Packs the other ends as steps, unless that takes more than `most` bytes.
+@overflow(wrap)
+priv fn push_steps(mut w: BlockWriter, items: [LinkItem], slots: u64, most: u64) -> bool {
+    let bytes: u64 = 0
+    let i: u64 = 0
+    for end in w.ends {
+        let before: u32 = 0
+        while i < end {
+            bytes += count_len((items[i].other - before).to_u64())
+            before = items[i].other
+            i += 1
+        }
+    }
+    if bytes == 0 || bytes + (if slots == 1 { 0 } else { w.ends.len() * packed_width(bytes) }) > most { return false }
+    w.numbers.clear()
+    w.stops.clear()
+    i = 0
+    for end in w.ends {
+        let before: u32 = 0
+        while i < end {
+            push_count(mut w.numbers, (items[i].other - before).to_u64())
+            before = items[i].other
+            i += 1
+        }
+        w.stops.push(w.numbers.len())
+    }
+    true
+}
+
+priv fn push_others(mut out: std.bytes.Bytes, items: [LinkItem], lowest: u32, width: u64) {
+    if width < 3 {
+        for item in items { push_packed(mut out, width, (item.other - lowest).to_u64()) }
+        return
+    }
+    // Each one is written over the highest byte of the one before it.
+    for item in items {
+        out.push_u32_le(item.other - lowest)
+        if width == 3 { out.truncate(out.len() - 1) }
+    }
+    if width == 3 { out.push_byte(0) }
 }
 
 /// Adds where each list ends. A slot without one ends where the one before it does.
