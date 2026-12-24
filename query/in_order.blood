@@ -187,6 +187,7 @@ priv fn go_in_order(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Fo
 /// Adds nodes that share a value. When that's the one where the last page ended, some of them were on it.
 priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found, nodes: [NodeRef], sure: bool, is_bound: bool) needs { std.sys.Fs, Patience } fails { Error } {
     let need = plan.output.end.saturating_sub(w.answer.len.saturating_add(q.sure))
+    if s.is_free && sure && !is_bound && s.by_id is .Some(down) { return add_tied(mut g, plan, mut w, s, mut q, nodes, need, down)? }
     let names = Names {}
     let first: u64 = 0
     for i in 0..nodes.len {
@@ -213,6 +214,38 @@ priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found,
     }
     hold_most(mut w.work, mut q.held, (nodes.len + q.waiting.len() + q.tied.len()) * HIT_ROOM)?
     if q.waiting.len() >= g.sizes.batch { look_at_found(mut g, plan, mut w, s, mut q)? }
+}
+
+/// The same when only the ids say which of them are the first ones. Those are compared where they are, because most of
+/// them come after enough others.
+priv fn add_tied(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found, nodes: [NodeRef], need: u64, down: bool) needs { std.sys.Fs, Patience } fails { Error } {
+    let is_sweep = is_most(g, nodes.len)
+    let changed = Names {}
+    let read: u64 = 0
+    for i in 0..nodes.len {
+        // Nodes that changed aren't in their block. They are read together.
+        if i % g.sizes.batch == 0 {
+            Patience.check()?
+            changed = names_of(mut g, [node for node in nodes[i..std.num.min(i + g.sizes.batch, nodes.len)] if is_changed(g, node)], is_sweep)?
+            read = 0
+        }
+        let node = nodes[i]
+        let (page, at) = page_of(g.sizes, node)
+        let own = is_changed(g, node)
+        if own { read += 1 }
+        if !is_named_right(g, mut w.work, plan.stages[0].tests, s.answered, node)? { continue }
+        let part = page_size(g.sizes) / g.nodes.pages[page].cut.to_u64()
+        let place = if own { 0 } else { hold_block(mut g, page, at / part, is_sweep)? }
+        let row: view HeldRow = g.nodes.memory.rows[place]
+        let id = if own { name_at(changed, read - 1)? } else { id_at(row.bytes.view_of(), row.block, at % part)? }
+        let start = eight_bytes(id, 0)
+        if q.worst is .Some(worst) && !(by_ids(start, id, worst, down) is .Less) { continue }
+        q.tied.push(Tied { start, node, id: text_of(id)? })
+        q.id_bytes += id.len
+        hold_most(mut w.work, mut q.ids_held, q.tied.len() * TIED_ROOM + q.id_bytes)?
+        if q.tied.len() >= need.saturating_mul(2).saturating_add(FEW_TIED) { keep_first(mut q, need, down)? }
+    }
+    hold_most(mut w.work, mut q.held, (nodes.len + q.waiting.len() + q.tied.len()) * HIT_ROOM)?
 }
 
 /// Whether the node with this id was on the last page, or on one before, if it has the value where that page ended.
