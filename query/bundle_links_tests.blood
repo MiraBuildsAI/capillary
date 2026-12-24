@@ -262,3 +262,32 @@ test "ways that meet at a node keep what was added up on each of them" {
 
 /// A text that is stored on its own, away from its link.
 priv fn far_away_text(n: u64) -> str { "${100 + n} ${"far away ".repeat(1000)}" }
+
+test "it doesn't matter in which order a question names its nodes" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = []
+        for i in 0..100i64 {
+            let props: Vec<Prop> = [prop("n", .Int(i))]
+            // This one is too big for its block.
+            if i == 6 { for k in 0..200 { props.push(prop("p$k", .Text("something that takes some room $k"))) } }
+            changes.push(.Put(Node { id: "n$i", props }))
+        }
+        for i in 0..100i64 { for j in 1..4i64 { changes.push(link("n$i", "to", "n${(i + j) % 100}", [prop("w", .Int(i))])) } }
+        g.apply_all(changes)?
+        g.tidy()?
+        // And this one changed since then.
+        g.apply_all([.Put(Node { id: "n9", props: [prop("n", .Int(9)), prop("new", .Int(1))] })])?
+        let orders: Vec<Vec<i64>> = [[1, 0], [0, 1], [3, 0], [3, 4, 0], [5, 4, 3], [5, 9, 6], [9, 0, 5, 1], [6, 9, 5], [50, 7, 99, 0]]
+        for order in orders {
+            let sum = order.fold(0i64) { n, i => n + i }
+            let named = Query.everything().named("a").keep(.Any([.Id("n$i") for i in order]))
+            assert g.rows(named.clone().show([Column.sum("n")]))? == [[.Some(.Int(sum))]]
+            let q = named.follow(Follow { kinds: ["to"], name: .Some("r") })
+            assert g.rows(q.clone().show([Column.sum("w").of("r"), .count()]))? == [[.Some(.Int(3 * sum)), .Some(.Int(3 * order.len().to_i64()))]]
+            assert g.rows(q.clone().show([Column.sum("n").of("a"), .count()]))? == [[.Some(.Int(3 * sum)), .Some(.Int(3 * order.len().to_i64()))]]
+            assert g.rows(q.labelled("None").show([.count()]))? == [[.Some(.Int(0))]]
+        }
+    }
+}
