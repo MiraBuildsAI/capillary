@@ -1,0 +1,228 @@
+/// Which indexes a graph has, and how one is built or dropped after that was changed.
+///
+/// This is kept under the key `s`, but only when it isn't the usual:
+///
+/// ```text
+/// without      how many properties have no index, and the name of each
+/// pairs        how many pairs of properties have one together, and both names of each
+/// unfinished   how many indexes may have rows that nobody can use, and what the keys of those start with
+/// ```
+///
+/// An index that is built or dropped is unfinished first, and counts as one that isn't there. A crash can leave it like
+/// that. Then every question still gets the right answer, only slower, and the next `Graph.set_indexes` starts it again.
+namespace capillary
+
+/// Which properties have an index. Without one, a question still gets the right answer, but has to look at every node.
+///
+/// Every property has an index of its own, unless its name is in `without`. That saves space and makes changes faster, and
+/// it's right for one that nobody searches or sorts by, like a long text.
+///
+/// Two properties can have an index together too. With `("city", "age")` that finds everyone in a city who is over 80, or
+/// the ten oldest in a city, without looking at anyone else. The first one has to be equal to something. The second can be
+/// compared or sorted by, or left out.
+@derive(Eq, Show)
+pub struct IndexOptions {
+    pub without: Vec<str> = []
+    pub pairs: Vec<(str, str)> = []
+}
+
+/// Which properties have an index. The names are sorted. Something that [[Graph.set_indexes]] couldn't finish isn't in
+/// there as it was asked for.
+pub fn Graph.indexes(g: Graph) -> IndexOptions { copy_options(g.nodes.indexes.options) }
+
+/// Changes which properties have an index. The graph remembers it, so once is enough, but a program can also ask for the
+/// same each time it opens the graph, and then nothing happens.
+///
+/// It looks at every node for each new index, so in a new graph it's best to do this before adding anything. When it
+/// fails or the program stops, whatever is finished stays, and the rest is as if it had no index. Asking again goes on
+/// from there. A saved file doesn't say which indexes the graph had.
+pub fn Graph.set_indexes(mut g: Graph, options: IndexOptions) needs { std.sys.Fs } fails { Error } {
+    let want = sorted_options(options)?
+    let now = g.indexes()
+    let unfinished = g.nodes.indexes.unfinished.clone()
+    if want == now && unfinished.is_empty() { return }
+    for name in now.without { if !want.without.contains(name) { note_unfinished(mut unfinished, whole_index(PROPERTY, name)) } }
+    for name in want.without { if !now.without.contains(name) { note_unfinished(mut unfinished, whole_index(PROPERTY, name)) } }
+    for (first, second) in now.pairs { if !has_pair(want, first, second) { note_unfinished(mut unfinished, whole_pair(first, second)) } }
+    for (first, second) in want.pairs { if !has_pair(now, first, second) { note_unfinished(mut unfinished, whole_pair(first, second)) } }
+    now.without.append_cloned(want.without)
+    now.pairs.retain { pair => has_pair(want, pair.0, pair.1) }
+    now = sorted_options(now)?
+    let written = put_options(mut g, now, unfinished)?
+    while unfinished.try_pop() is .Some(key) {
+        written += clear_index(mut g, key)?
+        let (first, second) = names_in(key)?
+        let is_pair = key[0] == PAIR
+        if if is_pair { has_pair(want, first, second) } else { !want.without.contains(first) } {
+            written += build_index(mut g, first, second)?
+            if is_pair { now.pairs.push((first, second)) } else { now.without.retain { name => name != first } }
+            now = sorted_options(now)?
+        }
+        written += put_options(mut g, now, unfinished)?
+    }
+    tidy(mut g, written)
+}
+
+priv fn note_unfinished(mut all: Vec<Vec<u8>>, index: IndexRange) {
+    let key = index.key.view_of().to_vec()
+    if !all.contains(key) { all.push(move key) }
+}
+
+priv fn has_pair(o: IndexOptions, first: str, second: str) -> bool { o.pairs.any({ pair => pair.0 == first && pair.1 == second }) }
+
+priv fn copy_options(o: IndexOptions) -> IndexOptions { IndexOptions { without: o.without.clone(), pairs: o.pairs.clone() } }
+
+/// The same with every name in its place and only once.
+priv fn sorted_options(o: IndexOptions) -> IndexOptions fails { Error } {
+    let out = copy_options(o)
+    for name in out.without { check_name(name)? }
+    for (first, second) in out.pairs {
+        check_name(first)?
+        check_name(second)?
+        if first == second { fail .Repeated { name: first.clone() } }
+    }
+    out.without.sort()
+    out.without.dedup()
+    out.pairs.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    out.pairs.dedup()
+    out
+}
+
+/// The one or two names in what the keys of an index for properties start with.
+priv fn names_in(key: [u8]) -> (str, str) fails { Error } {
+    let end = std.bytes.find_byte(key, 0, key.len, 0)
+    if key.len < 3 || end == key.len { fail damaged("index") }
+    let first = stored_name(key[1..end])?
+    if key[0] == PROPERTY && end == key.len - 1 { return (first, "") }
+    if key[0] != PAIR || end + 2 >= key.len || key[key.len - 1] != 0 { fail damaged("index") }
+    (first, stored_name(key[end + 1..key.len - 1])?)
+}
+
+/// Writes down which indexes there are, and which are unfinished. Nothing waits for one of those anymore. Returns how many
+/// bytes it wrote.
+priv fn put_options(mut g: Graph, o: IndexOptions, unfinished: Vec<Vec<u8>>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let p = nothing_pending(g)
+    let b = builder_for(mut g, p)
+    let row = std.bytes.Bytes.new()
+    push_count(mut row, o.without.len())
+    for name in o.without { push_sized(mut row, name) }
+    push_count(mut row, o.pairs.len())
+    for (first, second) in o.pairs {
+        push_sized(mut row, first)
+        push_sized(mut row, second)
+    }
+    push_count(mut row, unfinished.len())
+    for key in unfinished { push_sized(mut row, key) }
+    start_key(mut b.key, 's')
+    if o.without.is_empty() && o.pairs.is_empty() && unfinished.is_empty() { b.batch.delete(b.key.view_of()) } else { put_sealed(mut b, row.view_of()) }
+    for key in unfinished {
+        let new = NewIndex { x: Index { key: key.clone() } }
+        for (entry, _) in waiting_in(g, new.x, b"", .None) {
+            let waiting = waiting_key(key, entry)
+            b.batch.delete(waiting)
+            new.done.push(move waiting)
+        }
+        b.waiting -= new.done.len()
+        b.indexes.push(move new)
+    }
+    b.options = option_count(o, unfinished)
+    add_counters(mut b, g, p)?
+    let written = b.batch.byte_len()
+    commit(mut g, move b)?
+    g.nodes.indexes.options = copy_options(o)
+    g.nodes.indexes.unfinished = unfinished.clone()
+    forget_indexes(mut g.nodes, g.sizes)
+    g.nodes.indexes.has_id = .None
+    g.among = []
+    written
+}
+
+/// Deletes all rows of an index.
+priv fn clear_index(mut g: Graph, key: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let written: u64 = 0
+    let from = std.bytes.Bytes.new()
+    from.push_bytes(key)
+    let range = range_under(move from)
+    let has_more: bool = true
+    while has_more {
+        let batch = kv.WriteBatch.new()
+        let to = range.to.clone()
+        sweep(g, mut range, to.view_of(), std.u64.MAX, { k, _ => batch.delete(k); .Ok(batch.byte_len() < g.sizes.back_bytes) })?
+        has_more = batch.len() > 0
+        written += batch.byte_len()
+        if has_more { try { g.db.write_batch(batch)? } catch { e => fail .Storage { cause: e } } }
+    }
+    map_new_tables(mut g)
+    forget_indexes(mut g.nodes, g.sizes)
+    written
+}
+
+/// Builds an index over one property or two that has no rows yet, a part of the nodes at a time.
+priv fn build_index(mut g: Graph, first: str, second: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let parts = Parts { names: [first.clone(), second.clone()] }
+    if second.is_empty() { parts.names.truncate(1) }
+    let written: u64 = 0
+    let next: u64 = 0
+    let hits: Vec<Hit> = []
+    let records = Records {}
+    while next != std.u64.MAX {
+        let p = nothing_pending(g)
+        let b = builder_for(mut g, p)
+        let bytes: u64 = 0
+        while next != std.u64.MAX && bytes <= g.sizes.back_bytes {
+            hits.clear()
+            clear_records(mut records)
+            let n = next_records(mut g, mut next, g.sizes.batch, parts, g.sizes.bytes, mut hits, mut records)?
+            for i in 0..n {
+                let props = node_props(record(records, i))?
+                if second.is_empty() { note_prop(mut b.entries, first, hits[i].node, props)? } else { note_pair(mut b.entries, first, second, hits[i].node, props, true)? }
+            }
+            if !b.entries.all.is_empty() { bytes = b.entries.all[0].bytes.len() + b.entries.all[0].added.len() * 8 }
+        }
+        for e in move std.mem.take(mut b.entries.all) { change_index(mut g, mut b, e.key.clone(), sort_index_edits(mut e), true)? }
+        written += b.batch.byte_len()
+        commit(mut g, move b)?
+    }
+    written
+}
+
+/// How many names and pairs all of that has.
+priv fn option_count(o: IndexOptions, unfinished: [Vec<u8>]) -> u64 { o.without.len() + o.pairs.len() + unfinished.len }
+
+/// Reads which indexes there are when the graph is opened. There should be so many names and pairs.
+priv fn read_options(mut g: Graph, count: u64) needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    key.push_byte('s')
+    let found = std.bytes.Bytes.new()
+    if !fetch_sealed(mut g, key, "index", mut found)? { if count == 0 { return } else { fail damaged("index") } }
+    let row = found.view_of()
+    let at: u64 = 0
+    let o = IndexOptions {}
+    for _ in 0..read_length(row, mut at)? { o.without.push(stored_name(read_sized(row, mut at)?)?) }
+    for _ in 0..read_length(row, mut at)? {
+        let first = stored_name(read_sized(row, mut at)?)?
+        o.pairs.push((first, stored_name(read_sized(row, mut at)?)?))
+    }
+    let unfinished: Vec<Vec<u8>> = []
+    for _ in 0..read_length(row, mut at)? {
+        let index = read_sized(row, mut at)?.to_vec()
+        let (first, second) = names_in(index)?
+        // One that is unfinished can't be used too.
+        if if index[0] == PAIR { has_pair(o, first, second) } else { !o.without.contains(first) } { fail damaged("index") }
+        unfinished.push(move index)
+    }
+    let is_sorted = try { sorted_options(o)? == o } catch {
+        Error.Repeated { .. } => false
+        e => fail e
+    }
+    if at != row.len || !is_sorted || option_count(o, unfinished) != count { fail damaged("index") }
+    g.nodes.indexes.options = move o
+    g.nodes.indexes.unfinished = move unfinished
+}
+
+/// How many things come next, each of at least one byte.
+priv fn read_length(row: [u8], mut at: u64) -> u64 fails { Error } {
+    let n = read_count(row, mut at)?
+    if n > row.len - at { fail damaged("index") }
+    n
+}

@@ -59,12 +59,43 @@ priv fn walk_tree(rows: Map<Vec<u8>, Vec<u8>>, mut t: FoundTree, level: u64, row
     t.leaves.push(FoundLeaf { row, from: from.clone(), to: to.clone(), entries })
 }
 
+/// The options in the store are the ones in memory, and nothing that is unfinished counts as an index.
+priv fn check_options(g: Graph, all: [kv.Entry], mut wrong: str) fails { Error } {
+    let x: view Indexes = g.nodes.indexes
+    let want = std.bytes.Bytes.new()
+    push_count(mut want, x.options.without.len())
+    for name in x.options.without { push_sized(mut want, name) }
+    push_count(mut want, x.options.pairs.len())
+    for (first, second) in x.options.pairs {
+        push_sized(mut want, first)
+        push_sized(mut want, second)
+    }
+    push_count(mut want, x.unfinished.len())
+    for key in x.unfinished { push_sized(mut want, key) }
+    let has_options = x.unfinished.len() + x.options.without.len() + x.options.pairs.len() > 0
+    let found: bool = false
+    for r in all {
+        if r.key[0] != 's' { continue }
+        found = true
+        if r.key.len() != 1 || !std.bytes.eq(unsealed(r.key, r.value, "index")?, want) { wrong.push("other options in memory\n") }
+    }
+    if found != has_options { wrong.push("the options are only in memory, or only in the store\n") }
+    if sorted_options(x.options)? != x.options { wrong.push("options that aren't sorted\n") }
+    for key in x.unfinished {
+        let (first, second) = names_in(key)?
+        if if second.is_empty() { !is_off(g, first) } else { has_pair(x.options, first, second) } { wrong.push("${shown_key(key)} is unfinished, but used\n") }
+    }
+}
+
 /// `wanted` has the key of each index with an entry after it, for all indexes.
 priv fn check_indexes(g: Graph, all: [kv.Entry], wanted: Set<Vec<u8>>, mut wrong: str) fails { Error } {
     let rows: Map<Vec<u8>, Vec<u8>> = Map.new()
     let waiting: Map<Vec<u8>, bool> = Map.new()
     for r in all {
         let tag = r.key[0]
+        // What is left of an index that was never finished can't be wrong, but nothing may wait for it.
+        let body_key = r.key.view_of()
+        if g.nodes.indexes.unfinished.any({ key => std.bytes.starts_with(body_key, key) }) { continue }
         if tag == LABEL || tag == PROPERTY || tag == PAIR { rows.insert(r.key.clone(), unsealed(r.key, r.value, "index")?.to_vec()) }
         if tag != waiting_tag(LABEL) && tag != waiting_tag(PROPERTY) && tag != waiting_tag(PAIR) { continue }
         let body = unsealed(r.key, r.value, "index")?
@@ -112,7 +143,11 @@ priv fn check_indexes(g: Graph, all: [kv.Entry], wanted: Set<Vec<u8>>, mut wrong
     if used != rows.len() { wrong.push("$used rows of indexes are used, and there are ${rows.len()}\n") }
     if waited != waiting.len() { wrong.push("entries wait for an index that isn't there\n") }
     if entries != wanted.len() { wrong.push("$entries index entries instead of ${wanted.len()}\n") }
-    for i in 0..g.nodes.indexes.places.len() { if rows.contains(g.nodes.indexes.places.keys_view()[i]) == (g.nodes.indexes.places.values_view()[i] == NO_INDEX) { wrong.push("${shown_key(g.nodes.indexes.places.keys_view()[i])} is only known to be there, or not to be\n") } }
+    for i in 0..g.nodes.indexes.places.len() {
+        let key: view Vec<u8> = g.nodes.indexes.places.keys_view()[i]
+        if g.nodes.indexes.unfinished.contains(key) { continue }
+        if rows.contains(key) == (g.nodes.indexes.places.values_view()[i] == NO_INDEX) { wrong.push("${shown_key(key.view_of())} is only known to be there, or not to be\n") }
+    }
 }
 
 /// What is in memory of one index is what the store has, together with what waits.

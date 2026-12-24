@@ -1,0 +1,263 @@
+/// Checks that a graph can choose its indexes at any time, and that no answer depends on that.
+namespace capillary
+
+/// Longer than an index keeps, and different only at the end.
+priv fn about(i: u64) -> str { "${"long ".repeat(60)}$i" }
+
+/// 200 people in five cities. Every tenth has no age, and every seventh no city.
+priv fn citizens() -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..200 {
+        let n = Node { id: "p$i", labels: ["Person"], props: [prop("about", .Text(about(i)))] }
+        if i % 7 != 0 { n.props.push(prop("city", .Text("City ${i % 5}"))) }
+        if i % 10 != 0 { n.props.push(prop("age", .Int((i * 37 % 90).to_i64()))) }
+        out.push(.Put(move n))
+    }
+    out
+}
+
+priv fn by_city() -> IndexOptions { IndexOptions { without: ["about"], pairs: [("city", "age")] } }
+
+/// Questions that these indexes can answer, and some that they can't.
+priv fn city_questions() -> Vec<Query> {
+    let all = Query.all("Person")
+    let old = all.clone().keep(.Is("city", .Text("City 2"))).keep(.More("age", .Int(60)))
+    [
+        old.clone()
+        old.sort_down("age").limit(3)
+        all.clone().keep(.Is("city", .Text("City 1"))).sort("age").limit(4)
+        all.clone().keep(.Is("city", .Text("City 1"))).sort_down("age").limit(4)
+        all.clone().keep(.Is("city", .Text("City 3"))).sort("id")
+        all.clone().keep(.Is("city", .Text("City 3"))).keep(.Not(.Has("age"))).sort("id")
+        all.clone().keep(.Less("city", .Text("City 1"))).keep(.Is("age", .Int(37))).sort("id")
+        all.clone().sort("city").sort("age").limit(9)
+        all.clone().keep(.Contains("about", " 77")).sort("id")
+        all.clone().keep(.StartsWith("about", "long")).sort_down("about").limit(5)
+        all.keep(.Is("about", .Text(about(5))))
+    ]
+}
+
+priv fn city_answers(mut g: Graph) -> Vec<Vec<str>> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Vec<str>> = []
+    for q in city_questions() {
+        let ids = g.ask(q)?
+        if q.order.is_empty() { ids.sort() }
+        out.push(move ids)
+    }
+    out.push(g.find("about", .Text(about(5)))?)
+    out.push(g.find("city", .Text("City 4"))?)
+    out
+}
+
+/// Bytes of keys that start with this one.
+priv fn rows_under(g: Graph, start: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    for r in every_record(g)? { if std.bytes.starts_with(r.key, std.bytes.of_str(start)) { n += 1 } }
+    n
+}
+
+test "answers stay the same whichever indexes there are" {
+    provide { std.sys.MemFs } {
+        let want = provide { std.sys.MemFs } {
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            g.apply_all(citizens())?
+            city_answers(mut g)?
+        }
+        assert want[0].len() == 14 && want[8] == ["p77"] && want[10] == ["p5"] && want[11] == ["p5"]
+        change_often(want)?
+        let g = open_sized("/g", Sizes { back_bytes: 500 })?
+        defer g.close_quiet()
+        assert g.indexes() == by_city()
+        assert faults_in(mut g)? == ""
+        assert city_answers(mut g)? == want
+    }
+}
+
+priv fn change_often(want: Vec<Vec<str>>) needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", Sizes { back_bytes: 500 })?
+    defer g.close_quiet()
+    assert g.indexes() == IndexOptions {}
+    g.apply_all(citizens())?
+    assert rows_under(g, "pabout\0")? > 0 && rows_under(g, "m")? == 0
+    for options in [by_city(), IndexOptions { without: ["about", "age", "city"] }, IndexOptions { pairs: [("age", "city"), ("about", "city"), ("city", "about")] }, IndexOptions {}, by_city()] {
+        g.set_indexes(options)?
+        assert g.indexes() == sorted_options(options)?
+        assert faults_in(mut g)? == ""
+        assert city_answers(mut g)? == want
+    }
+    assert rows_under(g, "pabout\0")? == 0 && rows_under(g, "mcity\0age\0")? > 0
+}
+
+test "an index over two properties finds and sorts without looking at the others" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all(citizens())?
+        let all = city_questions()
+        let before = [visits_in_order(mut g, q)? for q in all]
+        g.set_indexes(by_city())?
+        assert g.explain(all[0])?[0] == "Finds 14 nodes with the index of \"city\" and \"age\"."
+        assert g.explain(all[1])?[0] == "Goes through the index of \"city\" and \"age\" backwards, until there are enough answers."
+        let after = [visits_in_order(mut g, q)? for q in all]
+        assert after[0] < before[0] && after[1] < before[1] && after[2] == 5
+        // The property without an index takes a look at everyone.
+        assert after[10] == 200
+        // One that isn't about both, or not about a single value of the first, takes as many as before.
+        for i in [4u64, 6, 7] { assert after[i] == before[i] }
+    }
+}
+
+test "the names of indexes are checked, and may come twice" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        assert (try g.set_indexes(IndexOptions { without: [""] })).err() == .Some(.BadName { name: "" })
+        assert (try g.set_indexes(IndexOptions { pairs: [("a", "")] })).err() == .Some(.BadName { name: "" })
+        assert (try g.set_indexes(IndexOptions { pairs: [("", "a")] })).err() == .Some(.BadName { name: "" })
+        assert (try g.set_indexes(IndexOptions { pairs: [("a", "b"), ("c", "c")] })).err() == .Some(.Repeated { name: "c" })
+        assert g.indexes() == IndexOptions {} && tags_in(g)? == "v"
+        g.set_indexes(IndexOptions { without: ["b", "a", "b"], pairs: [("b", "a"), ("a", "c"), ("b", "a"), ("a", "b")] })?
+        assert g.indexes() == IndexOptions { without: ["a", "b"], pairs: [("a", "b"), ("a", "c"), ("b", "a")] }
+        assert faults_in(mut g)? == ""
+    }
+}
+
+priv fn set_three_times() -> u64 needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    g.set_indexes(by_city())?
+    g.apply_all(citizens())?
+    let written = g.db.stats().next_seq
+    g.set_indexes(by_city())?
+    g.set_indexes(IndexOptions { without: ["about", "about"], pairs: [("city", "age")] })?
+    assert g.db.stats().next_seq == written
+    written
+}
+
+test "asking for the same indexes again writes nothing" {
+    provide { std.sys.MemFs } {
+        let written = set_three_times()?
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.set_indexes(by_city())?
+        assert g.db.stats().next_seq == written
+        assert faults_in(mut g)? == ""
+    }
+}
+
+priv fn refuses_id(mut g: Graph, text: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { g.read(text)?.rows.is_empty() } catch {
+        TextError { .. } => true
+        e => fail e
+    }
+}
+
+test "a property called id is noticed without its index" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all(citizens())?
+        let text = "MATCH (p:Person) WHERE p.id = 'p1' RETURN p.id"
+        assert g.read(text)?.rows == [[Option<Value>.Some(.Text("p1"))]]
+        // Without an index nobody knows whether there is one, and `p.id` could mean either.
+        g.set_indexes(IndexOptions { without: ["id"] })?
+        assert refuses_id(mut g, text)?
+        g.set_indexes(IndexOptions {})?
+        assert !refuses_id(mut g, text)?
+        g.apply(.Put(Node { id: "p1", labels: ["Person"], props: [prop("id", .Int(3))] }))?
+        assert refuses_id(mut g, text)?
+    }
+}
+
+/// Rows of few entries, and only a few bytes in each write.
+priv fn few_entries(seed: u64) -> Sizes { Sizes { index_bytes: 40, index_waits: seed % 4, small_index: 10, batch: 3, bytes: 60, page_bits: 2, block_bytes: 100, back_bytes: 30 } }
+
+/// Up to 320 letters and a number.
+priv fn many_x(i: u64) -> str { "${"x".repeat(i * 40)}$i" }
+
+/// A few nodes with everything that an index can have: the same value often, long ones, and none.
+priv fn few_nodes() -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..9 {
+        let n = Node { id: "n$i", labels: ["T"], props: [prop("p", .Int((i % 2).to_i64()))] }
+        if i % 3 > 0 { n.props.push(prop("q", .Text(many_x(i)))) }
+        out.push(.Put(move n))
+    }
+    out
+}
+
+/// Changes the indexes on a disk that is about to fail. Returns whether that was all right, and what is wrong with the
+/// graph that stayed open.
+priv fn set_on_bad_disk(options: IndexOptions, before: str, sizes: Sizes) -> (bool, str) needs { std.sys.Fs } {
+    let opened = try open_sized("/g", sizes)
+    let g = match move opened {
+        .Ok(g) => move g
+        .Err(_) => return (false, "")
+    }
+    defer g.close_quiet()
+    if (try g.set_indexes(options)).is_ok() { return (true, "") }
+    let said = match (try faults_in(mut g)) {
+        .Ok(wrong) => if (try picture_of(mut g)).ok() == .Some(before.clone()) { wrong.clone() } else { "the open graph changed" }
+        .Err(e) => std.text.show(e)
+    }
+    (false, said)
+}
+
+/// What the graph finds, which has nothing to do with its indexes.
+priv fn finds(mut g: Graph) -> str needs { std.sys.Fs } fails { Error } {
+    let all = Query.everything()
+    let out: Vec<Vec<str>> = [g.find("p", .Int(1))?, g.find("q", .Text(many_x(5)))?, g.ask(all.clone().keep(.Is("p", .Int(1))).sort_down("q").limit(2))?, g.ask(all.keep(.Has("q")).sort("q").limit(3))?]
+    std.text.show(out)
+}
+
+/// What a new graph with these indexes holds, and what it finds.
+priv fn fill_with(options: IndexOptions, sizes: Sizes) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    g.set_indexes(options)?
+    g.apply_all(few_nodes())?
+    (picture_of(mut g)?, finds(mut g)?)
+}
+
+/// Cuts the power at every disk write while the indexes change. Whatever is left has to give the right answers, take
+/// changes, and get the indexes when they are asked for again.
+priv fn fault_while_setting(from: IndexOptions, to: IndexOptions, seed: u64) -> str fails { Error } {
+    let sizes = few_entries(seed)
+    let halfway: u64 = 0
+    let finished: u64 = 0
+    for at in 1..=70 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let (before, found) = fill_with(from, sizes)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let (done, wrong) = set_on_bad_disk(to, before, sizes)
+            if !wrong.is_empty() { return "write $at: $wrong" }
+            std.sim.Disk.crash(seed * 100 + at)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            let wrong = faults_in(mut g)?
+            if !wrong.is_empty() { return "write $at left: $wrong" }
+            if picture_of(mut g)? != before || finds(mut g)? != found { return "write $at changed something" }
+            if done && g.indexes() != to { return "write $at lost ${std.text.show(to)}" }
+            if done { finished += 1 }
+            if !g.nodes.indexes.unfinished.is_empty() { halfway += 1 }
+            // Changes while it isn't finished, which it has to know of later.
+            g.apply_all([.Remove { id: "n1" }, .Put(Node { id: "n2", props: [prop("q", .Int(5)), prop("p", .Int(1))] }), .Put(Node { id: "new", props: [prop("p", .Int(1))] })])?
+            let found = finds(mut g)?
+            let wrong = faults_in(mut g)?
+            if !wrong.is_empty() { return "write $at, then changes: $wrong" }
+            g.set_indexes(if at % 3 == 0 { from } else { to })?
+            let wrong = faults_in(mut g)?
+            if !wrong.is_empty() || !g.nodes.indexes.unfinished.is_empty() { return "write $at, then again: $wrong" }
+            if g.indexes() != (if at % 3 == 0 { from } else { to }) || finds(mut g)? != found { return "write $at, then again: other answers" }
+        }
+    }
+    if finished > 0 && halfway > 0 { "" } else { "stopped halfway $halfway times, finished $finished times" }
+}
+
+test "power loss while indexes change leaves right answers, and asking again finishes" (seed: u64) {
+    let pair = IndexOptions { without: ["q"], pairs: [("p", "q")] }
+    assert fault_while_setting(IndexOptions {}, pair, seed)? == ""
+    assert fault_while_setting(pair, IndexOptions { without: ["p"], pairs: [("q", "p")] }, seed)? == ""
+}
