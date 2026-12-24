@@ -93,6 +93,36 @@ test "says how a question will run" {
 }
 
 /// Whether a question starts from the end that takes fewer visits, and takes at most `most` for it.
+test "ways that differ only in the numbers of their links come in the order of those, from either end" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: id.clone() }) for id in ["a", "b", "c"]]
+        for i in 0..200 {
+            changes.push(.Put(Node { id: "p$i" }))
+            changes.push(link("a", "k", "p$i", []))
+        }
+        let want: Vec<Vec<Option<Value>>> = []
+        for i in [0u64, 1, 2, 255, 256, 70_000] {
+            changes.push(.Connect(Link { from: "a", kind: "k", to: "b", number: i }))
+            changes.push(.Connect(Link { from: "b", kind: "k", to: "c", number: i }))
+            for j in [0i64, 1, 2, 255, 256, 70_000] { want.push([.Some(.Int(i.to_i64())), .Some(.Int(j))]) }
+        }
+        g.apply_all(changes)?
+        let number = Column { field: .Number }
+        let q = Query.at("a").follow(Follow { kinds: ["k"], name: .Some("r") }).follow(Follow { kinds: ["k"], name: .Some("s") }).keep(.Id("c")).show([number.clone().of("r"), number.clone().of("s")]).sort("x")
+        assert g.explain(q)?[0].starts_with("Starts where the question ends")
+        for limit in [100u64, 7, 1] {
+            assert g.rows(q.clone().limit(limit))? == want.slice(0, std.num.min(limit, want.len()))
+            for end in [true, false] {
+                g.sizes.from_end = .Some(end)
+                assert g.rows(q.clone().limit(limit))? == want.slice(0, std.num.min(limit, want.len()))
+            }
+            g.sizes.from_end = .None
+        }
+    }
+}
+
 priv fn starts_well(mut g: Graph, q: Query, is_turned: bool, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let turned = g.explain(q)?[0].starts_with("Starts where the question ends")
     let n = visits(mut g, q)

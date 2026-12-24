@@ -53,3 +53,72 @@ test "comparing stored values goes the same way as comparing their sorted forms"
         }
     }
 }
+
+/// Whether a link with this value passes, worked out from the numbers themselves.
+priv fn is_wanted(op: u64, value: i64, asked: i64) -> bool {
+    match op {
+        0 => value == asked
+        1 => value < asked
+        2 => value <= asked
+        3 => value > asked
+        _ => value >= asked
+    }
+}
+
+test "links are compared by the numbers in their strip like one at a time" {
+    provide { std.sys.MemFs } {
+        // The lowest value, and how far it is to the next one each time. That decides how many bytes each of them takes:
+        // none, one, two, four or eight.
+        let (low, high) = (std.i64.MIN, std.i64.MAX)
+        let sets: Vec<Vec<i64>> = []
+        for (first, step) in [(5i64, 0i64), (low, 0), (high, 0), (-3, 1), (low, 1), (-30_000, 701), (low, 500), (high - 89 * 500, 500), (-5, 40_000_000), (high - 89 * 40_000_000, 40_000_000), (low, 200_000_000_000_000_000)] {
+            let set: Vec<i64> = [first]
+            while set.len() < 90 { set.push(set[set.len() - 1] + step) }
+            sets.push(move set)
+        }
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // All ids have two digits, because the answers come in their order.
+        let changes: Vec<Change> = [.Put(Node { id: "p${10 + i}" }) for i in 0..30]
+        let wanted: Vec<(str, Vec<(u64, u64, Option<i64>)>)> = []
+        for s in 0..sets.len() {
+            for with_gaps in [false, true] {
+                let kind = "k$s$with_gaps"
+                let links: Vec<(u64, u64, Option<i64>)> = []
+                // Three links to each node.
+                for i in 0..90 {
+                    let value: Option<i64> = if with_gaps && i % 4 == 1 { .None } else { .Some(sets[s][i * 7 % 90]) }
+                    links.push((10 + i / 3, i % 3, value))
+                    let props: Vec<Prop> = if value is .Some(n) { [Prop { name: "n", value: .Int(n) }] } else { [Prop { name: "m", value: .Int(1) }] }
+                    changes.push(.Connect(Link { from: "p10", kind: kind.clone(), to: "p${10 + i / 3}", props, number: i % 3 }))
+                }
+                wanted.push((kind, move links))
+            }
+        }
+        g.apply_all(changes)?
+        let asked: Vec<i64> = [low, low + 1, high, high - 1]
+        for set in sets { for n in [set[0], set[1], set[45], set[89]] { for near in [n, n.saturating_add(1), n.saturating_sub(1)] { if !asked.contains(near) { asked.push(near) } } } }
+        for (kind, links) in wanted {
+            for n in asked {
+                for op in 0..5 {
+                    let keep = match op {
+                        0 => Filter.Is("n", .Int(n))
+                        1 => Filter.Less("n", .Int(n))
+                        2 => Filter.AtMost("n", .Int(n))
+                        3 => Filter.More("n", .Int(n))
+                        _ => Filter.AtLeast("n", .Int(n))
+                    }
+                    let want: Vec<Vec<Option<Value>>> = []
+                    for (to, number, value) in links { if value is .Some(v) && is_wanted(op, v, n) { want.push([.Some(.Text("p$to")), .Some(.Int(number.to_i64()))]) } }
+                    let q = Query.at("p10").follow(Follow { kinds: [kind.clone()], keep: keep.clone(), name: .Some("r") })
+                    let got = g.rows(q.clone().show([.id(), Column { field: .Number }.of("r")]))?
+                    if got != want { let _ = dbg("$kind $op $n: ${got.len()} and not ${want.len()}") }
+                    assert got == want
+                    // Without the numbers of the links, that's another loop.
+                    assert g.rows(Query.at("p10").follow(Follow { kinds: [kind.clone()], keep }).show([.id()]))? == [[row[0].clone()] for row in want]
+                    assert g.rows(q.show([.count()]))? == [[.Some(.Int(want.len().to_i64()))]]
+                }
+            }
+        }
+    }
+}
