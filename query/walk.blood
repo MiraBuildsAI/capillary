@@ -122,23 +122,28 @@ priv fn nodes_named(mut g: Graph, entry: Entry) -> Vec<NodeRef> needs { std.sys.
 }
 
 priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], move hits: Vec<Hit>, move batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let all_sure = hits.all({ hit => hit.sure })
-    let links: Vec<u64> = []
-    if plan.ahead is .Some(hop) {
-        let nodes: Vec<NodeRef> = [hit.node for hit in hits]
-        links = weigh(mut g, mut w.work, hop, nodes, batch.is_sweep)?
-    }
-    batch.nodes.reserve(hits.len())
-    batch.ways.reserve(hits.len())
-    for i in 0..hits.len() {
-        let ways = if links.is_empty() { 1 } else { links[i] }
-        // Nodes without such links are out before anything looks at them. But records stay in their places.
-        if ways == 0 && !batch.has_records { continue }
-        batch.nodes.push(hits[i].node)
-        batch.ways.push(ways)
-        if !all_sure { batch.unsure.push(!hits[i].sure) }
-    }
+    batch.nodes = [hit.node for hit in hits]
+    batch.ways = if plan.ahead is .Some(hop) { weigh(mut g, mut w.work, hop, batch.nodes, batch.is_sweep)? } else { Vec.filled(hits.len(), 1u64) }
+    if !hits.all({ hit => hit.sure }) { batch.unsure = [!hit.sure for hit in hits] }
+    // Nodes without such links are out before anything looks at them. But records stay in their places.
+    if !batch.has_records && batch.ways.any({ ways => ways == 0 }) { drop_empty(mut batch) }
     pass(mut g, plan, mut w, 0, answered, move batch)?
+}
+
+/// Takes the places out that no way leads to.
+priv fn drop_empty(mut batch: Batch) {
+    let n: u64 = 0
+    let has_unsure = !batch.unsure.is_empty()
+    for j in 0..batch.nodes.len() {
+        batch.nodes.items.set(n, batch.nodes[j])
+        if has_unsure { batch.unsure.items.set(n, batch.unsure[j]) }
+        let ways = batch.ways[j]
+        batch.ways.items.set(n, ways)
+        n += if ways > 0 { 1 } else { 0 }
+    }
+    batch.nodes.truncate(n)
+    batch.ways.truncate(n)
+    if has_unsure { batch.unsure.truncate(n) }
 }
 
 /// Sends everything that waits for stage `i` through it.
@@ -187,7 +192,8 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         let held = batch.records.bytes.len()
         hold(mut w.work, held)?
         let passed: Vec<u64> = []
-        for j in batch.from..batch.to { if batch.ways[j] > 0 && passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) } }
+        let is_open = todo.is_empty()
+        for j in batch.from..batch.to { if batch.ways[j] > 0 && (is_open || passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)?) { passed.push(j) } }
         note_looks(mut g, mut w.work)
         if i == plan.stages.len() - 1 && plan.after is .Some(hop) { passed = keep_linked(mut g, plan, mut w, hop, mut batch, passed)? }
         let more = if plan.stages[i].hop is .Some(hop) { leave(mut g, plan, mut w, i, hop, batch, passed)? } else { add_answers(mut g, plan, mut w, batch, passed)? }

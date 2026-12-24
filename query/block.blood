@@ -42,18 +42,20 @@ priv fn next_block(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef], mut
     // Both ways, a link from a node to itself was already there going forwards.
     let skip_self = lists.back && hop.way is .Both
     let most = allowed(work, work.sizes.links)
-    while b.others.len() < most {
+    let read: u64 = 0
+    while read < most {
         let .Some(f) = next_list(mut g, mut lists, nodes)? else { break }
         let from = b.others.len()
         add_others(g, lists, f, mut b.others)?
+        read += b.others.len() - from
         if hop.named { add_link_numbers(row_at(g, lists, f.place), f.span, mut b.numbers) }
         if skip_self { leave_out(mut b, from, f.node) }
-        b.parts.push(BlockPart { at: f.at, kind: f.kind, from, to: b.others.len() })
         if hop.keep is .Some(t) { test_links(mut g, mut work, t, lists, f, mut b, from)? }
+        b.parts.push(BlockPart { at: f.at, kind: f.kind, from, to: b.others.len() })
     }
-    if b.parts.is_empty() { return false }
-    hold_most(mut work, mut b.held, b.others.len() * 4 + b.numbers.len() * 8 + b.parts.len() * PART_ROOM)?
-    spend(mut work, b.others.len())?
+    if read == 0 { return false }
+    hold_most(mut work, mut b.held, read * (if hop.named { 12 } else { 4 }) + b.parts.len() * PART_ROOM)?
+    spend(mut work, read)?
     if b.has_gaps { close_gaps(mut b) }
     true
 }
@@ -176,21 +178,49 @@ priv fn codes_for(row: HeldRow, t: Test) -> Option<CodeRange> fails { Error } {
 }
 
 /// The same as [[test_links]] when it's enough to look at the numbers in one strip.
-@overflow(wrap)
 priv fn compare_links(mut work: Work, row: HeldRow, range: CodeRange, f: FoundList, mut b: Block, from: u64) needs { Patience } fails { Error } {
-    let to = b.others.len()
-    b.has_gaps = true
-    if range.is_empty {
-        for k in from..to { b.others.items.set(k, NodeRef { number: 0 }) }
-        return
+    let links = b.others.len() - from
+    let n: u64 = 0
+    if !range.is_empty {
+        let bytes = row.bytes.view_of()
+        let s: view Strip = row.block.strips[range.strip]
+        let at = s.at + f.span.from * s.width
+        // Without room for the numbers of links there's nothing to move there.
+        let numbers = b.numbers.items.slice_mut(std.num.min(from, b.numbers.len()), b.numbers.len())
+        n = keep_codes(bytes, at, s.width, range, mut b.others.items.slice_mut(from, from + links), mut numbers)
     }
-    let bytes = row.bytes.view_of()
-    let s: view Strip = row.block.strips[range.strip]
-    let (at, width) = (s.at, s.width)
-    let links = b.others.items.slice_mut(from, to)
-    for k in 0..links.len {
-        // Nobody can guess the answer for the next link, so this doesn't make the processor guess either.
-        links[k].number *= if packed_number(bytes, at, width, f.span.from + k) - range.first <= range.more { 1 } else { 0 }
+    b.others.truncate(from + n)
+    if !b.numbers.is_empty() { b.numbers.truncate(from + n) }
+    busy(mut work, links * 8)?
+}
+
+/// Moves the links that pass to the front, and returns how many those are. The codes start at `at`.
+@overflow(wrap)
+priv fn keep_codes(bytes: [u8], at: u64, width: u64, range: CodeRange, mut others: [NodeRef], mut numbers: [u64]) -> u64 {
+    let (first, more) = (range.first, range.more)
+    let n: u64 = 0
+    if numbers.len > 0 {
+        for k in 0..others.len {
+            others[n] = others[k]
+            numbers[n] = numbers[k]
+            n += if packed_number(bytes, at, width, k) - first <= more { 1 } else { 0 }
+        }
+        return n
     }
-    busy(mut work, links.len * 8)?
+    // Nobody can guess the answer for the next link, so none of these makes the processor guess either.
+    match width {
+        1 => for k in 0..others.len {
+            others[n] = others[k]
+            n += if bytes[at + k].to_u64() - first <= more { 1 } else { 0 }
+        }
+        2 => for k in 0..others.len {
+            others[n] = others[k]
+            n += if std.bytes.load_u16_le(bytes, at + 2 * k).to_u64() - first <= more { 1 } else { 0 }
+        }
+        _ => for k in 0..others.len {
+            others[n] = others[k]
+            n += if packed_number(bytes, at, width, k) - first <= more { 1 } else { 0 }
+        }
+    }
+    n
 }
