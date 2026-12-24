@@ -156,6 +156,58 @@ priv fn links_before(row: [u8], h: ListHead, slot: u64) -> u64 {
     if i == 0 { 0 } else { packed_number(row, h.ends, h.end_bytes, i - 1) }
 }
 
+/// How many of these nodes have links that follow each other in a row, and where those start and end. Slot 0 belongs to
+/// the node with the number `first`. Nodes without links in between don't matter.
+@overflow(wrap)
+priv fn joined_lists(row: [u8], h: ListHead, nodes: [NodeRef], first: u32) -> (u64, u64, u64) {
+    let slot = (nodes[0].number - first).to_u64()
+    if h.few > 0 || h.slots == 1 {
+        let n = stretch_end(nodes, 0)
+        return (n, links_before(row, h, slot), links_before(row, h, slot + n))
+    }
+    match h.end_bytes {
+        1 => joined_ends(row, h, nodes, first, 1)
+        2 => joined_ends(row, h, nodes, first, 2)
+        width => joined_ends(row, h, nodes, first, width)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn joined_ends(row: [u8], h: ListHead, nodes: [NodeRef], first: u32, width: u64) -> (u64, u64, u64) {
+    let slot = (nodes[0].number - first).to_u64()
+    let from = links_before(row, h, slot)
+    let to = from
+    let i: u64 = 0
+    while i < nodes.len {
+        slot = (nodes[i].number - first).to_u64()
+        if slot >= h.lists {
+            // Nobody from here on has links.
+            i += 1
+            continue
+        }
+        let n = if i + 16 <= nodes.len && slot + 16 <= h.lists && are_neighbours(nodes[i..i + 16]) { 16 } else { 1 }
+        if slot > 0 && packed_number(row, h.ends, width, slot - 1) != to { break }
+        to = packed_number(row, h.ends, width, slot + n - 1)
+        i += n
+    }
+    (i, from, to)
+}
+
+/// Whether each of these nodes has the next number.
+@inline(always)
+@overflow(wrap)
+priv fn are_neighbours(nodes: [NodeRef]) -> bool {
+    if nodes[nodes.len - 1].number - nodes[0].number != nodes.len.to_u32() - 1 { return false }
+    let gaps: u32 = 0
+    let number = nodes[0].number
+    for node in nodes {
+        gaps |= node.number ^ number
+        number += 1
+    }
+    gaps == 0
+}
+
 /// Where the links of the list at place `i` start, and where they end. A list starts where the one before it ends, so
 /// both are read together.
 @inline(always)
@@ -366,6 +418,27 @@ priv fn read_others(row: [u8], h: ListHead, s: ListSpan, highest: u32, mut into:
     }
     // They rise, so this is about all of them.
     if wrong > 0 || into[first].number == 0 || last > highest.to_u64() { fail damaged("links") }
+}
+
+/// Adds where neighbouring links of several lists lead, for a row without STEPS.
+@overflow(wrap)
+priv fn read_all_others(row: [u8], h: ListHead, from: u64, to: u64, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
+    let len = into.len()
+    into.reserve(to - from)
+    for _ in from..to { into.push(NodeRef { number: 0 }) }
+    let others = into.items.slice_mut(len, len + to - from)
+    let bytes = row[h.others + from * h.other_bytes..h.others + to * h.other_bytes + (if h.other_bytes == 3 { 1 } else { 0 })]
+    let lowest = h.lowest.to_u32()
+    // Every row was checked for being whole, so this only looks for numbers that no node has.
+    let most: u32 = 0
+    match h.other_bytes {
+        1 => for i in 0..others.len { others[i] = NodeRef { number: lowest + bytes[i].to_u32() } }
+        2 => for i in 0..others.len { others[i] = NodeRef { number: lowest + std.bytes.load_u16_le(bytes, 2 * i).to_u32() } }
+        3 => for i in 0..others.len { others[i] = NodeRef { number: lowest + (std.bytes.load_u32_le(bytes, 3 * i) & 0xff_ffff) } }
+        width => for i in 0..others.len { others[i] = NodeRef { number: lowest + packed_number(bytes, 0, width, i).to_u32() } }
+    }
+    for node in others { most = std.num.max(most, node.number - 1) }
+    if most >= highest { fail damaged("links") }
 }
 
 /// The places of the links in a list that lead to this node, from the first number up to the second. When there are none,

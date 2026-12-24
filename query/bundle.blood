@@ -31,6 +31,8 @@ priv struct Shortcut {
     /// links, or 0 when they have no name.
     priv at_links: bool = false
     priv link: u64 = 0
+    /// The only column that isn't added up, when that's a node.
+    priv only_node: Option<u64> = .None
 }
 
 /// Neighbouring slots, from `from` up to `to`, that belong to the same place of a walk or to places with as many ways. When
@@ -49,13 +51,29 @@ priv struct Bundle {
     priv first: u32 = 0
     /// The strip of each column in this row, or 0 when nothing here has that property.
     priv strips: Vec<u64> = []
-    /// One number for each node or link that says which values it has in the columns that aren't added up.
-    priv codes: Vec<u32> = []
-    /// Where the totals of the group start, for each node or link, unless all of them are in the first group.
-    priv into: Vec<u32> = []
+    /// Whether the runs are places among `slots`, and whether these are all of them, one after the other. See [[settle_runs]].
+    priv by_slot: bool = false
+    priv in_order: bool = false
+    /// How many ways lead to each of them, or 0 when it's not the same number for all.
+    priv ways: u64 = 0
+    /// Everything here is in one group. Then nobody fills `codes`.
     priv is_single: bool = false
-    /// The group for each value, plus 1.
-    priv groups: Vec<u32> = []
+    /// One number for each node or link that says which values it has in the columns that aren't added up. It's below `top`.
+    priv has_codes: bool = false
+    priv codes: Vec<u64> = []
+    priv top: u64 = 0
+    /// The codes that there are, in the order in which they come first, and what is known about each of them. `tops`
+    /// says where the totals of its group start.
+    priv present: Vec<u32> = []
+    priv seen: Vec<Seen> = []
+    priv tops: Vec<u32> = []
+    /// The same for each node or link, once somebody needs it. See [[fill_into]].
+    priv has_into: bool = false
+    priv into: Vec<u32> = []
+    /// Room for [[add_column]].
+    priv numbers: Vec<u64> = []
+    priv ranks: Vec<u64> = []
+    priv piles: Vec<Pile> = []
     /// Room for the values of one row of the answer, and for its key.
     priv cells: Records = Records {}
     priv key: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -83,6 +101,7 @@ priv fn shortcut_for(plan: Plan, s: Sizes) -> Option<Shortcut> {
             _ => return .None
         })
     }
+    if plan.output.keyed == 1 { out.only_node = out.from.find_index({ f => f is .Node | .Mark(_) }) }
     .Some(move out)
 }
 
@@ -90,7 +109,38 @@ priv fn clear_bundle(mut b: Bundle) {
     b.runs.clear()
     b.slots.clear()
     b.len = 0
+    b.is_single = false
+    b.has_codes = false
+    b.has_into = false
 }
+
+/// Finds out what all runs in a bundle have in common, once everything is in there.
+priv fn settle_runs(mut b: Bundle) {
+    b.by_slot = b.is_picked
+    b.in_order = true
+    b.ways = b.runs[0].ways
+    let x: u64 = 0
+    for run in b.runs {
+        if run.from != x { b.in_order = false }
+        if run.ways != b.ways { b.ways = 0 }
+        x += run.to - run.from
+    }
+    if b.is_picked || b.runs.len() * SHORT_RUN < b.len { return }
+    // Many short runs are read faster when each slot is written down.
+    b.slots.clear()
+    x = 0
+    for run in mut b.runs {
+        for slot in run.from..run.to { b.slots.push(slot.to_u32()) }
+        run.to = x + run.to - run.from
+        run.from = x
+        x = run.to
+    }
+    b.by_slot = true
+    b.in_order = true
+}
+
+/// Runs with fewer than this are short.
+priv const SHORT_RUN: u64 = 8
 
 /// Adds slots at the end of a bundle. Those that follow each other become one run, unless `alone` says that it matters which
 /// place each of them belongs to.
@@ -117,7 +167,7 @@ priv fn find_strips(row: [u8], block: NodeBlock, out: Output, s: Shortcut, mut b
             let strip: view Strip = block.strips[at]
             let inside = strip.name.from
             if !std.bytes.eq(read_sized(row, mut inside)?, name) { continue }
-            if !is_direct(row, block, strip, out.parts[i].tally is .Some(.Sum | .Average)) { return false }
+            if !is_direct(row, block, strip, out.parts[i].tally is .Some(.Sum | .Average))? { return false }
             b.strips.items.set(i, at)
             break
         }
@@ -126,9 +176,17 @@ priv fn find_strips(row: [u8], block: NodeBlock, out: Output, s: Shortcut, mut b
 }
 
 /// Whether every value of a strip can be used as it is there.
-priv fn is_direct(row: [u8], block: NodeBlock, s: Strip, adds: bool) -> bool {
+priv fn is_direct(row: [u8], block: NodeBlock, s: Strip, adds: bool) -> bool fails { Error } {
     if s.form == NUMBERS { return s.tag == INT || s.tag == FLOAT || s.tag == DATE && !adds }
-    if s.form != CODES { return false }
+    if s.form == TEXTS { return !adds }
+    if s.form != CODES {
+        let ends = if s.form == VALUES { s.at } else { s.at + s.count * slot_width(block.slots) }
+        for i in 0..(if s.form == VALUES { block.slots } else { s.count }) {
+            let value = value_at(row, ends, s, i)?
+            if value.len > 0 && (value[0] == LONG || adds && value[0] != INT && value[0] != FLOAT) { return false }
+        }
+        return true
+    }
     for i in s.first..s.first + s.count {
         let tag = row[block.listed[i].from]
         if tag == LONG || adds && tag != INT && tag != FLOAT { return false }
@@ -143,294 +201,351 @@ priv fn gap_of(s: Strip) -> u64 { if s.gaps { 1 } else { 0 } }
 /// Puts everything in a bundle into its group, and adds it up there. The strips were found before.
 priv fn add_bundle(mut work: Work, mut a: Groups, out: Output, s: Shortcut, batch: Batch, row: [u8], block: NodeBlock, mut b: Bundle) needs { Patience } fails { Error } {
     if b.len == 0 { return }
+    settle_runs(mut b)
     find_groups(mut work, mut a, out, s, batch, row, block, mut b)?
     let t: u64 = 0
     for i in 0..out.parts.len() {
         let .Some(tally) = out.parts[i].tally else { continue }
         match s.from[i] {
-            .Rows => count_all(mut a.totals.items.slice_mut(0, a.totals.len()), t, b)
-            .Carried(c) => give_totals(mut work, mut a.totals, t, batch, c, out.parts[i], b)?
-            _ => if b.strips[i] > 0 { add_column(mut work, mut a.totals, t, tally, row, block, b.strips[i], mut b)? }
+            .Rows => count_all(mut a.totals.items.slice_mut(0, a.totals.len()), t, mut b)
+            .Carried(c) => give_totals(mut work, mut a.totals, t, batch, c, out.parts[i], mut b)?
+            _ => if b.strips[i] > 0 { add_column(mut work, mut a.totals, t, out.parts[i], tally, row, block, b.strips[i], mut b)? }
         }
         busy(mut work, b.len * 8)?
         t += 1
     }
 }
 
-/// Adds the values of a strip to the total at place `t` among those of each group.
-priv fn add_column(mut work: Work, mut totals: Vec<Total>, t: u64, tally: Tally, row: [u8], block: NodeBlock, at: u64, mut b: Bundle) needs { Patience } fails { Error } {
-    let strip: view Strip = block.strips[at]
-    if tally is .Smallest | .Largest { return best_of_strip(mut work, mut totals, t, tally is .Largest, row, block, strip, mut b)? }
-    let adds = tally is .Sum | .Average
-    let numbers: Vec<Number> = []
-    // Each of the different values is read once.
-    if adds && strip.form == CODES { for span in block.listed.view_of()[strip.first..strip.first + strip.count] { numbers.push(number_from(row[span.from..span.to])?) } }
-    let into: [u32] = if b.is_single { b.into.view_of()[..0] } else { b.into.view_of()[..b.len] }
-    add_strip_to(mut work, mut totals.items.slice_mut(0, totals.len()), t, adds, row, strip, numbers, b.runs, if b.is_picked { b.slots.view_of() } else { b.slots.view_of()[..0] }, into)?
-}
-
 /// Adds one of the totals that each place in a bundle has to those of the groups.
-priv fn give_totals(mut work: Work, mut totals: Vec<Total>, t: u64, batch: Batch, c: u64, part: Part, b: Bundle) needs { Patience } fails { Error } {
+priv fn give_totals(mut work: Work, mut totals: Vec<Total>, t: u64, batch: Batch, c: u64, part: Part, mut b: Bundle) needs { Patience } fails { Error } {
+    fill_into(mut b)
     let x: u64 = 0
     for run in b.runs {
         for _ in run.from..run.to {
-            let at = if b.is_single { t } else { b.into[x].to_u64() + t }
-            give_total(mut work, mut totals[at], batch.totals[run.place * batch.sums + c], part)?
+            give_total(mut work, mut totals[b.into[x].to_u64() + t], batch.totals[run.place * batch.sums + c], part)?
             x += 1
         }
     }
 }
 
-/// So many groups at least may have a place in the table of a bundle, and so many for each node or link in it.
-priv const FEW_GROUPS: u64 = 256
-priv const GROUPS_FOR_EACH: u64 = 4
+/// So many different codes may there be for each node or link in a bundle. With more, a table of them isn't worth it.
+priv const CODES_FOR_EACH: u64 = 8
 
 /// Finds the group for everything in a bundle.
 priv fn find_groups(mut work: Work, mut a: Groups, out: Output, s: Shortcut, batch: Batch, row: [u8], block: NodeBlock, mut b: Bundle) needs { Patience } fails { Error } {
-    b.is_single = out.keyed == 0
-    if b.is_single {
+    if out.keyed == 0 {
         if a.len == 0 { add_group(mut work, mut a, out)? }
+        b.is_single = true
+        b.has_codes = true
+        b.top = 1
+        b.present = [0]
+        b.seen = [Seen { count: b.len.to_u32(), first: 0 }]
+        b.tops = [0]
         return
     }
     let sums = out.parts.len() - out.keyed
-    if b.into.len() < b.len {
-        b.into = Vec.filled(b.len * 2, 0u32)
-        b.codes = Vec.filled(b.len * 2, 0u32)
-    }
     // How many different values the columns have here at most, all of them together.
-    let most = b.len * GROUPS_FOR_EACH + FEW_GROUPS
-    let codes: u64 = 1
+    b.top = 1
     let is_same = true
     for i in 0..out.parts.len() {
         if out.parts[i].tally is .Some(_) { continue }
-        match s.from[i] {
-            .Strip => {
-                is_same = false
-                if b.strips[i] > 0 && codes <= most { codes = codes.saturating_mul(codes_in(block.strips[b.strips[i]])) }
-            }
-            .Mark(_) => codes = std.u64.MAX
-            _ => {
-                is_same = false
-                codes = std.u64.MAX
-            }
-        }
+        if !(s.from[i] is .Mark(_)) { is_same = false }
+        b.top = b.top.saturating_mul(if s.from[i] != .Strip || block.strips[b.strips[i]].form > CODES { std.u64.MAX } else if b.strips[i] > 0 { codes_in(block.strips[b.strips[i]]) } else { 1 })
     }
+    if b.top > b.len * CODES_FOR_EACH { return find_each_group(mut work, mut a, out, s, batch, is_same, row, block, mut b)? }
+    number_codes(mut b, out, row, block)?
+    for code in b.present {
+        // The first one with this code.
+        let (place, slot) = where_is(b, b.seen[code.to_u64()].first.to_u64())
+        b.tops.items.set(code.to_u64(), (group_at(mut work, mut a, out, s, batch, place, slot, row, block, mut b.cells, mut b.key, b.first, b.strips)? * sums).to_u32())
+    }
+}
+
+/// The same without codes. When `is_same`, everything in a run is in the same group.
+priv fn find_each_group(mut work: Work, mut a: Groups, out: Output, s: Shortcut, batch: Batch, is_same: bool, row: [u8], block: NodeBlock, mut b: Bundle) needs { Patience } fails { Error } {
+    let sums = out.parts.len() - out.keyed
+    if b.into.len() < b.len { b.into = Vec.filled(b.len * 2, 0u32) }
+    b.has_into = true
     let x: u64 = 0
-    if codes > most {
-        for r in 0..b.runs.len() {
-            let run = b.runs[r]
-            let at: u64 = 0
-            for k in run.from..run.to {
-                // Without strips, everything in a run is in the same group.
-                if k == run.from || !is_same { at = group_at(mut work, mut a, out, s, batch, run.place, slot_of(b, k), row, block, mut b)? * sums }
-                b.into.items.set(x, at.to_u32())
+    if s.only_node is .Some(i) && s.from[i] is .Mark(source) {
+        for run in b.runs {
+            let node = marked_node(batch, run.place, source)?
+            let at = if first_look(a.keys, node) is .Some(known) { known } else { node_key(mut work, mut a.keys, node)? }
+            if at == a.len { add_group(mut work, mut a, out)? }
+            for _ in run.from..run.to {
+                b.into.items.set(x, (at * sums).to_u32())
                 x += 1
             }
         }
         return
     }
-    if b.groups.len() < codes { b.groups = Vec.filled(codes * 2, 0u32) }
-    for i in 0..codes { b.groups.items.set(i, 0) }
-    for i in 0..b.len { b.codes.items.set(i, 0) }
-    for i in 0..b.strips.len() {
-        if b.strips[i] == 0 || out.parts[i].tally is .Some(_) { continue }
-        let strip: view Strip = block.strips[b.strips[i]]
-        let codes_here = b.codes.items.slice_mut(0, b.len)
-        // Nearly all strips have one byte for each value here, and those get a loop of their own.
-        let is_wrong = if strip.width == 1 { add_codes_of(mut codes_here, row, strip, 1, b.runs, b.slots, b.is_picked) } else { add_codes_of(mut codes_here, row, strip, strip.width, b.runs, b.slots, b.is_picked) }
-        if is_wrong { fail damaged("property") }
-    }
-    loop {
-        let into = b.into.items.slice_mut(0, b.len)
-        x = groups_of(b.codes.view_of()[..b.len], b.groups, x, mut into)
-        if x == b.len { return }
-        // Nothing here had this code yet.
-        let (place, slot) = where_is(b, x)
-        let at = group_at(mut work, mut a, out, s, batch, place, slot, row, block, mut b)?
-        b.groups.items.set(b.codes[x].to_u64(), (at * sums).to_u32() + 1)
+    let strip = out.parts.find_index({ p => p.tally is .None }) ?? 0
+    if out.keyed == 1 && s.from[strip] == .Strip && block.strips[b.strips[strip]].form == TEXTS { return find_by_text(mut work, mut a, out, s, batch, strip, row, block, mut b)? }
+    for run in b.runs {
+        let at: u64 = 0
+        for k in run.from..run.to {
+            if k == run.from || !is_same { at = group_at(mut work, mut a, out, s, batch, run.place, if b.by_slot { b.slots[k].to_u64() } else { k }, row, block, mut b.cells, mut b.key, b.first, b.strips)? * sums }
+            b.into.items.set(x, at.to_u32())
+            x += 1
+        }
     }
 }
 
-/// Looks up the groups of these codes from place `from` on, up to the first one that has none yet, and returns its place.
-priv fn groups_of(codes: [u32], groups: [u32], from: u64, mut into: [u32]) -> u64 {
-    for x in from..codes.len {
-        let known = groups[codes[x].to_u64()]
-        if known == 0 { return x }
-        into[x] = known - 1
+/// The same when one text says which group it is. Those that came before are found without making a key.
+priv fn find_by_text(mut work: Work, mut a: Groups, out: Output, s: Shortcut, batch: Batch, part: u64, row: [u8], block: NodeBlock, mut b: Bundle) needs { Patience } fails { Error } {
+    let sums = out.parts.len() - out.keyed
+    let strip: view Strip = block.strips[b.strips[part]]
+    if a.keys.hashes.len() * 4 >= a.texts.len() && a.texts.len() < MOST_TEXTS { a.texts = more_texts(a.texts) }
+    need_numbers(mut b.numbers, b.len)
+    let x: u64 = 0
+    for run in b.runs {
+        let to = x + run.to - run.from
+        let marks = b.numbers.items.slice_mut(x, to)
+        // Nearly every strip has ends of 2 bytes.
+        if b.by_slot { mark_picked(mut marks, row, strip, b.slots.view_of()[run.from..run.to])? } else if strip.width == 2 { mark_texts(mut marks, row, strip, 2, run.from)? } else { mark_texts(mut marks, row, strip, strip.width, run.from)? }
+        x = to
     }
-    codes.len
+    x = 0
+    for run in b.runs {
+        for k in run.from..run.to {
+            let mark = b.numbers[x]
+            let place = mark_place(mark, a.texts.len())
+            let known = a.texts[place]
+            let at = known.group.to_u64()
+            if known.mark != mark || mark >= LONG_MARK {
+                let slot = if b.by_slot { b.slots[k].to_u64() } else { k }
+                if known.mark != mark || !is_key_of(record(a.keys.keys, at), value_at(row, strip.at, strip, slot)?) {
+                    at = group_at(mut work, mut a, out, s, batch, run.place, slot, row, block, mut b.cells, mut b.key, b.first, b.strips)?
+                    // Without a text, there may be none or an empty one.
+                    if mark != 0 { a.texts.items.set(place, KnownText { mark, group: at.to_u32() }) }
+                }
+            }
+            b.into.items.set(x, (at * sums).to_u32())
+            x += 1
+        }
+    }
+}
+
+/// Finds the marks of the texts in neighbouring slots, from slot `first` on.
+@inline(always)
+priv fn mark_texts(mut into: [u64], row: [u8], s: Strip, width: u64, first: u64) fails { Error } {
+    let most = s.end - s.values
+    let from = if first == 0 { 0 } else { packed_number(row, s.at, width, first - 1) }
+    for i in 0..into.len {
+        let to = packed_number(row, s.at, width, first + i)
+        if from > to || to > most { fail damaged("property") }
+        into[i] = text_mark(row, Span { from: s.values + from, to: s.values + to })
+        from = to
+    }
+}
+
+/// The same for these slots.
+priv fn mark_picked(mut into: [u64], row: [u8], s: Strip, slots: [u32]) fails { Error } { for i in 0..into.len { into[i] = text_mark(row, span_at(row, s.at, s, slots[i].to_u64())?) } }
+
+/// A text and its group.
+@derive(Copy)
+priv struct KnownText { priv mark: u64, priv group: u32 }
+
+/// How many texts are remembered at most.
+priv const MOST_TEXTS: u64 = 16_384
+
+/// The marks of texts with 8 bytes or more start here.
+priv const LONG_MARK: u64 = 0xff << 56
+
+/// Makes four times as much room for texts.
+priv fn more_texts(old: Vec<KnownText>) -> Vec<KnownText> {
+    // A mark that no text has.
+    let all = Vec.filled(std.num.max(old.len() * 4, 1024), KnownText { mark: 0xfe << 56, group: 0 })
+    for t in old { if t.mark != 0xfe << 56 { all.items.set(mark_place(t.mark, all.len()), t) } }
+    all
+}
+
+/// A number for a text. Those with less than 8 bytes have one of their own, which is made of the text and its length. The
+/// others may share theirs.
+@inline(always)
+@overflow(wrap)
+priv fn text_mark(row: [u8], text: Span) -> u64 {
+    let n = text.to - text.from
+    if n >= 8 { return LONG_MARK | (std.bytes.load_u64_le(row, text.from) ^ std.bytes.load_u64_le(row, text.to - 8) * 31 ^ n) * MIX >> 8 }
+    let mark = n << 56
+    if text.from + 8 <= row.len { return mark | std.bytes.load_u64_le(row, text.from) & (1 << (8 * n)) - 1 }
+    for i in 0..n { mark |= row[text.from + i].to_u64() << (8 * i) }
+    mark
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mark_place(mark: u64, places: u64) -> u64 { (mark * MIX >> 32) * places >> 32 }
+
+priv const MIX: u64 = 0x9e37_79b9_7f4a_7c15
+
+/// Whether this is the key of a group with only this text in it.
+@inline(always)
+priv fn is_key_of(key: [u8], text: [u8]) -> bool { text.len > 0 && text.len < 128 && key.len == text.len + 2 && key[0] == TEXT && std.bytes.eq(key[2..], text) }
+
+/// Finds the code of everything in a bundle, and which ones there are.
+priv fn number_codes(mut b: Bundle, out: Output, row: [u8], block: NodeBlock) fails { Error } {
+    need_numbers(mut b.codes, b.len)
+    if b.seen.len() < b.top {
+        b.seen = Vec.filled(b.top * 2, Seen { count: 0, first: 0 })
+        b.tops = Vec.filled(b.top * 2, 0u32)
+    }
+    b.has_codes = true
+    let is_first = true
+    for i in 0..b.strips.len() {
+        if b.strips[i] == 0 || out.parts[i].tally is .Some(_) { continue }
+        let strip: view Strip = block.strips[b.strips[i]]
+        if is_first {
+            is_first = false
+            copy_numbers(mut b.codes.items.slice_mut(0, b.len), row, strip, b.runs, b.slots, b.by_slot, b.in_order)
+            continue
+        }
+        need_numbers(mut b.numbers, b.len)
+        copy_numbers(mut b.numbers.items.slice_mut(0, b.len), row, strip, b.runs, b.slots, b.by_slot, b.in_order)
+        if !join_codes(mut b.codes.items.slice_mut(0, b.len), b.numbers.view_of()[..b.len], codes_in(strip)) { fail damaged("property") }
+    }
+    // Without a strip nobody has a value, and the only code is 0.
+    if is_first { for x in 0..b.len { b.codes.items.set(x, 0) } }
+    for code in 0..b.top { b.seen.items.set(code, Seen { count: 0, first: 0 }) }
+    if !count_codes_of(b.codes.view_of()[..b.len], mut b.seen.items.slice_mut(0, b.top)) { fail damaged("property") }
+    list_present(b.seen.view_of()[..b.top], mut b.present)
+}
+
+/// Makes the number of another strip a part of each code. Returns false when one is too high, which only happens in
+/// a damaged row.
+@overflow(wrap)
+priv fn join_codes(mut codes: [u64], numbers: [u64], most: u64) -> bool {
+    let is_fine = true
+    for x in 0..numbers.len {
+        if numbers[x] >= most { is_fine = false }
+        codes[x] = codes[x] * most + numbers[x]
+    }
+    is_fine
+}
+
+/// Counts how many times each code comes, and notes where it comes first. Returns false when one is too high.
+@overflow(wrap)
+priv fn count_codes_of(codes: [u64], mut seen: [Seen]) -> bool {
+    let x = codes.len
+    while x > 0 {
+        x -= 1
+        let code = codes[x]
+        if code >= seen.len { return false }
+        note_seen(mut seen[code], x.to_u32())
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn note_seen(mut s: Seen, x: u32) {
+    s.count += 1
+    s.first = x
+}
+
+/// Lists the codes that there are, in the order in which they come first.
+priv fn list_present(seen: [Seen], mut present: Vec<u32>) {
+    present.clear()
+    for code in 0..seen.len {
+        if seen[code].count == 0 { continue }
+        present.push(code.to_u32())
+        // Mostly there are few.
+        let at = present.len() - 1
+        while at > 0 && at <= FEW_CODES && seen[present[at - 1].to_u64()].first > seen[code].first {
+            present.items.set(at, present[at - 1])
+            at -= 1
+        }
+        present.items.set(at, code.to_u32())
+    }
+    if present.len() > FEW_CODES { std.slice.sort_by_key(mut present.items.slice_mut(0, present.len()), { code => seen[code.to_u64()].first }) }
+}
+
+priv const FEW_CODES: u64 = 16
+
+/// Writes down for each node or link in a bundle where the totals of its group start.
+priv fn fill_into(mut b: Bundle) {
+    if b.has_into { return }
+    b.has_into = true
+    if b.into.len() < b.len { b.into = Vec.filled(b.len * 2, 0u32) }
+    let into = b.into.items.slice_mut(0, b.len)
+    if b.is_single {
+        for at in mut into { at = b.tops[0] }
+        return
+    }
+    let tops = b.tops.view_of()
+    let codes = b.codes.view_of()[..b.len]
+    for x in 0..into.len { into[x] = tops[codes[x]] }
 }
 
 /// The place of a walk and the slot that number `x` in a bundle has.
 priv fn where_is(b: Bundle, x: u64) -> (u64, u64) {
     let left = x
     for run in b.runs {
-        if left < run.to - run.from { return (run.place, slot_of(b, run.from + left)) }
+        if left < run.to - run.from { return (run.place, if b.by_slot { b.slots[run.from + left].to_u64() } else { run.from + left }) }
         left -= run.to - run.from
     }
     (0, 0)
 }
 
-@inline(always)
-priv fn slot_of(b: Bundle, k: u64) -> u64 { if b.is_picked { b.slots[k].to_u64() } else { k } }
-
 /// How many different numbers a strip has at most, with the one that stands for a missing value.
 priv fn codes_in(s: Strip) -> u64 { (if s.form == CODES { s.count } else { (s.high - s.low).saturating_add(1) }).saturating_add(gap_of(s)) }
 
-/// Makes the numbers in a strip a part of the code of each slot. Returns whether one of them is too high, which only
-/// happens in a damaged row.
-@inline(always)
-@overflow(wrap)
-priv fn add_codes_of(mut codes: [u32], row: [u8], s: Strip, width: u64, runs: [Run], slots: [u32], is_picked: bool) -> bool {
-    let most = codes_in(s)
-    let highest: u64 = 0
-    let x: u64 = 0
-    for run in runs {
-        let to = x + run.to - run.from
-        highest = std.num.max(highest, if is_picked { add_picked_codes(mut codes[x..to], row, s.at, width, most.to_u32(), slots[run.from..run.to]) } else { add_run_codes(mut codes[x..to], row, s.at + run.from * width, width, most.to_u32()) })
-        x = to
+/// The group of one slot, which may be a new one. The keys are the same as those that [[add_to_group]] makes. `cells` and `key` are
+/// only room for them.
+priv fn group_at(mut work: Work, mut a: Groups, out: Output, s: Shortcut, batch: Batch, place: u64, slot: u64, row: [u8], block: NodeBlock, mut cells: Records, mut key: std.bytes.Bytes, first: u32, strips: [u64]) -> u64 needs { Patience } fails { Error } {
+    if s.only_node is .Some(i) {
+        let at = node_key(mut work, mut a.keys, if s.from[i] is .Mark(source) { marked_node(batch, place, source)? } else { NodeRef { number: first + slot.to_u32() } })?
+        if at == a.len { add_group(mut work, mut a, out)? }
+        return at
     }
-    highest >= most
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn add_run_codes(mut codes: [u32], row: [u8], at: u64, width: u64, most: u32) -> u64 {
-    let highest: u64 = 0
-    for i in 0..codes.len {
-        let n = packed_number(row, at, width, i)
-        highest = std.num.max(highest, n)
-        codes[i] = codes[i] * most + n.to_u32()
-    }
-    highest
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn add_picked_codes(mut codes: [u32], row: [u8], at: u64, width: u64, most: u32, slots: [u32]) -> u64 {
-    let highest: u64 = 0
-    for i in 0..codes.len {
-        let n = packed_number(row, at, width, slots[i].to_u64())
-        highest = std.num.max(highest, n)
-        codes[i] = codes[i] * most + n.to_u32()
-    }
-    highest
-}
-
-/// The group of one slot, which may be a new one. The keys are the same as those that [[add_to_group]] makes.
-priv fn group_at(mut work: Work, mut a: Groups, out: Output, s: Shortcut, batch: Batch, place: u64, slot: u64, row: [u8], block: NodeBlock, mut b: Bundle) -> u64 needs { Patience } fails { Error } {
-    b.key.clear()
-    clear_records(mut b.cells)
+    key.clear()
+    clear_records(mut cells)
     for i in 0..out.parts.len() {
         if out.parts[i].tally is .Some(_) { continue }
         match s.from[i] {
-            .Node => b.key.push_u32_le(b.first + slot.to_u32())
-            .Mark(source) => {
-                // The place that a link was followed from is about to get marks for its names.
-                let mark = if source > batch.width { Mark.Node(batch.nodes[place]) } else { batch.marks[place * batch.width + source - 1] }
-                let .Node(node) = mark else { fail damaged("node") }
-                b.key.push_u32_le(node.number)
-            }
+            .Node => key.push_u32_le(first + slot.to_u32())
+            .Mark(source) => key.push_u32_le(marked_node(batch, place, source)?.number)
             _ => {
-                if b.strips[i] > 0 { push_there(mut b.cells.bytes, row, block, block.strips[b.strips[i]], slot)? }
-                b.cells.ends.push(b.cells.bytes.len())
-                push_key_value(mut b.key, record(b.cells, b.cells.ends.len() - 1))?
+                if strips[i] > 0 { let _ = push_if_there(mut cells.bytes, row, block, strips[i], slot)? }
+                cells.ends.push(cells.bytes.len())
+                push_key_value(mut key, record(cells, cells.ends.len() - 1))?
             }
         }
     }
-    let at = key_number(mut work, mut a.keys, b.key.view_of())?
+    let at = key_number(mut work, mut a.keys, key.view_of())?
     let is_new = at == a.len
     if is_new { add_group(mut work, mut a, out)? }
     if !is_new && a.others.is_empty() { return at }
     let k: u64 = 0
     for i in 0..out.parts.len() {
         if out.parts[i].tally is .Some(_) || s.from[i] != .Strip { continue }
-        keep_form(mut work, mut a, at * out.parts.len() + i, record(b.cells, k), is_new)?
+        keep_form(mut work, mut a, at * out.parts.len() + i, record(cells, k), is_new)?
         k += 1
     }
     at
 }
 
-/// Adds the stored value of a slot, or nothing when it's missing.
+/// The node behind a mark of a place. The place that a link was followed from is about to get marks for its names.
 @inline
-priv fn push_there(mut into: std.bytes.Bytes, row: [u8], block: NodeBlock, s: Strip, slot: u64) fails { Error } {
-    if s.gaps && packed_number(row, s.at, s.width, slot) == 0 { return }
-    push_from_strip(mut into, row, s, block.listed, block.slots, slot)?
+priv fn marked_node(batch: Batch, place: u64, source: u64) -> NodeRef fails { Error } {
+    if source > batch.width { return batch.nodes[place] }
+    let .Node(node) = batch.marks[place * batch.width + source - 1] else { fail damaged("node") }
+    node
 }
 
 /// Counts everything in a bundle, once for every way to it.
 @overflow(wrap)
-priv fn count_all(mut totals: [Total], t: u64, b: Bundle) {
-    if b.is_single {
-        for run in b.runs { totals[t].count = add_ways(totals[t].count, times_ways(run.to - run.from, run.ways)) }
+priv fn count_all(mut totals: [Total], t: u64, mut b: Bundle) {
+    if b.has_codes && b.ways > 0 {
+        for code in b.present { count_one(mut totals[b.tops[code.to_u64()].to_u64() + t], times_ways(b.seen[code.to_u64()].count.to_u64(), b.ways)) }
         return
     }
+    fill_into(mut b)
     let x: u64 = 0
     for run in b.runs {
-        for at in b.into.view_of()[x..x + run.to - run.from] {
-            let i = at.to_u64() + t
-            totals[i].count = add_ways(totals[i].count, run.ways)
-        }
-        x += run.to - run.from
-    }
-}
-
-/// A number that a code stands for: a whole one, or the bits of a decimal one.
-@derive(Copy)
-priv struct Number { priv is_whole: bool, priv bits: u64 }
-
-priv fn number_from(stored: [u8]) -> Number fails { Error } {
-    let inside: u64 = 1
-    if stored[0] == INT { return Number { is_whole: true, bits: stored_int(stored, mut inside)?.to_u64() } }
-    Number { is_whole: false, bits: std.f64.to_bits(stored_float(stored, inside)?) }
-}
-
-/// Adds the values of a strip to the totals, or only counts them. `numbers` are those that codes stand for. Without `slots`
-/// everything in a run is there, and without `into` there's only one group.
-@overflow(wrap)
-priv fn add_strip_to(mut work: Work, mut totals: [Total], t: u64, adds: bool, row: [u8], s: Strip, numbers: [Number], runs: [Run], slots: [u32], into: [u32]) fails { Error } {
-    let x: u64 = 0
-    let gap = gap_of(s)
-    let is_decimal = s.tag == FLOAT
-    // What 0 stands for among the numbers.
-    let lowest = (if is_decimal { s.low } else { s.low ^ (1 << 63) }) - gap
-    for run in runs {
-        for k in run.from..run.to {
-            let n = packed_number(row, s.at, s.width, if slots.len == 0 { k } else { slots[k].to_u64() })
-            let at = if into.len == 0 { t } else { into[x].to_u64() + t }
-            x += 1
-            if n < gap { continue }
-            totals[at].count = add_ways(totals[at].count, run.ways)
-            if s.form == CODES {
-                if n - gap >= s.count { fail damaged("property") }
-                if !adds { continue }
-                let number = numbers[n - gap]
-                if number.is_whole { add_whole(mut totals[at], number.bits.to_i64(), run.ways) } else { add_decimal(mut work, mut totals[at], std.f64.from_bits(number.bits), run.ways)? }
-            } else if adds { if is_decimal { add_decimal(mut work, mut totals[at], decimal_of(lowest + n), run.ways)? } else { add_whole(mut totals[at], (lowest + n).to_i64(), run.ways) } }
-        }
-    }
-}
-
-/// Keeps the smallest or the largest value of a strip for each group.
-priv fn best_of_strip(mut work: Work, mut totals: Vec<Total>, t: u64, largest: bool, row: [u8], block: NodeBlock, s: Strip, mut b: Bundle) needs { Patience } fails { Error } {
-    let x: u64 = 0
-    let first = s.low.wrapping_sub(gap_of(s))
-    for r in 0..b.runs.len() {
-        let run = b.runs[r]
-        for k in run.from..run.to {
-            let slot = slot_of(b, k)
-            let at = if b.is_single { t } else { b.into[x].to_u64() + t }
-            x += 1
-            let n = packed_number(row, s.at, s.width, slot)
-            if s.gaps && n == 0 { continue }
-            if s.form == NUMBERS && totals[at].more.is_empty() && (totals[at].high == 0 || totals[at].high == s.tag.to_u64()) {
-                keep_ranked(mut totals[at], largest, s.tag, first.wrapping_add(n))
-                continue
-            }
-            b.key.clear()
-            push_from_strip(mut b.key, row, s, block.listed, block.slots, slot)?
-            keep_best(mut work, mut totals[at], largest, b.key.view_of())?
-        }
+        let to = x + run.to - run.from
+        for at in b.into.view_of()[x..to] { count_one(mut totals[at.to_u64() + t], run.ways) }
+        x = to
     }
 }
 
@@ -466,18 +581,14 @@ priv fn bundle_nodes(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, batch: 
         let to = from
         let given = given_out(g.sizes, page, g.next_node)
         let p: view Page = g.nodes.pages[page]
-        while to < passed.len {
+        b.is_picked = is_plain && p.changes == 0 && p.lost == 0 && at / part * part + part <= given
+        if b.is_picked {
+            to += take_slots(batch.nodes.view_of()[from..], b.first, part.to_u32(), mut b)
+            let slot = b.slots[0].to_u64()
+            b.is_picked = !are_neighbours(batch.nodes.view_of()[from..to])
+            b.runs.push(if b.is_picked { Run { from: 0, to: b.len, place: from, ways: batch.ways[from] } } else { Run { from: slot, to: slot + b.len, place: from, ways: batch.ways[from] } })
+        } else { while to < passed.len {
             let j = passed[to]
-            if is_plain && p.changes == 0 && p.lost == 0 {
-                // Many numbers in a row are one run.
-                let slot = batch.nodes[j].number.to_u64().wrapping_sub(b.first.to_u64())
-                if slot >= part { break }
-                let end = std.num.min(slot + stretch_end(batch.nodes, to) - to, part)
-                if at / part * part + end > given { fail damaged("node") }
-                add_slots(mut b, Run { from: slot, to: end, place: j, ways: batch.ways[j] }, true)
-                to += end - slot
-                continue
-            }
             let slot = batch.nodes[j].number.to_u64().wrapping_sub(b.first.to_u64())
             if slot >= part { break }
             let i = at / part * part + slot
@@ -486,7 +597,7 @@ priv fn bundle_nodes(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, batch: 
             let alone = has_places || to > from && passed[to - 1] + 1 != j
             if bit_in(p.changed, i) { slow.push(j) } else { add_slots(mut b, Run { from: slot, to: slot + 1, place: j, ways: batch.ways[j] }, alone) }
             to += 1
-        }
+        } }
         if b.len > 0 {
             let place = hold_block(mut g, page, at / part, batch.is_sweep)?
             let row: view HeldRow = g.nodes.memory.rows[place]
@@ -507,19 +618,43 @@ priv fn bundle_nodes(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, batch: 
     }
 }
 
+/// Picks the slots of the next nodes, up to the first one that isn't in the block of `part` nodes from number `first` on.
+/// Returns how many those are.
+@overflow(wrap)
+priv fn take_slots(nodes: [NodeRef], first: u32, part: u32, mut b: Bundle) -> u64 {
+    let most = std.num.min(nodes.len, part.to_u64())
+    b.slots.clear()
+    for _ in 0..most { b.slots.push(0) }
+    let slots = b.slots.items.slice_mut(0, most)
+    let n: u64 = 0
+    while n < most {
+        let slot = nodes[n].number - first
+        if slot >= part { break }
+        slots[n] = slot
+        n += 1
+    }
+    b.slots.truncate(n)
+    b.len = n
+    n
+}
+
 /// Leaves out the nodes that aren't in their block because they're big.
 priv fn leave_out_big(row: [u8], block: NodeBlock, has_places: bool, mut b: Bundle, mut slow: Vec<u64>) fails { Error } {
     let runs = std.mem.take(mut b.runs)
+    let slots = std.mem.take(mut b.slots)
+    let was_picked = b.is_picked
+    b.is_picked = false
     b.len = 0
     for run in runs {
-        for slot in run.from..run.to {
+        for k in run.from..run.to {
+            let slot = if was_picked { slots[k].to_u64() } else { k }
             let shape = shape_at(row, block, slot)
             if shape == NO_NODE { fail damaged("node") }
             if shape != BIG_NODE {
                 add_slots(mut b, Run { from: slot, to: slot + 1, ..run }, has_places)
                 continue
             }
-            slow.push(run.place + slot - run.from)
+            slow.push(run.place + k - run.from)
         }
     }
 }

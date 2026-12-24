@@ -37,6 +37,49 @@ priv fn key_number(mut work: Work, mut s: KeySet, key: [u8]) -> u64 needs { Pati
     s.hashes.len() - 1
 }
 
+/// No two nodes have the same one.
+@inline(always)
+@overflow(wrap)
+priv fn node_hash(node: NodeRef) -> u32 {
+    let mixed = node.number * 0x9e37_79b1
+    mixed ^ mixed >> 16
+}
+
+/// The number of a node in a set that only has nodes in it, when it's in the first slot that it could be in.
+@inline(always)
+@overflow(wrap)
+priv fn first_look(s: KeySet, node: NodeRef) -> Option<u64> {
+    let hash = node_hash(node)
+    if s.slots.is_empty() { return .None }
+    let n = s.slots[hash.to_u64() & s.slots.len() - 1].to_u64()
+    if n > 0 && s.hashes[n - 1] == hash { .Some(n - 1) } else { .None }
+}
+
+/// The number of a node in a set that only has nodes in it. When it's new, it gets the next one.
+@overflow(wrap)
+priv fn node_key(mut work: Work, mut s: KeySet, node: NodeRef) -> u64 needs { Patience } fails { Error } {
+    if s.slots.len() < s.hashes.len() * 2 + 2 { widen_keys(mut work, mut s)? }
+    let hash = node_hash(node)
+    let last = s.slots.len() - 1
+    let from = hash.to_u64() & last
+    let at = from
+    while s.slots[at] != 0 {
+        let n = s.slots[at].to_u64() - 1
+        if s.hashes[n] == hash {
+            count_steps(mut work, at - from & last)?
+            return n
+        }
+        at = (at + 1) & last
+    }
+    count_steps(mut work, at - from & last)?
+    hold(mut work, KEY_ROOM + 4)?
+    s.keys.bytes.push_u32_le(node.number)
+    s.keys.ends.push(s.keys.bytes.len())
+    s.hashes.push(hash)
+    s.slots.items.set(at, s.hashes.len().to_u32())
+    s.hashes.len() - 1
+}
+
 /// Somebody who chooses the values can make many of them meet in the same slots, so long ways count as work.
 @inline
 priv fn count_steps(mut work: Work, steps: u64) needs { Patience } fails { Error } { if steps > FEW_STEPS { busy(mut work, steps * 4)? } }

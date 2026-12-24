@@ -1,0 +1,408 @@
+/// Adds up one column of a [[Bundle]].
+///
+/// The numbers in a strip are copied into a flat list first. When few groups share them, those of a group are added
+/// up in a pile of its own, with a sum that is exact as well. Then only the piles go to the totals. That's
+/// a few instructions for each value, whatever the total has to do.
+namespace capillary
+
+/// What the numbers of a bundle stand for.
+@derive(Copy)
+priv struct Values {
+    priv tag: u8
+    /// Whether 0 stands for a missing value.
+    priv gaps: bool
+    /// The rank that 0 would have, and the lowest and the highest one that there can be. See [[rank_of]].
+    priv first: u64
+    priv low: u64
+    priv high: u64
+}
+
+/// What the values of one group in a bundle add up to. For the smallest or the largest one, `low` is that number.
+@derive(Copy)
+priv struct Pile { priv low: u64, priv high: u64, priv count: u64 }
+
+/// How many times something is in a bundle, and where it is for the first time.
+@derive(Copy)
+priv struct Seen { priv count: u32, priv first: u32 }
+
+/// Makes a list at least so long. What's in it doesn't matter.
+@inline
+priv fn need_numbers(mut list: Vec<u64>, len: u64) { if list.len() < len { list = Vec.filled(len * 2, 0u64) } }
+
+/// Copies the numbers of everything in a bundle out of a strip.
+priv fn copy_numbers(mut into: [u64], row: [u8], s: Strip, b_runs: [Run], slots: [u32], by_slot: bool, in_order: bool) {
+    if by_slot && in_order { return pick_numbers(mut into, row, s.at, s.width, slots[..into.len]) }
+    let x: u64 = 0
+    for run in b_runs {
+        let to = x + run.to - run.from
+        if by_slot { pick_numbers(mut into[x..to], row, s.at, s.width, slots[run.from..run.to]) } else { unpack_numbers(mut into[x..to], row[s.at + run.from * s.width..s.at + run.to * s.width], s.width) }
+        x = to
+    }
+}
+
+/// Copies neighbouring numbers that take `width` bytes each.
+@overflow(wrap)
+priv fn unpack_numbers(mut into: [u64], from: [u8], width: u64) {
+    match width {
+        0 => for n in mut into { n = 0 }
+        1 => for i in 0..into.len { into[i] = from[i].to_u64() }
+        2 => for i in 0..into.len { into[i] = std.bytes.load_u16_le(from, 2 * i).to_u64() }
+        4 => for i in 0..into.len { into[i] = std.bytes.load_u32_le(from, 4 * i).to_u64() }
+        _ => for i in 0..into.len { into[i] = std.bytes.load_u64_le(from, 8 * i) }
+    }
+}
+
+/// Copies the numbers in these slots.
+@overflow(wrap)
+priv fn pick_numbers(mut into: [u64], row: [u8], at: u64, width: u64, slots: [u32]) {
+    match width {
+        0 => for n in mut into { n = 0 }
+        1 => for i in 0..into.len { into[i] = row[at + slots[i].to_u64()].to_u64() }
+        2 => for i in 0..into.len { into[i] = std.bytes.load_u16_le(row, at + 2 * slots[i].to_u64()).to_u64() }
+        4 => for i in 0..into.len { into[i] = std.bytes.load_u32_le(row, at + 4 * slots[i].to_u64()).to_u64() }
+        _ => for i in 0..into.len { into[i] = std.bytes.load_u64_le(row, at + 8 * slots[i].to_u64()) }
+    }
+}
+
+/// Adds the values of a strip to the total at place `t` among those of each group.
+priv fn add_column(mut work: Work, mut totals: Vec<Total>, t: u64, part: Part, tally: Tally, row: [u8], block: NodeBlock, at: u64, mut b: Bundle) needs { Patience } fails { Error } {
+    let strip: view Strip = block.strips[at]
+    if tally is .Count && !strip.gaps { return count_all(mut totals.items.slice_mut(0, totals.len()), t, mut b) }
+    if strip.form > CODES { return add_each_stored(mut work, mut totals, t, part, tally, row, block, at, mut b)? }
+    need_numbers(mut b.numbers, b.len)
+    copy_numbers(mut b.numbers.items.slice_mut(0, b.len), row, strip, b.runs, b.slots, b.by_slot, b.in_order)
+    let v = Values { tag: strip.tag, gaps: strip.gaps, first: strip.low.wrapping_sub(gap_of(strip)), low: strip.low, high: strip.high }
+    if strip.form == CODES {
+        if tally is .Count { v.tag = INT } else if rank_codes(row, block, strip, mut v, mut b.ranks)? {
+            if !look_up(mut b.numbers.items.slice_mut(0, b.len), b.ranks) { fail damaged("property") }
+        } else { return add_as_stored(mut work, mut totals, t, part, tally, row, block, strip, mut b)? }
+    }
+    if b.has_codes && b.ways > 0 && pile_up(mut work, mut totals, t, tally, v, mut b)? { return }
+    fill_into(mut b)
+    let numbers = b.numbers.view_of()[..b.len]
+    let into = b.into.view_of()[..b.len]
+    let all = totals.items.slice_mut(0, totals.len())
+    if tally is .Smallest | .Largest {
+        for x in 0..numbers.len { if !v.gaps || numbers[x] > 0 { keep_rank(mut work, mut all[into[x].to_u64() + t], tally is .Largest, v.tag, v.first.wrapping_add(numbers[x]))? } }
+        return
+    }
+    // Mostly there's one way to each of them.
+    if b.ways == 1 { return add_each(mut work, mut all, t, tally, v, numbers, into, 1)? }
+    let x: u64 = 0
+    for run in b.runs {
+        let to = x + run.to - run.from
+        add_each(mut work, mut all, t, tally, v, numbers[x..to], into[x..to], run.ways)?
+        x = to
+    }
+}
+
+/// Adds these numbers to the totals that `into` says, each of them so many times.
+@inline
+priv fn add_each(mut work: Work, mut totals: [Total], t: u64, tally: Tally, v: Values, numbers: [u64], into: [u32], ways: u64) fails { Error } {
+    if tally is .Count { for x in 0..numbers.len { if numbers[x] > 0 { count_one(mut totals[into[x].to_u64() + t], ways) } } } else if v.tag == FLOAT { add_decimals(mut work, mut totals, t, v, numbers, into, ways)? } else { add_wholes(mut totals, t, v, numbers, into, ways) }
+}
+
+@inline(always)
+priv fn count_one(mut t: Total, ways: u64) { t.count = add_ways(t.count, ways) }
+
+@inline(always)
+@overflow(wrap)
+priv fn add_wholes(mut totals: [Total], t: u64, v: Values, numbers: [u64], into: [u32], ways: u64) {
+    let first = v.first ^ (1 << 63)
+    for x in 0..numbers.len {
+        if v.gaps && numbers[x] == 0 { continue }
+        add_one_whole(mut totals[into[x].to_u64() + t], (first + numbers[x]).to_i64(), ways)
+    }
+}
+
+@inline(always)
+priv fn add_one_whole(mut t: Total, n: i64, ways: u64) {
+    count_one(mut t, ways)
+    add_whole(mut t, n, ways)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_decimals(mut work: Work, mut totals: [Total], t: u64, v: Values, numbers: [u64], into: [u32], ways: u64) fails { Error } {
+    let range = if ways == 1 && !v.gaps && v.low >> 63 == 1 { common_range(v) } else { 0 }
+    if range > 0 {
+        for x in 0..numbers.len {
+            let bits = v.first + numbers[x] ^ (1 << 63)
+            if !add_alike(mut totals[into[x].to_u64() + t], range, bits) { add_one_decimal(mut work, mut totals[into[x].to_u64() + t], std.f64.from_bits(bits), 1)? }
+        }
+        return
+    }
+    for x in 0..numbers.len {
+        if v.gaps && numbers[x] == 0 { continue }
+        add_one_decimal(mut work, mut totals[into[x].to_u64() + t], decimal_of(v.first + numbers[x]), ways)?
+    }
+}
+
+/// Adds a decimal number of a known range, unless the total has another one. See [[digits_of]].
+@inline(always)
+@overflow(wrap)
+priv fn add_alike(mut t: Total, range: u32, bits: u64) -> bool {
+    if t.decimals.range != range { return false }
+    let (low, middle) = digits_of(bits)
+    count_one(mut t, 1)
+    add_same_range(mut t.decimals, Decimals { low, middle })
+    true
+}
+
+@inline(always)
+priv fn add_one_decimal(mut work: Work, mut t: Total, x: f64, ways: u64) fails { Error } {
+    count_one(mut t, ways)
+    add_decimal(mut work, mut t, x, ways)?
+}
+
+/// Writes down which rank each code stands for, when all of them have one of the same type. The numbers in `v` are
+/// then the same as in a strip of NUMBERS.
+priv fn rank_codes(row: [u8], block: NodeBlock, s: Strip, mut v: Values, mut ranks: Vec<u64>) -> bool fails { Error } {
+    ranks.clear()
+    if s.gaps { ranks.push(0) }
+    let listed = block.listed.view_of()[s.first..s.first + s.count]
+    if listed.len == 0 { return false }
+    v.tag = row[listed[0].from]
+    v.low = std.u64.MAX
+    v.high = 0
+    for span in listed {
+        if row[span.from] != v.tag || !is_ranked(v.tag) { return false }
+        let rank = rank_of(row[span.from..span.to])?
+        ranks.push(rank)
+        v.low = std.num.min(v.low, rank)
+        v.high = std.num.max(v.high, rank)
+    }
+    // Then the lowest one can't become 0, which is for missing values.
+    if s.gaps && v.high - v.low == std.u64.MAX { return false }
+    v.first = v.low.wrapping_sub(gap_of(s))
+    for i in gap_of(s)..ranks.len() { ranks.items.set(i, ranks[i].wrapping_sub(v.first)) }
+    true
+}
+
+/// Replaces each number with the one that is there in a list. Returns false when one of them is too high for that, which only
+/// happens in a damaged row.
+priv fn look_up(mut numbers: [u64], list: [u64]) -> bool {
+    for n in mut numbers {
+        if n >= list.len { return false }
+        n = list[n]
+    }
+    true
+}
+
+/// Adds the values of a strip that has a list of them, one by one and as they are stored.
+priv fn add_as_stored(mut work: Work, mut totals: Vec<Total>, t: u64, part: Part, tally: Tally, row: [u8], block: NodeBlock, s: Strip, mut b: Bundle) needs { Patience } fails { Error } {
+    fill_into(mut b)
+    let x: u64 = 0
+    for run in b.runs {
+        for _ in run.from..run.to {
+            let n = b.numbers[x]
+            let at = b.into[x].to_u64() + t
+            x += 1
+            if s.gaps {
+                if n == 0 { continue }
+                n -= 1
+            }
+            if n >= s.count { fail damaged("property") }
+            let span = block.listed[s.first + n]
+            add_total(mut work, mut totals[at], tally, part, row[span.from..span.to], run.ways)?
+        }
+    }
+}
+
+/// The same for a strip where each of them has a value of its own.
+priv fn add_each_stored(mut work: Work, mut totals: Vec<Total>, t: u64, part: Part, tally: Tally, row: [u8], block: NodeBlock, at: u64, mut b: Bundle) needs { Patience } fails { Error } {
+    fill_into(mut b)
+    let x: u64 = 0
+    for run in b.runs {
+        for k in run.from..run.to {
+            b.key.clear()
+            if push_if_there(mut b.key, row, block, at, if b.by_slot { b.slots[k].to_u64() } else { k })? { add_total(mut work, mut totals[b.into[x].to_u64() + t], tally, part, b.key.view_of(), run.ways)? }
+            x += 1
+        }
+    }
+}
+
+/// Keeps the smallest or the largest value, which is a number or a date.
+@inline(always)
+priv fn keep_rank(mut work: Work, mut t: Total, largest: bool, tag: u8, rank: u64) needs { Patience } fails { Error } {
+    if t.more.is_empty() && (t.high == 0 || t.high == tag.to_u64()) { return keep_ranked(mut t, largest, tag, rank) }
+    keep_other_rank(mut work, mut t, largest, tag, rank)?
+}
+
+/// The same when a value of another type is there already.
+@inline(never)
+priv fn keep_other_rank(mut work: Work, mut t: Total, largest: bool, tag: u8, rank: u64) needs { Patience } fails { Error } {
+    let stored = std.bytes.Bytes.new()
+    push_ranked(mut stored, tag, rank)?
+    keep_best(mut work, mut t, largest, stored.view_of())?
+}
+
+/// Which 32 powers all of these decimal numbers have, or 0 when it's not the same for all of them or when some have
+/// another sign. See [[Decimals]].
+@overflow(wrap)
+priv fn common_range(v: Values) -> u32 {
+    if v.low >> 63 != v.high >> 63 { return 0 }
+    let (a, b) = (std.f64.to_bits(decimal_of(v.low)) >> 52 & 0x7ff, std.f64.to_bits(decimal_of(v.high)) >> 52 & 0x7ff)
+    // The ones next to zero have fewer digits.
+    if a == 0 || b == 0 || a + FIRST_POWER >> 5 != b + FIRST_POWER >> 5 { return 0 }
+    (a + FIRST_POWER >> 5).to_u32()
+}
+
+/// Adds the values of a strip up in piles, one for each code in the bundle, and gives those to the totals. Returns false when that isn't
+/// possible, and then nothing was added.
+@overflow(wrap)
+priv fn pile_up(mut work: Work, mut totals: Vec<Total>, t: u64, tally: Tally, v: Values, mut b: Bundle) -> bool needs { Patience } fails { Error } {
+    let largest = tally is .Largest
+    let is_best = largest || tally is .Smallest
+    let range: u32 = if v.tag == FLOAT && !is_best && !(tally is .Count) { common_range(v) } else { 0 }
+    if v.tag == FLOAT && !is_best && range == 0 { return false }
+    if b.piles.len() < b.top { b.piles = Vec.filled(b.top * 2, Pile { low: 0, high: 0, count: 0 }) }
+    let numbers = b.numbers.view_of()[..b.len]
+    // What makes a rank the bits of a number again, for all of one sign.
+    let flip: u64 = if v.low >> 63 == 1 { 1 << 63 } else { std.u64.MAX }
+    if b.is_single { b.piles.items.set(0, if is_best { best_number(numbers, gap_in(v), largest) } else if range > 0 { sum_of_decimals(numbers, v.first, flip, v.gaps) } else { sum_of_wholes(numbers) }) } else {
+        let piles = b.piles.items.slice_mut(0, b.top)
+        for code in b.present { piles[code.to_u64()] = Pile { low: if tally is .Smallest { std.u64.MAX } else { 0 }, high: 0, count: 0 } }
+        let codes = b.codes.view_of()[..b.len]
+        if is_best { pile_best(mut piles, codes, numbers, gap_in(v), largest) } else if range > 0 { if v.gaps { pile_decimals(mut piles, codes, numbers, v.first, flip, true) } else { pile_decimals(mut piles, codes, numbers, v.first, flip, false) } } else if v.gaps { pile_wholes(mut piles, codes, numbers, true) } else { pile_wholes(mut piles, codes, numbers, false) }
+    }
+    if v.tag == FLOAT && tally is .Smallest && b.present.any({ code => v.low + b.piles[code.to_u64()].low == ZERO_RANK - 1 }) {
+        // There may be a 0.0 as well, and that's the one to show.
+        return false
+    }
+    for code in b.present {
+        let pile = b.piles[code.to_u64()]
+        let into = b.tops[code.to_u64()].to_u64() + t
+        if is_best {
+            if v.gaps && pile.low == if largest { 0 } else { std.u64.MAX } { continue }
+            keep_rank(mut work, mut totals[into], largest, v.tag, if largest { v.first + pile.low } else { v.low + pile.low })?
+            continue
+        }
+        let count = if v.gaps { pile.count } else { b.seen[code.to_u64()].count.to_u64() }
+        if count == 0 { continue }
+        count_one(mut totals[into], times_ways(count, b.ways))
+        if tally is .Count { continue }
+        if range == 0 {
+            add_whole_pile(mut totals[into], pile, v, count, b.ways)
+            continue
+        }
+        let d = Decimals { range, any: true, low: pile.low, middle: pile.high }
+        repeat_decimals(mut d, b.ways)
+        if v.low >> 63 == 0 { turn_around(mut d) }
+        join_decimals(mut work, mut totals[into], d)?
+    }
+    true
+}
+
+priv fn gap_in(v: Values) -> u64 { if v.gaps { 1 } else { 0 } }
+
+/// All of these whole numbers in one pile, and how many of them aren't 0.
+@overflow(wrap)
+priv fn sum_of_wholes(numbers: [u64]) -> Pile {
+    let (low, high, count) = (0u64, 0u64, 0u64)
+    for n in numbers {
+        low += n & 0xffff_ffff
+        high += n >> 32
+        count += if n == 0 { 0 } else { 1 }
+    }
+    Pile { low, high, count }
+}
+
+/// The same for the digits of decimal numbers. See [[pile_decimals]].
+@overflow(wrap)
+priv fn sum_of_decimals(numbers: [u64], first: u64, flip: u64, gaps: bool) -> Pile {
+    let p = Pile { low: 0, high: 0, count: 0 }
+    for n in numbers {
+        if gaps && n == 0 { continue }
+        let (low, high) = digits_of((first + n) ^ flip)
+        add_digits(mut p, low, high, true)
+    }
+    p
+}
+
+/// The smallest or the largest number.
+@overflow(wrap)
+priv fn best_number(numbers: [u64], gap: u64, largest: bool) -> Pile {
+    let best: u64 = if largest { 0 } else { std.u64.MAX }
+    if largest { for n in numbers { best = std.num.max(best, n) } } else { for n in numbers { best = std.num.min(best, n - gap) } }
+    Pile { low: best, high: 0, count: 0 }
+}
+
+/// Adds whole numbers to the pile of their code. The lower halves and the upper halves have sums of their own, which can't get too big.
+@inline(always)
+@overflow(wrap)
+priv fn pile_wholes(mut piles: [Pile], codes: [u64], numbers: [u64], gaps: bool) {
+    for x in 0..numbers.len { add_to_pile(mut piles[codes[x]], numbers[x] & 0xffff_ffff, numbers[x] >> 32, if gaps && numbers[x] == 0 { 0 } else { 1 }, gaps) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_to_pile(mut p: Pile, low: u64, high: u64, count: u64, gaps: bool) {
+    p.low += low
+    p.high += high
+    if gaps { p.count += count }
+}
+
+/// Adds the digits of decimal numbers that all have the same sign and powers in the same range. See [[decimals_of]].
+@inline(always)
+@overflow(wrap)
+priv fn pile_decimals(mut piles: [Pile], codes: [u64], numbers: [u64], first: u64, flip: u64, gaps: bool) {
+    for x in 0..numbers.len {
+        if gaps && numbers[x] == 0 { continue }
+        let (low, high) = digits_of((first + numbers[x]) ^ flip)
+        add_digits(mut piles[codes[x]], low, high, gaps)
+    }
+}
+
+/// The digits of a decimal number that has a first one, moved to the lowest power of its range.
+@inline(always)
+@overflow(wrap)
+priv fn digits_of(bits: u64) -> (u64, u64) {
+    let digits = bits & ((1 << 52) - 1) | 1 << 52
+    let by = (bits >> 52) + FIRST_POWER & 31
+    (digits << by, digits >> 1 >> (63 - by))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_digits(mut p: Pile, low: u64, high: u64, gaps: bool) {
+    let (sum, carry) = std.u64.add_carry(p.low, low, 0)
+    p.low = sum
+    p.high += high + carry
+    if gaps { p.count += 1 }
+}
+
+/// Keeps the smallest or the largest number for each code. One that stands for a missing value never wins.
+@overflow(wrap)
+priv fn pile_best(mut piles: [Pile], codes: [u64], numbers: [u64], gap: u64, largest: bool) { if largest { for x in 0..numbers.len { keep_most(mut piles[codes[x]], numbers[x]) } } else { for x in 0..numbers.len { keep_least(mut piles[codes[x]], numbers[x] - gap) } } }
+
+@inline(always)
+priv fn keep_most(mut p: Pile, n: u64) { p.low = std.num.max(p.low, n) }
+
+@inline(always)
+priv fn keep_least(mut p: Pile, n: u64) { p.low = std.num.min(p.low, n) }
+
+/// Adds a pile of whole numbers to a total. In the strip, the lowest one is 0, or 1 when there are gaps.
+@overflow(wrap)
+priv fn add_whole_pile(mut t: Total, p: Pile, v: Values, count: u64, ways: u64) {
+    let lowest = (v.low ^ (1 << 63)).to_i64()
+    let base = lowest.to_u64().mul_wide(count)
+    let (low, first_carry) = std.u64.add_carry(base.lo, p.low, 0)
+    let (whole, second_carry) = std.u64.add_carry(low, p.high << 32, 0)
+    let (sum, borrow) = std.u64.sub_borrow(whole, gap_in(v) * count, 0)
+    let high = base.hi + (lowest >> 63).to_u64() * count + first_carry + second_carry + (p.high >> 32) - borrow
+    let product = sum.mul_wide(ways)
+    let (all, carry) = std.u64.add_carry(t.low, product.lo, 0)
+    t.low = all
+    t.high += product.hi + high * ways + carry
+}
+
+/// The same sum below zero.
+@overflow(wrap)
+priv fn turn_around(mut d: Decimals) {
+    let (low, first) = std.u64.add_carry(~d.low, 1, 0)
+    let (middle, second) = std.u64.add_carry(~d.middle, 0, first)
+    d.low = low
+    d.middle = middle
+    d.high = ~d.high + second
+}

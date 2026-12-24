@@ -169,8 +169,10 @@ priv fn find_places(mut q: Waiting, mut work: Work, nodes: [NodeRef], ways: u64,
         q.held += room
     }
     let from: u64 = 0
+    let before = into.len()
+    for _ in nodes { into.push(0) }
     loop {
-        from += find_known(q.table.parts, q.table.values, nodes[from..], ways, mut q.ways.items.slice_mut(0, q.ways.len()), mut into)
+        from += find_known(q.table.parts, q.table.values, nodes[from..], ways, mut q.ways.items.slice_mut(0, q.ways.len()), mut into.items.slice_mut(before + from, into.len()))
         if from == nodes.len { return }
         q.nodes.push(nodes[from])
         q.ways.push(0)
@@ -183,21 +185,33 @@ priv fn find_places(mut q: Waiting, mut work: Work, nodes: [NodeRef], ways: u64,
 }
 
 /// Goes through nodes up to the first one without a place, and returns how many those were. The others get so many more ways.
-priv fn find_known(parts: [u32], values: [u32], nodes: [NodeRef], ways: u64, mut all_ways: [u64], mut into: Vec<u32>) -> u64 {
-    for k in 0..nodes.len {
+priv fn find_known(parts: [u32], values: [u32], nodes: [NodeRef], ways: u64, mut all_ways: [u64], mut into: [u32]) -> u64 {
+    for k in 0..into.len {
         let at = value_of_node(parts, values, nodes[k])
         if at == 0 { return k }
         let i = at.to_u64() - 1
         all_ways[i] = add_ways(all_ways[i], ways)
-        into.push(at - 1)
+        into[k] = at - 1
     }
-    nodes.len
+    into.len
 }
 
 /// Adds a place for each of these nodes, all with the same marks.
 priv fn await_all(mut q: Waiting, mut work: Work, marks: [Mark], nodes: [NodeRef], ways: u64, is_new: bool, next_node: u32) needs { Patience } fails { Error } {
     if q.width == 0 { return await_nodes(mut q, mut work, nodes, ways, next_node.to_u64())? }
-    for node in nodes { let _ = await_marked(mut q, mut work, marks, .None, node, ways, is_new)? }
+    if !is_new || q.sums > 0 {
+        for node in nodes { let _ = await_marked(mut q, mut work, marks, .None, node, ways, is_new)? }
+        return
+    }
+    q.nodes.append_copy(nodes.to_vec())
+    for _ in nodes {
+        for m in marks { q.marks.push(m) }
+        q.ways.push(ways)
+    }
+    q.len += nodes.len
+    let room = nodes.len * (PLACE_ROOM + q.width * MARK_ROOM)
+    hold(mut work, room)?
+    q.held += room
 }
 
 /// Adds nodes without marks. `numbers` is above the number of every node.
@@ -262,6 +276,15 @@ priv fn sort_places(mut q: Waiting) {
     q.order.sort_u64()
 }
 
+/// Adds a place to a batch, with its totals.
+@inline(always)
+priv fn move_place(mut q: Waiting, at: u64, mut into: Batch) {
+    into.nodes.push(q.nodes[at])
+    into.ways.push(q.ways[at])
+    if q.width == 1 { into.marks.push(q.marks[at]) } else if q.width > 1 { for m in marks_of(q, at) { into.marks.push(m) } }
+    for t in at * q.sums..(at + 1) * q.sums { into.totals.push(std.mem.replace(mut q.totals[t], Total {})) }
+}
+
 /// Puts the next places into an empty batch, at most `max`. `from` says how far it got.
 priv fn next_places(mut q: Waiting, mut from: u64, max: u64, mut into: Batch) {
     into.width = q.width
@@ -279,12 +302,14 @@ priv fn next_places(mut q: Waiting, mut from: u64, max: u64, mut into: Batch) {
         }
         return
     }
-    while from < q.nodes.len() && into.nodes.len() < max {
-        let at = if q.order.is_empty() { from } else { q.order[from] & 0xffff_ffff }
-        into.nodes.push(q.nodes[at])
-        into.ways.push(q.ways[at])
-        for m in marks_of(q, at) { into.marks.push(m) }
-        for t in at * q.sums..(at + 1) * q.sums { into.totals.push(std.mem.replace(mut q.totals[t], Total {})) }
-        from += 1
+    let first = from
+    from = std.num.min(first + max - into.nodes.len(), q.nodes.len())
+    if q.order.is_empty() {
+        for at in first..from { move_place(mut q, at, mut into) }
+        return
+    }
+    for i in first..from {
+        let at = q.order[i] & 0xffff_ffff
+        move_place(mut q, at, mut into)
     }
 }

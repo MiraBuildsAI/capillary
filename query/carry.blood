@@ -196,9 +196,12 @@ priv fn add_own_records(mut g: Graph, plan: Plan, own: Shortcut, mut work: Work,
 
 /// Adds the strips of a bundle to the totals that start at `b.into`.
 priv fn add_own_strips(mut work: Work, mut totals: Vec<Total>, out: Output, own: Shortcut, row: [u8], block: NodeBlock, mut b: Bundle) needs { Patience } fails { Error } {
+    if b.len == 0 { return }
+    b.has_into = true
+    settle_runs(mut b)
     for i in 0..out.parts.len() {
         if own.from[i] != .Strip || b.strips[i] == 0 { continue }
-        if out.parts[i].carried is .Some(t) && out.parts[i].tally is .Some(tally) { add_column(mut work, mut totals, t, tally, row, block, b.strips[i], mut b)? }
+        if out.parts[i].carried is .Some(t) && out.parts[i].tally is .Some(tally) { add_column(mut work, mut totals, t, out.parts[i], tally, row, block, b.strips[i], mut b)? }
     }
 }
 
@@ -223,17 +226,30 @@ priv fn carry_along(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, bat
     let marks: Vec<Mark> = []
     let is_new = leads_to_new(plan, i, hop)
     let block = Block {}
-    let b = Bundle { is_picked: true }
+    let b = Bundle {}
     let reader = LinkReader {}
     let held: u64 = 0
     defer free(mut w.work, held)
+    // Then it doesn't matter which node a link leaves from.
+    let only_adds = !hop.named && hop.keep is .None && batch.sums == 0 && w.waiting[i + 1].width == 0 && near.nodes.len() == passed.len && near.ways.all({ ways => ways == near.ways[0] })
     for back in [false, true] {
+        let is_plain = only_adds && !(back && hop.way is .Both)
         if hop.way is .Out && back || hop.way is .Back && !back { continue }
         let lists = scan_lists(g, hop.kinds, back, batch.is_sweep)
         let at_row: u64 = 0
         let is_direct: bool = false
         block.row = 0
         while next_list(mut g, mut lists, near.nodes)? is .Some(f) {
+            if hop.own is .Some(own) && at_row != lists.rows {
+                let row: view HeldRow = row_at(g, lists, f.place)
+                at_row = lists.rows
+                is_direct = find_strips(row.bytes.view_of(), row.block, plan.output, own, mut b)? && has_no_big(row)
+                if !is_direct { pick_strips(row.bytes.view_of(), row.block, own_needs(plan.output, own), mut reader.picks)? }
+            }
+            if is_plain && (is_direct || hop.own is .None) && f.place != OWN && has_plain_ends(row_at(g, lists, f.place)) {
+                carry_stretches(g, plan, mut w, i, hop, mut lists, near, f, mut block.others, mut b)?
+                continue
+            }
             read_found(mut g, mut w.work, hop, near.nodes, mut lists, f, true, mut block)?
             clear_bundle(mut b)
             b.into.clear()
@@ -262,13 +278,9 @@ priv fn carry_along(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, bat
             for at in mut b.into { at *= w.waiting[i + 1].sums.to_u32() }
             if batch.sums > 0 { hand_on(mut w.work, mut w.waiting[i + 1].totals, plan, batch, b)? }
             let .Some(own) = hop.own else { continue }
-            let row: view HeldRow = row_at(g, lists, f.place)
-            if at_row != lists.rows {
-                at_row = lists.rows
-                is_direct = find_strips(row.bytes.view_of(), row.block, plan.output, own, mut b)? && has_no_big(row)
-                if !is_direct { pick_strips(row.bytes.view_of(), row.block, own_needs(plan.output, own), mut reader.picks)? }
-            }
             if is_direct {
+                let row: view HeldRow = row_at(g, lists, f.place)
+                b.is_picked = true
                 for slot in block.numbers { b.slots.push(slot.to_u32()) }
                 add_own_strips(mut w.work, mut w.waiting[i + 1].totals, plan.output, own, row.bytes.view_of(), row.block, mut b)?
                 continue
@@ -287,6 +299,33 @@ priv fn carry_along(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, bat
         }
     }
     free(mut w.work, block.copied)
+}
+
+/// Whether where the links of a row lead can be read all at once: none of its lists is long or has STEPS.
+priv fn has_plain_ends(row: HeldRow) -> bool { row.list.other_bytes > 0 && row.list.long.is_empty() }
+
+/// The same as [[carry_along]] for all links in a row, from the first list that was found there. All of the places have as many
+/// ways, and nothing that was added up before.
+priv fn carry_stretches(g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, mut lists: ListScan, near: Near, found: FoundList, mut others: Vec<NodeRef>, mut b: Bundle) needs { Patience } fails { Error } {
+    let row: view HeldRow = g.nodes.memory.rows[found.place]
+    // The scan is already behind the first list.
+    lists.next = found.at
+    while lists.next < lists.run_to {
+        let at = lists.next
+        let (from, to) = next_stretch(g, mut lists, near.nodes)?
+        if from == to { continue }
+        spend(mut w.work, to - from)?
+        others.clear()
+        read_all_others(row.bytes.view_of(), row.list, from, to, g.next_node - 1, mut others)?
+        clear_bundle(mut b)
+        b.is_picked = false
+        b.into.clear()
+        find_places(mut w.waiting[i + 1], mut w.work, others, near.ways[at], g.next_node, mut b.into)?
+        let .Some(own) = hop.own else { continue }
+        if w.waiting[i + 1].sums > 1 { for into in mut b.into { into *= w.waiting[i + 1].sums.to_u32() } }
+        add_slots(mut b, Run { from, to, place: near.places[at], ways: near.ways[at] }, true)
+        add_own_strips(mut w.work, mut w.waiting[i + 1].totals, plan.output, own, row.bytes.view_of(), row.block, mut b)?
+    }
 }
 
 /// Gives the totals of each place in a bundle to the places where its links lead.
