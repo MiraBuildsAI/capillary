@@ -185,10 +185,9 @@ priv struct BlockWriter {
     /// The place of each property, and where its values are. Only the first `names.len()` are in use.
     priv names: Pieces = Pieces {}
     priv cells: Vec<Vec<Cell>> = []
-    /// The places of the properties of the last slot, and its shape. And room for those of the next one.
+    /// The places of the properties of the last slot, and its shape.
     priv last: Vec<u64> = []
     priv last_shape: u64 = 0
-    priv places: Vec<u64> = []
     priv ids: Vec<Cell> = []
     /// The set and the shape for each slot.
     priv set_codes: Vec<u64> = []
@@ -270,39 +269,47 @@ priv fn add_entry_cells(mut w: BlockWriter, src: [u8], e: InBlock) fails { Error
 /// Notes where the properties of a slot are, which are at `from` up to `to`.
 priv fn add_shape(mut w: BlockWriter, src: [u8], from: u64, to: u64, slot: u32) fails { Error } {
     let at = from
-    w.places.clear()
-    // Most have the same properties as the one before, so this looks there first.
-    let is_same: bool = true
+    // Most slots have the same properties as the one before, so this looks for those first.
+    let same: u64 = 0
+    while at < to && same < w.last.len() {
+        let place = w.last[same]
+        let value = at
+        let name = read_sized(src, mut value)?
+        if !is_piece(w.names, src, place, name) { break }
+        at = value
+        step_over_raw(src, mut at)?
+        w.cells[place].push(Cell { slot, from: value.to_u32(), to: at.to_u32() })
+        same += 1
+    }
+    if at != to || same != w.last.len() || w.shapes.spans.is_empty() { add_other_shape(mut w, src, at, to, slot, same)? }
+    w.shape_codes.push(w.last_shape + SHAPES)
+}
+
+/// The rest of [[add_shape]] when only so many of the first properties are the same.
+priv fn add_other_shape(mut w: BlockWriter, src: [u8], from: u64, to: u64, slot: u32, same: u64) fails { Error } {
+    let at = from
+    w.last.truncate(same)
     while at < to {
         let name = read_sized(src, mut at)?
-        let i = w.places.len()
-        let place: u64 = 0
-        if i < w.last.len() && is_piece(w.names, src, w.last[i], name) { place = w.last[i] } else {
-            is_same = false
-            place = place_of_piece(mut w.names, src, at - name.len, at)
-            if place == w.cells.len() { w.cells.push([]) }
-            if w.names.spans[place].from == at - name.len { w.cells[place].clear() }
-        }
-        w.places.push(place)
+        let place = place_of_piece(mut w.names, src, at - name.len, at)
+        if place == w.cells.len() { w.cells.push([]) }
+        if w.names.spans[place].from == at - name.len { w.cells[place].clear() }
+        w.last.push(place)
         let value = at
         step_over_raw(src, mut at)?
         w.cells[place].push(Cell { slot, from: value.to_u32(), to: at.to_u32() })
     }
     if at != to { fail damaged("property") }
-    if !is_same || w.places.len() != w.last.len() || w.shapes.spans.is_empty() {
-        let start = w.orders.len()
-        push_count(mut w.orders, w.places.len())
-        for place in w.places { push_count(mut w.orders, place) }
-        w.last_shape = place_of_piece(mut w.shapes, w.orders.view_of(), start, w.orders.len())
-        // Only the first of the same ones is needed.
-        if w.shapes.spans[w.last_shape].from != start { w.orders.truncate(start) }
-        std.mem.swap(mut w.last, mut w.places)
-    }
-    w.shape_codes.push(w.last_shape + SHAPES)
+    let start = w.orders.len()
+    push_count(mut w.orders, w.last.len())
+    for place in w.last { push_count(mut w.orders, place) }
+    w.last_shape = place_of_piece(mut w.shapes, w.orders.view_of(), start, w.orders.len())
+    // Only the first of the same ones is needed.
+    if w.shapes.spans[w.last_shape].from != start { w.orders.truncate(start) }
 }
 
 /// Moves `at` past a stored value, which may be only the mark of a long one.
-@inline
+@inline(always)
 priv fn step_over_raw(src: [u8], mut at: u64) fails { Error } {
     if at < src.len && src[at] == LONG {
         at += 1
