@@ -396,6 +396,82 @@ test "any graph comes back the same from JSON lines and from CSV" {
     proof.assert_ok()
 }
 
+/// The line of a link as other programs may write it, in any order and with spaces anywhere.
+priv fn loose_line(mut t: std.Tape, l: Link) -> std.bytes.Bytes {
+    let parts: Vec<std.bytes.Bytes> = []
+    for (name, text) in [("from", l.from.clone()), ("kind", l.kind.clone()), ("to", l.to.clone())] {
+        let part = std.bytes.Bytes.new()
+        json_value(mut part, .Text(name.clone()))
+        part.push_str(" : ")
+        json_value(mut part, .Text(text.clone()))
+        parts.push(move part)
+    }
+    let props = std.bytes.Bytes.new()
+    json_props(mut props, l.props)
+    // It starts with a comma.
+    if !props.is_empty() {
+        props.consume(1)
+        parts.push(move props)
+    } else if t.bool() {
+        props.push_str("\"props\" : { }")
+        parts.push(move props)
+    }
+    let out = std.bytes.Bytes.new()
+    let gap = choose(mut t, ["", " ", "  "])
+    out.push_str("$gap{$gap")
+    let first = t.pick(parts.len())
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str("$gap,$gap") }
+        out.push_bytes(parts[(first + i) % parts.len()].view_of())
+    }
+    out.push_str("$gap}$gap")
+    if t.pick(4) == 0 { out.push_byte('\r') }
+    out
+}
+
+/// Changes a few bytes, so that most of these lines aren't right anymore.
+priv fn spoil(mut t: std.Tape, line: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = t.pick(line.len)
+    let bytes: [u8] = "{}[]\",: \\0-9.e1trufalsenid\n\r"
+    out.push_bytes(line[..at])
+    for _ in 0..t.pick(3) { out.push_byte(bytes[t.pick(bytes.len)]) }
+    out.push_bytes(line[std.num.min(line.len, at + t.pick(3))..])
+    out
+}
+
+/// Most of these have nothing in them that has to be written with a backslash.
+priv fn simple_name(mut t: std.Tape) -> str { if t.pick(12) == 0 { choose(mut t, odd()) } else { choose(mut t, ["a", "from", " b ", "سارا", "{,:}]", "1"]) } }
+
+/// Whether [[read_link_row]] says the same as [[json_row]], which is slower and careful.
+priv fn reads_the_same(mut t: std.Tape, mut short: u64) -> bool {
+    let l = Link { from: simple_name(mut t), kind: simple_name(mut t), to: simple_name(mut t) }
+    if t.pick(4) == 0 { l.props = odd_props(mut t) }
+    for _ in 0..t.pick(4) {
+        let p = Prop { name: simple_name(mut t), value: if t.pick(3) == 0 { .Text(simple_name(mut t)) } else { odd_value(mut t) } }
+        if !l.props.any({ other => other.name == p.name }) { l.props.push(move p) }
+    }
+    let line = loose_line(mut t, l)
+    let is_whole = t.bool()
+    if !is_whole { for _ in 0..=t.pick(3) { if !line.is_empty() { line = spoil(mut t, line.view_of()) } } }
+    let row = LinkRow {}
+    let text = line.view_of()
+    if !read_link_row(text, mut row) { return !is_whole || std.bytes.find_byte(text, 0, text.len, '\\') < text.len }
+    short += 1
+    let .Ok(.Some(.Connect(same))) = try json_row(text) else { return false }
+    if is_whole && same != l || (try check_link(same.from, same.kind, same.to)).is_err() || (try check_props(same.props)).is_err() { return false }
+    let props = std.bytes.Bytes.new()
+    push_props(mut props, same.props)
+    std.bytes.eq(props, row.props) && std.bytes.eq(text[row.from.from..row.from.to], same.from) && std.bytes.eq(text[row.kind.from..row.kind.to], same.kind) && std.bytes.eq(text[row.to.from..row.to.to], same.to)
+}
+
+test "the short way to read a link says the same as the careful one" {
+    let short: u64 = 0
+    let proof = verify.check(name: "reads_the_same", seed: 20261224, trials: 3000, shrink_replays: 300) { mut t => reads_the_same(mut t, mut short) }
+    proof.assert_ok()
+    assert short > 500
+}
+
 test "a save that fails leaves the older file alone" {
     provide { std.sys.MemFs } {
         let g = Graph.open("/g")?

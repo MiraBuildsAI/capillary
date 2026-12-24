@@ -73,6 +73,15 @@ priv struct Loader {
     /// How many bytes were written.
     priv written: u64 = 0
     priv saved: Loaded = Loaded {}
+    priv row: LinkRow = LinkRow {}
+}
+
+/// A link that was read straight from its line: where each name is there, and the properties in their stored form.
+priv struct LinkRow {
+    priv from: Span = Span {}
+    priv kind: Span = Span {}
+    priv to: Span = Span {}
+    priv props: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 priv fn loader_for(g: Graph, options: LoadOptions) -> Loader {
@@ -85,12 +94,22 @@ priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { Load
 
 /// Adds the row on this line. If it's refused, the rows before it are still written.
 priv fn add_row(mut l: Loader, mut g: Graph, change: Change, line: u64) needs { std.sys.Fs } fails { LoadError } {
-    // Finding a node among those that wait is slower than among those in the graph, so it pays to write
-    // many of them before the links that need them.
-    if l.p.links.is_empty() && change is .Connect(_) && waiting_bytes(l.p) >= l.most / 8 { l.write(mut g)? }
+    if change is .Connect(_) { l.before_link(mut g)? }
     try { stage(mut g, mut l.p, change)? } catch { e => fail l.refuse(mut g, line, e)? }
     if waiting_bytes(l.p) >= l.most { l.write(mut g)? }
 }
+
+/// The same for the link in `l.row`, which was read from this text.
+priv fn add_link_row(mut l: Loader, mut g: Graph, text: [u8], line: u64) needs { std.sys.Fs } fails { LoadError } {
+    l.before_link(mut g)?
+    let row: view LinkRow = l.row
+    try { stage_link(mut g, mut l.p, text[row.from.from..row.from.to], text[row.kind.from..row.kind.to], text[row.to.from..row.to.to], row.props.view_of())? } catch { e => fail l.refuse(mut g, line, e)? }
+    if waiting_bytes(l.p) >= l.most { l.write(mut g)? }
+}
+
+/// Finding a node among those that wait is slower than among those in the graph, so it pays to write many of them before
+/// the links that need them.
+priv fn Loader.before_link(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } { if l.p.links.is_empty() && waiting_bytes(l.p) >= l.most / 8 { l.write(mut g)? } }
 
 priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
     try { l.written += write_parts(mut g, mut l.p, l.most, mut l.saved)? } catch { e => fail l.stop(0, e) }
@@ -140,8 +159,11 @@ priv fn load_lines(mut g: Graph, path: str, options: LoadOptions, piece: u64) ->
             let end = std.bytes.find_byte(buf.view_of(), std.num.max(from, searched), buf.len(), '\n')
             // The last line may have no line break after it.
             if end == buf.len() && (got > 0 || from == end) { break }
-            let row = try { json_row(buf.view_range(from, end))? } catch { e => fail l.refuse(mut g, line, e)? }
-            if row is .Some(change) { add_row(mut l, mut g, change, line)? }
+            let text = buf.view_range(from, end)
+            if read_link_row(text, mut l.row) { add_link_row(mut l, mut g, text, line)? } else {
+                let row = try { json_row(text)? } catch { e => fail l.refuse(mut g, line, e)? }
+                if row is .Some(change) { add_row(mut l, mut g, change, line)? }
+            }
             line += 1
             from = if end < buf.len() { end + 1 } else { end }
         }
@@ -162,6 +184,172 @@ priv const KIND: u64 = 8
 priv const TO: u64 = 16
 priv const PROPS: u64 = 32
 
+/// Only lines up to this length are read by [[read_link_row]], so nothing on them can be too big.
+priv const SHORT_LINE: u64 = 65_536
+
+/// Reads a link without making a text or a list of anything, which is several times faster. Nearly every link in a big
+/// file can be read like that. Returns false for all other lines, also when something is wrong with them: [[json_row]]
+/// reads those again, and says what it is.
+priv fn read_link_row(line: [u8], mut into: LinkRow) -> bool {
+    let text = if line.len > 0 && line[line.len - 1] == '\r' { line[..line.len - 1] } else { line }
+    if text.len > SHORT_LINE || !is_plain_line(text) { return false }
+    into.props.clear()
+    let at = after_spaces(text, 0)
+    if !takes(text, mut at, '{') { return false }
+    let seen: u64 = 0
+    loop {
+        let key = quoted_span(text, mut at)
+        if key.to == 0 || !takes(text, mut at, ':') { return false }
+        let field = json_field(text[key.from..key.to])
+        if field & (FROM | KIND | TO | PROPS) == 0 || seen & field != 0 { return false }
+        seen |= field
+        if field == PROPS { if !read_link_props(text, mut at, mut into.props) { return false } } else {
+            let name = quoted_span(text, mut at)
+            if name.from == name.to || name.to - name.from > MAX_NAME { return false }
+            match field {
+                FROM => into.from = name
+                KIND => into.kind = name
+                _ => into.to = name
+            }
+        }
+        if !takes(text, mut at, ',') { return takes(text, mut at, '}') && at == text.len && seen & ~PROPS == FROM | KIND | TO }
+    }
+}
+
+/// Whether every text on this line is exactly what is between its quotes.
+priv fn is_plain_line(line: [u8]) -> bool {
+    let highest: u8 = 0
+    // Only single bytes, so that the compiler can do many of them at once.
+    let wrong: u8 = 0
+    for b in line {
+        highest |= b
+        wrong |= if b < ' ' { 1 } else { 0 }
+        wrong |= if b == '\\' { 1 } else { 0 }
+    }
+    wrong == 0 && (highest < 128 || std.bytes.is_valid_utf8(line))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn after_spaces(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && text[at] == ' ' { at += 1 }
+    at
+}
+
+/// Whether this comes next. If so, it moves `at` past it and the spaces after it.
+@inline(always)
+priv fn takes(text: [u8], mut at: u64, what: u8) -> bool {
+    if at >= text.len || text[at] != what { return false }
+    at = after_spaces(text, at + 1)
+    true
+}
+
+/// Where the text in quotes is that comes next, or nowhere when it's something else. Moves `at` like [[takes]].
+@inline
+@overflow(wrap)
+priv fn quoted_span(text: [u8], mut at: u64) -> Span {
+    if at >= text.len || text[at] != '"' { return Span {} }
+    let from = at + 1
+    let to = next_quote(text, from)
+    if to == text.len { return Span {} }
+    at = after_spaces(text, to + 1)
+    Span { from, to }
+}
+
+/// The place of the next quote from here on, or the end. Most texts are so short that it's in the first eight bytes.
+@inline(always)
+@overflow(wrap)
+priv fn next_quote(text: [u8], from: u64) -> u64 {
+    if from + 8 <= text.len {
+        // A byte becomes zero where the quote is, and only the first zero counts.
+        let bytes = std.bytes.load_u64_le(text, from) ^ 0x2222_2222_2222_2222
+        let zeros = (bytes - 0x0101_0101_0101_0101) & ~bytes & 0x8080_8080_8080_8080
+        if zeros != 0 { return from + zeros.trailing_zeros() / 8 }
+    }
+    far_quote(text, from)
+}
+
+@cold
+priv fn far_quote(text: [u8], from: u64) -> u64 { std.bytes.find_byte(text, from, text.len, '"') }
+
+/// Adds the stored form of the properties that come next.
+priv fn read_link_props(text: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bool {
+    if !takes(text, mut at, '{') { return false }
+    if takes(text, mut at, '}') { return true }
+    loop {
+        let name = quoted_span(text, mut at)
+        if name.from == name.to || name.to - name.from > MAX_NAME || has_name(out.view_of(), text[name.from..name.to]) || !takes(text, mut at, ':') { return false }
+        push_sized(mut out, text[name.from..name.to])
+        if !read_link_value(text, mut at, mut out) { return false }
+        if !takes(text, mut at, ',') { return takes(text, mut at, '}') }
+    }
+}
+
+/// Adds the stored form of the value that comes next.
+priv fn read_link_value(text: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bool {
+    if at < text.len && text[at] == '"' {
+        let span = quoted_span(text, mut at)
+        if span.to > 0 { push_text(mut out, text[span.from..span.to]) }
+        return span.to > 0
+    }
+    let from = at
+    let n: i64 = 0
+    // This many digits always fit.
+    while at < text.len && at < from + 18 && text[at] >= '0' && text[at] <= '9' {
+        n = n * 10 + (text[at] - '0').to_i64()
+        at += 1
+    }
+    if at > from && at < text.len && (text[at] == ',' || text[at] == '}') && (text[from] != '0' || at == from + 1) {
+        push_value(mut out, .Int(n))
+        return true
+    }
+    at = value_end(text, from)
+    let .Some(value) = (try read_alone(text[from..at])).ok() else { return false }
+    push_value(mut out, value)
+    at = after_spaces(text, at)
+    true
+}
+
+/// Reads a value that has nothing after it.
+priv fn read_alone(text: [u8]) -> Value fails { Error } {
+    try {
+        let row = std.json.Pull.new(text)
+        let _ = row.next_doc()?
+        let value = read_json(mut row)?
+        if !row.at_end() { fail Error.BadRow { why: "something follows a value" } }
+        value
+    } catch {
+        std.json.Bad { expected, .. } => fail .BadRow { why: "expected $expected" }
+        e => fail e
+    }
+}
+
+/// Where the value that starts here ends. When it isn't a value, this can be anywhere.
+priv fn value_end(text: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let is_text: bool = false
+    for i in from..text.len {
+        let b = text[i]
+        if b == '"' { is_text = !is_text }
+        if is_text { continue }
+        if depth == 0 && (b == ',' || b == ' ' || b == '}' || b == ']') { return i }
+        if b == '{' || b == '[' { depth += 1 }
+        if b == '}' || b == ']' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    text.len
+}
+
+/// Whether these stored properties have one with this name.
+priv fn has_name(props: [u8], name: [u8]) -> bool {
+    if props.len == 0 { return false }
+    let read: u64 = 0
+    (find_span(props, name, mut read) ?? Span { from: 0, to: 1 }).to > 0
+}
+
 /// The node or link on one line, or `.None` for an empty line.
 priv fn json_row(text: [u8]) -> Option<Change> fails { Error } {
     try { json_change(text)? } catch {
@@ -171,40 +359,33 @@ priv fn json_row(text: [u8]) -> Option<Change> fails { Error } {
 }
 
 priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } {
-    let row = std.json.Cursor.new(text)
-    if row.at_end() { return .None }
+    let row = std.json.Pull.new(text)
+    if row.next_doc()? is .None { return .None }
+    row.enter_object()?
     let node = Node { id: "" }
     let link = Link { from: "", kind: "", to: "" }
     let props: Vec<Prop> = []
     // Which fields were there.
     let seen: u64 = 0
-    while row.next_field()? is .Some(f) {
-        let key = f.key_str()?
-        let field: u64 = match key {
-            "id" => ID
-            "labels" => LABELS
-            "from" => FROM
-            "kind" => KIND
-            "to" => TO
-            "props" => PROPS
-            _ => fail Error.BadRow { why: "unknown field ${quoted(key)}" }
-        }
-        if seen & field != 0 { fail Error.Repeated { name: key } }
+    while row.next_field_key()? is .Some(key) {
+        let field = json_field(key)
+        if field == 0 { fail Error.BadRow { why: "unknown field ${quoted(std.json.key_str(key)?)}" } }
+        if seen & field != 0 { fail Error.Repeated { name: std.json.key_str(key)? } }
         seen |= field
         match field {
-            ID => node.id = json_text(f.value, key)?
-            FROM => link.from = json_text(f.value, key)?
-            KIND => link.kind = json_text(f.value, key)?
-            TO => link.to = json_text(f.value, key)?
+            ID => node.id = json_text(mut row, "id")?
+            FROM => link.from = json_text(mut row, "from")?
+            KIND => link.kind = json_text(mut row, "kind")?
+            TO => link.to = json_text(mut row, "to")?
             LABELS => {
-                let list = f.value
-                if !(list.kind()? is .Array) { fail Error.BadRow { why: "\"labels\" has to be a list of texts" } }
-                while list.next_elem()? is .Some(label) { node.labels.push(json_text(label, "labels")?) }
+                if !(row.peek_kind()? is .Array) { fail Error.BadRow { why: "\"labels\" has to be a list of texts" } }
+                row.enter_array()?
+                while row.next_elem_kind()? is .Some(_) { node.labels.push(json_text(mut row, "labels")?) }
             }
             _ => {
-                let object = f.value
-                if !(object.kind()? is .Object) { fail Error.BadRow { why: "\"props\" has to be an object" } }
-                while object.next_field()? is .Some(p) { props.push(Prop { name: p.key_str()?, value: read_json(p.value)? }) }
+                if !(row.peek_kind()? is .Object) { fail Error.BadRow { why: "\"props\" has to be an object" } }
+                row.enter_object()?
+                while row.next_field_key()? is .Some(name) { props.push(Prop { name: std.json.key_str(name)?, value: read_json(mut row)? }) }
             }
         }
     }
@@ -220,39 +401,51 @@ priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } 
     fail Error.BadRow { why: "a node has \"id\", and a link has \"from\", \"kind\" and \"to\"" }
 }
 
-priv fn json_text(c: std.json.Cursor, field: str) -> str fails { Error, std.json.Bad } {
-    if !(c.kind()? is .Str) { fail Error.BadRow { why: "\"$field\" has to be text" } }
-    c.as_str()?
+/// The bit of the field with this name, or 0 when a row can't have it.
+priv fn json_field(key: [u8]) -> u64 {
+    if std.json.key_eq(key, "from") { FROM } else if std.json.key_eq(key, "to") { TO } else if std.json.key_eq(key, "kind") { KIND } else if std.json.key_eq(key, "props") { PROPS } else if std.json.key_eq(key, "id") { ID } else if std.json.key_eq(key, "labels") { LABELS } else { 0 }
 }
 
-priv fn read_json(c: std.json.Cursor) -> Value fails { Error, std.json.Bad } {
-    match c.kind()? {
-        .Str => .Text(c.as_str()?)
-        .Bool => .Bool(c.as_bool()?)
+priv fn json_text(mut row: std.json.Pull, field: str) -> str fails { Error, std.json.Bad } {
+    if !(row.peek_kind()? is .Str) { fail Error.BadRow { why: "\"$field\" has to be text" } }
+    row.read_str()?
+}
+
+/// Reads the value that comes next.
+priv fn read_json(mut row: std.json.Pull) -> Value fails { Error, std.json.Bad } {
+    match row.peek_kind()? {
+        .Str => .Text(row.read_str()?)
+        .Bool => .Bool(row.read_bool()?)
         .Number => {
-            let whole = !c.raw()?.any({ b => b == '.' || b == 'e' || b == 'E' })
-            try { if whole { .Int(c.as_i64()?) } else { .Float(c.as_f64()?) } } catch {
-                std.json.Bad { .. } => fail Error.BadRow { why: if whole { "a whole number that doesn't fit in 64 bits" } else { "a decimal number that's too big" } }
-            }
+            // When this fails, the reader is still before the number.
+            if (try row.read_i64()) is .Ok(n) { return .Int(n) }
+            .Float(json_decimal(mut row)?)
         }
         .Array => {
             let items: Vec<Value> = []
-            let rest = c
-            while rest.next_elem()? is .Some(item) {
-                if item.kind()? is .Array { fail Error.BadRow { why: "a list can't hold another list" } }
-                items.push(read_json(item)?)
+            row.enter_array()?
+            while row.next_elem_kind()? is .Some(kind) {
+                if kind is .Array { fail Error.BadRow { why: "a list can't hold another list" } }
+                items.push(read_json(mut row)?)
             }
             .List(move items)
         }
         .Object => {
-            let rest = c
+            row.enter_object()?
             let day: Option<str> = .None
-            if rest.next_field()? is .Some(f) && f.key_str()? == "date" && f.value.kind()? is .Str { day = .Some(f.value.as_str()?) }
-            if day is .Some(text) && rest.next_field()? is .None { return .Date(row_date(text)?) }
+            if row.next_field_key()? is .Some(key) && std.json.key_eq(key, "date") && row.peek_kind()? is .Str { day = .Some(row.read_str()?) }
+            if day is .Some(text) && row.next_field_key()? is .None { return .Date(row_date(text)?) }
             fail Error.BadRow { why: "the only object a property can be is a date, like {\"date\":\"2019-05-01\"}" }
         }
         .Null => fail Error.BadRow { why: "a property can't be null, so leave it out" }
     }
+}
+
+/// Reads a number that isn't a whole one of 64 bits.
+priv fn json_decimal(mut row: std.json.Pull) -> f64 fails { Error, std.json.Bad } {
+    let ahead = row
+    if !ahead.read_raw()?.any({ b => b == '.' || b == 'e' || b == 'E' }) { fail Error.BadRow { why: "a whole number that doesn't fit in 64 bits" } }
+    try { row.read_f64()? } catch { std.json.Bad { .. } => fail Error.BadRow { why: "a decimal number that's too big" } }
 }
 
 priv fn row_date(text: str) -> Date fails { Error } {
@@ -415,18 +608,13 @@ priv fn csv_value(text: str, name: str, kind: Kind) -> Value fails { Error } {
         }
         .Date => .Date(row_date(text)?)
         .List => {
-            let c = std.json.Cursor.new(text)
-            let list = try { read_json(c)? } catch {
-                std.json.Bad { .. } => fail .BadRow { why: "${quoted(name)} has to be a list like [1,\"two\"], not ${quoted(text)}" }
+            let row = std.json.Pull.new(text)
+            let list: Option<Value> = try { if row.next_doc()? is .Some(.Array) { .Some(read_json(mut row)?) } else { .None } } catch {
+                std.json.Bad { .. } => .None
                 e => fail e
             }
-            let rest = c
-            let whole = try {
-                while rest.next_elem()? is .Some(_) {}
-                rest.at_end()
-            } catch { std.json.Bad { .. } => false }
-            if !whole { fail .BadRow { why: "${quoted(name)} has to be a list like [1,\"two\"], not ${quoted(text)}" } }
-            list
+            if list is .Some(items) && row.at_end() { return items }
+            fail .BadRow { why: "${quoted(name)} has to be a list like [1,\"two\"], not ${quoted(text)}" }
         }
     }
 }

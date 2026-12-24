@@ -30,6 +30,11 @@ priv struct Pending {
     /// those.
     priv props: std.bytes.Bytes = std.bytes.Bytes.new()
     priv one: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the last link started and its kind, because the next one often has the same. Empty when that isn't known.
+    priv last_from: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv last_node: NodeRef = NodeRef { number: 0 }
+    priv last_name: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv last_kind: KindRef = KindRef { number: 0 }
     /// Kinds of link that aren't in the store yet.
     priv kinds: Map<str, u32> = Map.new()
     priv next_node: u32
@@ -45,8 +50,8 @@ priv fn nothing_pending(g: Graph) -> Pending { Pending { next_node: g.next_node,
 priv fn waiting_bytes(p: Pending) -> u64 { p.records.len() + p.props.len() + p.nodes.len() * 160 + p.links.len() * 16 }
 
 /// The node as it will be, if it will be there.
-priv fn node_after(mut g: Graph, p: Pending, id: str) -> Option<NodeRef> needs { std.sys.Fs } fails { Error } {
-    if !p.nodes.is_empty() && p.nodes.get_view_str(id) is .Some(e) { return if e.number == 0 { .None } else { .Some(NodeRef { number: e.number }) } }
+priv fn node_after(mut g: Graph, p: Pending, id: [u8]) -> Option<NodeRef> needs { std.sys.Fs } fails { Error } {
+    if !p.nodes.is_empty() && p.nodes.get_view_str(text_of(id)?) is .Some(e) { return if e.number == 0 { .None } else { .Some(NodeRef { number: e.number }) } }
     find_node(mut g, id)?
 }
 
@@ -67,6 +72,7 @@ priv fn take_number(mut next: u32, what: str) -> u32 fails { Error } {
 /// Checks one change and adds it to those that wait. A change that is refused adds nothing.
 priv fn stage(mut g: Graph, mut p: Pending, change: Change) needs { std.sys.Fs } fails { Error } {
     if p.props.len() > MAX_WAITING { fail .TooBig { bytes: p.props.len() } }
+    if !(change is .Connect(_)) { p.last_from.clear() }
     match change {
         .Put(n) => {
             check_node(n)?
@@ -86,19 +92,11 @@ priv fn stage(mut g: Graph, mut p: Pending, change: Change) needs { std.sys.Fs }
         .Connect(l) => {
             check_link(l.from, l.kind, l.to)?
             let _ = check_props(l.props)?
-            let from = need_node(mut g, p, l.from)?
-            let to = need_node(mut g, p, l.to)?
-            let kind = if kind_after(g, p, l.kind) is .Some(kind) { kind } else {
-                let number = take_number(mut p.next_kind, "kind of link")?
-                p.kinds.insert(l.kind.clone(), number)
-                KindRef { number }
-            }
-            p.links.push(edit_of(to, kind, from, p.props.len().to_u32()))
-            push_count(mut p.props, 0)
-            p.one.clear()
-            push_props(mut p.one, l.props)
-            push_count(mut p.props, p.one.len() + 1)
-            p.props.push_bytes(p.one.view_of())
+            let props = std.mem.take(mut p.one)
+            props.clear()
+            push_props(mut props, l.props)
+            defer p.one = move props
+            stage_link(mut g, mut p, l.from, l.kind, l.to, props.view_of())?
         }
         .Disconnect { from, kind, to } => {
             check_link(from, kind, to)?
@@ -111,7 +109,34 @@ priv fn stage(mut g: Graph, mut p: Pending, change: Change) needs { std.sys.Fs }
     }
 }
 
-priv fn need_node(mut g: Graph, p: Pending, id: str) -> NodeRef needs { std.sys.Fs } fails { Error } { node_after(mut g, p, id)? ?? fail .NoSuchNode { id: id.clone() } }
+/// Adds a link to those that wait. Its names and its properties, which are in their stored form, are already checked.
+priv fn stage_link(mut g: Graph, mut p: Pending, from: [u8], kind: [u8], to: [u8], props: [u8]) needs { std.sys.Fs } fails { Error } {
+    if p.last_from.is_empty() || !std.bytes.eq(p.last_from, from) {
+        p.last_from.clear()
+        p.last_node = need_node(mut g, p, from)?
+        p.last_from.push_bytes(from)
+    }
+    let end = need_node(mut g, p, to)?
+    if p.last_name.is_empty() || !std.bytes.eq(p.last_name, kind) {
+        p.last_name.clear()
+        p.last_kind = need_kind(g, mut p, text_of(kind)?)?
+        p.last_name.push_bytes(kind)
+    }
+    p.links.push(edit_of(end, p.last_kind, p.last_node, p.props.len().to_u32()))
+    push_count(mut p.props, 0)
+    push_count(mut p.props, props.len + 1)
+    p.props.push_bytes(props)
+}
+
+priv fn need_node(mut g: Graph, p: Pending, id: [u8]) -> NodeRef needs { std.sys.Fs } fails { Error } { node_after(mut g, p, id)? ?? fail .NoSuchNode { id: text_of(id)? } }
+
+/// The kind of link with this name, which gets a number when there are no such links yet.
+priv fn need_kind(g: Graph, mut p: Pending, name: str) -> KindRef fails { Error } {
+    if kind_after(g, p, name) is .Some(kind) { return kind }
+    let number = take_number(mut p.next_kind, "kind of link")?
+    p.kinds.insert(name.clone(), number)
+    KindRef { number }
+}
 
 priv fn kind_after(g: Graph, p: Pending, name: str) -> Option<KindRef> {
     if find_kind(g, name) is .Some(kind) { return .Some(kind) }
