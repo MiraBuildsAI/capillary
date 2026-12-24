@@ -11,7 +11,7 @@ namespace capillary
 /// to the same one, so a question like that goes on to the nodes.
 priv fn ends_at_links(plan: Plan) -> bool {
     let last = plan.stages.len() - 1
-    if last == 0 || plan.after is .Some(_) || plan.output.parts.any({ p => p.source == 0 && !is_row_count(p) }) { return false }
+    if last == 0 || plan.after is .Some(_) || plan.output.parts.any({ p => p.source == 0 && p.carried is .None && !is_row_count(p) }) { return false }
     let .Some(hop) = plan.stages[last - 1].hop else { return false }
     let tests: view Vec<Test> = plan.stages[last].tests
     hop.hops is .None && (tests.is_empty() || hop.named && !tests.any({ t => needs_record(t) || needs_links(t) }))
@@ -56,7 +56,7 @@ priv fn bundle_links(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, i: u64,
     let near = near_places(plan, batch, passed)
     let l = LastLinks {
         costs: visits_for(plan, batch)
-        has_marks: s.from.any({ f => f is .Mark(_) })
+        has_marks: s.from.any({ f => f is .Mark(_) | .Carried(_) })
         only_counts: only_rows(plan.output)
     }
     // Then the lists of nodes with neighbouring numbers are like a single one.
@@ -100,22 +100,43 @@ priv struct LastLinks {
     priv b: Bundle = Bundle {}
     priv block: Block = Block {}
     /// For links that need a record.
-    priv picks: Vec<bool> = []
+    priv reader: LinkReader = LinkReader {}
     priv sources: Vec<Records> = []
+}
+
+/// Reads the properties of single links in a row, only those in the strips that are picked.
+priv struct LinkReader {
+    priv picks: Vec<bool> = []
+    priv props: std.bytes.Bytes = std.bytes.Bytes.new()
     priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
     priv key: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
+/// Reads the link in a slot of the row at `place`, which leads from `node` to `other`.
+priv fn read_in_row(mut g: Graph, lists: ListScan, place: u64, part: BlockPart, node: NodeRef, other: NodeRef, slot: u64, mut r: LinkReader) needs { std.sys.Fs } fails { Error } {
+    let row: view HeldRow = row_at(g, lists, place)
+    r.props.clear()
+    let rest = push_link(mut r.props, row.bytes.view_of(), row.list, row.block, r.picks, slot)?
+    if rest is .Here { return }
+    if rest is .OwnRecord { r.props.push_byte(ALL_LONG) }
+    let number = link_number(row.bytes.view_of(), row.list, row.block, slot)
+    let (from, to) = if lists.back { (other, node) } else { (node, other) }
+    std.mem.swap(mut r.raw, mut r.props)
+    r.props.clear()
+    fill_link(mut g, LinkRef { from, kind: part.kind, to, number }, r.raw.view_of(), mut r.key, mut r.props)?
+}
+
+/// Whether every link in a row has its properties there. Those of a big one are somewhere else.
+priv fn has_no_big(row: HeldRow) -> bool { !row.list.has_props || row.block.strips[SHAPE_STRIP].low >= SHAPES }
+
 /// Finds out how the links in a row can be read.
 priv fn look_at_row(row: HeldRow, plan: Plan, s: Shortcut, i: u64, hop: Hop, lists: ListScan, mut l: LastLinks) fails { Error } {
     l.row = lists.rows
-    // A big link has its properties somewhere else.
-    let is_whole = s.link == 0 || !row.list.has_props || row.block.strips[SHAPE_STRIP].low >= SHAPES
-    l.is_direct = find_strips(row.bytes.view_of(), row.block, plan.output, s, mut l.b)? && is_whole
+    l.is_direct = find_strips(row.bytes.view_of(), row.block, plan.output, s, mut l.b)? && (s.link == 0 || has_no_big(row))
     l.codes = if hop.keep is .Some(t) { codes_for(row, t)? } else { .None }
     l.is_quick = l.is_direct && plan.stages[i + 1].tests.is_empty() && !(lists.back && hop.way is .Both) && (hop.keep is .None || l.codes is .Some(_))
     l.b.is_picked = !l.is_quick || l.codes is .Some(_)
-    if !l.is_direct { pick_strips(row.bytes.view_of(), row.block, plan.output.needs[s.link], mut l.picks)? }
+    if !l.is_direct { pick_strips(row.bytes.view_of(), row.block, plan.output.needs[s.link], mut l.reader.picks)? }
 }
 
 /// Puts the links of a row into a bundle, or only counts them. The first list was found already.
@@ -197,26 +218,18 @@ priv fn add_link_records(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, i: 
     for n in 0..l.block.parts.len() {
         let part = l.block.parts[n]
         for k in part.from..part.to {
-            let slot = l.block.numbers[k]
-            let row: view HeldRow = row_at(g, lists, place)
-            l.raw.clear()
-            let rest = push_link(mut l.raw, row.bytes.view_of(), row.list, row.block, l.picks, slot)?
+            read_in_row(mut g, lists, place, part, near.nodes[part.at], l.block.others[k], l.block.numbers[k], mut l.reader)?
+            hold_passing(mut w.work, mut held, l.reader.props.view_of())?
             // It looks like the record of a node without an id and without labels.
             let record = std.mem.replace(mut l.sources[s.link], Records {})
             clear_records(mut record)
             record.bytes.push_u16_le(0)
-            if rest is .Here { record.bytes.push_bytes(l.raw.view_of()) } else {
-                if rest is .OwnRecord { l.raw.push_byte(ALL_LONG) }
-                let number = link_number(row.bytes.view_of(), row.list, row.block, slot)
-                let (from, to) = if lists.back { (l.block.others[k], near.nodes[part.at]) } else { (near.nodes[part.at], l.block.others[k]) }
-                fill_link(mut g, LinkRef { from, kind: part.kind, to, number }, l.raw.view_of(), mut l.key, mut record.bytes)?
-            }
+            record.bytes.push_bytes(l.reader.props.view_of())
             record.ends.push(record.bytes.len())
-            hold_passing(mut w.work, mut held, record.bytes.view_of())?
             l.sources[s.link] = move record
             for p in near.first[part.at]..near.first[part.at + 1] {
                 marks_after(plan, i, batch, near.places[p], mut marks)
-                let end = Place { node: l.block.others[k], marks, here: b"", props: b"", sources: l.sources, at: 0, ways: near.ways[p] }
+                let end = Place { node: l.block.others[k], marks, here: b"", props: b"", sources: l.sources, at: 0, ways: near.ways[p], totals: totals_at(batch, near.places[p]) }
                 add_to_group(g, plan.output, mut w.work, mut w.answer.groups, end, false, mut cells)?
             }
         }

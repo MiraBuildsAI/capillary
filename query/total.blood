@@ -6,6 +6,9 @@ priv struct Total {
     /// How many there are.
     priv count: u64 = 0
     /// The sum of the whole numbers, in 128 bits. As many of them as can be counted always fit.
+    ///
+    /// When it's about the smallest or the largest value and that's a number or a date, these are its rank and its type. See
+    /// [[keep_ranked]].
     priv low: u64 = 0
     priv high: u64 = 0
     /// The sum of the decimal numbers, when all of them are about equally large.
@@ -33,11 +36,13 @@ priv struct Decimals {
 priv struct More {
     /// The decimal numbers that are much larger or smaller than the first one.
     priv others: Vec<Decimals> = []
-    /// The smallest or largest value: its sorted form and its stored form.
-    priv best: Option<(Vec<u8>, Vec<u8>)> = .None
+    /// The smallest or largest value as it is stored, when it's something else than a number or a date.
+    priv best: Option<Vec<u8>> = .None
     /// Every value that took part, when each may do so only once. Nodes go by their number.
     priv seen: KeySet = KeySet {}
     priv nodes: NodeSet = NodeSet {}
+    /// A value that should have been a number. See [[add_on_way]].
+    priv wrong: Vec<u8> = []
 }
 
 priv fn need_more(mut work: Work, mut t: Total) fails { Error } {
@@ -50,7 +55,7 @@ priv fn add_total(mut work: Work, mut t: Total, tally: Tally, part: Part, stored
     if stored.len == 0 { return }
     if tally is .Smallest | .Largest { return keep_best(mut work, mut t, tally is .Largest, stored)? }
     let adds = tally is .Sum | .Average
-    if adds && stored[0] != INT && stored[0] != FLOAT { fail .BadValue { why: "only numbers can be added up, not ${shown_value(value_of(stored)?)} in ${field_name(part.field)}" } }
+    if adds && stored[0] != INT && stored[0] != FLOAT { fail not_a_number(stored, part.field)? }
     // Also when the same number was there already as an `Int`.
     if stored[0] == FLOAT { t.decimals.any = true }
     let times: u64 = if part.distinct { 1 } else { ways }
@@ -71,6 +76,8 @@ priv fn add_total(mut work: Work, mut t: Total, tally: Tally, part: Part, stored
     let inside: u64 = 1
     if stored[0] == INT { add_whole(mut t, stored_int(stored, mut inside)?, times) } else { add_decimal(mut work, mut t, stored_float(stored, inside)?, times)? }
 }
+
+priv fn not_a_number(stored: [u8], field: Field) -> Error fails { Error } { .BadValue { why: "only numbers can be added up, not ${shown_value(value_of(stored)?)} in ${field_name(field)}" } }
 
 /// Counts a node, unless it was counted before.
 priv fn count_node(mut work: Work, mut t: Total, node: NodeRef, next_node: u32) fails { Error } {
@@ -107,24 +114,59 @@ priv fn push_same(mut key: std.bytes.Bytes, src: [u8], mut at: u64) fails { Erro
 
 priv fn field_name(f: Field) -> str { if f is .Prop(name) { quoted(name) } else { "the id" } }
 
-/// Values that are equal but not the same, like 1 and 1.0, go by their stored form.
-priv fn keep_best(mut work: Work, mut t: Total, largest: bool, stored: [u8]) fails { Error } {
-    need_more(mut work, mut t)?
-    if t.more[0].best is .Some((_, old)) && std.bytes.eq(old, stored) { return }
-    let sorted = std.bytes.Bytes.new()
-    let at: u64 = 0
-    push_sorted(mut sorted, stored, mut at)?
-    if t.more[0].best is .Some((old, old_stored)) {
-        let better = match std.bytes.cmp(sorted.view_of(), old) {
+/// Keeps the smallest or the largest value. Those that are equal but not the same, like 1 and 1.0, go by their stored form.
+priv fn keep_best(mut work: Work, mut t: Total, largest: bool, stored: [u8]) needs { Patience } fails { Error } {
+    let tag = stored[0]
+    let has_other = t.more.get_view(0) is .Some(more) && more.best is .Some(_)
+    if is_ranked(tag) && !has_other && (t.high == 0 || t.high == tag.to_u64()) { return keep_ranked(mut t, largest, tag, rank_of(stored)?) }
+    busy(mut work, stored.len)?
+    let old = best_stored(t)?
+    if std.bytes.eq(old, stored) { return }
+    if !old.is_empty() {
+        let (sorted, at) = (std.bytes.Bytes.new(), 0u64)
+        push_sorted(mut sorted, stored, mut at)?
+        let (old_sorted, from) = (std.bytes.Bytes.new(), 0u64)
+        push_sorted(mut old_sorted, old, mut from)?
+        let better = match std.bytes.cmp(sorted.view_of(), old_sorted.view_of()) {
             .Less => !largest
             .Greater => largest
-            .Equal => std.bytes.cmp(stored, old_stored) is .Less
+            .Equal => std.bytes.cmp(stored, old) is .Less
         }
         if !better { return }
-        free(mut work, old.len() + old_stored.len())
     }
-    hold(mut work, sorted.len() + stored.len)?
-    t.more[0].best = .Some((std.bytes.Bytes.into_vec(move sorted), stored.to_vec()))
+    if has_other {
+        free(mut work, old.len())
+        t.more[0].best = .None
+    }
+    t.high = 0
+    if is_ranked(tag) { return keep_ranked(mut t, largest, tag, rank_of(stored)?) }
+    need_more(mut work, mut t)?
+    hold(mut work, stored.len)?
+    t.more[0].best = .Some(stored.to_vec())
+}
+
+/// The same for a number or a date, when there's nothing yet or another one of the same type. See [[rank_of]].
+@inline(always)
+priv fn keep_ranked(mut t: Total, largest: bool, tag: u8, rank: u64) {
+    if t.high == 0 {
+        t.high = tag.to_u64()
+        t.low = rank
+        return
+    }
+    // The rank of -0.0 is right below the one of 0.0, but they are equal, and then it's always 0.0.
+    let is_zero = tag == FLOAT && std.num.min(rank, t.low) == ZERO_RANK - 1 && std.num.max(rank, t.low) == ZERO_RANK
+    if if largest || is_zero { rank > t.low } else { rank < t.low } { t.low = rank }
+}
+
+/// The rank of 0.0.
+priv const ZERO_RANK: u64 = 1 << 63
+
+/// The stored form of the smallest or largest value so far, or nothing.
+priv fn best_stored(t: Total) -> Vec<u8> fails { Error } {
+    if t.high == 0 { return if t.more.get_view(0) is .Some(more) && more.best is .Some(stored) { stored.clone() } else { [] } }
+    let out = std.bytes.Bytes.new()
+    push_ranked(mut out, t.high.to_u8(), t.low)?
+    std.bytes.Bytes.into_vec(move out)
 }
 
 @inline(always)
@@ -213,7 +255,10 @@ priv fn total(t: Total, tally: Tally) -> Option<Value> fails { Error } {
     if t.count > std.i64.MAX.to_u64() { fail .BadValue { why: "a count or a sum is too big" } }
     match tally {
         .Count => .Some(.Int(t.count.to_i64()))
-        .Smallest | .Largest => if t.more.get_view(0) is .Some(more) && more.best is .Some((_, stored)) { .Some(value_of(stored.view_of())?) } else { .None }
+        .Smallest | .Largest => {
+            let stored = best_stored(t)?
+            if stored.is_empty() { .None } else { .Some(value_of(stored)?) }
+        }
         .Sum if !t.decimals.any => if is_short(t) { .Some(.Int(t.low.to_i64())) } else { fail .BadValue { why: "a sum doesn't fit in 64 bits" } }
         .Sum => .Some(.Float(finite(decimal_sum(t))?))
         .Average if t.count == 0 => .None

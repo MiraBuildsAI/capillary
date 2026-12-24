@@ -13,6 +13,9 @@ priv struct Batch {
     priv width: u64 = 0
     priv marks: Vec<Mark> = []
     priv ways: Vec<u64> = []
+    /// What was added up on the way to each place, with so many totals for each.
+    priv sums: u64 = 0
+    priv totals: Vec<Total> = []
     /// Places for which the index left some tests open, or nothing when there are none.
     priv unsure: Vec<bool> = []
     /// The parts of the nodes that this stage needs, for the places from `from` up to `to`. That's all of them,
@@ -60,7 +63,7 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
     note_parts(mut plan, g.sizes)
     let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
     for _ in plan.stages {
-        w.waiting.push(Waiting { width: width_at(plan, w.waiting.len()) })
+        w.waiting.push(Waiting { width: width_at(plan, w.waiting.len()), sums: sums_at(plan, w.waiting.len()) })
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
     }
     let is_done: bool = false
@@ -237,6 +240,13 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         batch.is_counted = true
     }
     batch.has_records = batch.has_records || reads
+    let own = plan.stages[i].own.clone()
+    let totals: u64 = 0
+    defer free(mut w.work, totals)
+    if own is .Some(_) {
+        totals = widen_totals(mut batch, sums_after(plan, i))
+        hold(mut w.work, totals)?
+    }
     while batch.to < batch.nodes.len() {
         batch.from = batch.to
         batch.to = batch.nodes.len()
@@ -252,6 +262,7 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         for j in batch.from..batch.to { if batch.ways[j] > 0 && (is_open || passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)?) { passed.push(j) } }
         note_looks(mut g, mut w.work)
         if i == plan.stages.len() - 1 && plan.after is .Some(hop) { passed = keep_linked(mut g, plan, mut w, hop, mut batch, passed)? }
+        if own is .Some(s) { add_own_nodes(mut g, plan, s, mut w, mut batch, passed)? }
         let more = if plan.stages[i].hop is .Some(hop) { leave(mut g, plan, mut w, i, hop, batch, passed)? } else { add_answers(mut g, plan, mut w, batch, passed)? }
         free(mut w.work, held)
         if !more { return false }
@@ -283,6 +294,7 @@ priv fn keep_linked(mut g: Graph, plan: Plan, mut w: Walk, hop: Hop, mut batch: 
         if links[p] == 0 { continue }
         let j = passed[p]
         batch.ways.items.set(j, times_ways(batch.ways[j], links[p]))
+        for t in 0..batch.sums { repeat_total(mut batch.totals[j * batch.sums + t], plan.output.parts[plan.carried[t].part].tally is .Some(.Sum | .Average), links[p]) }
         out.push(j)
     }
     out

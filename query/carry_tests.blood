@@ -1,0 +1,112 @@
+/// Checks that totals which were added up in parts say the same as a single one.
+namespace capillary
+
+/// Values that are nearly the same, or of different types.
+priv fn odd_values() -> Vec<Value> {
+    [.Int(0), .Float(0.0), .Float(-0.0), .Int(1), .Float(1.0), .Int(-1), .Float(-1.5), .Float(5e-324), .Float(-5e-324), .Int(std.i64.MAX), .Int(std.i64.MIN), .Float(9.2233720368547758e18), .Float(1e300), .Float(0.1), .Date(Date { year: 1999, month: 12, day: 31 }), .Date(Date { year: 2000, month: 1, day: 1 }), .Bool(false), .Text(""), .Text("a"), .Text("a text that is a bit longer than the others"), .List([]), .List([.Int(1), .Float(2.0)])]
+}
+
+priv fn stored_form(value: Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sorted_form(stored: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    push_sorted(mut out, stored, mut at)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The stored form of the smallest or largest of these, found by comparing each of them with all others.
+priv fn best_of(all: Vec<Vec<u8>>, largest: bool) -> Vec<u8> fails { Error } {
+    let best = all[0].clone()
+    for stored in all {
+        let order = std.bytes.cmp(sorted_form(stored)?, sorted_form(best)?)
+        if order is .Equal && std.bytes.cmp(stored, best) is .Less || (if largest { order is .Greater } else { order is .Less }) { best = stored.clone() }
+    }
+    best
+}
+
+test "the smallest and the largest value don't depend on the order" {
+    provide { Patience = NoRush } {
+        let values = odd_values()
+        let work = Work { left: std.u64.MAX, max: std.u64.MAX, bytes_left: 1 << 40, max_bytes: 1 << 40, sizes: Sizes {} }
+        let seed: u64 = 3
+        for _ in 0..6000 {
+            for tally in [Tally.Smallest, .Largest] {
+                let largest = tally is .Largest
+                let all: Vec<Vec<u8>> = []
+                // Two parts, and one of them can be empty.
+                let (one, two) = (Total {}, Total {})
+                for _ in 0..1 + strip_pick(mut seed, 4) {
+                    let stored = stored_form(values[strip_pick(mut seed, values.len())])
+                    if strip_pick(mut seed, 2) == 0 { keep_best(mut work, mut one, largest, stored)? } else { keep_best(mut work, mut two, largest, stored)? }
+                    all.push(move stored)
+                }
+                let want = best_of(all, largest)?
+                join_total(mut work, mut one, two, tally)?
+                assert best_stored(one)? == want
+                assert total(one, tally)? == .Some(value_of(want)?)
+            }
+        }
+    }
+}
+
+test "totals in parts add up to the same" {
+    provide { Patience = NoRush } {
+        let numbers: Vec<Value> = [value.clone() for value in odd_values() if value is .Int(_) | .Float(_)]
+        let work = Work { left: std.u64.MAX, max: std.u64.MAX, bytes_left: 1 << 40, max_bytes: 1 << 40, sizes: Sizes {} }
+        let seed: u64 = 4
+        let sums: u64 = 0
+        for round in 0..6000u64 {
+            for tally in [Tally.Sum, .Average, .Count] {
+                let part = Part { source: 0, field: .Prop("x"), tally: .Some(tally), distinct: false }
+                let whole = Total {}
+                let joined = Total {}
+                for _ in 0..1 + strip_pick(mut seed, 3) {
+                    let some = Total {}
+                    let times = if round % 3 == 0 { 1 } else { 1 + strip_pick(mut seed, if round % 3 == 1 { 9 } else { 1 << 40 }) }
+                    for _ in 0..strip_pick(mut seed, 4) {
+                        let stored = stored_form(if round % 50 == 7 && strip_pick(mut seed, 5) == 0 { Value.Text("x") } else { numbers[strip_pick(mut seed, numbers.len())].clone() })
+                        let ways = 1 + strip_pick(mut seed, 3)
+                        add_on_way(mut work, mut some, part, stored, ways)?
+                        add_on_way(mut work, mut whole, part, stored, ways * times)?
+                    }
+                    repeat_total(mut some, !(tally is .Count), times)
+                    join_total(mut work, mut joined, some, tally)?
+                }
+                let (one, two) = (Total {}, Total {})
+                let want = try {
+                    give_total(mut work, mut one, whole, part)?
+                    total(one, tally)?
+                }
+                let got = try {
+                    give_total(mut work, mut two, joined, part)?
+                    total(two, tally)?
+                }
+                assert got == want
+                if want.is_ok() { sums += 1 }
+            }
+        }
+        assert sums > 12_000
+    }
+}
+
+test "a table of nodes finds what was put in" {
+    let t = table_for(5000)
+    let want: Map<u32, u32> = Map.new()
+    let seed: u64 = 5
+    for i in 0..300u32 {
+        let number = if i < 200 { (1 + strip_pick(mut seed, 100)).to_u32() } else { (3000 + strip_pick(mut seed, 2000)).to_u32() }
+        let more = set_value_of(mut t, NodeRef { number }, i + 1)
+        want.insert(number, i + 1)
+        assert more == 0 || more == 4096
+    }
+    let wrong: u64 = 0
+    for number in 0..5001u32 { if value_of_node(t.parts, t.values, NodeRef { number }) != (want.lookup(number) ?? 0) { wrong += 1 } }
+    assert wrong == 0
+    // The first part is empty, and nobody has a number between 1024 and 2047.
+    assert t.values.len() == 1024 * 5
+}

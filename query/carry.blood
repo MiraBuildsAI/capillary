@@ -1,0 +1,302 @@
+/// Adds things up on the way, for a question that asks for the sum of something that it has already left behind.
+///
+/// Who asks for the sales in each category gets there from every single sale. If each of them had to remember the
+/// price until the end, none of them could wait together. So the price is added up right away: every place has a
+/// total for each such column, and when two ways lead to the same place, their totals become one. Only those of the
+/// last places go into the groups.
+namespace capillary
+
+/// A column that is added up on the way: which one it is, and the stage where that begins. `on_link` says that it's about the
+/// links that leave there, and not about the nodes.
+@derive(Copy)
+priv struct Carry { priv part: u64, priv stage: u64, priv on_link: bool }
+
+/// How many totals each place has when a walk comes to stage `i`.
+priv fn sums_at(plan: Plan, i: u64) -> u64 { plan.carried.count({ c => c.stage < i }) }
+
+/// The same after the nodes of that stage added theirs.
+priv fn sums_after(plan: Plan, i: u64) -> u64 { plan.carried.count({ c => c.stage < i || c.stage == i && !c.on_link }) }
+
+/// Finds the columns that can be added up on the way. Whatever they are about needs no mark then.
+priv fn plan_sums(mut plan: Plan, s: Sizes) {
+    let last = plan.stages.len() - 1
+    if !(plan.output.shape is .Groups) || plan.early || !s.in_blocks || last == 0 { return }
+    // From here on every hop follows one link.
+    let simple = last
+    while simple > 0 && plan.stages[simple - 1].hop is .Some(hop) && hop.hops is .None { simple -= 1 }
+    let at_links = ends_at_links(plan)
+    // The new number of each source.
+    let sources: Vec<Option<u64>> = [.Some(0)]
+    let marks: u64 = 0
+    for i in 0..last {
+        let names = plan.stages[i].names
+        for _ in 0..names { if carry_source(mut plan, sources.len(), i, false, i >= simple) { sources.push(.None) } else { marks += 1; sources.push(.Some(marks)) } }
+        let .Some(hop) = plan.stages[i].hop else { continue }
+        if !hop.named { continue }
+        // When a question ends at its last links, those are added up where they are.
+        let stays = at_links && i + 1 == last && plan.stages[last].tests.is_empty()
+        if !carry_source(mut plan, sources.len(), i, true, i >= simple && !stays) {
+            marks += 1
+            sources.push(.Some(marks))
+            continue
+        }
+        sources.push(.None)
+        if std.mem.take(mut plan.stages[i].hop) is .Some(h) { plan.stages[i].hop = .Some(Hop { named: false, ..h }) }
+    }
+    if plan.carried.is_empty() { return }
+    for part in mut plan.output.parts { part.source = sources[part.source] ?? 0 }
+    plan.output.ties = [source for source in 0..=marks]
+    note_sources(mut plan.output)
+}
+
+/// Lets the columns about a source be added up on the way, if that's possible: each of them has to be the total of a property,
+/// and a value may not be there only once.
+priv fn carry_source(mut plan: Plan, source: u64, stage: u64, on_link: bool, may: bool) -> bool {
+    let first = plan.carried.len()
+    if !may || !plan.output.parts.all({ p => p.source != source || is_row_count(p) || p.field is .Prop(_) && p.tally is .Some(_) && !p.distinct }) { return false }
+    let own = Shortcut {}
+    for i in 0..plan.output.parts.len() {
+        let is_mine = plan.output.parts[i].source == source && !is_row_count(plan.output.parts[i])
+        own.from.push(if is_mine { .Strip } else { .Rows })
+        if !is_mine { continue }
+        plan.output.parts[i].carried = .Some(plan.carried.len())
+        plan.carried.push(Carry { part: i, stage, on_link })
+    }
+    if plan.carried.len() == first { return false }
+    plan.output.carried += 1
+    if on_link {
+        if std.mem.take(mut plan.stages[stage].hop) is .Some(h) { plan.stages[stage].hop = .Some(Hop { own: .Some(move own), ..h }) }
+        return true
+    }
+    plan.stages[stage].names -= 1
+    // Several names of one node are added up together.
+    if plan.stages[stage].own is .Some(before) { for i in 0..own.from.len() { if before.from[i] == .Strip { own.from.items.set(i, .Strip) } } }
+    plan.stages[stage].own = .Some(move own)
+    true
+}
+
+/// The properties that a stage or a hop adds up itself.
+priv fn own_needs(out: Output, own: Shortcut) -> Parts {
+    let needs = Parts {}
+    for i in 0..out.parts.len() { if own.from[i] == .Strip && out.parts[i].field is .Prop(name) { add_parts(mut needs, Parts { names: [name.clone()] }) } }
+    needs
+}
+
+/// Adds a value on the way. Nobody knows yet whether it will be a part of the answer, so one that isn't a number is
+/// only an error when its total comes into a group.
+priv fn add_on_way(mut work: Work, mut t: Total, part: Part, stored: [u8], ways: u64) needs { Patience } fails { Error } {
+    let .Some(tally) = part.tally else { return }
+    if !(tally is .Sum | .Average) || stored[0] == INT || stored[0] == FLOAT { return add_total(mut work, mut t, tally, part, stored, ways)? }
+    need_more(mut work, mut t)?
+    keep_wrong(mut work, mut t.more[0], stored)?
+}
+
+/// Keeps a value that can't be added up, unless there is one already.
+priv fn keep_wrong(mut work: Work, mut m: More, stored: [u8]) fails { Error } {
+    if !m.wrong.is_empty() { return }
+    hold(mut work, stored.len)?
+    m.wrong = stored.to_vec()
+}
+
+/// Adds the total that a place has for a column to the one of its group.
+priv fn give_total(mut work: Work, mut into: Total, from: Total, part: Part) needs { Patience } fails { Error } {
+    if from.more.get_view(0) is .Some(more) && !more.wrong.is_empty() { fail not_a_number(more.wrong, part.field)? }
+    let .Some(tally) = part.tally else { return }
+    join_total(mut work, mut into, from, tally)?
+}
+
+/// Adds everything in one total to another one.
+@inline
+@overflow(wrap)
+priv fn join_total(mut work: Work, mut into: Total, from: Total, tally: Tally) needs { Patience } fails { Error } {
+    if tally is .Smallest | .Largest {
+        let stored = best_stored(from)?
+        if !stored.is_empty() { keep_best(mut work, mut into, tally is .Largest, stored)? }
+        return
+    }
+    into.count = add_ways(into.count, from.count)
+    let (low, carry) = std.u64.add_carry(into.low, from.low, 0)
+    into.low = low
+    into.high += from.high + carry
+    if from.decimals.any { join_decimals(mut work, mut into, from.decimals)? }
+    let .Some(more) = from.more.get_view(0) else { return }
+    for d in more.others { join_decimals(mut work, mut into, d)? }
+    if more.wrong.is_empty() { return }
+    need_more(mut work, mut into)?
+    keep_wrong(mut work, mut into.more[0], more.wrong)?
+}
+
+@inline
+priv fn join_decimals(mut work: Work, mut into: Total, d: Decimals) fails { Error } {
+    if into.decimals.range != d.range || d.range == 0 { return add_first_or_other(mut work, mut into, d)? }
+    into.decimals.any = true
+    add_same_range(mut into.decimals, d)
+}
+
+/// Counts everything in a total so many times. Without `adds` nothing in there is a sum.
+@overflow(wrap)
+priv fn repeat_total(mut t: Total, adds: bool, times: u64) {
+    if times == 1 { return }
+    t.count = times_ways(t.count, times)
+    if !adds { return }
+    let product = t.low.mul_wide(times)
+    t.low = product.lo
+    t.high = product.hi + t.high * times
+    repeat_decimals(mut t.decimals, times)
+    if !t.more.is_empty() { for d in mut t.more[0].others { repeat_decimals(mut d, times) } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn repeat_decimals(mut d: Decimals, times: u64) {
+    let low = d.low.mul_wide(times)
+    let middle = d.middle.mul_wide(times)
+    let (sum, carry) = std.u64.add_carry(low.hi, middle.lo, 0)
+    d.high = middle.hi + d.high * times + carry
+    d.low = low.lo
+    d.middle = sum
+}
+
+/// Gives every place in a batch room for `sums` totals. Returns how much memory that takes.
+priv fn widen_totals(mut batch: Batch, sums: u64) -> u64 {
+    let before = std.mem.take(mut batch.totals)
+    let had = batch.sums
+    batch.totals = Vec.with_capacity(batch.nodes.len() * sums)
+    for j in 0..batch.nodes.len() { for t in 0..sums { batch.totals.push(if t < had { std.mem.replace(mut before[j * had + t], Total {}) } else { Total {} }) } }
+    batch.sums = sums
+    batch.nodes.len() * (sums - had) * TOTAL_ROOM
+}
+
+/// Adds what the nodes at these places have to the totals of their own place.
+priv fn add_own_nodes(mut g: Graph, plan: Plan, own: Shortcut, mut w: Walk, mut batch: Batch, passed: [u64]) needs { std.sys.Fs, Patience } fails { Error } {
+    if passed.is_empty() { return }
+    let totals = std.mem.take(mut batch.totals)
+    bundle_nodes(mut g, plan, own, mut w, batch, passed, mut totals)?
+    batch.totals = move totals
+}
+
+/// The same for nodes that need a record.
+priv fn add_own_records(mut g: Graph, plan: Plan, own: Shortcut, mut work: Work, batch: Batch, passed: [u64], mut totals: Vec<Total>) needs { std.sys.Fs, Patience } fails { Error } {
+    let nodes: Vec<NodeRef> = [batch.nodes[j] for j in passed]
+    let needs = own_needs(plan.output, own)
+    let held: u64 = 0
+    defer free(mut work, held)
+    let done: u64 = 0
+    while done < nodes.len() {
+        let records = Records {}
+        let n = read_nodes(mut g, nodes[done..], needs, std.num.min(read_ahead(work), passing_room(g.sizes)), batch.is_sweep, mut records)?
+        for at in 0..n {
+            hold_passing(mut work, mut held, record(records, at))?
+            let j = passed[done + at]
+            add_own_record(mut work, mut totals, j * batch.sums, plan.output, own, node_props(record(records, at))?, batch.ways[j])?
+        }
+        done += n
+    }
+}
+
+/// Adds the strips of a bundle to the totals that start at `b.into`.
+priv fn add_own_strips(mut work: Work, mut totals: Vec<Total>, out: Output, own: Shortcut, row: [u8], block: NodeBlock, mut b: Bundle) needs { Patience } fails { Error } {
+    for i in 0..out.parts.len() {
+        if own.from[i] != .Strip || b.strips[i] == 0 { continue }
+        if out.parts[i].carried is .Some(t) && out.parts[i].tally is .Some(tally) { add_column(mut work, mut totals, t, tally, row, block, b.strips[i], mut b)? }
+    }
+}
+
+/// Adds the properties of one node or link to the totals that start at `at`.
+priv fn add_own_record(mut work: Work, mut totals: Vec<Total>, at: u64, out: Output, own: Shortcut, props: [u8], ways: u64) needs { Patience } fails { Error } {
+    for i in 0..out.parts.len() {
+        if own.from[i] != .Strip { continue }
+        let part: view Part = out.parts[i]
+        let .Prop(name) = part.field else { continue }
+        let .Some(t) = part.carried else { continue }
+        let read: u64 = 0
+        let found = find_prop(props, name, mut read)?
+        busy(mut work, read)?
+        if found is .Some(stored) { add_on_way(mut work, mut totals[at + t], part, stored, ways)? }
+    }
+}
+
+/// Follows the links of the places that passed stage `i`. Each place where they lead gets the totals of the one that they
+/// come from, and what the links have themselves.
+priv fn carry_along(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, passed: [u64]) needs { std.sys.Fs, Patience } fails { Error } {
+    let near = near_places(plan, batch, passed)
+    let marks: Vec<Mark> = []
+    let is_new = leads_to_new(plan, i, hop)
+    let block = Block {}
+    let b = Bundle { is_picked: true }
+    let reader = LinkReader {}
+    let held: u64 = 0
+    defer free(mut w.work, held)
+    for back in [false, true] {
+        if hop.way is .Out && back || hop.way is .Back && !back { continue }
+        let lists = scan_lists(g, hop.kinds, back, batch.is_sweep)
+        let at_row: u64 = 0
+        let is_direct: bool = false
+        block.row = 0
+        while next_list(mut g, mut lists, near.nodes)? is .Some(f) {
+            read_found(mut g, mut w.work, hop, near.nodes, mut lists, f, true, mut block)?
+            clear_bundle(mut b)
+            b.into.clear()
+            let again: u64 = 0
+            for part in block.parts {
+                if part.from == part.to { continue }
+                let others = block.others.view_of()[part.from..part.to]
+                for p in near.first[part.at]..near.first[part.at + 1] {
+                    marks_after(plan, i, batch, near.places[p], mut marks)
+                    if hop.named {
+                        let row: view HeldRow = row_at(g, lists, f.place)
+                        for k in part.from..part.to {
+                            let (from, to) = if back { (block.others[k], near.nodes[part.at]) } else { (near.nodes[part.at], block.others[k]) }
+                            let number = link_number(row.bytes.view_of(), row.list, row.block, block.numbers[k])
+                            b.into.push(await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(.Link(LinkRef { from, kind: part.kind, to, number })), block.others[k], near.ways[p], is_new)?.to_u32())
+                        }
+                    } else if marks.is_empty() { find_places(mut w.waiting[i + 1], mut w.work, others, near.ways[p], g.next_node, mut b.into)? } else {
+                        for node in others { b.into.push(await_marked(mut w.waiting[i + 1], mut w.work, marks, .None, node, near.ways[p], is_new)?.to_u32()) }
+                    }
+                    add_slots(mut b, Run { from: part.from, to: part.to, place: near.places[p], ways: near.ways[p] }, true)
+                }
+                again += others.len * (near.first[part.at + 1] - near.first[part.at] - 1)
+            }
+            // Following a link from several places is as much work as following several links.
+            if again > 0 { spend(mut w.work, again)? }
+            for at in mut b.into { at *= w.waiting[i + 1].sums.to_u32() }
+            if batch.sums > 0 { hand_on(mut w.work, mut w.waiting[i + 1].totals, plan, batch, b)? }
+            let .Some(own) = hop.own else { continue }
+            let row: view HeldRow = row_at(g, lists, f.place)
+            if at_row != lists.rows {
+                at_row = lists.rows
+                is_direct = find_strips(row.bytes.view_of(), row.block, plan.output, own, mut b)? && has_no_big(row)
+                if !is_direct { pick_strips(row.bytes.view_of(), row.block, own_needs(plan.output, own), mut reader.picks)? }
+            }
+            if is_direct {
+                for slot in block.numbers { b.slots.push(slot.to_u32()) }
+                add_own_strips(mut w.work, mut w.waiting[i + 1].totals, plan.output, own, row.bytes.view_of(), row.block, mut b)?
+                continue
+            }
+            let x: u64 = 0
+            for part in block.parts {
+                let places = near.first[part.at + 1] - near.first[part.at]
+                for k in part.from..part.to {
+                    read_in_row(mut g, lists, f.place, part, near.nodes[part.at], block.others[k], block.numbers[k], mut reader)?
+                    hold_passing(mut w.work, mut held, reader.props.view_of())?
+                    // The places of one node come one after the other, with all of its links for each.
+                    for p in 0..places { add_own_record(mut w.work, mut w.waiting[i + 1].totals, b.into[x + p * (part.to - part.from) + k - part.from].to_u64(), plan.output, own, reader.props.view_of(), near.ways[near.first[part.at] + p])? }
+                }
+                x += (part.to - part.from) * places
+            }
+        }
+    }
+    free(mut w.work, block.copied)
+}
+
+/// Gives the totals of each place in a bundle to the places where its links lead.
+priv fn hand_on(mut work: Work, mut totals: Vec<Total>, plan: Plan, batch: Batch, b: Bundle) needs { Patience } fails { Error } {
+    let x: u64 = 0
+    for run in b.runs {
+        for _ in run.from..run.to {
+            for t in 0..batch.sums { if plan.output.parts[plan.carried[t].part].tally is .Some(tally) { join_total(mut work, mut totals[b.into[x].to_u64() + t], batch.totals[run.place * batch.sums + t], tally)? } }
+            x += 1
+        }
+        busy(mut work, (run.to - run.from) * batch.sums * 8)?
+    }
+}

@@ -16,6 +16,8 @@ priv struct Plan {
     /// them. See [[weigh_ends]].
     priv ahead: Option<Hop> = .None
     priv after: Option<Hop> = .None
+    /// The columns that are added up on the way, in the order in which the walk comes to them.
+    priv carried: Vec<Carry> = []
     /// The answers can be added up without a record for each of them.
     priv shortcut: Option<Shortcut> = .None
 }
@@ -42,11 +44,14 @@ priv struct Stage {
     priv parts: Parts = Parts {}
     /// How many names that are used later this node has.
     priv names: u64 = 0
+    /// Its nodes have something that is added up on the way.
+    priv own: Option<Shortcut> = .None
     priv hop: Option<Hop> = .None
 }
 
-/// Links to follow to the next stage. `.None` stands for any kind.
-priv struct Hop { priv kinds: Vec<Option<KindRef>>, priv way: Way, priv keep: Option<Test>, priv named: bool, priv hops: Option<u64> }
+/// Links to follow to the next stage. `.None` stands for any kind. `own` is there when they have something that is added up
+/// on the way.
+priv struct Hop { priv kinds: Vec<Option<KindRef>>, priv way: Way, priv keep: Option<Test>, priv named: bool, priv hops: Option<u64>, priv own: Option<Shortcut> = .None }
 
 /// What comes out: the ids of nodes, one row for each way, or one row for each group.
 @derive(Copy, Eq)
@@ -59,6 +64,8 @@ priv struct Output {
     /// The parts that read a property, in the order of their sources, and which of them each source has.
     priv asked: Vec<AskedSource>
     priv wanted: Vec<WantedProp>
+    /// How many sources have only parts that are added up on the way.
+    priv carried: u64 = 0
     /// How many parts say which group a row belongs to, because they aren't added up.
     priv keyed: u64
     priv shown: u64
@@ -87,9 +94,10 @@ priv struct AskedSource { priv source: u64, priv from: u64, priv to: u64 }
 priv struct SortKey { priv part: u64, priv down: bool }
 
 /// A [[Column]] whose name was looked up. `source` 0 is the node that the walk ends at, and 1 is the
-/// first name that the walk comes to.
+/// first name that the walk comes to. When it's added up on the way, `carried` says which of the totals of a place it is, and
+/// there's no source.
 @derive(Eq)
-priv struct Part { priv source: u64, priv field: Field, priv tally: Option<Tally>, priv distinct: bool }
+priv struct Part { priv source: u64, priv field: Field, priv tally: Option<Tally>, priv distinct: bool, priv carried: Option<u64> = .None }
 
 /// A name in a question. `source` is 0 when no column uses it.
 priv struct Name { priv text: str, priv is_link: bool, priv source: u64 }
@@ -243,13 +251,14 @@ priv fn note_sources(mut out: Output) {
     out.wanted.clear()
     for source in 0..out.sources {
         let from = out.wanted.len()
-        for i in 0..out.parts.len() { if out.parts[i].source == source && out.parts[i].field is .Prop(name) { out.wanted.push(WantedProp { part: i, name: std.bytes.of_str(name) }) } }
+        for i in 0..out.parts.len() { if out.parts[i].source == source && out.parts[i].carried is .None && out.parts[i].field is .Prop(name) { out.wanted.push(WantedProp { part: i, name: std.bytes.of_str(name) }) } }
         if out.wanted.len() > from { out.asked.push(AskedSource { source, from, to: out.wanted.len() }) }
     }
 }
 
 /// Notes which parts of nodes the walk has to read. This comes last, when the plan is ready.
 priv fn note_parts(mut plan: Plan, s: Sizes) {
+    plan_sums(mut plan, s)
     plan.shortcut = shortcut_for(plan, s)
     let needs: Vec<Parts> = []
     let sources = plan.output.sources
@@ -257,6 +266,7 @@ priv fn note_parts(mut plan: Plan, s: Sizes) {
     for _ in 0..sources { needs.push(Parts {}) }
     for p in plan.output.parts {
         match p.field {
+            .Prop(_) if p.carried is .Some(_) => {}
             .Prop(name) => add_parts(mut needs[p.source], Parts { names: [name.clone()] })
             .Labels => needs[p.source].labels = true
             // Groups go by the number of a node, and so does counting.
