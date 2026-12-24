@@ -135,10 +135,10 @@ priv fn drop_empty(mut batch: Batch) {
     let n: u64 = 0
     let has_unsure = !batch.unsure.is_empty()
     for j in 0..batch.nodes.len() {
-        batch.nodes.items.set(n, batch.nodes[j])
-        if has_unsure { batch.unsure.items.set(n, batch.unsure[j]) }
         let ways = batch.ways[j]
+        batch.nodes.items.set(n, batch.nodes[j])
         batch.ways.items.set(n, ways)
+        if has_unsure { batch.unsure.items.set(n, batch.unsure[j]) }
         n += if ways > 0 { 1 } else { 0 }
     }
     batch.nodes.truncate(n)
@@ -169,6 +169,7 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
 /// Tests a batch of places at stage `i`, and moves those that pass on to the next stage or to the
 /// answer. `answered` are tests that the index already answered, except for unsure places.
 priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], move batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if only_counts(plan, i, batch) { return count_batch(mut g, plan, mut w, batch)? }
     let todo = Vec.with_capacity<bool>(plan.stages[i].tests.len())
     for t in 0..plan.stages[i].tests.len() { todo.push(!answered.any({ a => a == t })) }
     let reads = plan.stages[i].reads && !batch.unsure.is_empty()
@@ -203,17 +204,31 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
     true
 }
 
+/// Whether all that matters about this batch is how many links its nodes have. Without records, only places that some way
+/// leads to are in it.
+priv fn only_counts(plan: Plan, i: u64, batch: Batch) -> bool { i == plan.stages.len() - 1 && plan.after is .Some(_) && plan.stages[i].tests.is_empty() && !batch.has_records && only_rows(plan.output) }
+
+/// Adds how many links there are at these nodes, once for every way to each.
+priv fn count_batch(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let .Some(hop) = plan.after else { return true }
+    let links = weigh(mut g, mut w.work, hop, batch.nodes, batch.is_sweep)?
+    let rows: u64 = 0
+    for j in 0..links.len() { rows = add_ways(rows, times_ways(batch.ways[j], links[j])) }
+    if rows > 0 { add_rows(mut w.work, mut w.answer.groups, plan.output, rows)? }
+    true
+}
+
 /// Leaves out the places that have none of these links, and multiplies the ways to each of the others by how
 /// many it has.
 priv fn keep_linked(mut g: Graph, plan: Plan, mut w: Walk, hop: Hop, mut batch: Batch, passed: [u64]) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
     let nodes: Vec<NodeRef> = [batch.nodes[j] for j in passed]
     let links = weigh(mut g, mut w.work, hop, nodes, batch.is_sweep)?
-    let out: Vec<u64> = []
+    let out = Vec.with_capacity<u64>(passed.len)
     for p in 0..passed.len {
-        let j = passed[p]
         if links[p] == 0 { continue }
+        let j = passed[p]
+        batch.ways.items.set(j, times_ways(batch.ways[j], links[p]))
         out.push(j)
-        batch.ways.items.set(j, batch.ways[j].saturating_mul(links[p]))
     }
     out
 }
