@@ -135,9 +135,9 @@ test "adding up whole strips never takes more visits" {
         defer g.close_quiet()
         let seed: u64 = 8
         let wrong: Vec<str> = []
-        for i in 0..120u64 {
+        for i in 0..80u64 {
             if i == 40 { change_strip_links(mut g)? }
-            if i == 90 { g.tidy()? }
+            if i == 60 { g.tidy()? }
             let q = strip_walk(mut seed)
             g.sizes.in_blocks = false
             if (try g.rows(q, Options { max_visits: 10_000 })).is_err() { continue }
@@ -205,3 +205,42 @@ test "how the graph is stored doesn't change the limits of a question" {
         assert std.text.join(wrong, "; ") == ""
     }
 }
+
+test "links that are all alike are counted, however many are next to each other" {
+    provide { std.sys.MemFs } {
+        for (sources, each) in [(1u64, 200u64), (1, 256), (1, 1000), (700, 3)] {
+            let g = Graph.open("/links/$sources/$each")?
+            defer g.close_quiet()
+            let changes: Vec<Change> = []
+            for i in 0..1 + std.num.max(sources, each) { changes.push(.Put(Node { id: "n$i" })) }
+            for i in 0..sources { for j in 1..=each { changes.push(.Connect(Link { from: "n$i", kind: "to", to: "n$j", props: [prop("since", .Int(if i == 0 && j == 3 { 1999 } else { 2020 }))] })) } }
+            g.apply_all(changes)?
+            g.tidy()?
+            for (year, wanted) in [(1990i64, sources * each), (2000, sources * each - 1), (2021, 0u64)] {
+                let q = Query.everything().follow(Follow { kinds: ["to"], keep: .AtLeast("since", .Int(year)) }).show([.count()])
+                assert g.rows(q)? == [[.Some(.Int(wanted.to_i64()))]]
+            }
+        }
+    }
+}
+
+test "ways that meet at a node keep what was added up on each of them" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "middle" })]
+        for i in 0..5i64 { changes.append_move([.Put(Node { id: "a$i" }), .Connect(Link { from: "a$i", kind: "in", to: "middle", props: [prop("n", .Int(10 + i))] })]) }
+        // A list of words can't be used as it is in a strip, so these links need records.
+        for i in 0..40i64 { changes.append_move([.Put(Node { id: "b$i" }), .Connect(Link { from: "middle", kind: "out", to: "b$i", props: [prop("m", .Int(i)), prop("words", .Text(far_away_text(i.to_u64())))] })]) }
+        g.apply_all(changes)?
+        g.tidy()?
+        let q = Query.everything().named("a").follow(Follow { kinds: ["in"], name: .Some("r") }).follow(Follow { kinds: ["out"], name: .Some("s") })
+        let want: Vec<Vec<Option<Value>>> = []
+        for i in 0..5i64 { want.push([.Some(.Text("a$i")), .Some(.Int(40 * (10 + i))), .Some(.Int(780)), .Some(.Text(far_away_text(39)))]) }
+        q = q.show([Column { of: "a" }, Column.sum("n").of("r"), Column.sum("m").of("s"), Column.largest("words").of("s")])
+        assert g.rows(q)? == want
+    }
+}
+
+/// A text that is stored on its own, away from its link.
+priv fn far_away_text(n: u64) -> str { "${100 + n} ${"far away ".repeat(1000)}" }

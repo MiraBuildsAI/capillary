@@ -85,8 +85,13 @@ priv fn same_both_ways(mut g: Graph, q: Query) -> bool needs { std.sys.Fs } {
     g.sizes.in_blocks = true
     if want is .Err(.TooManyVisits { .. }) { return true }
     let got = try g.rows(q)
-    got == want
+    got == want && text_of_rows(got) == text_of_rows(want)
 }
+
+/// The rows as text, where 0.0 and -0.0 are different.
+priv fn text_of_rows(r: Result<Vec<Vec<Option<Value>>>, Error>) -> str { if r is .Ok(rows) { std.text.show(rows) } else { "" } }
+
+test "0.0 and -0.0 look different as text" { assert text_of_rows(.Ok([[.Some(.Float(0.0))]])) != text_of_rows(.Ok([[.Some(.Float(-0.0))]])) }
 
 /// A random question about nodes.
 priv fn strip_question(mut seed: u64) -> Query {
@@ -140,18 +145,20 @@ test "texts that look alike are in groups of their own" {
     provide { std.sys.MemFs } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
-        // The first two are the third one together. Then there are texts with an end that looks like nothing at all, and long ones
-        // that only differ in the middle.
-        let texts: Vec<str> = ["a", "b", "ab", "", "\0", "\0\0", "a\0", "a\0\0", "1234567", "12345678", "1234567\0"]
+        // Short ones are often two others together, or end with something that looks like nothing at all. Long ones only differ in
+        // the middle.
+        let texts: Vec<str> = ["", "a", "b", "\0"]
+        for length in 1..4u64 { for i in 0..texts.len() { if texts[i].len() == length { for end in ["a", "b", "\0"] { texts.push("${texts[i]}$end") } } } }
         for i in 0..60 { texts.push("the town with number ${100 + i} is here") }
+        texts.append_move(["1234567", "12345678", "1234567\0"])
         let counts: Map<str, i64> = Map.new()
         let changes: Vec<Change> = []
         for i in 0..2000u64 {
-            let text = texts[if i < 2 { i } else { std.hash.wyhash(b"alike", i) % texts.len() }].clone()
+            let text = texts[if i < 2 { i + 1 } else { std.hash.wyhash(b"alike", i) % texts.len() }].clone()
             changes.push(.Put(Node { id: "n${10_000 + i}", props: [prop("text", .Text(text.clone()))] }))
             if i > 0 { counts.insert(text.clone(), (counts.lookup(text) ?? 0) + 1) }
         }
-        // So that a block has too few of them for a list.
+        // So that nearly every text in a block is another one, and a list isn't worth it.
         g.sizes.block_bytes = 2_048
         g.apply_all(changes)?
         g.tidy()?
@@ -159,6 +166,13 @@ test "texts that look alike are in groups of their own" {
         assert same_both_ways(mut g, q)
         let wrong: Vec<str> = []
         for row in g.rows(q)? { if row[0] is .Some(.Text(text)) && row[1] != .Some(.Int(counts.lookup(text) ?? 0)) { wrong.push(std.json.encode(text)) } }
+        assert wrong == []
+        // Now the first node has a row of its own, and the rest of its block starts with the second one.
+        g.apply_all([.Put(Node { id: "n10000", props: [prop("text", .Text("new"))] })])?
+        counts.insert("new", 1)
+        let all = Query.everything().show([.prop("text"), .count()])
+        assert same_both_ways(mut g, all)
+        for row in g.rows(all)? { if row[0] is .Some(.Text(text)) && row[1] != .Some(.Int(counts.lookup(text) ?? 0)) { wrong.push(std.json.encode(text)) } }
         assert wrong == []
     }
 }
