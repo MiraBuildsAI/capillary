@@ -144,3 +144,130 @@ test "a node can hold as much as before, in a block or not" {
         }
     }
 }
+
+/// Ten links from each of so many people, some close to them and some far away.
+priv fn some_links(n: u64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..n { for k in 1..11 { out.push(.Connect(Link { from: "p$i", kind: "k", to: "p${(i + k * k * 7) % n}", props: if k % 3 == 0 { since(k.to_i64()) } else { [] } })) } }
+    out
+}
+
+/// How many rows of links are in memory.
+priv fn held_links(g: Graph) -> u64 { g.nodes.links.pages.fold(0u64) { n, page => page.held.fold(n) { m, place => if place > 0 { m + 1 } else { m } } } }
+
+/// The places of all rows of links in memory, and what they are.
+priv fn link_places(g: Graph) -> Vec<RowOf> { [row.of for row in g.nodes.memory.rows if row.of is .Links { .. }] }
+
+test "links stay under the same limit, and a question about all of them pushes nothing out" {
+    provide { std.sys.MemFs } {
+        for limit in [0u64, 200_000, 10_000_000] {
+            let g = open_sized("/g$limit", Sizes { list_bytes: 300, ..small_pages(limit) })?
+            defer g.close_quiet()
+            g.apply_all(some_people(1600))?
+            g.apply_all(some_links(1600))?
+            let most: u64 = 0
+            for i in 0..800 {
+                let from = i / 2 * 611 % 1600
+                assert g.targets("p$from", "k")?.len() == 10 && g.sources("p$from", "k")?.len() == 10
+                assert g.nodes.memory.used <= limit
+                most = std.num.max(most, held_links(g))
+            }
+            let held = link_places(g)
+            assert if limit == 0 { most == 0 } else { most > 5 && !held.is_empty() }
+            // One that follows all links, one that reads their properties, one that only counts them, and saving.
+            let all = Query.everything().out("k")
+            assert g.rows(all.clone().show([.count()]))? == [[.Some(.Int(16_000))]]
+            assert g.rows(Query.everything().follow(Follow { kinds: ["k"], keep: .Is("since", .Int(9)) }).show([.count()]))? == [[.Some(.Int(1600))]]
+            assert g.rows(all.out("k").show([.count()]))? == [[.Some(.Int(160_000))]]
+            g.save_links("/links")?
+            let after = link_places(g)
+            for row in held { assert after.contains(row) }
+            assert g.nodes.memory.used <= limit && faults_in(mut g)? == ""
+            // What goes away leaves the memory, too.
+            g.apply_all([.Remove { id: "p$i" } for i in 0..1600])?
+            assert held_links(g) == 0 && g.nodes.links.places.len() == 0 && g.nodes.links.pages.len() == g.nodes.links.free.len() + 1
+            assert tags_in(g)? == "cev" && faults_in(mut g)? == ""
+        }
+    }
+}
+
+test "changed lists are put back a few pages at a time, and nobody notices" {
+    provide { std.sys.MemFs } {
+        let g = open_sized("/g", small_pages(1_000_000))?
+        defer g.close_quiet()
+        g.apply_all(some_people(160))?
+        g.apply_all(some_links(160))?
+        g.tidy()?
+        assert g.nodes.links.changed == 0
+        // One list in each page, both ways: the first gets one link more, and the last loses one.
+        for page in 0..10 {
+            g.apply(.Connect(Link { from: "p${page * 16}", kind: "k", to: "p${page * 16 + 1}", number: 1 }))?
+            g.apply(.Disconnect { from: "p${page * 16 + 15}", kind: "k", to: "p${(page * 16 + 15 + 7) % 160}" })?
+        }
+        let before = picture_of(mut g)?
+        let count = g.nodes.links.changed
+        assert count == 40 && g.nodes.changed == 0
+        let turns: u64 = 0
+        while put_back(mut g, 3)? {
+            turns += 1
+            assert g.nodes.links.changed < count && g.nodes.links.changed + 3 * 4 >= count
+            count = g.nodes.links.changed
+            assert picture_of(mut g)? == before && faults_in(mut g)? == ""
+        }
+        assert turns == 6 && g.nodes.links.changed == 0
+        assert picture_of(mut g)? == before && faults_in(mut g)? == ""
+        g.tidy()?
+        assert g.settled && !put_back(mut g, 3)? && g.settled
+    }
+}
+
+test "one link more or less writes little more than the lists it's in" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all(some_people(3000))?
+        g.apply_all(some_links(3000))?
+        let bytes = file_bytes("/g")?
+        for i in 0..20 {
+            let link = Link { from: "p${i * 149}", kind: "k", to: "p${i * 149 + 1}", props: since(1) }
+            for change in [Change.Connect(link.clone()), .Disconnect { from: link.from.clone(), kind: "k", to: link.to.clone() }] {
+                g.apply(change)?
+                let now = file_bytes("/g")?
+                assert now > bytes && now - bytes < 700
+                bytes = now
+            }
+        }
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "a list becomes long and short again, one link at a time" {
+    provide { std.sys.MemFs } {
+        for direct in [0u64, 4] {
+            let sizes = Sizes { piece: 24, piece_bytes: 200, long_list: 200, list_bytes: 200, direct, ..small_pages(1_000_000) }
+            let g = open_sized("/g$direct", sizes)?
+            defer g.close_quiet()
+            g.apply_all(some_people(80))?
+            g.apply_all(some_links(80))?
+            let before = g.targets("p20", "k")?
+            let many = [Link { from: "p20", kind: "k", to: "p${i * 37 % 80}", props: if i % 4 == 0 { since(i.to_i64()) } else { [] }, number: 5 } for i in 0..80]
+            for l in many {
+                g.apply(.Connect(l.clone()))?
+                assert g.link(l.from, l.kind, l.to, 5)? == .Some(l.clone()) && faults_in(mut g)? == ""
+            }
+            assert g.targets("p20", "k")?.len() == before.len() + 80 && tags_in(g)?.contains("j")
+            // They go in another order, and then all others but the last.
+            let gone: Vec<Change> = [.Disconnect { from: "p20", kind: "k", to: many[i * 31 % 80].to.clone(), number: 5 } for i in 0..80]
+            for to in before { gone.push(.Disconnect { from: "p20", kind: "k", to: to.clone() }) }
+            let short: u64 = 0
+            for i in 0..gone.len() - 1 {
+                g.apply(gone[i])?
+                assert g.targets("p20", "k")?.len() == before.len() + 79 - i && faults_in(mut g)? == ""
+                // Every other list is short all the time.
+                if !tags_in(g)?.contains("j") { short += 1 }
+                if i % 20 == 0 { g.tidy()? }
+            }
+            assert short > 2 && short < 20 && g.targets("p20", "k")? == [before[before.len() - 1].clone()]
+        }
+    }
+}
