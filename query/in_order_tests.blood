@@ -146,3 +146,37 @@ test "going in order takes as many visits after many changes" {
         assert faults_in(mut g)? == ""
     }
 }
+
+test "among very many with the same value, those with the first ids come first" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // The ids have nothing to do with the order in which the nodes were added.
+        let ids: Vec<str> = ["n${std.hash.wyhash(b"tied", i) % 1_000_000}-$i" for i in 0..3000u64]
+        let changes: Vec<Change> = [.Put(Node { id: ids[i].clone(), labels: ["All"], props: [prop("sort", .Int((i % 2).to_i64()))] }) for i in 0..2500u64]
+        g.apply_all(changes)?
+        g.tidy()?
+        // Now some have a record of their own, some are new, and some are gone.
+        changes = [.Put(Node { id: ids[i * 13].clone(), labels: ["All"], props: [prop("sort", .Int((i * 13 % 2).to_i64())), prop("new", .Bool(true))] }) for i in 0..190u64]
+        for i in 0..100u64 { changes.push(.Remove { id: ids[i * 17 + 5].clone() }) }
+        g.apply_all(changes)?
+        for i in 2500..3000u64 { g.apply_all([.Put(Node { id: ids[i].clone(), labels: ["All"], props: [prop("sort", .Int((i % 2).to_i64()))] })])? }
+        let there: Vec<(str, i64)> = []
+        for i in 0..3000u64 { if g.node(ids[i])? is .Some(_) { there.push((ids[i].clone(), (i % 2).to_i64())) } }
+        assert there.len() == 2900
+        for batch in [30u64, 1024] {
+            g.sizes.batch = batch
+            for down in [false, true] {
+                there.sort_by { a, b => a.1.cmp(b.1).then(if down { b.0.cmp(a.0) } else { a.0.cmp(b.0) }) }
+                let q = Query.all("All").sort("sort")
+                if down { q = q.sort_down_by(.id()) }
+                for (skip, limit) in [(0u64, 1u64), (0, 7), (0, 300), (200, 3), (1449, 3), (1500, 100)] {
+                    let page = q.clone().skip(skip).limit(limit)
+                    assert g.ask(page)? == [there[skip + i].0.clone() for i in 0..limit]
+                    let _ = visits_in_order(mut g, page)?
+                }
+            }
+        }
+        assert g.explain(Query.all("All").sort("sort").limit(1))?.contains(in_index("sort", false))
+    }
+}
