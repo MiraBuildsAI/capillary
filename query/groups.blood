@@ -52,8 +52,13 @@ priv fn push_part(g: Graph, mut key: std.bytes.Bytes, out: Output, i: u64, p: Pl
         if node_for(p, out.parts[i]) is .Some(node) { key.push_u32_le(node.number) } else { push_cell(g, mut key, out, i, p)? }
         return
     }
-    if span.to == 0 { return key.push_byte(MISSING) }
-    let stored = stored_at(p, out.parts[i].source, span)?
+    push_key_value(mut key, stored_at(p, out.parts[i].source, span)?)?
+}
+
+/// Adds a stored value to the key of a group, in the form that is the same for equal values. A missing one is empty.
+@inline
+priv fn push_key_value(mut key: std.bytes.Bytes, stored: [u8]) fails { Error } {
+    if stored.len == 0 { return key.push_byte(MISSING) }
     if !has_same(stored) { return key.push_bytes(stored) }
     let at: u64 = 0
     push_same(mut key, stored, mut at)?
@@ -66,29 +71,31 @@ priv fn add_group(mut work: Work, mut a: Groups, out: Output) fails { Error } {
     a.len += 1
 }
 
-/// 1 and 1.0 are in one group, whose key says 1. It shows 1.0 when there was no 1. Of several other forms
-/// it's the smallest one, so that it doesn't matter which came first.
 priv fn keep_other(mut work: Work, mut a: Groups, out: Output, p: Place, spans: [Span], at: u64, is_new: bool) fails { Error } {
     for i in 0..out.parts.len() {
         if !(out.parts[i].tally is .None) || spans[i].to == 0 { continue }
-        let stored = stored_at(p, out.parts[i].source, spans[i])?
-        if stored[0] != INT && !has_same(stored) { continue }
-        let cell = at * out.parts.len() + i
-        if !is_new {
-            // Without another form, the one in the key was there already, and that is the smallest of all.
-            let .Some(other) = a.others.get_view(cell) else { continue }
-            if !(std.bytes.cmp(stored, other.view_of()) is .Less) { continue }
-        }
-        let key = std.bytes.Bytes.new()
-        let from: u64 = 0
-        push_same(mut key, stored, mut from)?
-        if std.bytes.eq(key, stored) {
-            let _ = a.others.remove(cell)
-            continue
-        }
-        hold(mut work, OTHER_ROOM + stored.len)?
-        a.others.insert(cell, stored.to_vec())
+        keep_form(mut work, mut a, at * out.parts.len() + i, stored_at(p, out.parts[i].source, spans[i])?, is_new)?
     }
+}
+
+/// 1 and 1.0 are in one group, whose key says 1. It shows 1.0 when there was no 1. Of several other forms
+/// it's the smallest one, so that it doesn't matter which came first. `cell` counts the columns of all groups.
+priv fn keep_form(mut work: Work, mut a: Groups, cell: u64, stored: [u8], is_new: bool) fails { Error } {
+    if stored.len == 0 || stored[0] != INT && !has_same(stored) { return }
+    if !is_new {
+        // Without another form, the one in the key was there already, and that is the smallest of all.
+        let .Some(other) = a.others.get_view(cell) else { return }
+        if !(std.bytes.cmp(stored, other.view_of()) is .Less) { return }
+    }
+    let key = std.bytes.Bytes.new()
+    let from: u64 = 0
+    push_same(mut key, stored, mut from)?
+    if std.bytes.eq(key, stored) {
+        let _ = a.others.remove(cell)
+        return
+    }
+    hold(mut work, OTHER_ROOM + stored.len)?
+    a.others.insert(cell, stored.to_vec())
 }
 
 /// Adds one column of a row to the total of its group.

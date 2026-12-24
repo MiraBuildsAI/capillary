@@ -1,0 +1,94 @@
+/// Asks for sums and groups of nodes with all kinds of values, once from whole strips and once through records.
+namespace capillary
+
+priv const STRIP_NODES: u64 = 1500
+
+priv fn strip_name(i: u64) -> str { "n${i % STRIP_NODES}" }
+
+/// Values whose strips look different from one block to the next.
+priv fn strip_props(i: u64, seed: u64) -> Vec<Prop> {
+    let r = std.hash.wyhash(b"odd", seed ^ i) >> 3
+    let n = r.to_i64()
+    let kinds: [str; 5] = ["red", "green", "blue", "", "dark red"]
+    let out = [prop("n", .Int(n % 50 - 20)), prop("wide", .Int(n - (1 << 60)))]
+    if i % 7 > 0 { out.push(prop("kind", .Text(kinds[r % 5].clone()))) }
+    if i % 13 > 0 { out.push(prop("x", .Float((n % 4000).to_f64() * 0.01 - 5.0))) }
+    // 1 and 1.0, among others, and in some blocks only one of them.
+    if i % 3 > 0 { out.push(prop("mix", if r % 2 == 0 || i < 600 { .Int(n % 4) } else if r % 5 == 0 { .Float(-0.0) } else { .Float((n % 8).to_f64() * 0.5) })) }
+    if i > 900 { out.push(prop("later", if i > 1200 { .Float((n % 3).to_f64()) } else { .Int(n % 3) })) }
+    out.push(prop("day", .Date(Date { year: 2020 + (r % 3).to_u16(), month: (1 + r / 3 % 12).to_u8(), day: (1 + r / 40 % 28).to_u8() })))
+    out.push(prop("flag", .Bool(r % 3 == 0)))
+    out.push(prop("text", .Text("text $i")))
+    out.push(prop("list", .List([if r % 2 == 0 { .Int(n % 3) } else { .Float((n % 3).to_f64()) }])))
+    if i % 90 == 0 { out.push(prop("rare", .Int(n % 100))) }
+    if i % 400 == 5 { out.push(prop("note", .Text("long ".repeat(400)))) } else if i > 300 { out.push(prop("note", .Text("short"))) }
+    // Now and then it's something else, so that it can't be added up.
+    out.push(prop("any", if i % 500 == 77 { .Text("no number") } else { .Int(n % 9) }))
+    out
+}
+
+priv fn strip_graph() -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    let changes: Vec<Change> = []
+    for i in 0..STRIP_NODES { changes.push(.Put(Node { id: strip_name(i), labels: if i % 4 == 0 { ["Any", "Fourth"] } else { ["Any"] }, props: strip_props(i, 1) })) }
+    g.apply_all(changes)?
+    g.tidy()?
+    // Some are gone, some changed since then, and one is too big for a block.
+    changes.clear()
+    for i in 0..20 { changes.push(.Remove { id: strip_name(i * 71 + 9) }) }
+    for i in 0..60 { changes.push(.Put(Node { id: strip_name(i * 23 + 1), labels: ["Any"], props: strip_props(i * 23 + 1, 2) })) }
+    let big = strip_props(700, 1)
+    for i in 0..200 { big.push(prop("p$i", .Text("something that takes some room $i"))) }
+    changes.push(.Put(Node { id: strip_name(700), labels: ["Any"], props: move big }))
+    g.apply_all(changes)?
+    g
+}
+
+/// Something random below `below`.
+priv fn strip_pick(mut seed: u64, below: u64) -> u64 {
+    seed = std.hash.wyhash(b"pick", seed)
+    (seed >> 9) % below
+}
+
+/// A column with this name, or the node itself.
+priv fn strip_column(mut seed: u64, tally: bool) -> Column {
+    let all = ["n", "wide", "kind", "x", "mix", "later", "day", "flag", "text", "list", "rare", "note", "any", "none"]
+    let numbers = ["n", "wide", "x", "mix", "later", "rare", "none", "any"]
+    let tallies = [Tally.Count, .Sum, .Average, .Smallest, .Largest]
+    if !tally { return if strip_pick(mut seed, 12) == 0 { Column.id() } else { Column { field: .Prop(all[strip_pick(mut seed, all.len())].clone()) } } }
+    let how = tallies[strip_pick(mut seed, 5)]
+    if strip_pick(mut seed, 4) == 0 { return Column.count() }
+    let adds = how is .Sum | .Average
+    // Rarely about something that can't be added up.
+    let name = if adds { numbers[strip_pick(mut seed, if strip_pick(mut seed, 4) == 0 { 8 } else { 7 })] } else { all[strip_pick(mut seed, all.len())] }
+    Column { field: .Prop(name.clone()), tally: .Some(how), distinct: strip_pick(mut seed, 12) == 0 }
+}
+
+/// Asks this in both ways, and with the usual sizes and others.
+priv fn same_both_ways(mut g: Graph, q: Query) -> bool needs { std.sys.Fs } {
+    g.sizes.in_blocks = false
+    let want = try g.rows(q)
+    g.sizes.in_blocks = true
+    let got = try g.rows(q)
+    got == want
+}
+
+test "whole strips add up to the same as records" {
+    provide { std.sys.MemFs } {
+        let g = strip_graph()?
+        defer g.close_quiet()
+        let seed: u64 = 5
+        let wrong: Vec<str> = []
+        for i in 0..500u64 {
+            let q = if strip_pick(mut seed, 3) == 0 { Query.all("Fourth") } else { Query.everything() }
+            if strip_pick(mut seed, 4) == 0 { q = q.keep(.More("n", .Int(strip_pick(mut seed, 40).to_i64() - 20))) }
+            if strip_pick(mut seed, 6) == 0 { q = q.keep(.Contains("text", "${strip_pick(mut seed, 10)}")) }
+            let columns: Vec<Column> = []
+            for _ in 0..strip_pick(mut seed, 3) { columns.push(strip_column(mut seed, false)) }
+            for _ in 0..1 + strip_pick(mut seed, 3) { columns.push(strip_column(mut seed, true)) }
+            if !same_both_ways(mut g, q.show(columns)) { wrong.push("$i") }
+        }
+        assert std.text.join(wrong, " ") == ""
+    }
+}

@@ -28,6 +28,17 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
         add_rows(mut w.work, mut w.answer.groups, out, rows)?
         return true
     }
+    if plan.shortcut is .Some(s) {
+        bundle_nodes(mut g, plan, s, mut w, batch, passed)?
+        return true
+    }
+    add_records(mut g, plan, mut w, batch, passed, batch.has_records, true)?
+}
+
+/// The same for places that need a record. Those of the nodes are in the batch when `has_records` says so. With `counts`,
+/// reading the others counts as visits.
+priv fn add_records(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64], has_records: bool, counts: bool) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let out: view Output = plan.output
     // Every place comes once, so without marks every node does.
     let is_once = batch.width == 0 && !plan.early
     let row = OpenRow {}
@@ -35,12 +46,13 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
     let done: u64 = 0
     let want = passed.len
     while done < passed.len {
-        let (sources, n) = read_sources(mut g, plan, mut w.work, batch, passed[done..std.num.min(done.saturating_add(want), passed.len)])?
+        let (sources, n) = read_sources(mut g, plan, mut w.work, batch, passed[done..std.num.min(done.saturating_add(want), passed.len)], has_records)?
         defer free(mut w.work, bytes_of(sources))
+        if counts { spend(mut w.work, visits_for(plan, batch) * n)? }
         for at in 0..n {
             let j = passed[done + at]
             let marks: [Mark] = batch.marks.view_of()[j * batch.width..(j + 1) * batch.width]
-            let here: [u8] = if batch.has_records { node_record(batch, j) } else if needs_nothing(out.needs[0]) { b"" } else { record(sources[0], at) }
+            let here: [u8] = if has_records { node_record(batch, j) } else if needs_nothing(out.needs[0]) { b"" } else { record(sources[0], at) }
             let p = Place { node: batch.nodes[j], marks, here, props: if here.len == 0 { here } else { node_props(here)? }, sources, at, ways: batch.ways[j] }
             if !add_place(g, plan, mut w.work, mut w.answer, p, is_once, mut row)? { return false }
         }
@@ -78,24 +90,26 @@ priv fn needs_source(out: Output, source: u64) -> bool { out.parts.any({ p => p.
 
 /// The records that the columns need, for each source and then for the first places in `passed`, and how
 /// many places those are. That's all of them, unless the records take a lot of memory. They are counted.
-priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, passed: [u64]) -> (Vec<Records>, u64) needs { std.sys.Fs, Patience } fails { Error } {
+priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, passed: [u64], has_records: bool) -> (Vec<Records>, u64) needs { std.sys.Fs } fails { Error } {
     let out: Vec<Records> = []
     let n = passed.len
-    let charged: u64 = 0
     for source in 0..plan.output.needs.len() {
         let records = Records {}
         let needs: view Parts = plan.output.needs[source]
-        if !needs_nothing(needs) && !(source == 0 && batch.has_records) {
-            if needs_source(plan.output, source) && (source > 0 || !batch.is_counted) { charged += 1 }
-            n = read_source(mut g, batch, passed[..n], source, needs, read_ahead(work), mut records)?
-        }
+        if !needs_nothing(needs) && !(source == 0 && has_records) { n = read_source(mut g, batch, passed[..n], source, needs, read_ahead(work), mut records)? }
         hold(mut work, records.bytes.len())?
         out.push(move records)
     }
-    // Counting the links of these places was a visit to each of them already.
-    let is_weighed = plan.after is .Some(_) || plan.stages.len() == 1 && plan.ahead is .Some(_)
-    if !is_weighed { spend(mut work, charged * n)? }
     (move out, n)
+}
+
+/// How many visits it takes to look at everything that the columns need at one place.
+priv fn visits_for(plan: Plan, batch: Batch) -> u64 {
+    // Counting the links of these places was a visit to each of them already.
+    if plan.after is .Some(_) || plan.stages.len() == 1 && plan.ahead is .Some(_) { return 0 }
+    let n: u64 = 0
+    for source in 0..plan.output.needs.len() { if needs_source(plan.output, source) && (source > 0 || !batch.has_records && !batch.is_counted) { n += 1 } }
+    n
 }
 
 /// Reads the parts that are needed of one source, and returns for how many places.
