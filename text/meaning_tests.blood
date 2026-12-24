@@ -175,6 +175,30 @@ test "one link of a kind after another" {
     }
 }
 
+test "of many links of one kind, each change is made to the right one" {
+    provide { std.sys.MemFs } {
+        // The second time, only two links are in a row together.
+        for sizes in [Sizes {}, Sizes { piece: 2, long_list: 0 }] {
+            let g = open_sized("/g${sizes.piece}", sizes)?
+            defer g.close_quiet()
+            for id in ["a", "b"] { g.put(id, "T")? }
+            g.apply_all([.Connect(Link { from: "a", kind: "k", to: "b", props: [Prop { name: "x", value: .Int(i.to_i64() % 5) }], number: 10 * i }) for i in 0..9])?
+            let pair = "MATCH (a {id: 'a'})-[r:k"
+            for (text, said) in [
+                ("$pair {x: 3}]->(b {id: 'b'}) SET r.y = 1", "connect (a)-[:k number 30 {x: 3, y: 1}]->(b)\nconnect (a)-[:k number 80 {x: 3, y: 1}]->(b)\n")
+                ("$pair]->(b) WHERE r.x = 3 DELETE r CREATE (a)-[:k]->(b)", "disconnect (a)-[:k number 30]->(b)\ndisconnect (a)-[:k number 80]->(b)\nconnect (a)-[:k number 71]->(b)\nconnect (a)-[:k number 72]->(b)\n")
+                ("$pair]->(b) WHERE r.x > 0 DELETE r MERGE (a)-[:k {x: 7}]->(b)", "disconnect (a)-[:k number 10]->(b)\ndisconnect (a)-[:k number 20]->(b)\ndisconnect (a)-[:k number 30]->(b)\ndisconnect (a)-[:k number 40]->(b)\ndisconnect (a)-[:k number 60]->(b)\ndisconnect (a)-[:k number 70]->(b)\ndisconnect (a)-[:k number 80]->(b)\nconnect (a)-[:k number 51 {x: 7}]->(b)\n")
+                ("MATCH (a {id: 'a'}) MERGE (b {id: 'b'}) MERGE (a)-[r:k {x: 4}]->(b) SET r.y = 1", "connect (a)-[:k number 40 {x: 4, y: 1}]->(b)\n")
+                ("$pair {x: 1}]->(b) DELETE r MERGE (a)-[s:k {x: 1}]->(b) SET s.y = 1", "disconnect (a)-[:k number 10]->(b)\ndisconnect (a)-[:k number 60]->(b)\nconnect (a)-[:k number 81 {x: 1, y: 1}]->(b)\n")
+            ] {
+                let got = changes_text(WriteText.parse(text)?.to_changes(mut g)?)
+                if got != said { let _ = dbg("$text\n$got") }
+                assert got == said
+            }
+        }
+    }
+}
+
 test "setting almost the same value is a change" {
     provide { std.sys.MemFs } {
         let g = office()?
