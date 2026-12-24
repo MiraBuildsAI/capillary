@@ -175,3 +175,38 @@ test "an index has the entries that were put into it" {
     // Low trees and high ones came up often.
     assert levels.all { n => n > 100 }
 }
+
+test "entries that wait are in the order of their index" {
+    let proof = verify.check(name: "waiting_order", seed: 20261224, trials: 3000) { mut t =>
+        let pair: Vec<Vec<u8>> = [[choose(mut t, [0u8, 1, 255]) for _ in 0..4 + t.pick(12)] for _ in 0..2]
+        // Many of them start the same way, or are the start of another one.
+        let same = t.pick(16)
+        for i in 0..std.num.min(same, std.num.min(pair[0].len(), pair[1].len())) { pair[1][i] = pair[0][i] }
+        let (a, b) = (waiting_key(3, pair[0]), waiting_key(3, pair[1]))
+        let end = waiting_end(3, .None)
+        std.Ord.cmp(a, b) == std.bytes.cmp(pair[0], pair[1]) && std.Ord.cmp(a, waiting_key(4, pair[1])) is .Less && std.Ord.cmp(a, end) is .Less && std.Ord.cmp(waiting_key(4, pair[1]), end) is .Greater
+    }
+    proof.assert_ok()
+}
+
+test "only so many changes wait for one leaf, also when they come one by one" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "n$i", props: [prop("rank", .Int(i.to_i64()))] }) for i in 0..3000])?
+        g.tidy()?
+        let most: u64 = 0
+        // The first of them only add to the last leaf. The others go there too, but each leaves another one.
+        for i in 0..200 {
+            g.apply(.Put(Node { id: if i < 40 { "new $i" } else { "n$i" }, props: [prop("rank", .Int((5000 + i).to_i64()))] }))?
+            let x: view Index = g.nodes.indexes.all[g.nodes.indexes.places.get(std.bytes.of_str("prank\0"))?.to_u64()]
+            most = std.num.max(most, x.waiting)
+            if i % 20 == 0 { assert faults_in(mut g)? == "" }
+        }
+        // Up to 63 for each of the two leaves.
+        assert most > 63 && most < 127
+        assert faults_in(mut g)? == ""
+        assert g.find("rank", .Int(5199))? == ["n199"]
+        assert g.find("rank", .Int(199))? == []
+    }
+}
