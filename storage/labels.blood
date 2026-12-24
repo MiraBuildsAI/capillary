@@ -73,7 +73,7 @@ priv fn read_label(mut g: Graph, name: str, mut label: Label) needs { std.sys.Fs
         Patience.check()?
         clear_entries(mut found)
         let _ = read_range(mut g, mut range, false, sweep, false, std.u64.MAX, mut found)?
-        for node in found.nodes { set_label(mut label, node) }
+        set_labels(mut label, found.nodes)
         label.next = if range.is_over { LAST_NUMBER } else { node_after_key(range.from.view_of()).to_u32() }
     }
 }
@@ -82,6 +82,18 @@ priv fn set_label(mut l: Label, node: NodeRef) {
     let at = (node.number / 64).to_u64()
     if at >= l.bits.len() { for _ in l.bits.len()..=at { l.bits.push(0) } }
     l.bits.items.set(at, l.bits[at] | 1u64 << (node.number % 64).to_u64())
+}
+
+/// The same for nodes in the order of their numbers.
+@overflow(wrap)
+priv fn set_labels(mut l: Label, nodes: [NodeRef]) {
+    if nodes.len == 0 { return }
+    set_label(mut l, nodes[nodes.len - 1])
+    let bits = l.bits.items.slice_mut(0, l.bits.len())
+    for node in nodes {
+        let number = node.number.to_u64()
+        bits[number / 64] |= 1u64 << number % 64
+    }
 }
 
 priv fn clear_label(mut l: Label, node: NodeRef) {
@@ -104,6 +116,20 @@ priv fn count_words(mut g: Graph) {
 /// Whether a node has a label that something is known about.
 @inline(always)
 priv fn is_labelled(g: Graph, known: Known, node: NodeRef) -> bool { known is .Everyone || known is .At(i) && has_bit(g.labels.by_name.values_view()[i], node) }
+
+/// How many of these nodes have such a label.
+@overflow(wrap)
+priv fn count_with_label(g: Graph, known: Known, nodes: [NodeRef]) -> u64 {
+    if known is .Everyone { return nodes.len }
+    let .At(i) = known else { return 0 }
+    let bits = g.labels.by_name.values_view()[i].bits.view_of()
+    let n: u64 = 0
+    for node in nodes {
+        let number = node.number.to_u64()
+        n += if number / 64 < bits.len { bits[number / 64] >> number % 64 & 1 } else { 0 }
+    }
+    n
+}
 
 /// Brings the labels in memory up to date after a write.
 priv fn change_labels(mut g: Graph, indexes: [NewIndex], waiters: [NewWaiter]) {
