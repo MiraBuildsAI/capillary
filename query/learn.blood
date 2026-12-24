@@ -1,24 +1,17 @@
 /// Looks up the names in a question before it runs: the labels, and the nodes that it names by their ids.
 namespace capillary
 
-/// Learns what a question needs to know about its labels, and leaves out every test for a label that all
+/// Looks up what a question needs to know about its labels, and leaves out every test for a label that all
 /// nodes have. Also finds the nodes that it names.
-///
-/// In a big graph that takes a while the first time. So there it's only done for a question that goes
-/// through all nodes with a label anyway, for one that may go through an index in order, and once questions
-/// have looked up many labels in records. A test is only left out for a reason that doesn't depend on what was
-/// asked before, because that saves visits.
 priv fn know_names(mut g: Graph, mut plan: Plan) needs { std.sys.Fs, Patience } fails { Error } {
-    let drops = g.nodes.count <= g.sizes.easy || goes_through_all(plan)
-    let learns = drops || g.labels.looked > g.nodes.count / g.sizes.few_looks || sorts_first(plan) is .Some(_)
     for i in 0..plan.stages.len() {
         let tests = std.mem.take(mut plan.stages[i].tests)
-        know_all(mut g, mut tests, learns)?
-        if drops { tests.retain { t => !(t is .Labelled { label, .. } && is_everywhere(g, known_label(g, label))) } }
+        know_all(mut g, mut tests, false)?
+        tests.retain { t => !(t is .Labelled { known, .. } && known is .Everyone) }
         plan.stages[i].tests = move tests
         set_needs(mut plan.stages[i])
     }
-    plan.entry = entry_for(plan.stages[0].tests)
+    plan.entry = entry_for(g, plan.stages[0].tests)
 }
 
 /// Remembers how many records were read only for their labels.
@@ -27,15 +20,7 @@ priv fn note_looks(mut g: Graph, mut work: Work) {
     work.looked = 0
 }
 
-/// Whether nothing at either end says where to start, except labels.
-priv fn goes_through_all(plan: Plan) -> bool {
-    if plan.early { return false }
-    !says_where(plan.stages[0].tests) && !says_where(plan.stages[plan.stages.len() - 1].tests)
-}
-
-/// Whether one of these tests names the nodes, or a property with an index that finds them.
-priv fn says_where(tests: [Test]) -> bool { tests.any({ t => t is .Compare { .. } | .Has(_) | .Text { op: .StartsWith, .. } || !ids_in(t).is_empty() }) }
-
+/// With `learns` it reads the labels that aren't in memory yet, however many nodes have them.
 priv fn know_all(mut g: Graph, mut tests: Vec<Test>, learns: bool) needs { std.sys.Fs, Patience } fails { Error } {
     for i in 0..tests.len() { if names_something(tests[i]) { tests[i] = know_name(mut g, std.mem.replace(mut tests[i], .All([])), learns)? } }
 }
@@ -52,8 +37,8 @@ priv fn names_something(t: Test) -> bool {
 priv fn know_name(mut g: Graph, move t: Test, learns: bool) -> Test needs { std.sys.Fs, Patience } fails { Error } {
     match move t {
         .Labelled { label, .. } => {
-            let known = if learns { learn_label(mut g, label)? } else { known_label(g, label) }
-            .Labelled { label, known: if has_bits(g, known) { known } else { .Nothing } }
+            let known = learn_label(mut g, label, learns)?
+            .Labelled { label, known }
         }
         .All(ts) => {
             know_all(mut g, mut ts, learns)?

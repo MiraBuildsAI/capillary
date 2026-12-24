@@ -14,8 +14,10 @@
 /// r node                    a node that is too big for a block
 /// x name 0 node             a value that is too long for a block
 /// h row                     finds nodes by id, as in `storage/ids.blood`
-/// l label 0 node            finds nodes by label
-/// p name 0 value 0 node     finds nodes by property, with the value in its sorted form
+/// l label 0 row             finds nodes by label, as in `storage/indexes.blood`
+/// p name 0 row              finds nodes by the value of a property
+/// m name 0 name 0 row       finds nodes by the values of two properties
+/// L, P, M                   an entry that waits to go into one of these, in the place of the row
 /// k name                    a kind of link: its number, and how many links there are
 /// g way kind chunk          which pages have links, as in `storage/link_pages.blood`
 /// o kind first              the links from some nodes, as in `storage/link_rows.blood`
@@ -29,13 +31,6 @@
 /// Nodes and other numbers take four bytes, the highest one first, so keys are in the order of the numbers. The
 /// key `v` has to keep its place and meaning in every later version.
 namespace capillary
-
-/// The longest piece of a sorted value that goes into a key. Values with a longer sorted form share a
-/// key when they start the same, so the node has to be read to tell them apart.
-priv const MAX_INDEXED: u64 = 256
-
-/// How many bytes of a key come after the value: a zero, and the number of the node.
-priv const AFTER_VALUE: u64 = 5
 
 /// A node, by its number. A number belongs to one node for good, also after that's removed. No node
 /// has number 0 or [[LAST_NUMBER]].
@@ -65,13 +60,6 @@ priv const LAST_NUMBER: u32 = 0xffff_ffff
 priv struct Range {
     priv from: std.bytes.Bytes
     priv to: std.bytes.Bytes
-    /// Where the value starts in a key of the property index, or 0 in any other range.
-    priv value_at: u64 = 0
-    /// Where the number of the node starts, when everything before it is the same in all of these keys.
-    /// Then the records are in the order of the nodes, and the range can be cut at any of them.
-    priv node_at: u64 = 0
-    /// How many nodes to go past at once, when that's known by now.
-    priv stride: u64 = 0
 }
 
 priv fn start_key(mut key: std.bytes.Bytes, tag: u8) {
@@ -89,25 +77,6 @@ priv fn set_number_key(mut key: std.bytes.Bytes, tag: u8, number: u32) {
 priv fn set_long_key(mut key: std.bytes.Bytes, name: [u8], node: NodeRef) {
     start_key(mut key, 'x')
     key.push_bytes(name)
-    key.push_byte(0)
-    key.push_u32_be(node.number)
-}
-
-priv fn set_label_key(mut key: std.bytes.Bytes, label: [u8], node: NodeRef) {
-    start_key(mut key, 'l')
-    key.push_bytes(label)
-    key.push_byte(0)
-    key.push_u32_be(node.number)
-}
-
-/// The key that finds a node by the stored value at `at` in `props`, and moves `at` past it.
-priv fn set_prop_key(mut key: std.bytes.Bytes, name: [u8], props: [u8], mut at: u64, node: NodeRef) fails { Error } {
-    start_key(mut key, 'p')
-    key.push_bytes(name)
-    key.push_byte(0)
-    let head = key.len()
-    push_sorted(mut key, props, mut at)?
-    if key.len() - head > MAX_INDEXED { key.truncate(head + MAX_INDEXED) }
     key.push_byte(0)
     key.push_u32_be(node.number)
 }
@@ -194,12 +163,6 @@ priv fn number_in(key: [u8], what: str) -> u32 fails { Error } {
     std.bytes.load_u32_be(key, 1)
 }
 
-/// The node that a key of the label or property index leads to.
-priv fn node_found(key: [u8]) -> NodeRef fails { Error } {
-    if key.len <= AFTER_VALUE || key[key.len - AFTER_VALUE] != 0 { fail damaged("index") }
-    NodeRef { number: std.bytes.load_u32_be(key, key.len - 4) }
-}
-
 /// Every key that starts with this one. The last byte of it has to be below 255.
 priv fn range_under(move key: std.bytes.Bytes) -> Range {
     let to = key.clone()
@@ -215,102 +178,7 @@ priv fn everything_in(tag: u8) -> Range {
 }
 
 /// Every node that changed since its block was made.
-priv fn changed_nodes() -> Range { by_node(everything_in('n')) }
-
-/// The same range, when every key in it goes on with the number of a node after what `from` has now.
-priv fn by_node(move r: Range) -> Range {
-    r.node_at = r.from.len()
-    r
-}
-
-/// The first number that can still come in a range that goes by node.
-priv fn node_from(r: Range) -> u32 {
-    if r.from.len() < r.node_at + 4 { return 0 }
-    let node = std.bytes.load_u32_be(r.from.view_of(), r.node_at)
-    // A scan that stopped goes on right after the last key.
-    if r.from.len() > r.node_at + 4 { node.saturating_add(1) } else { node }
-}
-
-/// Makes `key` the end of the part that comes before a node.
-priv fn set_cut(mut key: std.bytes.Bytes, r: Range, node: u32) {
-    key.clear()
-    key.push_bytes(r.from.view_range(0, r.node_at))
-    key.push_u32_be(node)
-}
-
-priv fn name_range(tag: u8, name: str) -> Range {
-    let key = std.bytes.Bytes.new()
-    key.push_byte(tag)
-    key.push_str(name)
-    key.push_byte(0)
-    range_under(move key)
-}
-
-priv fn label_range(label: str) -> Range { by_node(name_range('l', label)) }
-
-/// Every node that has the property.
-priv fn prop_range(name: str) -> Range {
-    let r = name_range('p', name)
-    r.value_at = r.from.len()
-    r
-}
-
-/// How a property can be compared with a value.
-@derive(Copy, Eq, Show)
-priv enum Op { Is, Less, AtMost, More, AtLeast }
-
-/// Every node whose property compares like this with a sorted value. Nodes with a value of another
-/// type are not in it.
-priv fn value_range(name: str, op: Op, value: [u8]) -> Range {
-    let r = prop_range(name)
-    // The first and the last byte that a value of the same type can start with.
-    let (first, last) = if is_bool(value[0]) { (FALSE, TRUE) } else { (value[0], value[0]) }
-    let piece = value[0..std.num.min(value.len, MAX_INDEXED)]
-    let whole = piece.len < MAX_INDEXED
-    // The keys with exactly this piece begin at the piece and a 0, and end at the piece and a 1. When
-    // it was cut short they may or may not match, so they always stay in.
-    let before = std.bytes.Bytes.new()
-    before.push_bytes(r.from.view_of())
-    before.push_bytes(piece)
-    let after = before.clone()
-    before.push_byte(0)
-    after.push_byte(1)
-    r.to = r.from.clone()
-    r.to.push_byte(last + 1)
-    r.from.push_byte(first)
-    match op {
-        .Is => {
-            r.from = move before
-            r.to = move after
-            if whole { r.node_at = r.from.len() }
-        }
-        .Less => r.to = if whole { move before } else { move after }
-        .AtMost => r.to = move after
-        .More => r.from = if whole { move after } else { move before }
-        .AtLeast => r.from = move before
-    }
-    r
-}
-
-/// Every node whose property is a text that starts with `text`.
-priv fn text_range(name: str, text: str) -> Range {
-    let r = prop_range(name)
-    let start = std.bytes.Bytes.new()
-    start.push_byte(TEXT)
-    push_escaped(mut start, text)
-    r.from.push_bytes(start.view_range(0, std.num.min(start.len(), MAX_INDEXED)))
-    r.to = r.from.clone()
-    // No key goes on with a byte this high here: UTF-8 never has it, and a marked zero is whole.
-    r.to.push_byte(255)
-    r
-}
-
-/// Keeps only what is in both ranges. They have to be ranges of the same property.
-priv fn narrow(mut r: Range, other: Range) {
-    if other.node_at > 0 { r.node_at = other.node_at }
-    if std.bytes.cmp(other.from, r.from) is .Greater { r.from = other.from.clone() }
-    if std.bytes.cmp(other.to, r.to) is .Less { r.to = other.to.clone() }
-}
+priv fn changed_nodes() -> Range { everything_in('n') }
 
 priv fn is_done(r: Range) -> bool { !(std.bytes.cmp(r.from, r.to) is .Less) }
 

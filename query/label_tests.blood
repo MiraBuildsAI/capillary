@@ -3,8 +3,8 @@
 namespace capillary
 
 /// 3000 nodes with the label `All`, and every third with `Some`.
-priv fn labelled_nodes() -> Graph needs { std.sys.Fs } fails { Error } {
-    let g = Graph.open("/g")?
+priv fn labelled_nodes(sizes: Sizes = Sizes {}) -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
     errdefer g.close_quiet()
     let changes: Vec<Change> = []
     for i in 0..3000 { changes.push(.Put(Node { id: "n$i", labels: if i % 3 == 0 { ["All", "Some"] } else { ["All"] } })) }
@@ -42,16 +42,15 @@ test "nobody looks for a label that all nodes have" {
 
 test "reading a label goes on where the time ran out" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let g = labelled_nodes()?
+        let g = labelled_nodes(Sizes { index_bytes: 50 })?
         defer g.close_quiet()
-        g.sizes.entries = 500
         std.sys.Clock.Test.set_step(std.time.millis(1))
         let q = Query.all("Some").show([.count()])
         let tries: u64 = 0
         while (try g.rows_within(q, std.time.millis(2))) is .Err(e) {
             assert e is .OutOfTime { .. }
             tries += 1
-            assert tries < 10
+            assert tries < 30
             if g.labels.by_name.index_of_slice_opt("Some") is .Some(i) && g.labels.by_name.values_view()[i].next == LAST_NUMBER { break }
             // What a write does to the part that wasn't read yet is found when that's read.
             g.apply(.Put(Node { id: "n${tries * 30}", labels: ["All"] }))?
@@ -71,9 +70,9 @@ test "labels take only so much memory" {
         let some = Query.all("Some").show([.count()])
         let both = Query.everything().keep(.All([.Labelled("Some"), .Labelled("All")])).show([.count()])
         assert g.rows(some)? == [[.Some(.Int(1000))]]
-        // The second label doesn't fit anymore, but it's still known that all nodes have it.
+        // The second label isn't needed, because all nodes have it. After that it doesn't fit anymore.
         assert g.rows(both)? == [[.Some(.Int(1000))]]
-        assert g.labels.words == 47 && g.labels.by_name.len() == 2
+        assert g.labels.words == 47 && g.labels.by_name.len() == 1
         g.apply(.Put(Node { id: "other", labels: ["Some"] }))?
         assert g.rows(some)? == [[.Some(.Int(1001))]]
         assert g.rows(both)? == [[.Some(.Int(1000))]]
@@ -92,7 +91,7 @@ test "labels in a big graph are kept once they are asked for often" {
     provide { std.sys.MemFs } {
         let g = labelled_nodes()?
         defer g.close_quiet()
-        g.sizes.easy = 100
+        g.sizes.few_nodes = 100
         let q = Query.at("n3").keep(.Labelled("Some"))
         let looks: u64 = 0
         while g.labels.by_name.is_empty() {
@@ -100,7 +99,8 @@ test "labels in a big graph are kept once they are asked for often" {
             looks += 1
             assert looks < 1000
         }
-        assert looks == 3000 / 16 + 2
+        // One in 16 of the 900 nodes beyond those few, and one that reads the label.
+        assert looks == 900 / 16 + 2
         assert g.ask(q)? == ["n3"]
     }
 }

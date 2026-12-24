@@ -9,17 +9,17 @@ priv const CLEARLY: u64 = 4
 /// Turns the plan around when that's clearly less work.
 priv fn choose_end(mut g: Graph, move plan: Plan, mut work: Work) -> Plan needs { std.sys.Fs, Patience } fails { Error } {
     let last = plan.stages.len() - 1
-    if g.sizes.from_end is .Some(from_end) { return if from_end { turn(move plan) } else { plan } }
+    if g.sizes.from_end is .Some(from_end) { return if from_end { turn(g, move plan) } else { plan } }
     // What comes after the first two links is only a guess, which has to be worth it.
     if last == 0 || last > 2 && plan.after is .Some(_) { return plan }
-    let far = entry_for(plan.stages[last].tests)
+    let far = entry_for(g, plan.stages[last].tests)
     if far.named_by is .None {
         // A label alone says little, so it isn't worth a look when the first node is known, or when a
         // few answers are enough.
         let says_much = far.finders.any({ f => !f.name.is_empty() })
         if far.finders.is_empty() || !says_much && (plan.early || plan.entry.named_by is .Some(_)) { return plan }
     }
-    if is_far_quicker(mut g, plan, far, mut work)? { turn(move plan) } else { plan }
+    if is_far_quicker(mut g, plan, far, mut work)? { turn(g, move plan) } else { plan }
 }
 
 /// Measures how much there is at both ends, first a little and then more, so that this never costs much
@@ -70,10 +70,6 @@ priv fn compare_ends(mut g: Graph, plan: Plan, mut near: End, mut far: End, most
 /// One end of a question: how to find its nodes, and which links to follow from there.
 priv struct End {
     priv entry: Entry
-    /// Every finder. Those in `entry` get shorter while they're counted.
-    priv whole: Vec<Finder>
-    /// How many entries each finder has so far.
-    priv found: Vec<u64> = []
     /// The finder with the fewest nodes and how many those are, once that's known.
     priv best: Option<(u64, u64)> = .None
     /// The first links to follow, and the ones after those. Without their filters, which take longer.
@@ -106,7 +102,7 @@ priv struct Count {
 
 priv fn end_of(mut g: Graph, plan: Plan, entry: Entry, is_far: bool) -> End needs { std.sys.Fs } fails { Error } {
     let last = plan.stages.len() - 1
-    let e = End { entry: entry.clone(), whole: entry.finders.clone(), first: if is_far { last - 1 } else { 0 } }
+    let e = End { entry: entry.clone(), first: if is_far { last - 1 } else { 0 } }
     for i in 0..std.num.min(last, 2) {
         let at = if is_far { last - 1 - i } else { i }
         let .Some(hop) = plan.stages[at].hop else { break }
@@ -124,18 +120,15 @@ priv fn end_of(mut g: Graph, plan: Plan, entry: Entry, is_far: bool) -> End need
 /// `links` in a row. When it isn't `exact`, the links of many nodes are only estimated.
 priv fn is_within(mut g: Graph, plan: Plan, mut e: End, most: u64, links: u64, exact: bool, mut work: Work, mut held: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     if e.starts is .None {
-        if e.best is .None { find_best(g, mut e, if exact { most.saturating_add(1) } else { nodes_for(g, e.hops[..links], most) }, mut work)? }
+        if e.best is .None { find_best(mut g, mut e, if exact { most } else { nodes_for(g, e.hops[..links], most) - 1 })? }
         let .Some((at, nodes)) = e.best else { return false }
         if nodes > most { return false }
         if !exact { return links_about(g, e.hops[..links], nodes) <= most }
         hold(mut work, nodes * NODE_ROOM)?
         held += nodes * NODE_ROOM
         let hits: Vec<Hit> = []
-        let finder = e.whole[at].clone()
-        while hits.len() < nodes && !is_used_up(finder) {
-            let _ = next_found(g, mut finder, nodes - hits.len(), mut hits)?
-            Patience.check()?
-        }
+        let scan = scan_of(e.entry.finders[at])
+        let _ = next_hits(mut g, mut scan, nodes, false, mut hits)?
         start_count(mut e, [hit.node for hit in hits], false)
     }
     count_on(mut g, plan, mut e, most, links, mut work, mut held)?
@@ -162,18 +155,9 @@ priv fn nodes_for(g: Graph, hops: [Hop], most: u64) -> u64 {
     std.num.min(most.saturating_mul(n) / links_about(g, hops, n), most) + 1
 }
 
-/// Goes on through the entries of each finder, until one of them is over before it has `many`.
-priv fn find_best(g: Graph, mut e: End, many: u64, mut work: Work) needs { std.sys.Fs, Patience } fails { Error } {
-    let finders = e.entry.finders.len()
-    if finders == 0 { e.best = .Some((0, g.nodes.count)) }
-    for i in 0..finders {
-        if e.found.len() == i { e.found.push(0) }
-        e.found[i] = count_found(g, mut work, mut e.entry.finders[i], e.found[i], many)?
-        if e.found[i] < many {
-            e.best = .Some((i, e.found[i]))
-            return
-        }
-    }
+/// Looks for the finder with the fewest nodes, among those with at most `most`.
+priv fn find_best(mut g: Graph, mut e: End, most: u64) needs { std.sys.Fs, Patience } fails { Error } {
+    e.best = if e.entry.finders.is_empty() { .Some((0, g.nodes.count)) } else { shortest_of(mut g, e.entry.finders, most)? }
 }
 
 priv fn start_count(mut e: End, move nodes: Vec<NodeRef>, is_strict: bool) {
@@ -272,7 +256,7 @@ priv fn turned(way: Way) -> Way {
 ///
 /// Whatever has a name gets its mark in the opposite order. The node where the question ends needs a
 /// mark now when anyone asks for it. The first node needs none anymore, because the walk ends there.
-priv fn turn(move plan: Plan) -> Plan {
+priv fn turn(g: Graph, move plan: Plan) -> Plan {
     std.mem.swap(mut plan.ahead, mut plan.after)
     let last = plan.stages.len() - 1
     if last == 0 { return plan }
@@ -290,7 +274,7 @@ priv fn turn(move plan: Plan) -> Plan {
     }
     plan.stages[0].names += ends
     plan.stages[last].names = 0
-    plan.entry = entry_for(plan.stages[0].tests)
+    plan.entry = entry_for(g, plan.stages[0].tests)
     plan.is_turned = true
     plan
 }

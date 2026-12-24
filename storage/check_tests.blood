@@ -16,88 +16,74 @@ priv fn tags_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     text_of(out.view_of())?
 }
 
-/// The indexes have exactly the entries that belong to these nodes.
-priv fn check_index(nodes: StoredNodes, all: [kv.Entry], mut wrong: str) fails { Error } {
-    let wanted: Set<Vec<u8>> = Set.new()
-    let key = std.bytes.Bytes.new()
+/// Every entry that the indexes should have for these nodes, each after the key of its index.
+priv fn wanted_entries(g: Graph, nodes: StoredNodes) -> Set<Vec<u8>> fails { Error } {
+    let out: Set<Vec<u8>> = Set.new()
     for i in 0..nodes.records.len() {
         let node = NodeRef { number: nodes.records.keys_view()[i] }
-        let record: [u8] = nodes.records.values_view()[i]
-        for label in read_labels(record)? {
-            set_label_key(mut key, label, node)
-            let _ = wanted.insert(std.slice.to_vec(key.view_of()))
-        }
-        let props = node_props(record)?
-        let at: u64 = 0
-        while at < props.len {
-            let name = read_sized(props, mut at)?
-            set_prop_key(mut key, name, props, mut at, node)?
-            let _ = wanted.insert(std.slice.to_vec(key.view_of()))
+        let n = to_node(nodes.records.values_view()[i])?
+        for label in n.labels { let _ = out.insert(wanted_entry("l$label\0", [], node)) }
+        for p in n.props { if !g.nodes.indexes.without.contains(p.name) { let _ = out.insert(wanted_entry("p${p.name}\0", start_of(sorted_value(p.value)?), node)) } }
+        for (first, second) in g.nodes.indexes.pairs {
+            let .Some(a) = n.props.find({ p => p.name == first }) else { continue }
+            let value = start_of(sorted_value(a.value)?)
+            if value.len() < 256 { value.append_copy(if n.props.find({ p => p.name == second }) is .Some(b) { start_of(sorted_value(b.value)?) } else { [255] }) }
+            let _ = out.insert(wanted_entry("m$first\0$second\0", value, node))
         }
     }
-    let entries: u64 = 0
-    for r in all {
-        if r.key[0] != 'l' && r.key[0] != 'p' { continue }
-        entries += 1
-        if !wanted.contains(r.key) { wrong.push("an index entry that nothing belongs to\n") }
-    }
-    if entries != wanted.len() { wrong.push("$entries index entries instead of ${wanted.len()}\n") }
+    out
 }
 
-/// The labels in memory know the same nodes as the index, as far as that was read.
-priv fn check_labels(g: Graph, all: [kv.Entry], mut wrong: str) fails { Error } {
+/// An index has only so much of a value.
+priv fn start_of(sorted: std.bytes.Bytes) -> Vec<u8> { sorted.view_of()[..std.num.min(sorted.len(), 256)].to_vec() }
+
+priv fn wanted_entry(index: str, value: Vec<u8>, node: NodeRef) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(index)
+    out.push_bytes(value)
+    out.push_u32_be(node.number)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The labels in memory know the same nodes as the store, as far as they were read.
+priv fn check_labels(g: Graph, nodes: StoredNodes, mut wrong: str) fails { Error } {
     let words: u64 = 0
     for i in 0..g.labels.by_name.len() {
-        let name = text_of(g.labels.by_name.keys_view()[i])?
+        let name = g.labels.by_name.keys_view()[i]
         let label: view Label = g.labels.by_name.values_view()[i]
         words += label.bits.len()
         let bits: u64 = 0
         for word in label.bits { bits += word.popcount() }
-        if label.has_bits && bits != label.nodes { wrong.push("$bits bits for ${label.nodes} nodes with $name\n") }
-        let range = label_range(name)
-        let nodes: u64 = 0
-        for r in all {
-            if !r.key.view_of().starts_with(range.from) { continue }
-            let node = node_found(r.key.view_of())?
-            if node.number >= label.next { continue }
-            nodes += 1
-            if label.has_bits && !has_bit(label, node) { wrong.push("${node.number} has $name, but not in memory\n") }
+        let n: u64 = 0
+        for j in 0..nodes.records.len() {
+            let node = NodeRef { number: nodes.records.keys_view()[j] }
+            if node.number >= label.next || !has_label(nodes.records.values_view()[j], name)? { continue }
+            n += 1
+            if !has_bit(label, node) { wrong.push("${node.number} has ${shown_key(name)}, but not in memory\n") }
         }
-        if nodes != label.nodes { wrong.push("${label.nodes} nodes with $name in memory, $nodes in the store\n") }
+        if bits != n { wrong.push("$bits nodes with ${shown_key(name)} in memory, $n in the store\n") }
     }
     if words != g.labels.words || words > g.sizes.label_words { wrong.push("$words words of labels, and not ${g.labels.words} of at most ${g.sizes.label_words}\n") }
 }
 
-/// What is known about the indexes that questions sorted by is right, as far as they were read.
-priv fn check_stretches(g: Graph, all: [kv.Entry], mut wrong: str) fails { Error } {
-    let labels: Set<str> = Set.new()
-    for r in all { if r.key[0] == 'l' { let _ = labels.insert(shown_key(r.key.view_of()[1..])) } }
-    for i in 0..g.sorted.by_name.len() {
-        let name = text_of(g.sorted.by_name.keys_view()[i])?
-        let s: view Stretches = g.sorted.by_name.values_view()[i]
-        let prefix = prop_range(name).from
-        let counts = [0u64 for _ in s.starts]
-        let among = [0u64 for _ in s.among]
-        for r in all {
-            let key = r.key.view_of()
-            if !key.starts_with(prefix) { continue }
-            for j in 0..s.among.len() {
-                if s.among[j].next is .Some(next) && !(std.bytes.cmp(key, next) is .Less) { continue }
-                let label = std.bytes.Bytes.new()
-                set_label_key(mut label, s.among[j].label, node_found(key)?)
-                if labels.contains(shown_key(label.view_of()[1..])) { among[j] += 1 }
-            }
-            if s.next is .Some(next) && !(std.bytes.cmp(key, next) is .Less) { continue }
-            let at = s.starts.len() - 1
-            while at > 0 && std.bytes.cmp(key, s.starts[at]) is .Less { at -= 1 }
-            counts[at] += 1
+/// The number of nodes with a property and a label is right, as far as the index was read.
+priv fn check_among(g: Graph, nodes: StoredNodes, mut wrong: str) fails { Error } {
+    for a in g.among {
+        let n: u64 = 0
+        for j in 0..nodes.records.len() {
+            let record = nodes.records.values_view()[j].view_of()
+            let read: u64 = 0
+            if !has_label(record, a.label)? { continue }
+            let .Some(value) = find_prop(node_props(record)?, text_of(a.name)?, mut read)? else { continue }
+            let sorted = std.bytes.Bytes.new()
+            let at: u64 = 0
+            push_sorted(mut sorted, value, mut at)?
+            if a.next is .Some(next) && !is_below(wanted_entry("", start_of(sorted), NodeRef { number: nodes.records.keys_view()[j] }), next) { continue }
+            n += 1
         }
-        if counts != s.counts || counts.fold(0u64, { n, count => n + count }) != s.total { wrong.push("${std.text.show(s.counts)} entries for $name in memory, ${std.text.show(counts)} in the store\n") }
-        for j in 0..among.len() { if among[j] != s.among[j].nodes { wrong.push("${s.among[j].nodes} of them with a label, and not ${among[j]}\n") } }
-        for j in 1..s.starts.len() { if !(std.bytes.cmp(s.starts[j - 1], s.starts[j]) is .Less) { wrong.push("stretches of $name in the wrong order\n") } }
-        if !std.bytes.eq(s.starts[0], prefix) { wrong.push("$name starts in the wrong place\n") }
-        if !s.is_uneven && s.counts.any({ n => n > s.every * 2 }) { wrong.push("a long stretch of $name that nobody knows about\n") }
+        if n != a.nodes { wrong.push("${a.nodes} nodes with ${shown_key(a.name)} and ${shown_key(a.label)}, not $n\n") }
     }
+    if g.among.len() > MOST_AMONG { wrong.push("too many of those\n") }
 }
 
 priv fn shown_key(key: [u8]) -> str { std.text.join([std.text.show(b) for b in key], ",") }
@@ -110,14 +96,14 @@ priv fn faults_in(mut g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let wrong: str = ""
     let all = every_record(g)?
     let nodes = check_nodes(mut g, all, mut wrong)?
-    check_index(nodes, all, mut wrong)?
-    check_labels(g, all, mut wrong)?
-    check_stretches(g, all, mut wrong)?
+    check_indexes(g, all, wanted_entries(g, nodes)?, mut wrong)?
+    check_labels(g, nodes, mut wrong)?
+    check_among(g, nodes, mut wrong)?
     let counts = check_links(g, nodes, all, mut wrong)?
     let kinds: u64 = 0
     for r in all {
         let key = r.key.view_of()
-        if !b"vcbehnrxlpkgoiOIjy".any({ tag => tag == key[0] }) { wrong.push("an unknown record\n") }
+        if !b"vcbehnrxlpmLPMskgoiOIjy".any({ tag => tag == key[0] }) { wrong.push("an unknown record\n") }
         if key[0] == 'k' {
             kinds += 1
             let at: u64 = 0

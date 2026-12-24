@@ -1,0 +1,92 @@
+/// How many nodes have both a label and a property. When all nodes with a label have the property, then the index of that
+/// has all of them, also for a question that would want the others first.
+///
+/// This is counted when a question first needs it, and every write keeps it right after that.
+namespace capillary
+
+priv struct Among {
+    priv name: Vec<u8>
+    priv label: Vec<u8>
+    /// How many there are among the entries before `next`. That's where to go on reading the index of the property, or
+    /// nothing once all of it was read.
+    priv nodes: u64 = 0
+    priv next: Option<Vec<u8>> = .Some([])
+}
+
+/// How many of these are kept. After that the oldest one goes.
+priv const MOST_AMONG: u64 = 64
+
+/// Whether every node with this label has the property. Reads the index the first time, and when the time runs out the
+/// next question goes on from there.
+priv fn is_on_all(mut g: Graph, name: str, label: str) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let nodes = count_labelled(mut g, label)?
+    if nodes == 0 { return true }
+    let having = count_range(mut g, whole_index(PROPERTY, name), std.u64.MAX)?
+    if having == g.nodes.count { return true }
+    if having < nodes { return false }
+    let at = g.among.find_index({ a => std.bytes.eq(a.name, name) && std.bytes.eq(a.label, label) }) ?? g.among.len()
+    if at == g.among.len() {
+        if at == MOST_AMONG {
+            let rest = std.mem.take(mut g.among)
+            rest.reverse()
+            let _ = rest.try_pop()
+            rest.reverse()
+            g.among = move rest
+            at -= 1
+        }
+        g.among.push(Among { name: std.bytes.of_str(name), label: std.bytes.of_str(label) })
+    }
+    if g.among[at].next is .Some(_) { count_among(mut g, at, name, label)? }
+    g.among[at].nodes == nodes
+}
+
+priv fn count_among(mut g: Graph, at: u64, name: str, label: str) needs { std.sys.Fs, Patience } fails { Error } {
+    let known = learn_label(mut g, label, true)?
+    // When its bits would take too much memory for good, they are only made for this.
+    let these = NodeSet {}
+    let found = Entries {}
+    if known is .Nothing {
+        let range = whole_index(LABEL, label)
+        while read_range(mut g, mut range, false, true, false, mut found)? {
+            Patience.check()?
+            for node in found.nodes { let _ = add_node(mut these, node, g.next_node) }
+            clear_entries(mut found)
+        }
+    }
+    let range = whole_index(PROPERTY, name)
+    if g.among[at].next is .Some(next) { range.from = std.bytes.Bytes.from_vec(next.clone()) }
+    while !range.is_over {
+        Patience.check()?
+        clear_entries(mut found)
+        let _ = read_range(mut g, mut range, false, true, false, mut found)?
+        let n: u64 = 0
+        for node in found.nodes { if is_labelled(g, known, node) || has_node(these, node) { n += 1 } }
+        g.among[at].nodes += n
+        g.among[at].next = if range.is_over { .None } else { .Some(range.from.view_of().to_vec()) }
+    }
+}
+
+/// Notes in `changes` that a write adds an entry to the index of a property or takes it out, for a node with this record.
+priv fn note_among(among: [Among], mut changes: Vec<(u64, u64)>, name: [u8], piece: [u8], node: NodeRef, record: [u8], put: bool) fails { Error } {
+    for i in 0..among.len {
+        let a: view Among = among[i]
+        if !std.bytes.eq(a.name, name) || !has_label(record, a.label)? { continue }
+        // What comes after `next` will be read from the index later.
+        if a.next is .Some(next) {
+            let key = std.bytes.Bytes.new()
+            set_entry(mut key, piece, node)
+            if !(std.bytes.cmp(key, next) is .Less) { continue }
+        }
+        if changes.is_empty() { changes = Vec.filled(among.len, (0u64, 0u64)) }
+        let (added, taken) = changes[i]
+        changes[i] = if put { (added + 1, taken) } else { (added, taken + 1) }
+    }
+}
+
+/// Brings the numbers up to date after a write.
+priv fn change_among(mut g: Graph, changes: [(u64, u64)]) {
+    for i in 0..changes.len {
+        let (added, taken) = changes[i]
+        g.among[i].nodes = (g.among[i].nodes + added).saturating_sub(taken)
+    }
+}

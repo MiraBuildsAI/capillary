@@ -8,30 +8,39 @@ priv fn explained(mut g: Graph, q: Query, options: Options) -> Vec<str> needs { 
     let work = work_for(g, options)
     let plan = plan_for(g, q, .Rows)?
     know_names(mut g, mut plan)?
-    if g.sizes.weighs { weigh_ends(mut plan) }
+    if g.sizes.weighs { weigh_ends(g, mut plan) }
     plan = choose_end(mut g, move plan, mut work)?
-    explain_plan(mut g, plan, mut work)?
+    note_parts(mut plan)
+    explain_plan(mut g, mut plan)?
 }
 
-priv fn explain_plan(mut g: Graph, plan: Plan, mut work: Work) -> Vec<str> needs { std.sys.Fs, Patience } fails { Error } {
+priv fn explain_plan(mut g: Graph, mut plan: Plan) -> Vec<str> needs { std.sys.Fs, Patience } fails { Error } {
     let out: Vec<str> = []
     if plan.is_turned { out.push("Starts where the question ends, because that's less work.") }
+    let ordered = if plan.entry.named_by is .None { in_order(mut g, mut plan)? } else { Option<InOrder>.None }
     let entry: view Entry = plan.entry
     let answered: Vec<u64> = []
     if entry.named_by is .Some(by) {
         answered.push(by)
         out.push(if entry.ids.len() == 1 { "Starts at the node ${quoted(entry.ids[0])}." } else { "Starts at ${entry.ids.len()} nodes, by their ids." })
-    } else if in_order(mut g, plan)? is .Some(s) {
+    } else if ordered is .Some(s) {
         answered = s.answered.clone()
-        out.push("Goes through the index of ${quoted(s.name)} ${if s.down { "backwards" } else { "in order" }}, until there are enough answers.")
+        out.push("Goes through ${index_of(s.name, s.second)} ${if s.down { "backwards" } else { "in order" }}, until there are enough answers.")
     } else if entry.finders.is_empty() {
         out.push("Reads all ${g.nodes.count} nodes.")
     } else {
-        let finder = entry.finders[best_finder(g, entry.finders, plan.early, mut work)?].clone()
+        let best = best_finder(mut g, entry.finders, plan.early)?
+        let finder: view Finder = entry.finders[best]
         answered = finder.answers.clone()
-        let n = count_found(g, mut work, mut finder, 0, MANY_FOUND)?
-        let found = if n == MANY_FOUND { "$n or more nodes" } else { count_of(n, "node") }
-        out.push(if finder.name.is_empty() { "Finds $found by their label." } else { "Finds $found with the index of ${quoted(finder.name)}." })
+        let n = count_found(mut g, finder, g.nodes.count)?
+        let found = if n >= MANY_FOUND { "$MANY_FOUND or more nodes" } else { count_of(n, "node") }
+        out.push(if finder.name.is_empty() { "Finds $found by their label." } else { "Finds $found with ${index_of(finder.name, finder.second)}." })
+        let helpers = if plan.early { [] } else { helpers_for(mut g, plan, best, n)? }
+        for h in helpers {
+            let f: view Finder = entry.finders[h.finder]
+            answered.append_copy(f.answers)
+            out.push(if plan.stages[0].tests[f.answers[0]] is .Labelled { label, .. } { "Leaves out those without the label ${quoted(label)}." } else { "Leaves out those that ${index_of(f.name, f.second)} doesn't have." })
+        }
     }
     if plan.ahead is .Some(hop) { out.push(explain_count(g, hop)?) }
     for i in 0..plan.stages.len() {
@@ -45,6 +54,8 @@ priv fn explain_plan(mut g: Graph, plan: Plan, mut work: Work) -> Vec<str> needs
     out.push(explain_output(plan))
     out
 }
+
+priv fn index_of(name: str, second: str) -> str { if second.is_empty() { "the index of ${quoted(name)}" } else { "the index of ${quoted(name)} and ${quoted(second)}" } }
 
 priv fn explain_count(g: Graph, hop: Hop) -> str fails { Error } {
     if hop.kinds.is_empty() { NO_SUCH_LINKS.clone() } else { "Counts ${hop_links(g, hop)?} without following them." }

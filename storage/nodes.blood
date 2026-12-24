@@ -1,85 +1,9 @@
-/// Reads nodes, wherever they are, and the indexes that find them.
+/// Reads nodes, wherever they are.
 namespace capillary
 
-/// A node that a range led to. When it isn't `sure`, the value was too long for its key and the node
-/// has to be read.
+/// A node that an index led to. When it isn't `sure`, the value was too long for the index and the node has to be read.
 @derive(Copy)
 priv struct Hit { priv node: NodeRef, priv sure: bool }
-
-/// Adds the next nodes in the range, at most `max`, and returns how many. There may be none although the
-/// range isn't over yet.
-priv fn next_nodes(g: Graph, mut r: Range, max: u64, mut into: Vec<Hit>) -> u64 needs { std.sys.Fs } fails { Error } {
-    let first = into.len()
-    let head = r.value_at
-    let n = next_entries(g, mut r, max, { k, _ => add_hit(k, head, mut into) })?
-    check_hits(g, into, first)?
-    n
-}
-
-/// Adds every node in the range.
-priv fn all_in(g: Graph, move r: Range, mut into: Vec<Hit>) needs { std.sys.Fs } fails { Error } {
-    let first = into.len()
-    let head = r.value_at
-    let _ = each_record(g, move r, { k, _ => if add_hit(k, head, mut into) is .Err(e) { .Err(e) } else { .Ok(()) } })?
-    check_hits(g, into, first)?
-}
-
-priv fn add_hit(key: [u8], head: u64, mut into: Vec<Hit>) -> Result<bool, Error> {
-    try {
-        let node = node_found(key)?
-        if key.len < head + AFTER_VALUE { fail damaged("index") }
-        into.push(Hit { node, sure: head == 0 || key.len - AFTER_VALUE - head < MAX_INDEXED })
-        true
-    }
-}
-
-priv fn check_hits(g: Graph, hits: Vec<Hit>, first: u64) fails { Error } { for i in first..hits.len() { if !is_node(g, hits[i].node) { fail damaged("index") } } }
-
-/// Visits the next entries of an index, at most `max`, and returns how many. There may be none although
-/// the range isn't over yet.
-///
-/// A range that goes by node is cut after a few nodes at a time, and after more of them when only few of
-/// them are in it.
-priv fn next_entries(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> Result<bool, Error>) -> u64 needs { std.sys.Fs } fails { Error } {
-    if r.node_at == 0 || !is_in_place(g) { return scan(g, mut r, max, visit)? }
-    let cut = std.bytes.Bytes.new()
-    let n: u64 = 0
-    let passed: u64 = 0
-    while n < max && passed < g.sizes.entries && !is_done(r) {
-        let stride = std.num.min(std.num.max(r.stride, max - n), g.sizes.entries)
-        let is_last: bool = true
-        if after_nodes(g, node_from(r), stride) is .Some(node) {
-            set_cut(mut cut, r, node)
-            is_last = false
-        }
-        let to: [u8] = if is_last { r.to.view_of() } else { cut.view_of() }
-        let found = sweep(g, mut r, to, max - n, visit)?
-        n += found
-        passed += stride
-        r.stride = if found * 8 < stride { stride * 8 } else { stride / 2 }
-    }
-    n
-}
-
-/// Visits the records of a range that goes by node, until a visit returns false. Nobody knows how many there are
-/// before that, so it goes past a few nodes at first, and past more of them while nothing stops it.
-priv fn sweep_on(g: Graph, mut r: Range, visit: ([u8], [u8]) -> Result<bool, Error>) needs { std.sys.Fs } fails { Error } {
-    let cut = std.bytes.Bytes.new()
-    let is_over: bool = false
-    while !is_over && !is_done(r) {
-        r.stride = std.num.max(r.stride, 1)
-        if after_nodes(g, node_from(r), r.stride) is .Some(node) { set_cut(mut cut, r, node) } else {
-            cut.clear()
-            cut.push_bytes(r.to.view_of())
-        }
-        let _ = sweep(g, mut r, cut.view_of(), std.u64.MAX, { k, v =>
-            let more = visit(k, v)
-            is_over = more != .Ok(true)
-            more
-        })?
-        r.stride = if is_over { r.stride / 2 } else { r.stride * 2 }
-    }
-}
 
 /// Adds the next nodes that there are, at most `max`, with the parts of their records that somebody needs, and
 /// returns how many. `next` is the first number to look at. It stops early once `most` bytes were read.
@@ -306,23 +230,5 @@ priv fn fill_values(mut g: Graph, whose: Whose, raw: [u8], from: u64, mut key: s
         if inside != value.len() { fail damaged(what) }
         out.push_bytes(raw[start..head])
         out.push_bytes(value.view_of())
-    }
-}
-
-/// Puts everything that finds a node with this record by label or property, or takes it out.
-priv fn index_node(mut b: Builder, sorted: Sorted, node: NodeRef, record: [u8], put: bool) fails { Error } {
-    let at: u64 = 0
-    let labels = node_labels(record)?
-    while at < labels.len {
-        set_label_key(mut b.key, read_sized(labels, mut at)?, node)
-        if put { b.batch.put(b.key.view_of(), b"") } else { b.batch.delete(b.key.view_of()) }
-    }
-    at = 0
-    let props = node_props(record)?
-    while at < props.len {
-        let name = read_sized(props, mut at)?
-        set_prop_key(mut b.key, name, props, mut at, node)?
-        if put { b.batch.put(b.key.view_of(), b"") } else { b.batch.delete(b.key.view_of()) }
-        note_entry(mut b.sorted, sorted, name, b.key, record, put)?
     }
 }

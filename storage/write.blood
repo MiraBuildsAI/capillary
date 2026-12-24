@@ -33,10 +33,11 @@ priv struct Builder {
     priv counts: Map<u32, (u64, u64)> = Map.new()
     /// Every kind that will have more or fewer links than before.
     priv new_kinds: Vec<(str, LinkKind)> = []
-    /// What happens to each label.
-    priv labels: Map<Vec<u8>, LabelEdit> = Map.new()
-    /// What happens to the indexes that questions sorted by.
-    priv sorted: StretchEdits = StretchEdits {}
+    /// What happens to the indexes, and then those in which something changes as they will be. And how many entries will
+    /// wait to go into one.
+    priv entries: NodeEdits = NodeEdits {}
+    priv indexes: Vec<NewIndex> = []
+    priv waiting: u64
     priv work: ListWork
 }
 
@@ -52,6 +53,7 @@ priv fn builder_for(mut g: Graph, p: Pending) -> Builder {
         id_lists: g.nodes.held_ids.len()
         changed_lists: g.nodes.links.changed
         cut_records: g.nodes.links.records
+        waiting: g.nodes.indexes.waiting.len()
         work: std.mem.replace(mut g.nodes.work, ListWork {})
     }
 }
@@ -103,8 +105,7 @@ priv fn write_parts(mut g: Graph, mut p: Pending, most: u64, mut saved: Loaded) 
     written
 }
 
-/// Adds the nodes that waited. Whatever found them before goes first, so that something that stays the
-/// same is put back.
+/// Adds the nodes that waited, and changes what finds them.
 priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs } fails { Error } {
     let edits: [NodeEdit] = p.nodes.values_view()
     if edits.len == 0 { return }
@@ -126,8 +127,7 @@ priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs }
                 continue
             }
             let node = stored[done + i]
-            index_node(mut b, g.sorted, node, record(records, i), false)?
-            if g.labels.by_name.len() > 0 { note_labels(mut b.labels, node, record(records, i), false)? }
+            index_node(mut b.entries, g, node, record(records, i), false)?
             drop_records(mut g, mut b, node)?
             if e.number != e.stored { drop_lists(mut g, mut b, p, node)? }
         }
@@ -148,11 +148,11 @@ priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs }
         if same[i] || e.number == 0 { continue }
         let new = p.records.view_range(e.from, e.to)
         let node = NodeRef { number: e.number }
-        index_node(mut b, g.sorted, node, new, true)?
-        if g.labels.by_name.len() > 0 { note_labels(mut b.labels, node, new, true)? }
+        index_node(mut b.entries, g, node, new, true)?
         news.push(NewNode { number: e.number, from: e.from, to: e.to })
     }
     news.sort_by { x, y => x.number.cmp(y.number) }
+    add_index_edits(mut g, mut b)?
     place_nodes(mut g, mut b, p, news)?
     change_ids(mut g, mut b, p.nodes.keys_view(), edits)?
     add_pages(mut b, g)
@@ -279,8 +279,8 @@ priv fn add_counters(mut b: Builder, g: Graph, p: Pending) fails { Error } {
         drop_kind(mut b, g, KindRef { number: kind.number })
     }
     add_cuts(mut b, g)
-    let old = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.seed, g.nodes.links.records, g.nodes.links.changed)
-    let new = counters_of(b.next_node, b.next_kind, b.count, b.changed, b.id_lists, g.nodes.seed, b.cut_records, b.changed_lists)
+    let old = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.seed, g.nodes.links.records, g.nodes.links.changed, g.nodes.indexes.waiting.len())
+    let new = counters_of(b.next_node, b.next_kind, b.count, b.changed, b.id_lists, g.nodes.seed, b.cut_records, b.changed_lists, b.waiting)
     if new == old { return }
     let c = std.bytes.Bytes.new()
     for n in new { push_count(mut c, n) }
@@ -289,8 +289,8 @@ priv fn add_counters(mut b: Builder, g: Graph, p: Pending) fails { Error } {
 }
 
 /// The numbers in the record of the counters, in their order there.
-priv fn counters_of(next_node: u32, next_kind: u32, count: u64, changed: u64, id_lists: u64, seed: u64, cut_records: u64, changed_lists: u64) -> [u64; 8] {
-    [next_node.to_u64(), next_kind.to_u64(), count, changed, id_lists, seed, cut_records, changed_lists]
+priv fn counters_of(next_node: u32, next_kind: u32, count: u64, changed: u64, id_lists: u64, seed: u64, cut_records: u64, changed_lists: u64, waiting: u64) -> [u64; 9] {
+    [next_node.to_u64(), next_kind.to_u64(), count, changed, id_lists, seed, cut_records, changed_lists, waiting]
 }
 
 priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> fails { Error } {
@@ -313,10 +313,9 @@ priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> 
 priv fn commit(mut g: Graph, move b: Builder) needs { std.sys.Fs } fails { Error } {
     if b.batch.len() == 0 { return }
     try { g.db.write_batch(b.batch)? } catch { e => fail .Storage { cause: e } }
-    if !b.pages.is_empty() { g.has_id_prop = .None }
     for (name, kind) in b.new_kinds { set_kind(mut g.kinds, name, kind) }
-    change_labels(mut g, b.labels)
-    change_stretches(mut g, b.sorted)
+    change_labels(mut g, b.indexes)
+    change_among(mut g, b.entries.among)
     g.next_node = b.next_node
     g.next_kind = b.next_kind
     change_pages(mut g.nodes, g.sizes, move b)
@@ -328,6 +327,7 @@ priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     // The row that doesn't stay can be any.
     n.memory.rows[0].of = .Nothing
     change_links(mut n, s, b.lists, b.cut_records, b.changed_lists)
+    change_indexes(mut n, s, b.indexes)
     for list in b.new_lists { drop_ids(mut n, s, list) }
     n.held_ids.truncate(b.id_lists)
     for _ in n.held_ids.len()..b.id_lists { n.held_ids.push(0) }
@@ -359,6 +359,7 @@ priv fn put_back(mut g: Graph, most: u64) -> bool needs { std.sys.Fs } fails { E
         let i = open_lists(mut b, g, g.nodes.links.pages[place].table, g.nodes.links.pages[place].page)
         put_lists_back(mut g, mut b, p, i)?
     }
+    if !has_more { has_more = put_entries_back(mut g, mut b)? }
     add_pages(mut b, g)
     add_counters(mut b, g, p)?
     commit(mut g, move b)?

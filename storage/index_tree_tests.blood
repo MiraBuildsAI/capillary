@@ -1,0 +1,177 @@
+/// Changes indexes at random, and compares them with a sorted list of the entries.
+namespace capillary
+
+/// Three indexes, one of them with a name that starts like another one.
+priv fn tree_keys() -> Vec<Vec<u8>> { [std.bytes.of_str("la\0"), std.bytes.of_str("pa\0"), std.bytes.of_str("pab\0")] }
+
+/// A value that belongs into this index. A label only has an empty one.
+priv fn tree_value(mut t: std.Tape, index: u64, values: u64) -> Vec<u8> {
+    if index == 0 { return [] }
+    let n = t.pick(values)
+    let out = std.bytes.Bytes.new()
+    if index == 1 { push_sorted_int(mut out, n.to_i64()) } else {
+        out.push_str("text ${n % 7}${if n % 5 == 0 { "\u{1}".repeat(n % 40) } else { "" }} $n")
+        out.push_byte(0)
+        out.push_byte(1)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes these edits of one index, as [[add_indexes]] does.
+priv fn write_edits(mut g: Graph, edits: [IndexEdits]) needs { std.sys.Fs } fails { Error } {
+    let p = nothing_pending(g)
+    let b = builder_for(mut g, p)
+    for e in edits {
+        let mine = IndexEdits { key: e.key.clone(), bytes: e.bytes.clone(), values: Pieces { spans: e.values.spans.clone() }, added: e.added.clone(), taken: e.taken.clone() }
+        change_index(mut g, mut b, e.key, sort_index_edits(mut mine), false)?
+    }
+    commit(mut g, move b)?
+}
+
+/// Reads part of an index both ways, and says what is wrong.
+priv fn range_trouble(mut g: Graph, mut t: std.Tape, key: Vec<u8>, entries: Vec<Vec<u8>>) -> str needs { std.sys.Fs } fails { Error } {
+    let r = IndexRange { key: std.bytes.Bytes.from_vec(key.clone()) }
+    if !entries.is_empty() && t.pick(4) > 0 { r.from = std.bytes.Bytes.from_vec(draw_key(mut t, entries)) }
+    if !entries.is_empty() && t.pick(4) > 0 {
+        r.to = std.bytes.Bytes.from_vec(draw_key(mut t, entries))
+        r.has_end = true
+    }
+    let want: Vec<Vec<u8>> = [e.clone() for e in entries if !is_below(e, r.from.view_of()) && (!r.has_end || is_below(e, r.to.view_of()))]
+    let most = t.pick(20)
+    let counted = count_range(mut g, r, most)?
+    if counted != want.len() && (counted <= most || counted > want.len()) { return "$counted entries counted and not ${want.len()}" }
+    let down = t.bool()
+    let sweep = t.bool()
+    let got: Vec<Vec<u8>> = []
+    let parts: u64 = 0
+    loop {
+        let some = Entries {}
+        if !read_range(mut g, mut r, down, sweep, true, mut some)? { break }
+        let keys = entry_keys(some)
+        if down {
+            keys.append_cloned(got)
+            got = move keys
+        } else { got.append_cloned(keys) }
+        parts += 1
+        if parts > entries.len() + 1000 { return "it never ends" }
+    }
+    if got != want { return "read ${got.len()} entries and not the ${want.len()} right ones, down $down" }
+    ""
+}
+
+/// Draws edits for some of the indexes, and makes them to `all` too, which has every entry after the key of its index.
+priv fn draw_edits(mut t: std.Tape, mut all: Set<Vec<u8>>, most: u64, nodes: u64, values: u64) -> Vec<IndexEdits> {
+    let out: Vec<IndexEdits> = []
+    let is_clearing = t.pick(8) == 0
+    let is_cutting = t.pick(4) == 0
+    let keys = tree_keys()
+    for index in 0..keys.len() {
+        if t.pick(3) == 0 { continue }
+        let e = IndexEdits { key: keys[index].clone() }
+        let seen: Set<Vec<u8>> = Set.new()
+        let old: Vec<Vec<u8>> = [k.clone() for k in all.items_view() if std.bytes.starts_with(k, keys[index])]
+        // Sometimes everything between two entries goes, and a few others change besides.
+        let gone: Vec<Vec<u8>> = []
+        if is_cutting && !old.is_empty() {
+            old.sort_by { a, b => std.bytes.cmp(a, b) }
+            let from = t.pick(old.len())
+            gone = old.slice(from, from + 1 + t.pick(old.len() - from))
+        }
+        let others = if is_clearing { old.len() } else if gone.is_empty() { t.pick(most) } else { t.pick(6) }
+        for i in 0..gone.len() + others {
+            let whole = keys[index].clone()
+            if i < gone.len() { whole = gone[i].clone() } else if !old.is_empty() && (is_clearing || t.pick(3) == 0) { whole = choose(mut t, old) } else {
+                whole.append_cloned(tree_value(mut t, index, values))
+                let number = std.bytes.Bytes.new()
+                number.push_u32_be(1 + t.pick(nodes).to_u32())
+                whole.append_cloned(std.bytes.Bytes.into_vec(move number))
+            }
+            if !seen.insert(whole.clone()) { continue }
+            let end = whole.len() - 4
+            let from = e.bytes.len()
+            e.bytes.push_bytes(whole.view_of()[keys[index].len()..end])
+            let place = place_of_piece(mut e.values, e.bytes.view_of(), from, e.bytes.len()) << 32 | std.bytes.load_u32_be(whole, end).to_u64()
+            let is_there = all.contains(whole)
+            // Some are taken out and put in again at once, which changes nothing.
+            let is_same = t.pick(5) == 0
+            if is_there || is_same { e.taken.push(place) }
+            if !is_there || is_same { e.added.push(place) }
+            if !is_same { if is_there { let _ = all.remove(whole) } else { let _ = all.insert(whole) } }
+        }
+        out.push(move e)
+    }
+    out
+}
+
+/// What is wrong with the indexes of this graph.
+priv fn tree_faults(g: Graph, all: Set<Vec<u8>>) -> str needs { std.sys.Fs } fails { Error } {
+    let wrong: str = ""
+    let rows = every_record(g)?
+    let known: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for r in rows { if r.key[0] == 'b' || r.key[0] == 'h' { known.insert(r.key.clone(), unsealed(r.key, r.value, "row")?.to_vec()) } }
+    check_indexes(g, rows, all, mut wrong)?
+    check_memory(g, known, mut wrong)?
+    wrong
+}
+
+/// Opens the graph and makes some changes. Returns what was wrong.
+priv fn tree_life(mut t: std.Tape, sizes: Sizes, mut all: Set<Vec<u8>>, most: u64, nodes: u64, values: u64, mut levels: Vec<u64>) -> str needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    for round in 0..=t.pick(5) {
+        write_edits(mut g, draw_edits(mut t, mut all, if round == 0 { 300 } else { most }, nodes, values))?
+        if t.pick(6) == 0 { while put_back(mut g, 3)? {} }
+        let wrong = tree_faults(g, all)?
+        if !wrong.is_empty() { return "round $round: $wrong" }
+        for x in g.nodes.indexes.all { levels[std.num.min(x.level, 3)] += 1 }
+        for key in tree_keys() {
+            let entries: Vec<Vec<u8>> = [k.view_of()[key.len()..].to_vec() for k in all.items_view() if std.bytes.starts_with(k, key)]
+            entries.sort_by { a, b => std.bytes.cmp(a, b) }
+            for _ in 0..3 {
+                let wrong = range_trouble(mut g, mut t, key, entries)?
+                if !wrong.is_empty() { return "round $round: $wrong" }
+            }
+        }
+        let wrong = tree_faults(g, all)?
+        if !wrong.is_empty() { return "round $round after reading: $wrong" }
+    }
+    while put_back(mut g, 3)? {}
+    if !g.nodes.indexes.waiting.is_empty() { return "some still wait" }
+    tree_faults(g, all)?
+}
+
+priv fn tree_trouble(mut t: std.Tape, mut levels: Vec<u64>) -> str needs { std.sys.Fs } fails { Error } {
+    let sizes = Sizes { index_bytes: choose(mut t, [1u64, 40, 100, 400]), index_waits: choose(mut t, [0u64, 1, 3, 10]), small_index: choose(mut t, [0u64, 0, 60]), indexes: choose(mut t, [1u64, 2, 100]), memory: choose(mut t, [0u64, 3_000, 10_000, 1_000_000]) }
+    let nodes = 20 + t.pick(300)
+    {
+        let g = open_sized("/g", sizes)?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "n$i" }) for i in 0..nodes])?
+    }
+    let values = 1 + choose(mut t, [t.pick(3), t.pick(30), t.pick(300)])
+    let most = choose(mut t, [3u64, 8, 300])
+    let all: Set<Vec<u8>> = Set.new()
+    for life in 0..=t.pick(3) {
+        let wrong = tree_life(mut t, sizes, mut all, most, nodes, values, mut levels)?
+        if !wrong.is_empty() { return "life $life, $wrong" }
+    }
+    ""
+}
+
+test "an index has the entries that were put into it" {
+    let levels: Vec<u64> = [0, 0, 0, 0]
+    let proof = verify.check(name: "index_tree", seed: 20261224, trials: 300, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs } {
+            match (try tree_trouble(mut t, mut levels)) {
+                .Ok(wrong) => {
+                    if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
+                    wrong.is_empty()
+                }
+                .Err(e) => { dbg(std.text.show(e)); false }
+            }
+        }
+    }
+    proof.assert_ok()
+    // Low trees and high ones came up often.
+    assert levels.all { n => n > 100 }
+}

@@ -18,10 +18,9 @@ pub linear struct Graph {
     priv log: u32 = 0
     /// Nothing waits in the memory of `kv`, so it can read records where they are in its files.
     priv settled: bool = false
-    priv sorted: Sorted = Sorted {}
+    /// For questions that sort by a property.
+    priv among: Vec<Among> = []
     priv sizes: Sizes = Sizes {}
-    /// Whether some node has a property that is called `id`, once a text wanted to know.
-    priv has_id_prop: Option<bool> = .None
 }
 
 /// How much to do at once. None of these can change an answer, except which answers a question with a
@@ -45,6 +44,14 @@ priv struct Sizes {
     priv direct: u64 = 4
     /// About how many bytes are written together when changes are put back.
     priv back_bytes: u64 = 8_388_608
+    /// An index gets another row when one would be longer than this.
+    priv index_bytes: u64 = 4_096
+    /// So many changes wait for one leaf of an index at most. The only leaf of a small index has none waiting, as long as
+    /// it takes no more bytes than the second number.
+    priv index_waits: u64 = 64
+    priv small_index: u64 = 512
+    /// How many indexes to know about at once. When there are more, it starts over.
+    priv indexes: u64 = 4_096
     /// How many nodes go through one step of a question together.
     priv batch: u64 = 1024
     /// The same at the start of a question that may stop early.
@@ -55,12 +62,14 @@ priv struct Sizes {
     priv links: u64 = 4096
     /// How many lists to count before looking at the limits again.
     priv pieces: u64 = 4096
-    /// How many index entries to count before looking at the limits again.
+    /// How many nodes from an index are put in order together.
     priv entries: u64 = 65_536
-    /// How many index entries to look at first when choosing an index.
+    /// How many entries an index may have at first, when the shortest is chosen. That goes up until one is found, or up to
+    /// the second number for a question that may stop early.
     priv look: u64 = 64
-    /// When a question may stop early, it takes the first index that is longer than this.
     priv long_look: u64 = 1000
+    /// So many entries of an index take about as long as reading one node, and count as one visit.
+    priv node_entries: u64 = 32
     /// How many nodes that nobody asked for may go by to read the next one without looking it up.
     priv gap: u64 = 16
     /// How many nodes in a row are read together when `kv` has to copy each of them.
@@ -87,9 +96,9 @@ priv struct Sizes {
     /// One record says how 2 to the power of this many pages are cut for their lists of links. A graph keeps this for
     /// good too.
     priv chunk_bits: u64 = 10
-    /// In a graph with at most this many nodes, a question always reads its labels into memory first.
-    priv easy: u64 = 1_048_576
-    /// In a bigger one that's done after looking for labels in the records of one in so many nodes.
+    /// A label that at most this many nodes have is read into memory when a question first looks for it. That number goes
+    /// up by so many with each record that was read to look for a label.
+    priv few_nodes: u64 = 4096
     priv few_looks: u64 = 16
     /// How many words of 64 bits all labels in memory may take together.
     priv label_words: u64 = 8_388_608
@@ -104,11 +113,6 @@ priv struct Sizes {
     /// When something else has to be read of each node too, it looks at one in so many of them at most, and then
     /// at all of them in their own order.
     priv few_sorted: u64 = 32
-    /// About how many entries of such an index are read together, and how many of those stretches there can be.
-    /// Where they begin takes at most so much memory for all properties together.
-    priv stretch: u64 = 256
-    priv stretches: u64 = 4096
-    priv stretch_bytes: u64 = 67_108_864
     /// Whether to start where a question ends, or `.None` to find out which end is less work.
     priv from_end: Option<bool> = .None
 }
@@ -184,10 +188,9 @@ pub fn Graph.link(mut g: Graph, from: str, kind: str, to: str, number: u64 = 0) 
 /// The ids of every node with this label, sorted.
 pub fn Graph.labelled(mut g: Graph, label: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     check_name(label)?
-    let hits: Vec<Hit> = []
-    all_in(g, label_range(label), mut hits)?
-    let nodes: Vec<NodeRef> = [hit.node for hit in hits]
-    sorted_ids(mut g, nodes)?
+    let found = Entries {}
+    read_all(mut g, whole_index(LABEL, label), mut found)?
+    sorted_ids(mut g, found.nodes)?
 }
 
 /// The ids of every node whose property `name` equals this value, sorted. `Int(1)` also finds
@@ -196,10 +199,13 @@ pub fn Graph.find(mut g: Graph, name: str, value: Value) -> Vec<str> needs { std
     check_name(name)?
     check_value(value)?
     let want = sorted_value(value)?
-    let hits: Vec<Hit> = []
-    all_in(g, value_range(name, .Is, want.view_of()), mut hits)?
+    let range = whole_index(PROPERTY, name)
+    compare_range(mut range, .Is, want.view_of())
+    let found = Entries {}
+    read_all(mut g, move range, mut found)?
+    let is_sure = want.len() < MAX_INDEXED
     let out: Vec<NodeRef> = []
-    for hit in hits { if hit.sure || holds_value(mut g, hit.node, name, want)? { out.push(hit.node) } }
+    for node in found.nodes { if is_sure || holds_value(mut g, node, name, want)? { out.push(node) } }
     sorted_ids(mut g, out)?
 }
 
@@ -214,16 +220,8 @@ priv fn holds_value(mut g: Graph, node: NodeRef, name: str, want: std.bytes.Byte
     std.bytes.eq(sorted, want)
 }
 
-/// Whether some node has a property that is called `id`. This looks at one entry of the index, and then
-/// remembers the answer until a node changes.
-priv fn has_id_prop(mut g: Graph) -> bool needs { std.sys.Fs } fails { Error } {
-    if g.has_id_prop is .Some(known) { return known }
-    let range = prop_range("id")
-    let hits: Vec<Hit> = []
-    let _ = next_nodes(g, mut range, 1, mut hits)?
-    g.has_id_prop = .Some(!hits.is_empty())
-    !hits.is_empty()
-}
+/// Whether some node has a property that is called `id`. Nobody would turn off an index that has no entries.
+priv fn has_id_prop(mut g: Graph) -> bool needs { std.sys.Fs } fails { Error } { is_off(g, "id") || count_range(mut g, whole_index(PROPERTY, "id"), 0)? > 0 }
 
 /// Where the links of this kind lead from `id`, sorted. A node comes once for each link to it.
 pub fn Graph.targets(mut g: Graph, id: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { other_ends(mut g, id, kind, false)? }

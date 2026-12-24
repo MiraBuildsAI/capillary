@@ -15,6 +15,8 @@ priv enum RowOf {
     Ids(u32)
     /// The links of one part of a page, as in [[table_of]].
     Links { table: u64, page: u32, part: u32 }
+    /// A row of an index, by the place of that in [[Indexes]].
+    Index { index: u32, row: u32 }
 }
 
 priv struct HeldRow {
@@ -89,9 +91,7 @@ priv fn hold_links(mut g: Graph, table: u64, page: u64, place: u64, cut: u64, pa
 
 priv fn hold_row(mut g: Graph, of: RowOf, key: std.bytes.Bytes, sweep: bool) -> u64 needs { std.sys.Fs } fails { Error } {
     if g.nodes.memory.rows[0].of == of { return 0 }
-    g.nodes.memory.moves += 1
-    // When this fails, the first place is empty.
-    let row = std.mem.replace(mut g.nodes.memory.rows[0], HeldRow {})
+    let row = take_first(mut g)
     let what = match of {
         .Block { .. } => "node"
         .Links { .. } => "links"
@@ -103,8 +103,21 @@ priv fn hold_row(mut g: Graph, of: RowOf, key: std.bytes.Bytes, sweep: bool) -> 
         .Links { .. } => read_list_row(row.bytes.view_of(), mut row.list, mut row.block)?
         _ => check_id_list(row.bytes.view_of())?
     }
-    let is_ids = of is .Ids(_)
     row.of = of
+    place_first(mut g, move row, sweep)
+}
+
+/// Takes the row out of the first place, which is empty until [[place_first]].
+priv fn take_first(mut g: Graph) -> HeldRow {
+    g.nodes.memory.moves += 1
+    std.mem.replace(mut g.nodes.memory.rows[0], HeldRow {})
+}
+
+/// Finds a place for a row that was just read, and returns it. It may be the first one.
+priv fn place_first(mut g: Graph, move row: HeldRow, sweep: bool) -> u64 {
+    let of = row.of
+    // Only the others have a head.
+    let is_ids = of is .Ids(_) | .Index { .. }
     row.size = row.bytes.len() + (if is_ids { 0 } else { head_size(row.block) + row.list.long.len() * 48 }) + ROW_ROOM
     let size = row.size
     let place = place_for(mut g.nodes, g.sizes, size, sweep)
@@ -168,6 +181,10 @@ priv fn note_place(mut n: Nodes, s: Sizes, of: RowOf, place: u32) {
             p.held[part.to_u64()] = place
             n.links.pages[i] = move p
             if place == 0 { leave_page(mut n.links, s, i) }
+        }
+        .Index { index, row } => {
+            let key = index.to_u64() << 32 | row.to_u64()
+            if place > 0 { n.indexes.held.insert(key, place) } else { let _ = n.indexes.held.remove(key) }
         }
     }
 }

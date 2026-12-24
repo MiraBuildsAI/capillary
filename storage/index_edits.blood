@@ -1,0 +1,269 @@
+/// What a write does to indexes, in the order that they have.
+namespace capillary
+
+/// What happens to an entry. One that is only touched stays as it is, but whatever waits for its leaf is put into that.
+priv const TAKEN: u8 = 0
+priv const ADDED: u8 = 1
+priv const TOUCHED: u8 = 2
+
+/// Entries of one index, each once, and what happens to each.
+priv struct Edits {
+    priv entries: Entries = Entries {}
+    priv acts: Vec<u8> = []
+}
+
+/// Edits from the place `from` up to `to`. The first of them has the value at place `value`.
+@derive(Copy)
+priv struct EditPart { priv value: u64 = 0, priv from: u64 = 0, priv to: u64 = 0 }
+
+priv fn all_edits(e: Edits) -> EditPart { EditPart { to: e.acts.len() } }
+
+/// The edits that say what waits, which has to be in order.
+priv fn edits_from(waiting: Vec<(Vec<u8>, bool)>) -> Edits {
+    let out = Edits {}
+    for (key, put) in waiting { add_edit(mut out, key, if put { ADDED } else { TAKEN }) }
+    out
+}
+
+/// Adds an edit that comes after all others.
+priv fn add_edit(mut e: Edits, key: [u8], act: u8) {
+    let value = key[..key.len - 4]
+    let values = e.entries.ends.len()
+    if values == 0 || !std.bytes.eq(record(e.entries.values, values - 1), value) {
+        add_record(mut e.entries.values, value)
+        e.entries.ends.push(e.entries.nodes.len())
+        values += 1
+    }
+    e.entries.nodes.push(NodeRef { number: std.bytes.load_u32_be(key, key.len - 4) })
+    e.entries.ends[values - 1] = e.entries.nodes.len()
+    e.acts.push(act)
+}
+
+/// The same edits, with every entry that waits among them.
+priv fn touch_waiting(e: Edits, waiting: Vec<(Vec<u8>, bool)>) -> Edits {
+    let out = Edits {}
+    let key = std.bytes.Bytes.new()
+    let (at, value) = (0u64, 0u64)
+    for i in 0..=waiting.len() {
+        while at < e.acts.len() {
+            while e.entries.ends[value] <= at { value += 1 }
+            set_entry(mut key, record(e.entries.values, value), e.entries.nodes[at])
+            if i < waiting.len() && !(std.bytes.cmp(key, waiting[i].0) is .Less) { break }
+            add_edit(mut out, key.view_of(), e.acts[at])
+            at += 1
+        }
+        if i < waiting.len() && !(at < e.acts.len() && std.bytes.eq(key, waiting[i].0)) { add_edit(mut out, waiting[i].0, TOUCHED) }
+    }
+    out
+}
+
+/// Splits edits: those below `key`, and the rest.
+priv fn split_edits(e: Edits, part: EditPart, key: [u8]) -> (EditPart, EditPart) {
+    let (value, at) = (part.value, part.from)
+    while at < part.to {
+        let v = record(e.entries.values, value)
+        let end = std.num.min(e.entries.ends[value], part.to)
+        if !(std.bytes.cmp(v, key) is .Less) { break }
+        if std.bytes.starts_with(key, v) {
+            let least = node_after_key(key[v.len..])
+            while at < end && e.entries.nodes[at].number.to_u64() < least { at += 1 }
+            if at < end { break }
+        }
+        at = end
+        value += 1
+    }
+    (EditPart { to: at, ..part }, EditPart { value, from: at, to: part.to })
+}
+
+/// Adds the entries of a leaf with some edits made to them. It fails when one that should be added is there already, or
+/// when one that should go isn't, because then the index and the nodes don't agree.
+priv fn merge_entries(old: Entries, e: Edits, part: EditPart, mut into: Entries) fails { Error } {
+    let (i, j, at) = (0u64, part.value, part.from)
+    while i < old.ends.len() || at < part.to {
+        let order: Ordering = if at == part.to { .Less } else if i == old.ends.len() { .Greater } else { std.bytes.cmp(record(old.values, i), record(e.entries.values, j)) }
+        let first = into.nodes.len()
+        let nodes = if order is .Greater { old.nodes.view_of()[..0] } else { old.nodes.view_of()[value_start(old, i)..old.ends[i]] }
+        if order is .Less { push_all(mut into.nodes, nodes) } else {
+            let end = std.num.min(e.entries.ends[j], part.to)
+            merge_nodes(nodes, e.entries.nodes.view_of()[at..end], e.acts.view_of()[at..end], mut into.nodes)?
+            at = end
+        }
+        if into.nodes.len() > first {
+            add_record(mut into.values, if order is .Greater { record(e.entries.values, j) } else { record(old.values, i) })
+            into.ends.push(into.nodes.len())
+        }
+        if !(order is .Greater) { i += 1 }
+        if !(order is .Less) { j += 1 }
+    }
+}
+
+/// The same for the nodes of one value.
+priv fn merge_nodes(old: [NodeRef], new: [NodeRef], acts: [u8], mut into: Vec<NodeRef>) fails { Error } {
+    let i: u64 = 0
+    for k in 0..new.len {
+        let node = new[k]
+        while i < old.len && old[i].number < node.number {
+            into.push(old[i])
+            i += 1
+        }
+        let is_there = i < old.len && old[i] == node
+        if acts[k] == TOUCHED { continue }
+        if is_there == (acts[k] == ADDED) { fail damaged("index") }
+        if is_there { i += 1 } else { into.push(node) }
+    }
+    push_all(mut into, old[i..])
+}
+
+priv fn push_all(mut into: Vec<NodeRef>, nodes: [NodeRef]) {
+    into.reserve(nodes.len)
+    for node in nodes { into.push(node) }
+}
+
+/// Entries that a write adds to one index and takes out, in the order they come.
+priv struct IndexEdits {
+    priv key: Vec<u8>
+    /// The different values, one after the other.
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv values: Pieces = Pieces {}
+    /// The place of the value in the higher half, and the node in the lower one.
+    priv added: Vec<u64> = []
+    priv taken: Vec<u64> = []
+}
+
+/// What a write does to all indexes.
+priv struct NodeEdits {
+    priv all: Vec<IndexEdits> = []
+    /// The place of each by its key.
+    priv places: Map<Vec<u8>, u64> = Map.new()
+    /// How many nodes with some property and some label come and go, for those that [[Among]] counts.
+    priv among: Vec<(u64, u64)> = []
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv piece: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Notes everything that finds a node with this record by a label or a property, or that doesn't find it anymore.
+priv fn index_node(mut e: NodeEdits, g: Graph, node: NodeRef, record: [u8], put: bool) fails { Error } {
+    let at: u64 = 0
+    let labels = node_labels(record)?
+    while at < labels.len {
+        set_index_name(mut e.key, LABEL, read_sized(labels, mut at)?)
+        e.piece.clear()
+        note_entry(mut e, node, put)
+    }
+    at = 0
+    let props = node_props(record)?
+    while at < props.len {
+        let name = read_sized(props, mut at)?
+        if g.nodes.indexes.without.any({ off => std.bytes.eq(off, name) }) {
+            step_over(props, mut at)?
+            continue
+        }
+        set_index_name(mut e.key, PROPERTY, name)
+        e.piece.clear()
+        push_sorted(mut e.piece, props, mut at)?
+        if e.piece.len() > MAX_INDEXED { e.piece.truncate(MAX_INDEXED) }
+        if !g.among.is_empty() { note_among(g.among, mut e.among, name, e.piece.view_of(), node, record, put)? }
+        note_entry(mut e, node, put)
+    }
+    for (first, second) in g.nodes.indexes.pairs { note_pair(mut e, first, second, node, props, put)? }
+}
+
+/// Notes the entry in an index over two properties, for a node with these. It's there when the node has the first one. The
+/// second comes after that, unless the first was cut off.
+priv fn note_pair(mut e: NodeEdits, first: str, second: str, node: NodeRef, props: [u8], put: bool) fails { Error } {
+    let read: u64 = 0
+    let .Some(value) = find_prop(props, first, mut read)? else { return }
+    set_index_name(mut e.key, PAIR, first)
+    e.key.push_str(second)
+    e.key.push_byte(0)
+    e.piece.clear()
+    let at: u64 = 0
+    push_sorted(mut e.piece, value, mut at)?
+    let head = e.piece.len()
+    if head < MAX_INDEXED {
+        if find_prop(props, second, mut read)? is .Some(next) {
+            at = 0
+            push_sorted(mut e.piece, next, mut at)?
+        } else { e.piece.push_byte(MISSING) }
+        head += MAX_INDEXED
+    } else { head = MAX_INDEXED }
+    if e.piece.len() > head { e.piece.truncate(head) }
+    note_entry(mut e, node, put)
+}
+
+/// Notes one entry: the value in `e.piece` in the index in `e.key`.
+priv fn note_entry(mut e: NodeEdits, node: NodeRef, put: bool) {
+    let i = e.places.index_of_slice_opt(e.key.view_of())
+    let at = if i is .Some(place) { e.places.values_view()[place] } else {
+        e.places.insert(e.key.view_of().to_vec(), e.all.len())
+        e.all.push(IndexEdits { key: e.key.view_of().to_vec() })
+        e.all.len() - 1
+    }
+    note_edit(mut e.all[at], e.piece.view_of(), node, put)
+}
+
+priv fn note_edit(mut x: IndexEdits, value: [u8], node: NodeRef, put: bool) {
+    let from = x.bytes.len()
+    x.bytes.push_bytes(value)
+    let known = x.values.spans.len()
+    let place = place_of_piece(mut x.values, x.bytes.view_of(), from, x.bytes.len())
+    if place < known { x.bytes.truncate(from) }
+    let edit = place << 32 | node.number.to_u64()
+    if put { x.added.push(edit) } else { x.taken.push(edit) }
+}
+
+/// Puts what a write does to an index in order. What it takes out and adds again isn't in there.
+priv fn sort_index_edits(mut e: IndexEdits) -> Edits {
+    let order = order_of_values(e)
+    let places = Vec.filled(order.len(), 0u64)
+    for i in 0..order.len() { places[order[i].to_u64()] = i << 32 }
+    for edit in mut e.added { edit = places[edit >> 32] | edit & 0xffff_ffff }
+    for edit in mut e.taken { edit = places[edit >> 32] | edit & 0xffff_ffff }
+    e.added.sort_u64()
+    e.taken.sort_u64()
+    let out = Edits {}
+    let last = std.u64.MAX
+    let (i, j) = (0u64, 0u64)
+    while i < e.added.len() || j < e.taken.len() {
+        let (a, t) = (if i < e.added.len() { e.added[i] } else { std.u64.MAX }, if j < e.taken.len() { e.taken[j] } else { std.u64.MAX })
+        if a <= t { i += 1 }
+        if t <= a { j += 1 }
+        if a == t { continue }
+        let next = std.num.min(a, t)
+        if next >> 32 != last {
+            last = next >> 32
+            let span = e.values.spans[order[last].to_u64()]
+            add_record(mut out.entries.values, e.bytes.view_range(span.from, span.to))
+            out.entries.ends.push(0)
+        }
+        out.entries.nodes.push(NodeRef { number: (next & 0xffff_ffff).to_u32() })
+        out.entries.ends[out.entries.ends.len() - 1] = out.entries.nodes.len()
+        out.acts.push(if a < t { ADDED } else { TAKEN })
+    }
+    out
+}
+
+/// The places of the different values, in the order of the values.
+priv fn order_of_values(e: IndexEdits) -> Vec<u32> {
+    let spans = e.values.spans.view_of()
+    let bytes = e.bytes.view_of()
+    let order: Vec<u32> = [i.to_u32() for i in 0..spans.len]
+    if spans.len < 2 { return order }
+    // Most of them differ in the first eight bytes after what all of them start with.
+    let first = bytes[spans[0].from..spans[0].to]
+    let start = first.len
+    for span in spans { start = same_start(first[..start], bytes[span.from..span.to]) }
+    order.sort_by_key { i => eight_bytes(bytes[spans[i.to_u64()].from..spans[i.to_u64()].to], start) }
+    let from: u64 = 0
+    while from < order.len() {
+        let key = eight_bytes(bytes[spans[order[from].to_u64()].from..spans[order[from].to_u64()].to], start)
+        let to = from + 1
+        while to < order.len() && eight_bytes(bytes[spans[order[to].to_u64()].from..spans[order[to].to_u64()].to], start) == key { to += 1 }
+        if to > from + 1 {
+            let some = order.slice_mut(from, to)
+            std.slice.sort_by(mut some) { x, y => std.bytes.cmp(bytes[spans[x.to_u64()].from..spans[x.to_u64()].to], bytes[spans[y.to_u64()].from..spans[y.to_u64()].to]) }
+        }
+        from = to
+    }
+    order
+}

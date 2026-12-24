@@ -4,8 +4,8 @@ namespace capillary
 
 /// 3000 nodes. Nine in ten have a rank, and 21 share each one. Those with `Some` all have one. The texts are too long
 /// for the index, and only differ after the part that fits.
-priv fn ranked() -> Graph needs { std.sys.Fs } fails { Error } {
-    let g = Graph.open("/g")?
+priv fn ranked(sizes: Sizes = Sizes {}) -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
     errdefer g.close_quiet()
     let start = "x".repeat(300)
     let changes: Vec<Change> = []
@@ -75,7 +75,7 @@ test "a label can say that nobody comes before the index" {
         for i in 0..100 { assert g.ask(Query.all("none $i").sort_down("rank").limit(1))? == [] }
         g.sizes.by_index = .Some(true)
         for label in labels { assert g.ask(Query.all(label).sort_down("rank").limit(1))? == ["n1001"] }
-        assert g.sorted.by_name.values_view()[0].among.len() == MOST_AMONG
+        assert g.among.len() == MOST_AMONG
         assert faults_in(mut g)? == ""
     }
 }
@@ -108,9 +108,8 @@ test "a question sorts by an index only when that says enough" {
 
 test "reading an index goes on where the time ran out" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let g = ranked()?
+        let g = ranked(Sizes { index_bytes: 200 })?
         defer g.close_quiet()
-        g.sizes.entries = 100
         std.sys.Clock.Test.set_step(std.time.millis(1))
         let q = Query.all("Some").sort_down("rank").limit(5)
         let tries: u64 = 0
@@ -131,42 +130,16 @@ test "reading an index goes on where the time ran out" {
     }
 }
 
-test "what is known about an index takes only so much memory" {
-    provide { std.sys.MemFs } {
-        let g = ranked()?
-        defer g.close_quiet()
-        g.sizes.by_index = .Some(true)
-        g.sizes.entries = 50
-        g.sizes.stretch = 10
-        g.sizes.stretches = 100
-        let first = Query.all("All").sort("rank").limit(3)
-        let visits = visits_in_order(mut g, first)?
-        assert g.sorted.by_name.values_view()[0].starts.len() <= 100
-        assert g.sorted.by_name.values_view()[0].starts.len() > 30
-        // Both have to make do with less then. One long stretch is read in several parts.
-        g.sizes.stretch_bytes = 100
-        assert visits_in_order(mut g, Query.all("All").sort("same").limit(3))? == 3000
-        for s in g.sorted.by_name.values_view() { assert s.starts.len() == 1 }
-        assert visits_in_order(mut g, first)? == visits
-        assert visits_in_order(mut g, Query.all("Some").sort_down("rank").limit(5))? == 41
-        assert faults_in(mut g)? == ""
-    }
-}
-
-test "stretches of an index that got long are cut again" {
+test "going in order takes as many visits after many changes" {
     provide { std.sys.MemFs } {
         let g = ranked()?
         defer g.close_quiet()
         let q = Query.all("All").keep(.Has("rank")).sort_down("rank").limit(5)
         assert visits_in_order(mut g, q)? == 20
-        let before = g.sorted.by_name.values_view()[0].starts.len()
         let more: Vec<Change> = [.Put(Node { id: "m$i", labels: ["All"], props: [prop("rank", .Int((i % 5).to_i64()))] }) for i in 0..5000]
         g.apply_all(more)?
-        assert g.sorted.by_name.values_view()[0].is_uneven
         assert faults_in(mut g)? == ""
         assert visits_in_order(mut g, q)? == 20
-        assert g.sorted.by_name.values_view()[0].starts.len() > before + 9
-        assert faults_in(mut g)? == ""
         let gone: Vec<Change> = [.Remove { id: "m$i" } for i in 0..5000]
         g.apply_all(gone)?
         assert visits_in_order(mut g, q)? == 20

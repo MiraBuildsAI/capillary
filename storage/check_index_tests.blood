@@ -1,0 +1,144 @@
+/// Compares the indexes in the store, and what is in memory of them, with the entries that there should be. It reads the
+/// rows by itself.
+namespace capillary
+
+/// A tree as it is in the store.
+priv struct FoundTree {
+    priv x: Index
+    /// All entries in the leaves.
+    priv entries: Vec<Vec<u8>> = []
+    /// Each leaf with its entries, and from where up to where it is.
+    priv leaves: Vec<FoundLeaf> = []
+    priv used: Set<Vec<u8>> = Set.new()
+}
+
+priv struct FoundLeaf { priv row: u32, priv from: Vec<u8>, priv to: Option<Vec<u8>>, priv entries: Vec<Vec<u8>> }
+
+priv fn numbered_key(index: [u8], row: u32) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    set_index_key(mut key, index, row)
+    std.bytes.Bytes.into_vec(move key)
+}
+
+priv fn walk_tree(rows: Map<Vec<u8>, Vec<u8>>, mut t: FoundTree, level: u64, row: u32, from: Vec<u8>, to: Option<Vec<u8>>, mut wrong: str) fails { Error } {
+    let key = numbered_key(t.x.key, row)
+    let name = shown_key(key)
+    let .Some(stored) = rows.get_view(key) else {
+        wrong.push("the index has no row under $name\n")
+        return
+    }
+    if !t.used.insert(key.clone()) { wrong.push("two ways to $name\n") }
+    if row >= t.x.next { wrong.push("$name has a number that wasn't given out\n") }
+    let body = stored.view_of()
+    if row == 0 {
+        let at: u64 = 0
+        for _ in 0..4 { let _ = read_count(body, mut at)? }
+        body = body[at..]
+    }
+    if level > 0 {
+        let b = read_branch_rows(body)?
+        // The first row has everything from where this one begins, and the last one everything up to its end.
+        let ends: Vec<Option<Vec<u8>>> = [.Some(record(b.keys, i).to_vec()) for i in 1..b.rows.len()]
+        ends.push(to.clone())
+        for i in 0..b.rows.len() {
+            let low: Vec<u8> = if i > 0 && ends[i - 1] is .Some(key) { key } else { from }
+            let high: Option<Vec<u8>> = ends[i]
+            if i > 0 && !is_below(from, low) || high is .Some(end) && !is_below(low, end) || i > 1 && to is .Some(end) && !is_below(low, end) { wrong.push("keys of $name in the wrong order\n") }
+            walk_tree(rows, mut t, level - 1, b.rows[i], low, high, mut wrong)?
+        }
+        return
+    }
+    let e = Entries {}
+    read_whole_leaf(body, mut e)?
+    let entries = entry_keys(e)
+    if entries.is_empty() { wrong.push("$name is empty\n") }
+    for i in 0..entries.len() {
+        if i > 0 && !is_below(entries[i - 1], entries[i]) || is_below(entries[i], from) || to is .Some(end) && !is_below(entries[i], end) { wrong.push("$name has ${shown_key(entries[i])} in the wrong place\n") }
+    }
+    t.entries.append_cloned(entries)
+    t.leaves.push(FoundLeaf { row, from: from.clone(), to: to.clone(), entries })
+}
+
+/// `wanted` has the key of each index with an entry after it, for all indexes.
+priv fn check_indexes(g: Graph, all: [kv.Entry], wanted: Set<Vec<u8>>, mut wrong: str) fails { Error } {
+    let rows: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let waiting: Map<Vec<u8>, bool> = Map.new()
+    for r in all {
+        let tag = r.key[0]
+        if tag == LABEL || tag == PROPERTY || tag == PAIR { rows.insert(r.key.clone(), unsealed(r.key, r.value, "index")?.to_vec()) }
+        if tag != waiting_tag(LABEL) && tag != waiting_tag(PROPERTY) && tag != waiting_tag(PAIR) { continue }
+        let body = unsealed(r.key, r.value, "index")?
+        if body.len != 1 || body[0] > 1 { wrong.push("${shown_key(r.key)} doesn't say what happened\n") }
+        waiting.insert(r.key.clone(), body[0] == 1)
+        if g.nodes.indexes.waiting.get_cloned(r.key) != .Some(body[0] == 1) { wrong.push("${shown_key(r.key)} waits, but not in memory\n") }
+    }
+    if waiting.len() != g.nodes.indexes.waiting.len() { wrong.push("${g.nodes.indexes.waiting.len()} entries wait in memory and ${waiting.len()} in the store\n") }
+    let bytes: u64 = 0
+    for key in waiting.keys_view() { bytes += key.len() + WAITING_ROOM }
+    if bytes != g.nodes.indexes.waiting_bytes { wrong.push("${g.nodes.indexes.waiting_bytes} bytes wait\n") }
+    let (used, entries): (u64, u64) = (0, 0)
+    let waited: u64 = 0
+    for at in 0..rows.len() {
+        let key = rows.keys_view()[at]
+        let start = index_key_len(waiting_key(key, b""))
+        if key.len() != start { continue }
+        let x = read_index(key, rows.values_view()[at])?
+        let t = FoundTree { x: x.clone() }
+        walk_tree(rows, mut t, x.level, x.root, [], .None, mut wrong)?
+        used += t.used.len() + (if x.root > 0 { 1 } else { 0 })
+        if x.root == 0 && x.next != 1 { wrong.push("${shown_key(key)} gave out numbers that nobody uses\n") }
+        if t.entries.len() != x.stored { wrong.push("${shown_key(key)} has ${t.entries.len()} entries, not ${x.stored}\n") }
+        let now: Set<Vec<u8>> = Set.new()
+        for entry in t.entries { let _ = now.insert(waiting_key(key, entry)) }
+        let mine: u64 = 0
+        for i in 0..waiting.len() {
+            let entry = waiting.keys_view()[i]
+            if !std.bytes.starts_with(entry, waiting_key(key, b"")) { continue }
+            mine += 1
+            if waiting.values_view()[i] { if !now.insert(entry.clone()) { wrong.push("${shown_key(entry)} waits, but is there\n") } } else if !now.remove(entry) { wrong.push("${shown_key(entry)} is taken out, but isn't there\n") }
+        }
+        waited += mine
+        if now.is_empty() { wrong.push("${shown_key(key)} has no entries\n") }
+        entries += now.len()
+        for entry in now.items_view() {
+            let whole = entry.clone()
+            whole[0] += 32
+            if !wanted.contains(whole) { wrong.push("${shown_key(whole)} is an entry that nothing belongs to\n") }
+        }
+        x.waiting = mine
+        x.nodes = now.len()
+        check_held_index(g, t, x, now, mut wrong)?
+    }
+    if used != rows.len() { wrong.push("$used rows of indexes are used, and there are ${rows.len()}\n") }
+    if waited != waiting.len() { wrong.push("entries wait for an index that isn't there\n") }
+    if entries != wanted.len() { wrong.push("$entries index entries instead of ${wanted.len()}\n") }
+    for i in 0..g.nodes.indexes.places.len() { if !rows.contains(g.nodes.indexes.places.keys_view()[i]) { wrong.push("an index in memory that isn't there\n") } }
+}
+
+/// What is in memory of one index is what the store has, together with what waits.
+priv fn check_held_index(g: Graph, t: FoundTree, x: Index, now: Set<Vec<u8>>, mut wrong: str) fails { Error } {
+    let name = shown_key(x.key)
+    for leaf in t.leaves {
+        let n: u64 = 0
+        for (entry, _) in waiting_in(g, x, leaf.from, if leaf.to is .Some(end) { .Some(end.view_of()) } else { .None }) {
+            n += 1
+            if entry.len() < 4 { wrong.push("a short entry waits for $name\n") }
+        }
+        if n >= std.num.max(g.sizes.index_waits, 1) { wrong.push("$n entries wait for one leaf of $name\n") }
+    }
+    let .Some(place) = g.nodes.indexes.places.lookup(x.key) else { return }
+    let known: view Index = g.nodes.indexes.all[place.to_u64()]
+    if known != x { wrong.push("$name is another one in memory: ${known.nodes} entries and not ${x.nodes}, ${known.waiting} wait and not ${x.waiting}\n") }
+    for leaf in t.leaves {
+        let held = if g.nodes.indexes.held.lookup(place.to_u64() << 32 | leaf.row.to_u64()) is .Some(held) { held.to_u64() } else if g.nodes.memory.rows[0].of == (RowOf.Index { index: place, row: leaf.row }) { 0 } else { continue }
+        let e = Entries {}
+        read_whole_leaf(g.nodes.memory.rows[held].bytes.view_of(), mut e)?
+        let want: Vec<Vec<u8>> = []
+        for whole in now.items_view() {
+            let entry = whole.view_of()[x.key.len()..].to_vec()
+            if !is_below(entry, leaf.from) && !(leaf.to is .Some(end) && !is_below(entry, end)) { want.push(move entry) }
+        }
+        want.sort_by { a, b => std.bytes.cmp(a, b) }
+        if entry_keys(e) != want { wrong.push("another leaf ${leaf.row} of $name in memory\n") }
+    }
+}

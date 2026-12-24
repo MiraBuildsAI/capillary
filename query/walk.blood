@@ -55,7 +55,7 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
     let work = work_for(g, options)
     let plan = plan_for(g, q, shape)?
     know_names(mut g, mut plan)?
-    if g.sizes.weighs { weigh_ends(mut plan) }
+    if g.sizes.weighs { weigh_ends(g, mut plan) }
     plan = choose_end(mut g, move plan, mut work)?
     note_parts(mut plan)
     let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
@@ -64,7 +64,7 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
     }
     let is_done: bool = false
-    if plan.output.end > plan.output.skip && in_order(mut g, plan)? is .Some(s) { is_done = start_in_order(mut g, plan, mut w, s)? }
+    if plan.output.end > plan.output.skip && in_order(mut g, mut plan)? is .Some(s) { is_done = start_in_order(mut g, plan, mut w, s)? }
     if !is_done && plan.output.end > plan.output.skip && start(mut g, plan, mut w)? {
         for i in 1..plan.stages.len() { if !drain(mut g, plan, mut w, i)? { break } }
     }
@@ -89,28 +89,86 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
         for node in nodes_named(mut g, entry)? { hits.push(Hit { node, sure: true }) }
         return hits.is_empty() || send(mut g, plan, mut w, [by], move hits, Batch {})? && search(mut g, plan, mut w, 0)?
     }
-    let best = best_finder(g, entry.finders, plan.early, mut w.work)?
-    let all = best == entry.finders.len()
+    if entry.finders.is_empty() { return start_at_all(mut g, plan, mut w)? }
+    let best = best_finder(mut g, entry.finders, plan.early)?
+    if !plan.early { return start_sorted(mut g, plan, mut w, best)? }
+    let scan = scan_of(entry.finders[best])
+    let size = g.sizes.first_batch
+    let seen: u64 = 0
+    loop {
+        let hits: Vec<Hit> = []
+        let is_sweep = is_most(g, seen)
+        let n = next_hits(mut g, mut scan, allowed(w.work, size), is_sweep, mut hits)?
+        if n == 0 { return true }
+        spend(mut w.work, n)?
+        seen += n
+        if !send(mut g, plan, mut w, entry.finders[best].answers, move hits, Batch { is_sweep })? || !search(mut g, plan, mut w, 0)? { return false }
+        size = std.num.min(size * 2, g.sizes.batch)
+    }
+}
+
+/// Starts at the nodes of a finder, in the order in which they are stored.
+priv fn start_sorted(mut g: Graph, plan: Plan, mut w: Walk, best: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let finder: view Finder = plan.entry.finders[best]
+    let count = count_found(mut g, finder, g.nodes.count)?
+    let is_sweep = is_most(g, count)
+    let helpers = helpers_for(mut g, plan, best, count)?
+    let answers = finder.answers.clone()
+    // When a helper isn't in the order of the nodes, it needs all of them at once.
+    let sets: Vec<NodeSet> = []
+    for h in helpers {
+        let f: view Finder = plan.entry.finders[h.finder]
+        spend(mut w.work, (if f.is_even { count } else { h.count }) / g.sizes.node_entries + 1)?
+        if f.is_sure { answers.append_copy(f.answers) }
+        sets.push(if f.is_even { NodeSet {} } else { nodes_in(mut g, f, h.count, mut w.work)? })
+    }
+    let scan = scan_of(finder)
+    loop {
+        let hits: Vec<Hit> = []
+        // As many as there's room for, but at least one.
+        let most = std.num.clamp(w.work.bytes_left / (HIT_ROOM * 8), 1, g.sizes.entries)
+        let n = next_hits(mut g, mut scan, allowed(w.work, most), is_sweep, mut hits)?
+        if n == 0 { break }
+        spend(mut w.work, n)?
+        hold(mut w.work, n * HIT_ROOM)?
+        if !finder.is_even { hits.sort_by_key { hit => hit.node.number } }
+        for i in 0..helpers.len() {
+            let f: view Finder = plan.entry.finders[helpers[i].finder]
+            if f.is_even { keep_in_index(mut g, f.range, mut hits)? } else { hits.retain { hit => has_node(sets[i], hit.node) } }
+        }
+        let from: u64 = 0
+        while from < hits.len() {
+            let to = std.num.min(from + g.sizes.batch, hits.len())
+            if !send(mut g, plan, mut w, answers, hits.slice(from, to), Batch { is_sweep })? { return false }
+            from = to
+        }
+        free(mut w.work, n * HIT_ROOM)
+    }
+    search(mut g, plan, mut w, 0)?
+}
+
+/// Starts at every node there is.
+priv fn start_at_all(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     // The numbers of all nodes are in memory, so the nodes are only read here when a test needs them, or when all of
     // them are answers.
     let ends_here = plan.stages.len() == 1 && plan.after is .None && plan.ahead is .None
-    let reads = all && (plan.stages[0].reads || ends_here && !needs_nothing(plan.output.needs[0]))
-    let finder = if all { Finder { range: changed_nodes(), known: .Everyone } } else { entry.finders[best].clone() }
+    let reads = plan.stages[0].reads || ends_here && !needs_nothing(plan.output.needs[0])
+    let next: u64 = 0
     let size = if plan.early { g.sizes.first_batch } else { g.sizes.batch }
     let seen: u64 = 0
-    while !is_used_up(finder) {
+    while next != std.u64.MAX {
         let hits: Vec<Hit> = []
-        let batch = Batch { has_records: reads, is_counted: all, is_sweep: all || is_most(g, seen) }
+        let batch = Batch { has_records: reads, is_counted: true, is_sweep: true }
         let want = allowed(w.work, size)
-        let n = if reads { next_records(mut g, mut finder.next, want, plan.stages[0].parts, read_ahead(w.work), mut hits, mut batch.records)? } else { next_found(g, mut finder, want, mut hits)? }
+        let n = if reads { next_records(mut g, mut next, want, plan.stages[0].parts, read_ahead(w.work), mut hits, mut batch.records)? } else { next_numbers(g, mut next, want, mut hits) }
         spend(mut w.work, n)?
-        if !send(mut g, plan, mut w, finder.answers, move hits, move batch)? { return false }
+        if !send(mut g, plan, mut w, [], move hits, move batch)? { return false }
         if plan.early && !search(mut g, plan, mut w, 0)? { return false }
         // Big records that didn't fit would go by unread each time, so it asks for fewer of them.
         size = std.num.min((if reads && n < want { std.num.max(n, 1) } else { size }) * 2, g.sizes.batch)
         seen += n
     }
-    if all && seen != g.nodes.count { fail damaged("node") }
+    if seen != g.nodes.count { fail damaged("node") }
     search(mut g, plan, mut w, 0)?
 }
 
