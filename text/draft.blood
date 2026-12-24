@@ -4,20 +4,24 @@ namespace capillary
 /// Every node and link that the text looked at or changed, as it was and as it will be.
 priv struct Draft {
     priv nodes: Vec<DraftNode> = []
-    priv node_at: Map<str, u64> = Map.new()
+    priv node_at: std.SecureMap<str, u64>
     priv links: Vec<DraftLink> = []
     /// Where the links are that the graph has.
-    priv link_at: Map<str, u64> = Map.new()
+    priv link_at: std.SecureMap<str, u64>
     /// For links that the text deleted, the last one that it made with the same number.
     priv again: Map<u64, u64> = Map.new()
     priv pairs: Vec<Pair> = []
-    priv pair_at: Map<str, u64> = Map.new()
+    priv pair_at: std.SecureMap<str, u64>
     /// The links that `CREATE` and `MERGE` led to, one after the other, for each row and thing that needs them later.
     priv made: Map<(u64, u64), Vec<u64>> = Map.new()
     /// The nodes that `DELETE` took away without `DETACH`, and where the text says so.
     priv doomed: Vec<(u64, u64)> = []
     /// What is counted before it's done.
     priv work: Work
+}
+
+priv fn new_draft(g: Graph, options: Options) -> Draft {
+    Draft { node_at: std.SecureMap.with_key(g.key), link_at: std.SecureMap.with_key(g.key), pair_at: std.SecureMap.with_key(g.key), work: work_for(g, options) }
 }
 
 /// The work of going through this many properties and labels of a node or link: one for every 64.
@@ -57,7 +61,7 @@ priv fn link_key(from: str, kind: str, to: str, number: u64) -> str { "$from\0$k
 
 /// Finds the node in the draft, or reads it from the graph.
 priv fn draft_node(mut g: Graph, mut d: Draft, id: str) -> u64 needs { std.sys.Fs } fails { Error } {
-    if d.node_at.lookup_str(id) is .Some(i) { return i }
+    if d.node_at.get_cloned_str(id) is .Some(i) { return i }
     let node = g.node(id)?
     let held: u64 = if node is .Some(n) { node_room(n) } else { 0 }
     hold(mut d.work, DRAFT_ROOM + 2 * id.len() + 2 * held)?
@@ -68,7 +72,7 @@ priv fn draft_node(mut g: Graph, mut d: Draft, id: str) -> u64 needs { std.sys.F
 
 /// The same for a link that `MATCH` found.
 priv fn draft_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str, number: u64) -> u64 needs { std.sys.Fs } fails { Error } {
-    if d.link_at.lookup_str(link_key(from, kind, to, number)) is .Some(i) { return i }
+    if d.link_at.get_cloned_str(link_key(from, kind, to, number)) is .Some(i) { return i }
     let was = g.link(from, kind, to, number)? ?? fail damaged("link")
     add_stored(mut g, mut d, move was)?
 }
@@ -90,7 +94,7 @@ priv fn add_stored(mut g: Graph, mut d: Draft, move was: Link) -> u64 needs { st
 /// Finds out what is known about these links.
 priv fn draft_pair(mut g: Graph, mut d: Draft, from: str, kind: str, to: str) -> u64 needs { std.sys.Fs } fails { Error } {
     let key = pair_key(from, kind, to)
-    if d.pair_at.lookup_str(key) is .Some(i) { return i }
+    if d.pair_at.get_cloned_str(key) is .Some(i) { return i }
     hold(mut d.work, PAIR_ROOM + key.len())?
     let stored: Option<LinkRef> = .None
     if find_kind(g, kind) is .Some(k) && find_node(mut g, from)? is .Some(a) && find_node(mut g, to)? is .Some(b) { stored = .Some(LinkRef { from: a, kind: k, to: b, number: 0 }) }
@@ -111,7 +115,7 @@ priv fn add_made(mut g: Graph, mut d: Draft, move link: Link, at: u64) -> Option
     hold(mut d.work, DRAFT_ROOM + link_room(link))?
     let i = d.links.len()
     let was: Option<Link> = .None
-    if d.link_at.lookup_str(link_key(link.from, link.kind, link.to, link.number)) is .Some(old) {
+    if d.link_at.get_cloned_str(link_key(link.from, link.kind, link.to, link.number)) is .Some(old) {
         // The graph has one with this number, so this is only a change of that one.
         std.mem.swap(mut was, mut d.links[d.again.lookup(old) ?? old].was)
         d.again.insert(old, i)
@@ -139,7 +143,7 @@ priv fn last_of(mut g: Graph, mut d: Draft, pair: u64, like: Link) -> Option<u64
             d.pairs[pair].has_last = true
         }
         let .Some(last) = d.pairs[pair].last else { return .None }
-        let is_gone = d.link_at.lookup_str(link_key(like.from, like.kind, like.to, last)) is .Some(i) && d.links[i].now is .None
+        let is_gone = d.link_at.get_cloned_str(link_key(like.from, like.kind, like.to, last)) is .Some(i) && d.links[i].now is .None
         if !is_gone { return .Some(last) }
         count_work(mut d.work, 1)?
         below = last
@@ -158,7 +162,7 @@ priv fn fitting_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str, 
             if some.numbers.is_empty() { break }
             for i in 0..some.numbers.len() {
                 let number = some.numbers[i]
-                if d.link_at.lookup_str(link_key(from, kind, to, number)) is .Some(at) {
+                if d.link_at.get_cloned_str(link_key(from, kind, to, number)) is .Some(at) {
                     if fits(mut d.work, d.links[at].now, props)? { return .Some(at) }
                     continue
                 }
@@ -242,10 +246,10 @@ priv fn has_more_links(mut g: Graph, d: Draft, node: DraftNode) -> bool needs { 
             let n = next_links(mut g, mut range, 1024, true, false, mut links)?
             for i in 0..n {
                 let other = id_of(mut g, links.others[i])?
-                if d.node_at.lookup_str(other) is .Some(at) && d.nodes[at].detached { continue }
+                if d.node_at.get_cloned_str(other) is .Some(at) && d.nodes[at].detached { continue }
                 let kind = kind_name(g, links.kinds[i])?
                 let key = if back { link_key(other, kind, was.id, links.numbers[i]) } else { link_key(was.id, kind, other, links.numbers[i]) }
-                if d.link_at.lookup_str(key) is .Some(at) && d.links[at].now is .None { continue }
+                if d.link_at.get_cloned_str(key) is .Some(at) && d.links[at].now is .None { continue }
                 return true
             }
         }
@@ -330,4 +334,4 @@ priv fn same_labels(a: Vec<str>, b: Vec<str>) -> bool {
     x == y
 }
 
-priv fn is_kept(d: Draft, id: str) -> bool { if d.node_at.lookup_str(id) is .Some(i) { d.nodes[i].now is .Some(_) } else { true } }
+priv fn is_kept(d: Draft, id: str) -> bool { if d.node_at.get_cloned_str(id) is .Some(i) { d.nodes[i].now is .Some(_) } else { true } }

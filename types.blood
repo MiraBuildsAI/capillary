@@ -193,6 +193,8 @@ pub enum Error {
     /// A saved file is complete and in place, but the disk didn't confirm it. If the power goes out
     /// now, the older file could come back.
     Unconfirmed { path: str }
+    /// The system had no random bytes, and opening a graph takes a few.
+    NoRandomBytes
     /// The key/value store underneath failed.
     Storage { cause: kv.Error }
 }
@@ -235,19 +237,23 @@ priv fn value_bytes(value: Value) -> u64 {
     }
 }
 
-/// Up to this many names are compared with each other to find one that's there twice. That is much
-/// faster than a set.
+/// Up to this many names are compared with each other to find one that's there twice.
 priv const FEW_NAMES: u64 = 16
+
+/// Fails when a name is there twice. It sorts them, because nobody can make that slow by choosing the names.
+priv fn check_once(move names: Vec<str>) fails { Error } {
+    names.sort()
+    for i in 1..names.len() { if names[i - 1] == names[i] { fail .Repeated { name: names[i].clone() } } }
+}
 
 /// Returns how many bytes the properties hold.
 priv fn check_props(props: [Prop]) -> u64 fails { Error } {
     let bytes: u64 = 0
-    let seen: Set<str> = Set.new()
+    if props.len > FEW_NAMES { check_once([p.name.clone() for p in props])? }
     for i in 0..props.len {
         let p: view Prop = props[i]
         check_name(p.name)?
-        let is_new = if props.len > FEW_NAMES { seen.insert(p.name.clone()) } else { !props[0..i].any({ other => other.name == p.name }) }
-        if !is_new { fail .Repeated { name: p.name.clone() } }
+        if props.len <= FEW_NAMES && props[0..i].any({ other => other.name == p.name }) { fail .Repeated { name: p.name.clone() } }
         check_value(p.value)?
         bytes += p.name.len() + value_bytes(p.value)
     }
@@ -257,12 +263,11 @@ priv fn check_props(props: [Prop]) -> u64 fails { Error } {
 
 priv fn check_node(n: Node) fails { Error } {
     check_name(n.id)?
-    let seen: Set<str> = Set.new()
     let labels: [str] = n.labels
+    if labels.len > FEW_NAMES { check_once(n.labels.clone())? }
     for i in 0..labels.len {
         check_name(labels[i])?
-        let is_new = if labels.len > FEW_NAMES { seen.insert(labels[i].clone()) } else { !labels[0..i].any({ other => other == labels[i] }) }
-        if !is_new { fail .Repeated { name: labels[i].clone() } }
+        if labels.len <= FEW_NAMES && labels[0..i].any({ other => other == labels[i] }) { fail .Repeated { name: labels[i].clone() } }
     }
     let bytes = check_props(n.props)? + n.id.len()
     for label in n.labels { bytes += label.len() }

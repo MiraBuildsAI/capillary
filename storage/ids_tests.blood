@@ -7,12 +7,14 @@ priv fn draw_id(mut t: std.Tape) -> str {
 }
 
 /// Adds and removes nodes, and looks up all of them each time.
-priv fn random_ids(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error } {
+priv fn random_ids(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let sizes = Sizes { list_ids: 1 + t.pick(12), direct: t.pick(3), page_bits: t.pick(6), memory: choose(mut t, [0u64, 50_000, 128_000_000]) }
     let g = open_sized("/g", sizes)?
     defer g.close_quiet()
-    // Another seed puts them into other lists.
-    g.nodes.seed = t.pick(3)
+    // Another key puts them into other lists.
+    let key = Vec.filled(16, t.pick(3).to_u8())
+    g.nodes.id_key = id_key(key)?
+    try { g.db.put("z", sealed_as(b"z", key))? } catch { e => fail .Storage { cause: e } }
     let model: Map<str, u32> = Map.new()
     for _ in 0..20 {
         let changes: Vec<Change> = []
@@ -38,16 +40,16 @@ priv fn random_ids(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error } 
     }
     let all: Vec<Change> = [.Remove { id: id.clone() } for id in model.keys_view()]
     g.apply_all(all)?
-    if tags_in(g)? == "cev" || tags_in(g)? == "cv" { "" } else { "left: ${tags_in(g)?}" }
+    if tags_in(g)? == "cevz" || tags_in(g)? == "cvz" { "" } else { "left: ${tags_in(g)?}" }
 }
 
 test "ids are found by number and numbers by id, whatever comes and goes" {
-    let proof = verify.check(name: "random_ids", seed: 20261223, trials: 60, shrink_replays: 100) { mut t => provide { std.sys.MemFs } { is_fine(try random_ids(mut t)) } }
+    let proof = verify.check(name: "random_ids", seed: 20261223, trials: 60, shrink_replays: 100) { mut t => provide { std.sys.MemFs, std.sys.Random.Fixed } { is_fine(try random_ids(mut t)) } }
     proof.assert_ok()
 }
 
 test "a list can have more bytes than fit in two for where each ends" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = open_sized("/g", Sizes { list_ids: 100, block_bytes: 1_000_000 })?
         defer g.close_quiet()
         let long = "x".repeat(1000)
@@ -63,7 +65,7 @@ test "a list can have more bytes than fit in two for where each ends" {
 test "a list is found for every hash, and new lists only take from the one that is cut" {
     for lists in 1..200 {
         for i in 0..50 {
-            let check = check_of(0, "$i")
+            let check = check_of(same_key(), "$i")
             let (now, next) = (list_of(check, lists), list_of(check, lists + 1))
             assert now.to_u64() < lists && (next == now || next.to_u64() == lists && now == list_of(lists.to_u32(), lists))
         }
@@ -71,7 +73,7 @@ test "a list is found for every hash, and new lists only take from the one that 
 }
 
 test "going past nodes counts only those that are there" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         let all: Vec<Change> = [.Put(Node { id: "n$i" }) for i in 1..4000]
@@ -99,7 +101,7 @@ test "going past nodes counts only those that are there" {
 }
 
 test "ids that start the same are sorted by the rest" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         // They're all the same up to the eighth byte, and get their numbers in another order.
@@ -110,7 +112,7 @@ test "ids that start the same are sorted by the rest" {
 }
 
 test "an id in a list that it doesn't belong to stops a change instead of getting lost" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = open_sized("/g", Sizes { list_ids: 1 })?
         defer g.close_quiet()
         for i in 0..12 { g.put("n$i", "T")? }
@@ -127,5 +129,57 @@ test "an id in a list that it doesn't belong to stops a change instead of gettin
         let before = [r.value.clone() for r in every_record(g)?]
         for i in 0..12 { assert error_of(try g.put("new$i", "T")) is .Some(.Damaged { what: "id" }) }
         assert [r.value.clone() for r in every_record(g)?] == before
+    }
+}
+
+/// A system that can't give any random bytes.
+priv layer NoRandom: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: n.to_i32() } } }
+
+/// The record with the key for the hash of ids.
+priv fn stored_id_key(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    defer db.close_quiet()
+    db.get("z")? ?? []
+}
+
+priv fn put_id_key(dir: str, value: Option<Vec<u8>>) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    defer db.close_quiet()
+    if value is .Some(bytes) { db.put("z", bytes)? } else { db.delete("z")? }
+}
+
+test "every graph has a key of its own for its ids, and keeps it" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        for dir in ["/a", "/b"] {
+            let g = Graph.open(dir)?
+            defer g.close_quiet()
+            g.apply_all([.Put(Node { id: "n$i" }) for i in 0..300])?
+        }
+        let (a, b) = (stored_id_key("/a")?, stored_id_key("/b")?)
+        assert a.len() == 16 + SEAL && a != b
+        for _ in 0..3 {
+            let g = Graph.open("/a")?
+            defer g.close_quiet()
+            for i in 0..300 { assert find_node(mut g, "n$i")?.is_some() }
+            assert faults_in(mut g)? == ""
+        }
+        assert stored_id_key("/a")? == a
+    }
+}
+
+test "a graph isn't opened without random bytes, and one that lost its key isn't either" {
+    provide { std.sys.MemFs } {
+        let new = provide { NoRandom } { open_error("/new") }
+        assert new == .Some(.NoRandomBytes)
+        provide { std.sys.Random.Fixed } {
+            assert open_error("/g") is .None
+            assert (provide { NoRandom } { open_error("/g") }) == .Some(.NoRandomBytes)
+            assert open_error("/g") is .None
+            let row = stored_id_key("/g")?
+            for value in [Option<Vec<u8>>.None, .Some([]), .Some(row[..row.len() - 1].to_vec()), .Some(sealed_as(b"z", row[1..row.len() - SEAL])), .Some(sealed_as(b"c", row[..row.len() - SEAL]))] {
+                put_id_key("/g", value)?
+                assert open_error("/g") == .Some(.Damaged { what: "key for ids" })
+            }
+        }
     }
 }

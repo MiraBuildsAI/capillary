@@ -8,8 +8,9 @@ priv const VERSION: u64 = 5
 /// no longer used there. So changing the same big node again and again would fill the disk.
 priv fn store_config() -> kv.Config { kv.Config { blob_threshold: 0 } }
 
-/// Fails when the store was made by another version. A new store gets the number of this one.
-priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+/// Fails when the store was made by another version. A new store gets the number of this one, and a key for the hash of
+/// its ids.
+priv fn check_version(mut g: Graph) needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let key = std.bytes.Bytes.new()
     key.push_byte('v')
     let found = std.bytes.Bytes.new()
@@ -18,6 +19,10 @@ priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
         let version = read_count(found.view_of(), mut at)?
         if at != found.len() { fail damaged("version") }
         if version != VERSION { fail .OtherVersion { found: version, needed: VERSION } }
+        key.clear()
+        key.push_byte('z')
+        if !fetch_sealed(mut g, key, "key for ids", mut found)? { fail damaged("key for ids") }
+        g.nodes.id_key = id_key(found.view_of())?
         return
     }
     let is_empty: bool = true
@@ -27,7 +32,23 @@ priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     let value = std.bytes.Bytes.new()
     push_count(mut value, VERSION)
     batch.put(key.view_of(), value.view_of())
+    // Ids get bytes of their own, because everybody who can read the files knows these.
+    let bytes = try { std.sys.Random.bytes(16)? } catch { _ => fail .NoRandomBytes }
+    g.nodes.id_key = id_key(bytes)?
+    key.clear()
+    key.push_byte('z')
+    value.clear()
+    value.push_bytes(bytes)
+    seal(key.view_of(), mut value)
+    batch.put(key.view_of(), value.view_of())
     try { g.db.write_batch(batch)? } catch { e => fail .Storage { cause: e } }
+}
+
+priv fn id_key(bytes: [u8]) -> std.crypto.SipKey fails { Error } {
+    if bytes.len != 16 { fail damaged("key for ids") }
+    let key: [u8; 16] = [0u8; 16]
+    for i in 0..16 { key[i] = bytes[i] }
+    std.crypto.SipKey.from_bytes(key)
 }
 
 /// Reads what is kept in memory for as long as the graph is open: the counters, the kinds of link, what is special
@@ -35,10 +56,10 @@ priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
 /// It doesn't read the nodes, their ids or their links.
 ///
 /// The counters are in one record: the next number for a node and for a kind of link, how many nodes there are, how
-/// many of them have a record of their own because they changed, how many lists of ids there are, a number that
-/// changes which list an id is in, how many records say which pages have links, how many lists of links have a row of
-/// their own because they changed, how many entries wait to go into an index, and how many names and pairs the options for
-/// indexes have. All the others have to agree with it, so nothing can get lost unnoticed.
+/// many of them have a record of their own because they changed, how many lists of ids there are, how many records say
+/// which pages have links, how many lists of links have a row of their own because they changed, how many entries wait to
+/// go into an index, and how many names and pairs the options for indexes have. All the others have to agree with it, so
+/// nothing can get lost unnoticed.
 priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     let key = std.bytes.Bytes.new()
     key.push_byte('c')
@@ -46,13 +67,13 @@ priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     if !fetch_sealed(mut g, key, "counters", mut found)? {
         // Only a graph that never had anything in it has no counters.
         let is_empty: bool = true
-        let _ = try { g.db.scan_each_while(.None, .None, { k, _ => is_empty = k.len == 1 && k[0] == 'v'; is_empty })? } catch { e => fail .Storage { cause: e } }
+        let _ = try { g.db.scan_each_while(.None, .None, { k, _ => is_empty = k.len == 1 && (k[0] == 'v' || k[0] == 'z'); is_empty })? } catch { e => fail .Storage { cause: e } }
         if !is_empty { fail damaged("counters") }
         return
     }
     let at: u64 = 0
-    let counters: [u64; 10] = [0u64; 10]
-    for i in 0..10 { counters[i] = read_count(found.view_of(), mut at)? }
+    let counters: [u64; 9] = [0u64; 9]
+    for i in 0..9 { counters[i] = read_count(found.view_of(), mut at)? }
     let highest = LAST_NUMBER.to_u64()
     if at != found.len() || counters[0] == 0 || counters[0] > highest || counters[1] == 0 || counters[1] > highest { fail damaged("counters") }
     if counters[2] >= counters[0] || counters[3] > counters[2] || counters[4] >= counters[0] || (counters[2] == 0) != (counters[4] == 0) { fail damaged("counters") }
@@ -61,19 +82,18 @@ priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     g.nodes.count = counters[2]
     g.nodes.changed = counters[3]
     g.nodes.held_ids = Vec.filled(counters[4], 0u32)
-    g.nodes.seed = counters[5]
-    g.nodes.links.records = counters[6]
-    g.nodes.links.changed = counters[7]
-    read_options(mut g, counters[9])?
+    g.nodes.links.records = counters[5]
+    g.nodes.links.changed = counters[6]
+    read_options(mut g, counters[8])?
     read_kinds(mut g)?
     read_pages(mut g)?
     read_link_pages(mut g)?
-    read_waiting(mut g, counters[8])?
+    read_waiting(mut g, counters[7])?
 }
 
 /// Reads which entries wait to go into an index.
 priv fn read_waiting(mut g: Graph, count: u64) needs { std.sys.Fs } fails { Error } {
-    let x = Indexes {}
+    let x = no_indexes(g.key)
     let index: Vec<u8> = []
     for tag in [LABEL, PROPERTY, PAIR] {
         each_record(g, everything_in(waiting_tag(tag)), { k, v => try {
@@ -94,7 +114,7 @@ priv fn read_waiting(mut g: Graph, count: u64) needs { std.sys.Fs } fails { Erro
 }
 
 priv fn read_kinds(mut g: Graph) needs { std.sys.Fs } fails { Error } {
-    let kinds = Kinds {}
+    let kinds = no_kinds(g.key)
     each_record(g, everything_in('k'), { k, v => try {
         let at: u64 = 0
         let number = read_count(v, mut at)?

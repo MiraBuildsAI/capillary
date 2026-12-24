@@ -8,9 +8,12 @@ namespace capillary
 /// An open graph. One program can hold a folder open at a time.
 pub linear struct Graph {
     priv db: kv.KvDb
-    priv nodes: Nodes = Nodes {}
-    priv kinds: Kinds = Kinds {}
-    priv labels: Labels = Labels {}
+    priv nodes: Nodes
+    priv kinds: Kinds
+    priv labels: Labels
+    /// For the hash of everything that comes from outside and is looked for in memory. It's another one each time a graph
+    /// is opened, so nobody can choose names or values that all have the same hash.
+    priv key: std.crypto.SipKey
     /// The numbers that the next new node and the next new kind of link get.
     priv next_node: u32 = 1
     priv next_kind: u32 = 1
@@ -134,14 +137,19 @@ pub struct OpenOptions {
 /// Nodes and links are read when something first asks about them, and then they stay in memory, up to the limit in the
 /// options. Which nodes have a label is kept there too, from the first question about that label on. That takes one
 /// bit for each node, and at most 64 MB for all labels.
-pub fn Graph.open(dir: str, options: OpenOptions = OpenOptions {}) -> Graph needs { std.sys.Fs } fails { Error } {
+///
+/// Random bytes keep people who choose ids or values from making them all land in one place, where looking for one would
+/// take long. `std.sys.Host` has them. A program that keeps a graph in memory with `std.sys.MemFs` also has to provide
+/// `std.sys.Random.Live`, or `std.sys.Random.Fixed` in a test that should do the same each time.
+pub fn Graph.open(dir: str, options: OpenOptions = OpenOptions {}) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
     open_graph(dir, store_config(), Sizes { memory: options.memory })?
 }
 
-priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { std.sys.Fs } fails { Error } {
+priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail .NoRandomBytes }
     // Mapped files make looking up one record several times faster. They never change once written.
     let db = try { kv.KvDb.open_mapped(dir, config)? } catch { e => fail .Storage { cause: e } }
-    let g = Graph { db: move db, sizes: sizes.clone(), nodes: Nodes { limit: sizes.memory } }
+    let g = Graph { db: move db, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
     g.log = g.db.stats().wal_id
     g.settled = g.db.stats().mem_entries == 0
     try {

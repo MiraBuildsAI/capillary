@@ -34,12 +34,12 @@ pub fn Graph.save_json(mut g: Graph, path: str) needs { std.sys.Fs } fails { Err
 /// Fails with `BadName` for a label that contains `;`, which separates labels in a cell.
 /// `Graph.save_json` can save those.
 pub fn Graph.save_nodes(mut g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
-    let names: Set<str> = Set.new()
+    let names = std.SecureMap.with_key<str, ()>(g.key)
     each_node(mut g, { n => try {
         note_columns(mut names, n.props)
         for label in n.labels { if label.contains(";") { fail .BadName { name: label.clone() } } }
     } })?
-    let columns = Columns.new(names)
+    let columns = Columns.new(g.key, names.keys_view())
     let file = create(path)?
     let out = std.bytes.Bytes.new()
     out.push_str("id,labels")
@@ -62,14 +62,14 @@ pub fn Graph.save_nodes(mut g: Graph, path: str) needs { std.sys.Fs } fails { Er
 /// Saves the links to a CSV file, with one column for each property. There's a column `number` when some link has one that
 /// isn't 0.
 pub fn Graph.save_links(mut g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
-    let names: Set<str> = Set.new()
+    let names = std.SecureMap.with_key<str, ()>(g.key)
     let has_numbers: bool = false
     each_link(mut g, { l =>
         note_columns(mut names, l.props)
         has_numbers = has_numbers || l.number > 0
         .Ok(())
     })?
-    let columns = Columns.new(names)
+    let columns = Columns.new(g.key, names.keys_view())
     let file = create(path)?
     let out = std.bytes.Bytes.new()
     out.push_str(if has_numbers { "from,kind,to,number" } else { "from,kind,to" })
@@ -317,21 +317,20 @@ priv fn prop_column_name(name: str, kind: Kind) -> str {
     }
 }
 
-priv fn note_columns(mut names: Set<str>, props: [Prop]) {
-    for p in props { let _ = names.insert(prop_column_name(p.name, kind_of(p.value))) }
+priv fn note_columns(mut names: std.SecureMap<str, ()>, props: [Prop]) {
+    for p in props { names.insert(prop_column_name(p.name, kind_of(p.value)), ()) }
 }
 
 /// The property columns of a CSV file, sorted by name.
 priv struct Columns {
     priv names: Vec<str>
-    priv place: Map<str, u64>
+    priv place: std.SecureMap<str, u64>
     /// For the row being written, which property goes in each column, counted from 1. 0 is an empty cell.
     priv row: Vec<u64>
 }
 
-priv fn Columns.new(found: Set<str>) -> Columns {
-    let c = Columns { names: [], place: Map.new(), row: [] }
-    for name in found.items_view() { c.names.push(name.clone()) }
+priv fn Columns.new(key: std.crypto.SipKey, found: [str]) -> Columns {
+    let c = Columns { names: [name.clone() for name in found], place: std.SecureMap.with_key(key), row: [] }
     c.names.sort()
     for i in 0..c.names.len() {
         c.place.insert(c.names[i].clone(), i)
@@ -350,7 +349,7 @@ priv fn Columns.write_names(c: Columns, mut out: std.bytes.Bytes) {
 
 priv fn Columns.write_row(mut c: Columns, mut out: std.bytes.Bytes, props: [Prop]) {
     for i in 0..props.len {
-        if c.place.lookup(prop_column_name(props[i].name, kind_of(props[i].value))) is .Some(at) { c.row[at] = i + 1 }
+        if c.place.get_cloned(prop_column_name(props[i].name, kind_of(props[i].value))) is .Some(at) { c.row[at] = i + 1 }
     }
     for i in 0..c.row.len() {
         out.push_byte(',')
