@@ -8,9 +8,8 @@
 /// small moves into the one after it.
 namespace capillary
 
-/// One link to put into a list or to take out. Sorts by kind, then by the node whose list it is, then by the other end, and
-/// then in the order they came.
-@derive(Copy, Eq, Ord)
+/// One link to put into a list or to take out.
+@derive(Copy)
 priv struct Edit {
     /// The kind and the node.
     priv list: u64
@@ -37,6 +36,45 @@ priv fn turned_edit(e: Edit) -> Edit {
     let kind = e.list & 0xffff_ffff_0000_0000
     Edit { list: kind | (e.link >> 32), link: ((e.list & 0xffff_ffff) << 32) | (e.link & 0xffff_ffff) }
 }
+
+/// The parts of a change that say where it belongs, from the least important one to the most important.
+priv const OTHER_END: u64 = 0
+priv const LIST_NODE: u64 = 1
+priv const LIST_KIND: u64 = 2
+
+/// Puts changes in the order of their kinds, then of the nodes whose lists these are, and then of the other ends. Those to
+/// the same link stay in the order they came.
+///
+/// That's one pass for each part, and every pass keeps the order that the ones before it made. Most of them have nothing to
+/// do, because links usually come in some order. So this takes a third of the time of comparing two changes at once.
+priv fn sort_changes(mut edits: Vec<Edit>) {
+    let order: Vec<u64> = []
+    let sorted: Vec<Edit> = []
+    sort_by_part(mut edits, mut order, mut sorted, OTHER_END)
+    sort_by_part(mut edits, mut order, mut sorted, LIST_NODE)
+    sort_by_part(mut edits, mut order, mut sorted, LIST_KIND)
+}
+
+@inline(always)
+priv fn sort_by_part(mut edits: Vec<Edit>, mut order: Vec<u64>, mut sorted: Vec<Edit>, part: u64) {
+    let last: u32 = 0
+    let is_sorted = for e in edits {
+        if part_of(e, part) < last { break false }
+        last = part_of(e, part)
+    } else { true }
+    if is_sorted { return }
+    order.clear()
+    order.reserve(edits.len())
+    for i in 0..edits.len() { order.push(part_of(edits[i], part).to_u64() << 32 | i) }
+    order.sort_u64()
+    sorted.clear()
+    sorted.reserve(edits.len())
+    for o in order { sorted.push(edits[o & 0xffff_ffff]) }
+    std.mem.swap(mut edits, mut sorted)
+}
+
+@inline(always)
+priv fn part_of(e: Edit, part: u64) -> u32 { if part == OTHER_END { other_in(e) } else if part == LIST_NODE { node_in(e).number } else { (e.list >> 32).to_u32() } }
 
 /// What happens to one link. `from` is where its new properties are, with their size, or [[GONE]] for every link to
 /// that node.
@@ -350,6 +388,11 @@ priv fn link_of(table: u64, node: NodeRef, other: u32, number: u64) -> LinkRef {
 /// Adds the properties of a new link in the form that they have in a row, and returns whether some of them are too long
 /// for that. The end where the link starts writes those.
 priv fn add_raw(mut b: Builder, s: Sizes, table: u64, node: NodeRef, new: NewLink, props: [u8]) -> bool fails { Error } {
+    // All of them together are too short for one of them to be long.
+    if props.len <= std.num.min(s.long_prop, s.big_link) {
+        b.work.src.push_bytes(props)
+        return false
+    }
     let bytes: u64 = 0
     let has_long: bool = false
     let at: u64 = 0
