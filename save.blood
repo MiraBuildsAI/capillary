@@ -10,15 +10,15 @@ namespace capillary
 priv const SAVE_BYTES: u64 = 65_536
 
 /// Saves everything to one JSON lines file, nodes first, in the order they were added to the graph.
-pub fn Graph.save_json(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
+pub fn Graph.save_json(mut g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
     let file = create(path)?
     let out = std.bytes.Bytes.new()
     try {
-        each_node(g, { n => try {
+        each_node(mut g, { n => try {
             json_node(mut out, n)
             write_ready(file, path, mut out)?
         } })?
-        each_link(g, { l => try {
+        each_link(mut g, { l => try {
             json_link(mut out, l)
             write_ready(file, path, mut out)?
         } })?
@@ -33,9 +33,9 @@ pub fn Graph.save_json(g: Graph, path: str) needs { std.sys.Fs } fails { Error }
 ///
 /// Fails with `BadName` for a label that contains `;`, which separates labels in a cell.
 /// `Graph.save_json` can save those.
-pub fn Graph.save_nodes(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
+pub fn Graph.save_nodes(mut g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
     let names: Set<str> = Set.new()
-    each_node(g, { n => try {
+    each_node(mut g, { n => try {
         note_columns(mut names, n.props)
         for label in n.labels { if label.contains(";") { fail .BadName { name: label.clone() } } }
     } })?
@@ -45,7 +45,7 @@ pub fn Graph.save_nodes(g: Graph, path: str) needs { std.sys.Fs } fails { Error 
     out.push_str("id,labels")
     columns.write_names(mut out)
     try {
-        each_node(g, { n => try {
+        each_node(mut g, { n => try {
             csv_cell(mut out, n.id)
             out.push_byte(',')
             if !n.labels.is_empty() { csv_cell(mut out, std.text.join(n.labels, ";")) }
@@ -60,16 +60,16 @@ pub fn Graph.save_nodes(g: Graph, path: str) needs { std.sys.Fs } fails { Error 
 }
 
 /// Saves the links to a CSV file, with one column for each property.
-pub fn Graph.save_links(g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
+pub fn Graph.save_links(mut g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
     let names: Set<str> = Set.new()
-    each_link(g, { l => note_columns(mut names, l.props); .Ok(()) })?
+    each_link(mut g, { l => note_columns(mut names, l.props); .Ok(()) })?
     let columns = Columns.new(names)
     let file = create(path)?
     let out = std.bytes.Bytes.new()
     out.push_str("from,kind,to")
     columns.write_names(mut out)
     try {
-        each_link(g, { l => try {
+        each_link(mut g, { l => try {
             csv_cell(mut out, l.from)
             out.push_byte(',')
             csv_cell(mut out, l.kind)
@@ -85,29 +85,45 @@ pub fn Graph.save_links(g: Graph, path: str) needs { std.sys.Fs } fails { Error 
     finish_file(move file, path, out)?
 }
 
-/// Visits every node, until a visit fails.
-priv fn each_node(g: Graph, visit: Node -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
-    let n: u64 = 0
-    each_record(g, all_nodes(), { k, v => try {
-        visit(to_node(id_of(g, node_in(k)?)?, v)?)?
-        n += 1
-    } })?
-    if n != g.ids.nodes { fail damaged("node") }
+/// Visits every node, until a visit fails. It also fails when a node can't be found by its id, because then
+/// loading the file would make another graph.
+priv fn each_node(mut g: Graph, visit: Node -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    let next: u64 = 0
+    let hits: Vec<Hit> = []
+    let records = Records {}
+    while next != std.u64.MAX {
+        hits.clear()
+        clear_records(mut records)
+        let n = next_records(mut g, mut next, g.sizes.batch, whole_node(), g.sizes.bytes, mut hits, mut records)?
+        for i in 0..n {
+            let node = to_node(record(records, i))?
+            if find_node(mut g, node.id, true)? != .Some(hits[i].node) { fail damaged("id") }
+            visit(node)?
+        }
+    }
 }
 
 /// Visits every link, in order of where it starts, until a visit fails.
-priv fn each_link(g: Graph, visit: Link -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+priv fn each_link(mut g: Graph, visit: Link -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    let all = all_links()
+    let props = PropsPiece {}
     let bytes = std.bytes.Bytes.new()
-    each_piece(g) { from, kind, others, props => try {
-        let l = Link { from: id_of(g, from)?, kind: kind_name(g, kind)?, to: "" }
-        for to in others {
-            bytes.clear()
-            l.to = id_of(g, to)?
-            if !next_props(mut props, mut bytes)? { fail damaged("link") }
-            l.props = link_props(bytes.view_of())?
-            visit(l)?
+    while next_waiting(g, mut all)? {
+        let to = names_of(mut g, all.numbers, true)?
+        let from = names_of(mut g, [p.key.node for p in all.pieces], true)?
+        for i in 0..all.pieces.len() {
+            let p = all.pieces[i]
+            open_waiting(g, mut all, p, mut props)?
+            let l = Link { from: text_of(name_at(from, i)?)?, kind: kind_name(g, p.key.kind)?, to: "" }
+            for k in p.from..p.to {
+                bytes.clear()
+                l.to = text_of(name_at(to, k)?)?
+                if !next_props(mut props, mut bytes)? { fail damaged("link") }
+                l.props = link_props(bytes.view_of())?
+                visit(l)?
+            }
         }
-    } }?
+    }
 }
 
 priv fn create(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Error } {

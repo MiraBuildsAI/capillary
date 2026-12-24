@@ -1,73 +1,102 @@
 namespace capillary
 
-/// Ids that are close to the length where they no longer fit in a page's entry, and much longer ones.
+/// Short ids and long ones.
 priv fn draw_id(mut t: std.Tape) -> str {
-    let lengths: Vec<u64> = [1, 2, 14, 15, 16, 17, 127, 128, 1000]
+    let lengths: Vec<u64> = [1, 1, 2, 8, 127, 128, 1000]
     "${"x".repeat(choose(mut t, lengths) - 1)}${t.pick(10)}"
 }
 
-/// Adds and drops ids, and looks up all of them each time.
-priv fn random_ids(mut t: std.Tape) -> str {
-    let ids = Ids {}
+/// Adds and removes nodes, and looks up all of them each time.
+priv fn random_ids(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error } {
+    let sizes = Sizes { list_ids: 1 + t.pick(12), direct: t.pick(3), page_bits: t.pick(6), memory: choose(mut t, [0u64, 50_000, 128_000_000]) }
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    // Another seed puts them into other lists.
+    g.nodes.seed = t.pick(3)
     let model: Map<str, u32> = Map.new()
-    let next: u32 = 1
-    for _ in 0..60 {
-        let id = draw_id(mut t)
-        if model.lookup(id) is .Some(number) {
-            drop_id(mut ids, NodeRef { number })
-            let _ = model.remove(id)
-            if find_id(ids, id) is .Some(_) || id_bytes(ids, NodeRef { number }).len > 0 { return "$id is still there" }
-        } else {
-            // Often far away from the one before, on another page.
-            next += if t.pick(4) == 0 { t.pick(3000).to_u32() } else { 1 }
-            add_id(mut ids, NodeRef { number: next }, id)
-            model.insert(id, next)
+    for _ in 0..20 {
+        let changes: Vec<Change> = []
+        for _ in 0..=t.pick(6) {
+            let id = draw_id(mut t)
+            if model.remove(id) is .Some(_) { changes.push(.Remove { id }) } else {
+                model.insert(id.clone(), 0)
+                changes.push(.Put(Node { id }))
+            }
         }
-        if ids.nodes != model.len() { return "${ids.nodes} ids instead of ${model.len()}" }
+        let before = g.nodes.held_ids.len()
+        g.apply_all(changes)?
+        let lists = g.nodes.held_ids.len()
+        if g.nodes.count != model.len() { return "${g.nodes.count} ids instead of ${model.len()}" }
+        if lists < before && lists > 0 || lists * sizes.list_ids < model.len() { return "$lists lists for ${model.len()} ids, and $before before" }
         for known in model.keys_view() {
-            let number = model.lookup(known) ?? 0
-            if find_id(ids, known) != .Some(NodeRef { number }) { return "$known isn't found" }
-            if !std.bytes.eq(id_bytes(ids, NodeRef { number }), known) { return "$number isn't $known" }
+            let .Some(node) = find_node(mut g, known)? else { return "$known isn't found" }
+            if id_of(mut g, node)? != known { return "${node.number} isn't $known" }
         }
+        for i in 0..10 { if !model.contains("$i") && find_node(mut g, "$i")? is .Some(_) { return "$i is still there" } }
+        let wrong = faults_in(mut g)?
+        if !wrong.is_empty() { return wrong }
     }
-    for number in model.values_view() { drop_id(mut ids, NodeRef { number }) }
-    for page in ids.pages { if page.bytes.len() > 0 { return "an empty page still takes memory" } }
-    if ids.slots.any({ slot => slot != 0 }) { "a slot is still taken" } else { "" }
+    let all: Vec<Change> = [.Remove { id: id.clone() } for id in model.keys_view()]
+    g.apply_all(all)?
+    if tags_in(g)? == "cev" || tags_in(g)? == "cv" { "" } else { "left: ${tags_in(g)?}" }
 }
 
 test "ids are found by number and numbers by id, whatever comes and goes" {
-    let proof = verify.check(name: "random_ids", seed: 20261223, trials: 200, shrink_replays: 300) { mut t => is_fine(.Ok(random_ids(mut t))) }
+    let proof = verify.check(name: "random_ids", seed: 20261223, trials: 60, shrink_replays: 100) { mut t => provide { std.sys.MemFs } { is_fine(try random_ids(mut t)) } }
     proof.assert_ok()
 }
 
-test "ids that come and go over and over don't fill the memory" {
-    let ids = Ids {}
-    let long = "x".repeat(1000)
-    add_id(mut ids, NodeRef { number: 1 }, "stays")
-    for i in 2u32..1000 {
-        add_id(mut ids, NodeRef { number: i }, "$long$i")
-        drop_id(mut ids, NodeRef { number: i })
+test "a list can have more bytes than fit in two for where each ends" {
+    provide { std.sys.MemFs } {
+        let g = open_sized("/g", Sizes { list_ids: 100, block_bytes: 1_000_000 })?
+        defer g.close_quiet()
+        let long = "x".repeat(1000)
+        let changes: Vec<Change> = [.Put(Node { id: "$long$i" }) for i in 0..90]
+        g.apply_all(changes)?
+        assert g.nodes.held_ids.len() == 1 && faults_in(mut g)? == ""
+        g.put("one more", "T")?
+        for i in 0..90 { assert number_of(mut g, "$long$i")? > 0 && g.node("$long$i")?.is_some() }
+        assert faults_in(mut g)? == ""
     }
-    assert find_id(ids, "stays") == .Some(NodeRef { number: 1 })
-    assert ids.pages[0].bytes.len() < 40_000 && ids.slots.len() <= 16
+}
+
+test "a list is found for every hash, and new lists only take from the one that is cut" {
+    for lists in 1..200 {
+        for i in 0..50 {
+            let check = check_of(0, "$i")
+            let (now, next) = (list_of(check, lists), list_of(check, lists + 1))
+            assert now.to_u64() < lists && (next == now || next.to_u64() == lists && now == list_of(lists.to_u32(), lists))
+        }
+    }
 }
 
 test "going past nodes counts only those that are there" {
-    let ids = Ids {}
-    for i in 1u32..4000 { add_id(mut ids, NodeRef { number: i }, "n$i") }
-    // The first page starts with 1, the second has no gaps, and nothing is left of the last one but its end.
-    for i in 3072u32..3990 { drop_id(mut ids, NodeRef { number: i }) }
-    drop_id(mut ids, NodeRef { number: 500 })
-    let there: Vec<u32> = []
-    for i in 0u32..4096 { if is_node(ids, NodeRef { number: i }) { there.push(i) } }
-    for from in [0u32, 1, 499, 500, 501, 1023, 1024, 1025, 2000, 2047, 2048, 3071, 3072, 3989, 3990, 3999, 4000] {
-        for max in [0u64, 1, 2, 23, 24, 48, 499, 1022, 1023, 1024, 1025, 2047, 2048, 3000, 4000] {
-            // The next one that isn't gone past, or a gap right before it.
-            let left = there.filter({ i => i >= from })
-            let got = after_nodes(ids, from, max)
-            let passed = if got is .Some(to) { left.count({ i => i < to }) } else { left.len() }
-            assert passed == std.num.min(max, left.len())
-            if left.len() > max { assert got is .Some(_) }
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let all: Vec<Change> = [.Put(Node { id: "n$i" }) for i in 1..4000]
+        g.apply_all(all)?
+        // The first page starts with 1, the second has no gaps, and nothing is left of the last one but its end.
+        let some: Vec<Change> = [.Remove { id: "n$i" } for i in 3073..3990]
+        some.push(.Remove { id: "n500" })
+        g.apply_all(some)?
+        let there: Vec<u32> = []
+        for i in 0u32..4096 { if is_node(g, NodeRef { number: i }) { there.push(i) } }
+        assert there.len() == 3999 - some.len() && g.nodes.count == there.len()
+        for from in [0u32, 1, 499, 500, 501, 1024, 1025, 1026, 2000, 2048, 2049, 3072, 3073, 3989, 3990, 3999, 4000] {
+            for max in [0u64, 1, 2, 23, 24, 48, 499, 1023, 1024, 1025, 2047, 2048, 3000, 4000] {
+                // The next one that isn't gone past, or a gap right before it.
+                let left = there.filter({ i => i >= from })
+                let got = after_nodes(g, from, max)
+                let passed = if got is .Some(to) { left.count({ i => i < to }) } else { left.len() }
+                assert passed == std.num.min(max, left.len())
+                if left.len() > max { assert got is .Some(_) }
+                let hits: Vec<Hit> = []
+                let next = from.to_u64()
+                assert next_numbers(g, mut next, max, mut hits) == passed && hits.len() == passed
+                for i in 0..passed { assert hits[i].node.number == left[i] }
+                if left.len() > max { assert next <= left[max].to_u64() } else { assert next == std.u64.MAX }
+            }
         }
     }
 }

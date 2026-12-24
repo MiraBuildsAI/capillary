@@ -121,13 +121,22 @@ priv fn add_rows(mut work: Work, mut a: Groups, out: Output, rows: u64) fails { 
 }
 
 /// Makes a row of each group.
-priv fn groups_to_rows(g: Graph, out: Output, mut work: Work, mut a: Answer) needs { Patience } fails { Error } {
+priv fn groups_to_rows(mut g: Graph, out: Output, mut work: Work, mut a: Answer) needs { std.sys.Fs, Patience } fails { Error } {
     let groups = std.mem.replace(mut a.groups, Groups {})
     // Counting nothing at all still gives a row, which says 0.
     if groups.len == 0 && out.end > 0 && out.keyed == 0 { add_rows(mut work, mut groups, out, 0)? }
     let row = OpenRow {}
     let t: u64 = 0
+    // The ids that the next groups need, and how many of those were used.
+    let names = Names {}
+    let named: u64 = 0
+    let held: u64 = 0
     for at in 0..groups.len {
+        if out.keyed > 0 && at % g.sizes.batch == 0 {
+            names = names_of(mut g, nodes_in_groups(out, groups, at, std.num.min(at + g.sizes.batch, groups.len))?, is_most(g, groups.len))?
+            named = 0
+            hold_most(mut work, mut held, names.records.bytes.len())?
+        }
         clear_records(mut row.cells)
         row.key.clear()
         let key: [u8] = if out.keyed == 0 { b"" } else { record(groups.keys.keys, at) }
@@ -142,7 +151,7 @@ priv fn groups_to_rows(g: Graph, out: Output, mut work: Work, mut a: Answer) nee
             } else if groups.others.get_view(at * out.parts.len() + i) is .Some(other) {
                 skip_value(key, mut from)?
                 add_record(mut row.cells, other.view_of())
-            } else { add_key_cell(g, mut row.cells, out.parts[i].field, key, mut from)? }
+            } else { add_key_cell(mut row.cells, out.parts[i].field, key, mut from, names, mut named)? }
             row_grew(mut work, mut row, before)?
         }
         push_order(mut work, out.order, mut row)?
@@ -151,14 +160,34 @@ priv fn groups_to_rows(g: Graph, out: Output, mut work: Work, mut a: Answer) nee
         row_grew(mut work, mut row, before)?
         keep(out, mut work, mut a, row, "", 1)?
     }
+    free(mut work, held)
+}
+
+/// The nodes in the keys of some groups, from the first to the last.
+priv fn nodes_in_groups(out: Output, groups: Groups, first: u64, last: u64) -> Vec<NodeRef> fails { Error } {
+    let nodes: Vec<NodeRef> = []
+    if !out.parts.any({ p => p.tally is .None && p.field is .Id | .From | .To }) { return nodes }
+    for at in first..last {
+        let key = record(groups.keys.keys, at)
+        let from: u64 = 0
+        for p in out.parts {
+            if p.tally is .Some(_) { continue }
+            if p.field is .Id | .From | .To {
+                nodes.push(NodeRef { number: std.bytes.load_u32_le(key, from) })
+                from += 4
+            } else if key[from] == MISSING { from += 1 } else { skip_value(key, mut from)? }
+        }
+    }
+    nodes
 }
 
 /// Adds the cell that is at `from` in the key of a group.
-priv fn add_key_cell(g: Graph, mut cells: Records, field: Field, key: [u8], mut from: u64) fails { Error } {
+priv fn add_key_cell(mut cells: Records, field: Field, key: [u8], mut from: u64, names: Names, mut named: u64) fails { Error } {
     let start = from
     if field is .Id | .From | .To {
         from += 4
-        push_id_cell(g, mut cells.bytes, NodeRef { number: std.bytes.load_u32_le(key, start) })?
+        push_text(mut cells.bytes, name_at(names, named)?)
+        named += 1
         cells.ends.push(cells.bytes.len())
     } else if key[start] == MISSING {
         from += 1

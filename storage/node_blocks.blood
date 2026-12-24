@@ -1,0 +1,264 @@
+/// A block holds a stretch of nodes with their ids, labels and properties:
+///
+/// ```text
+/// slots           how many numbers it has room for, up to its highest node
+/// sets            the different sets of labels, each as its length and the labels
+/// shapes          the different orders of properties, each as its length and the places of the strips
+/// names           how many properties there are
+/// lines           what each strip looks like: the sets, the shapes, the ids, and then each property
+/// data            the strips themselves
+/// ```
+///
+/// A slot is the place of a number in the block. The strip of the shapes says what is there:
+///
+/// ```text
+/// 0               no node
+/// 1               a big node, which has a record of its own. Only its id is here
+/// 2 and more      a node, and its shape is this minus 2
+/// ```
+namespace capillary
+
+priv const NO_NODE: u64 = 0
+priv const BIG_NODE: u64 = 1
+priv const SHAPES: u64 = 2
+
+/// The places of the strips that every block has. Those of the properties come after them.
+priv const SET_STRIP: u64 = 0
+priv const SHAPE_STRIP: u64 = 1
+priv const ID_STRIP: u64 = 2
+priv const NAMED: u64 = 3
+
+/// What a block says before its data.
+priv struct NodeBlock {
+    priv slots: u64 = 0
+    /// Where the labels of each set are.
+    priv sets: Vec<Span> = []
+    /// Which part of `order` belongs to each shape.
+    priv shapes: Vec<Span> = []
+    /// The places of the strips, for one shape after the other.
+    priv order: Vec<u32> = []
+    priv strips: Vec<Strip> = []
+    /// Where the values are that strips refer to by a code.
+    priv listed: Vec<Span> = []
+}
+
+/// Where to find the rest of a node.
+@derive(Copy, Eq)
+priv enum Rest {
+    /// Nothing is missing.
+    Here
+    /// Some values are in records of their own.
+    LongValues
+    /// The node is big, so all of it is in a record of its own. Nothing was added.
+    OwnRecord
+}
+
+/// Reads the head of a block into `b`, and checks that all of its strips are inside it.
+priv fn read_block(block: [u8], mut b: NodeBlock) fails { Error } {
+    b.sets.clear()
+    b.shapes.clear()
+    b.order.clear()
+    b.strips.clear()
+    b.listed.clear()
+    let at: u64 = 0
+    b.slots = read_count(block, mut at)?
+    if b.slots == 0 || b.slots > std.u32.MAX.to_u64() { fail damaged("node") }
+    for _ in 0..read_count(block, mut at)? {
+        let len = read_sized(block, mut at)?.len
+        b.sets.push(Span { from: at - len, to: at })
+    }
+    let highest: u64 = 0
+    for _ in 0..read_count(block, mut at)? {
+        let from = b.order.len()
+        for _ in 0..read_count(block, mut at)? {
+            let place = read_count(block, mut at)?
+            if place > block.len { fail damaged("node") }
+            highest = std.num.max(highest, place + 1)
+            b.order.push((place + NAMED).to_u32())
+        }
+        b.shapes.push(Span { from, to: b.order.len() })
+    }
+    let names = read_count(block, mut at)?
+    if highest > names || names > block.len { fail damaged("node") }
+    for i in 0..names + NAMED { b.strips.push(read_strip(block, mut at, b.slots, i >= NAMED, mut b.listed)?) }
+    if b.strips[SET_STRIP].form != NUMBERS || b.strips[SHAPE_STRIP].form != NUMBERS || b.strips[ID_STRIP].form != TEXTS { fail damaged("node") }
+    for s in mut b.strips { place_strip(mut s, block, b.slots, mut at)? }
+    if at != block.len { fail damaged("node") }
+}
+
+/// Which strips of properties are needed, one answer for each.
+priv fn pick_strips(block: [u8], b: NodeBlock, w: Parts, mut picks: Vec<bool>) fails { Error } {
+    picks.clear()
+    for s in b.strips {
+        if w.all || s.name.to == 0 || w.names.is_empty() {
+            picks.push(w.all)
+            continue
+        }
+        let at = s.name.from
+        let name = read_sized(block, mut at)?
+        picks.push(w.names.any({ n => std.bytes.eq(n, name) }))
+    }
+}
+
+/// What the strip of the shapes says about a slot.
+@inline
+priv fn shape_at(block: [u8], b: NodeBlock, slot: u64) -> u64 {
+    if slot >= b.slots { return NO_NODE }
+    let s: view Strip = b.strips[SHAPE_STRIP]
+    s.low.wrapping_add(packed_number(block, s.at, s.width, slot))
+}
+
+@inline
+priv fn id_at(block: [u8], b: NodeBlock, slot: u64) -> [u8] from { block } fails { Error } {
+    let s: view Strip = b.strips[ID_STRIP]
+    if slot >= b.slots { fail damaged("node") }
+    let id = value_at(block, s.at, s, slot)?
+    if id.len == 0 { fail damaged("node") }
+    id
+}
+
+/// Adds the record of a node with nothing but its id.
+@inline
+priv fn push_only_id(mut out: std.bytes.Bytes, block: [u8], b: NodeBlock, slot: u64) fails { Error } {
+    if shape_at(block, b, slot) == NO_NODE { fail damaged("node") }
+    push_sized(mut out, id_at(block, b, slot)?)
+    out.push_byte(0)
+}
+
+/// Adds the record of a node with only the parts that somebody needs. A long value is only marked there.
+priv fn push_slot(mut out: std.bytes.Bytes, block: [u8], b: NodeBlock, w: Parts, picks: [bool], slot: u64) -> Rest fails { Error } {
+    let shape = shape_at(block, b, slot)
+    if shape == NO_NODE { fail damaged("node") }
+    if shape == BIG_NODE && needs_more(w) { return .OwnRecord }
+    if w.id { push_sized(mut out, id_at(block, b, slot)?) } else { out.push_byte(0) }
+    if shape == BIG_NODE {
+        out.push_byte(0)
+        return .Here
+    }
+    if shape - SHAPES >= b.shapes.len() { fail damaged("node") }
+    if w.labels {
+        let s: view Strip = b.strips[SET_STRIP]
+        let set = s.low.wrapping_add(packed_number(block, s.at, s.width, slot))
+        if set >= b.sets.len() { fail damaged("node") }
+        push_sized(mut out, block[b.sets[set].from..b.sets[set].to])
+    } else { out.push_byte(0) }
+    let rest: Rest = .Here
+    let order = b.shapes[shape - SHAPES]
+    for i in order.from..order.to {
+        let place = b.order[i].to_u64()
+        if !picks[place] { continue }
+        let s: view Strip = b.strips[place]
+        out.push_bytes(block[s.name.from..s.name.to])
+        let at = out.len()
+        push_from_strip(mut out, block, s, b.listed, b.slots, slot)?
+        if out.view_of()[at] == LONG { rest = .LongValues }
+    }
+    rest
+}
+
+/// A node that goes into a block, and where its record is. A big one has only its id there.
+@derive(Copy)
+priv struct InBlock { priv slot: u32, priv from: u32, priv to: u32, priv is_big: bool }
+
+/// Everything that is needed to put blocks together, kept so that the next one can use the same memory.
+priv struct BlockWriter {
+    priv strips: StripWriter = StripWriter {}
+    priv sets: Pieces = Pieces {}
+    priv shapes: Pieces = Pieces {}
+    /// The shape of every node as it will be in the block.
+    priv orders: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The place of each property, and where its values are. Only the first `names.len()` are in use.
+    priv names: Pieces = Pieces {}
+    priv cells: Vec<Vec<Cell>> = []
+    priv ids: Vec<Cell> = []
+    /// The set and the shape for each slot.
+    priv set_codes: Vec<u64> = []
+    priv shape_codes: Vec<u64> = []
+}
+
+/// Puts a block together from nodes in the order of their slots, and adds it to `out`. There has to be at least one.
+priv fn push_block(mut w: BlockWriter, src: [u8], entries: [InBlock], mut out: std.bytes.Bytes) fails { Error } {
+    let slots = entries[entries.len - 1].slot.to_u64() + 1
+    clear_pieces(mut w.sets)
+    clear_pieces(mut w.shapes)
+    clear_pieces(mut w.names)
+    w.orders.clear()
+    w.ids.clear()
+    w.set_codes.clear()
+    w.shape_codes.clear()
+    w.strips.lines.clear()
+    w.strips.data.clear()
+    for e in entries {
+        for _ in w.shape_codes.len()..e.slot.to_u64() {
+            w.set_codes.push(0)
+            w.shape_codes.push(NO_NODE)
+        }
+        add_entry_cells(mut w, src, e)?
+    }
+    add_numbers(mut w.strips, w.set_codes)
+    add_numbers(mut w.strips, w.shape_codes)
+    add_texts(mut w.strips, src, w.ids, slots)
+    for i in 0..w.names.spans.len() {
+        let name = w.names.spans[i]
+        push_sized(mut w.strips.lines, src[name.from..name.to])
+        add_strip(mut w.strips, src, w.cells[i], slots)?
+    }
+    push_count(mut out, slots)
+    push_count(mut out, w.sets.spans.len())
+    for s in w.sets.spans { push_sized(mut out, src[s.from..s.to]) }
+    push_count(mut out, w.shapes.spans.len())
+    for s in w.shapes.spans { out.push_bytes(w.orders.view_range(s.from, s.to)) }
+    push_count(mut out, w.names.spans.len())
+    out.push_bytes(w.strips.lines.view_of())
+    out.push_bytes(w.strips.data.view_of())
+}
+
+/// Notes where the parts of a node are.
+priv fn add_entry_cells(mut w: BlockWriter, src: [u8], e: InBlock) fails { Error } {
+    let record = src[0..e.to.to_u64()]
+    let at = e.from.to_u64()
+    let id = read_sized(record, mut at)?.len
+    w.ids.push(Cell { slot: e.slot, from: (at - id).to_u32(), to: at.to_u32() })
+    if e.is_big {
+        w.set_codes.push(0)
+        w.shape_codes.push(BIG_NODE)
+        return
+    }
+    let labels = read_sized(record, mut at)?.len
+    w.set_codes.push(place_of_piece(mut w.sets, src, at - labels, at))
+    // How many properties it has comes first, but that's only known at the end. So it's counted before.
+    let from = w.orders.len()
+    let count: u64 = 0
+    let ahead = at
+    while ahead < record.len {
+        let _ = read_sized(record, mut ahead)?
+        step_over_raw(record, mut ahead)?
+        count += 1
+    }
+    push_count(mut w.orders, count)
+    for _ in 0..count {
+        let name = read_sized(record, mut at)?.len
+        let place = place_of_piece(mut w.names, src, at - name, at)
+        if place == w.cells.len() { w.cells.push([]) }
+        if w.names.spans[place].from == at - name { w.cells[place].clear() }
+        push_count(mut w.orders, place)
+        let value = at
+        step_over_raw(record, mut at)?
+        w.cells[place].push(Cell { slot: e.slot, from: value.to_u32(), to: at.to_u32() })
+    }
+    let shape = place_of_piece(mut w.shapes, w.orders.view_of(), from, w.orders.len())
+    // Only the first of the same ones is needed.
+    if w.shapes.spans[shape].from != from { w.orders.truncate(from) }
+    w.shape_codes.push(shape + SHAPES)
+}
+
+/// Moves `at` past a stored value, which may be only the mark of a long one.
+@inline
+priv fn step_over_raw(src: [u8], mut at: u64) fails { Error } {
+    if at < src.len && src[at] == LONG {
+        at += 1
+        let _ = read_count(src, mut at)?
+        return
+    }
+    step_over(src, mut at)?
+}

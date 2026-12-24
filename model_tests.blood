@@ -62,6 +62,8 @@ priv fn draw_node(mut t: std.Tape) -> Node {
     if t.bool() {
         let all = values()
         n.props.push(Prop { name: "p", value: all[t.pick(all.len())].clone() })
+        if t.pick(3) == 0 { n.props.push(Prop { name: "q", value: choose(mut t, [.Int(1), .Text("a text that has a record of its own when values may only be short")]) }) }
+        if t.pick(4) == 0 { n.props.reverse() }
     }
     n
 }
@@ -105,9 +107,9 @@ priv fn draw_changes(mut t: std.Tape) -> Vec<Change> {
 }
 
 /// So small that lists are cut and joined all the time, and sometimes only because of how many links they
-/// have.
+/// have. Pages have up to 16 numbers, and there's room in memory for all of them, for a few or for none.
 priv fn tiny_sizes(mut t: std.Tape) -> Sizes {
-    Sizes { batch: 1 + t.pick(4), first_batch: 1 + t.pick(3), dense: choose(mut t, [0u64, 1, 3, 100]), links: 1 + t.pick(3), pieces: 1 + t.pick(3), weighs: t.pick(4) > 0, at_once: t.pick(4) > 0, in_blocks: t.pick(4) > 0, look: 1 + t.pick(3), long_look: t.pick(6), entries: 1 + t.pick(20), gap: t.pick(4), run: 1 + t.pick(3), in_place: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), spare: t.pick(3), bytes: 1 + t.pick(200), piece: 1 + t.pick(16), piece_bytes: if t.pick(3) == 0 { MANY_BYTES } else { 1 + t.pick(200) }, far_props: t.pick(20), waiting: 1 + t.pick(30), easy: choose(mut t, [0u64, 1_048_576]), few_looks: 1 + t.pick(8), label_words: t.pick(4), by_index: choose(mut t, [Option<bool>.None, .Some(true), .Some(true), .Some(false)]), few_sorted: 1 + t.pick(3), stretch: 1 + t.pick(3), stretches: 1 + t.pick(8), stretch_bytes: choose(mut t, [100u64, 1_000_000]), from_end: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]) }
+    Sizes { batch: 1 + t.pick(4), first_batch: 1 + t.pick(3), dense: choose(mut t, [0u64, 1, 3, 100]), links: 1 + t.pick(3), pieces: 1 + t.pick(3), weighs: t.pick(4) > 0, in_blocks: t.pick(4) > 0, look: 1 + t.pick(3), long_look: t.pick(6), entries: 1 + t.pick(20), gap: t.pick(4), run: 1 + t.pick(3), in_place: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), spare: t.pick(3), bytes: 1 + t.pick(200), piece: 1 + t.pick(16), piece_bytes: if t.pick(3) == 0 { MANY_BYTES } else { 1 + t.pick(200) }, far_props: t.pick(20), waiting: 1 + t.pick(30), easy: choose(mut t, [0u64, 1_048_576]), few_looks: 1 + t.pick(8), label_words: t.pick(4), by_index: choose(mut t, [Option<bool>.None, .Some(true), .Some(true), .Some(false)]), few_sorted: 1 + t.pick(3), stretch: 1 + t.pick(3), stretches: 1 + t.pick(8), stretch_bytes: choose(mut t, [100u64, 1_000_000]), from_end: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), page_bits: t.pick(5), block_bytes: choose(mut t, [1u64, 60, 150, 16_384]), long_value: choose(mut t, [0u64, 3, 12, 256]), big_node: choose(mut t, [0u64, 15, 40, 2048]), list_ids: 1 + t.pick(5), direct: choose(mut t, [0u64, 1, 2, 4, 100]), back_bytes: choose(mut t, [0u64, 30, 100, 10_000]), memory: choose(mut t, [0u64, 3000, 20_000, 128_000_000]) }
 }
 
 /// Every answer the graph gives, compared with the model's.
@@ -134,7 +136,7 @@ priv fn agrees(mut g: Graph, m: Model) -> bool needs { std.sys.Fs } fails { Erro
     }
     for value in values() {
         let want: Vec<str> = []
-        for id in ids() { if m.nodes.lookup(id) is .Some(n) && n.props.any({ p => p.value == value }) { want.push(id.clone()) } }
+        for id in ids() { if m.nodes.lookup(id) is .Some(n) && n.props.any({ p => p.name == "p" && p.value == value }) { want.push(id.clone()) } }
         want.sort()
         if g.find("p", value)? != want { return false }
     }
@@ -143,9 +145,9 @@ priv fn agrees(mut g: Graph, m: Model) -> bool needs { std.sys.Fs } fails { Erro
 
 /// What is wrong with the graph, or nothing.
 priv fn trouble(mut g: Graph, m: Model) -> str needs { std.sys.Fs } fails { Error } {
-    let wrong = faults_in(g)?
+    let wrong = faults_in(mut g)?
     if !wrong.is_empty() { return wrong }
-    let got = picture_of(g)?
+    let got = picture_of(mut g)?
     let want = picture(m)
     if got != want { return "the graph holds\n$got\nand not\n$want" }
     if !is_mapped(g) { return "new files aren't mapped" }
@@ -153,9 +155,8 @@ priv fn trouble(mut g: Graph, m: Model) -> str needs { std.sys.Fs } fails { Erro
 }
 
 priv fn random_run(mut t: std.Tape, mut m: Model, sizes: Sizes, config: kv.Config) -> str needs { std.sys.Fs } fails { Error } {
-    let g = open_graph("/g", config)?
+    let g = open_graph("/g", config, sizes)?
     defer g.close_quiet()
-    g.sizes = sizes.clone()
     let wrong = trouble(mut g, m)?
     if !wrong.is_empty() { return "after opening: $wrong" }
     for _ in 0..12 {
@@ -166,6 +167,12 @@ priv fn random_run(mut t: std.Tape, mut m: Model, sizes: Sizes, config: kv.Confi
         if edit_model(mut m, changes) != (refused is .None) { return "refused ${std.text.show(changes)}" }
         wrong = trouble(mut g, m)?
         if !wrong.is_empty() { return "$wrong\nafter ${std.text.show(changes)}" }
+        // Nobody sees when changes are put back into their blocks, all of them or some.
+        if t.pick(4) > 0 { continue }
+        let pages = 1 + t.pick(3)
+        while put_back(mut g, pages)? && t.bool() {}
+        wrong = trouble(mut g, m)?
+        if !wrong.is_empty() { return "$wrong\nafter putting changes back" }
     }
     ""
 }
@@ -182,9 +189,8 @@ priv fn random_life(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error }
         let wrong = random_run(mut t, mut m, sizes, config)?
         if !wrong.is_empty() { return wrong }
     }
-    let g = Graph.open("/g")?
+    let g = open_sized("/g", sizes)?
     defer g.close_quiet()
-    g.sizes = move sizes
     if t.bool() {
         for id in m.nodes.keys_view() { g.apply(.Remove { id: id.clone() })? }
     } else {
@@ -192,7 +198,7 @@ priv fn random_life(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error }
         g.apply_all(all)?
     }
     let left = tags_in(g)?
-    if left == "v" || left == "cv" { faults_in(g)? } else { "an empty graph still has $left" }
+    if left == "v" || left == "cv" || left == "cev" { faults_in(mut g)? } else { "an empty graph still has $left" }
 }
 
 /// Whether a run found nothing wrong. Prints what it did find.

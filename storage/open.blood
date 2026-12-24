@@ -2,7 +2,7 @@
 namespace capillary
 
 /// Goes up with every change to the layout. The first layout kept no number, and counts as 1.
-priv const VERSION: u64 = 2
+priv const VERSION: u64 = 3
 
 /// `kv` can keep long values in files of their own, but only a merge of the whole store frees what is
 /// no longer used there. So changing the same big node again and again would fill the disk.
@@ -30,19 +30,40 @@ priv fn check_version(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     try { g.db.write_batch(batch)? } catch { e => fail .Storage { cause: e } }
 }
 
-/// Reads the next numbers, the kinds of link, and the id of every node. Each number has to be one that
-/// was given out, and only once. Or else two nodes would become one, or a new node would get the links
-/// of an older one.
+/// Reads what is kept in memory for as long as the graph is open: the counters, the kinds of link, what is special
+/// about each page, and which nodes changed. It doesn't read the nodes or their ids.
+///
+/// The counters are in one record: the next number for a node and for a kind of link, how many nodes there are, how
+/// many of them have a record of their own because they changed, how many lists of ids there are, and a number that
+/// changes which list an id is in. All the others have to agree with it, so nothing can get lost unnoticed.
 priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     let key = std.bytes.Bytes.new()
     key.push_byte('c')
     let found = std.bytes.Bytes.new()
-    if fetch(mut g, key, mut found)? {
-        if found.len() != 8 { fail damaged("counters") }
-        g.next_node = std.bytes.load_u32_be(found.view_of(), 0)
-        g.next_kind = std.bytes.load_u32_be(found.view_of(), 4)
-        if g.next_node == 0 || g.next_kind == 0 { fail damaged("counters") }
+    if !fetch_sealed(mut g, key, "counters", mut found)? {
+        // Only a graph that never had anything in it has no counters.
+        let is_empty: bool = true
+        let _ = try { g.db.scan_each_while(.None, .None, { k, _ => is_empty = k.len == 1 && k[0] == 'v'; is_empty })? } catch { e => fail .Storage { cause: e } }
+        if !is_empty { fail damaged("counters") }
+        return
     }
+    let at: u64 = 0
+    let counters: [u64; 6] = [0u64; 6]
+    for i in 0..6 { counters[i] = read_count(found.view_of(), mut at)? }
+    let highest = LAST_PIECE.to_u64()
+    if at != found.len() || counters[0] == 0 || counters[0] > highest || counters[1] == 0 || counters[1] > highest { fail damaged("counters") }
+    if counters[2] >= counters[0] || counters[3] > counters[2] || counters[4] >= highest || (counters[2] == 0) != (counters[4] == 0) { fail damaged("counters") }
+    g.next_node = counters[0].to_u32()
+    g.next_kind = counters[1].to_u32()
+    g.nodes.count = counters[2]
+    g.nodes.changed = counters[3]
+    g.nodes.held_ids = Vec.filled(counters[4], 0u32)
+    g.nodes.seed = counters[5]
+    read_kinds(mut g)?
+    read_pages(mut g)?
+}
+
+priv fn read_kinds(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     let kinds = Kinds {}
     each_record(g, everything_in('k'), { k, v => try {
         let at: u64 = 0
@@ -53,18 +74,37 @@ priv fn read_memory(mut g: Graph) needs { std.sys.Fs } fails { Error } {
         set_kind(mut kinds, name, LinkKind { number: number.to_u32(), links })
     } })?
     g.kinds = move kinds
-    let ids = Ids {}
-    each_record(g, all_ids(), { k, v => try {
-        if v.len != 4 { fail damaged("id") }
-        let node = NodeRef { number: std.bytes.load_u32_be(v, 0) }
-        if node.number == 0 || node.number >= g.next_node || is_node(ids, node) { fail damaged("id") }
-        let _ = stored_name(k[1..k.len])?
-        add_id(mut ids, node, k[1..k.len])
-    } })?
-    g.ids = move ids
 }
 
-/// An id or the name of a kind, as it's in a key.
+priv fn read_pages(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let size = page_size(g.sizes)
+    let numbers = g.next_node.to_u64() - 1
+    let pages: Vec<Page> = []
+    for _ in 0..(numbers + size - 1) / size { pages.push(Page {}) }
+    each_record(g, everything_in('e'), { k, v => try {
+        let page = number_in(k, "page")?.to_u64()
+        if page >= pages.len() { fail damaged("page") }
+        pages[page] = page_from(unsealed(k, v, "page")?, size, given_out(g.sizes, page, g.next_node))?
+    } })?
+    let lost: u64 = 0
+    for p in pages { lost += p.lost.to_u64() }
+    if numbers - lost != g.nodes.count { fail damaged("page") }
+    g.nodes.pages = move pages
+    let changed: Vec<NodeRef> = []
+    let n = each_record(g, everything_in('n'), { k, _ => try {
+        let node = NodeRef { number: number_in(k, "node")? }
+        if !is_node(g, node) { fail damaged("node") }
+        changed.push(node)
+    } })?
+    if n != g.nodes.changed { fail damaged("node") }
+    for node in changed {
+        let (page, at) = page_of(g.sizes, node)
+        set_bit(mut g.nodes.pages[page].changed, at)
+        g.nodes.pages[page].changes += 1
+    }
+}
+
+/// The name of a kind, as it's in a key.
 priv fn stored_name(bytes: [u8]) -> str fails { Error } {
     let name = text_of(bytes)?
     try { check_name(name)? } catch { _ => fail damaged("name") }

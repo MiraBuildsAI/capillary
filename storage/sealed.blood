@@ -1,0 +1,32 @@
+/// A sum at the end of a record, so that a damaged one is noticed before anyone believes what it says.
+///
+/// `kv` notices when the disk gives back other bytes than it was given. This also notices a record that ended up
+/// under the key of another one.
+namespace capillary
+
+/// How many bytes the sum takes.
+priv const SEAL: u64 = 4
+
+priv fn sum_of(key: [u8], body: [u8]) -> u32 { std.hash.wyhash(body, std.hash.wyhash(key, 0)).to_u32() }
+
+/// Ends the record that will be under this key.
+priv fn seal(key: [u8], mut body: std.bytes.Bytes) {
+    let sum = sum_of(key, body.view_of())
+    body.push_u32_le(sum)
+}
+
+/// What a sealed record holds. `what` says what it's about, when it's damaged.
+priv fn unsealed(key: [u8], record: [u8], what: str) -> [u8] from { record } fails { Error } {
+    if record.len < SEAL { fail damaged(what) }
+    let body = record[0..record.len - SEAL]
+    if std.bytes.load_u32_le(record, body.len) != sum_of(key, body) { fail damaged(what) }
+    body
+}
+
+/// Reads a sealed record into `out`, without its sum, and says whether it was there.
+priv fn fetch_sealed(mut g: Graph, key: std.bytes.Bytes, what: str, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    if !fetch(mut g, key, mut out)? { return false }
+    let len = unsealed(key.view_of(), out.view_of(), what)?.len
+    out.truncate(len)
+    true
+}

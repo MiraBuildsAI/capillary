@@ -28,7 +28,7 @@ priv fn choose_end(mut g: Graph, move plan: Plan, mut work: Work) -> Plan needs 
 /// It counts the nodes at an end and the first links from there. Few links can still lead to very many,
 /// so when the far end looks better, it also counts the links after those, and compares again.
 priv fn is_far_quicker(mut g: Graph, plan: Plan, far: Entry, mut work: Work) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let near_end = end_of(g, plan, plan.entry, false)
+    let near_end = end_of(mut g, plan, plan.entry, false)?
     let held: u64 = 0
     defer free(mut work, held)
     let most = g.sizes.look
@@ -40,13 +40,13 @@ priv fn is_far_quicker(mut g: Graph, plan: Plan, far: Entry, mut work: Work) -> 
         work.left = left
         return false
     }
-    let far_end = end_of(g, plan, far, true)
+    let far_end = end_of(mut g, plan, far, true)?
     let better = compare_ends(mut g, plan, mut near_end, mut far_end, most, mut links, mut work, mut held)?
     work.left = left
     // When the links at an end are only counted, that's an end which nobody would have looked at if they were
     // followed. It gets the first look for free, but a longer one would make the question cost more.
     if better is .None && plan.after is .Some(_) { return false }
-    if plan.ahead is .Some(_) { near_end = end_of(g, plan, Entry {}, false) }
+    if plan.ahead is .Some(_) { near_end = end_of(mut g, plan, Entry {}, false)? }
     loop {
         if better is .Some(is_far) { return is_far }
         // With a limit, the walk may be over long before it has seen all of this.
@@ -104,7 +104,7 @@ priv struct Count {
     priv is_strict: bool = false
 }
 
-priv fn end_of(g: Graph, plan: Plan, entry: Entry, is_far: bool) -> End {
+priv fn end_of(mut g: Graph, plan: Plan, entry: Entry, is_far: bool) -> End needs { std.sys.Fs } fails { Error } {
     let last = plan.stages.len() - 1
     let e = End { entry: entry.clone(), whole: entry.finders.clone(), first: if is_far { last - 1 } else { 0 } }
     for i in 0..std.num.min(last, 2) {
@@ -116,7 +116,7 @@ priv fn end_of(g: Graph, plan: Plan, entry: Entry, is_far: bool) -> End {
         if hop.hops is .Some(n) && n > 1 { e.hops.push(e.hops[i].clone()) }
         if e.hops.len() > 1 { break }
     }
-    if entry.named_by is .Some(_) { start_count(mut e, nodes_named(g, entry), false) }
+    if entry.named_by is .Some(_) { start_count(mut e, nodes_named(mut g, entry)?, false) }
     e
 }
 
@@ -150,7 +150,7 @@ priv fn links_about(g: Graph, hops: [Hop], nodes: u64) -> u64 {
         for kind in g.kinds.by_name.values_view() {
             if hop.kinds.contains(.None) || hop.kinds.contains(.Some(KindRef { number: kind.number })) { links = links.saturating_add(kind.links) }
         }
-        here = std.num.min(here.saturating_mul(links) / std.num.max(g.ids.nodes, 1), links)
+        here = std.num.min(here.saturating_mul(links) / std.num.max(g.nodes.count, 1), links)
         all = all.saturating_add(here)
     }
     all
@@ -158,14 +158,14 @@ priv fn links_about(g: Graph, hops: [Hop], nodes: u64) -> u64 {
 
 /// About how many nodes have more than `most` links together with themselves.
 priv fn nodes_for(g: Graph, hops: [Hop], most: u64) -> u64 {
-    let n = std.num.min(most, g.ids.nodes) + 1
+    let n = std.num.min(most, g.nodes.count) + 1
     std.num.min(most.saturating_mul(n) / links_about(g, hops, n), most) + 1
 }
 
 /// Goes on through the entries of each finder, until one of them is over before it has `many`.
 priv fn find_best(g: Graph, mut e: End, many: u64, mut work: Work) needs { std.sys.Fs, Patience } fails { Error } {
     let finders = e.entry.finders.len()
-    if finders == 0 { e.best = .Some((0, g.ids.nodes)) }
+    if finders == 0 { e.best = .Some((0, g.nodes.count)) }
     for i in 0..finders {
         if e.found.len() == i { e.found.push(0) }
         e.found[i] = count_found(g, mut work, mut e.entry.finders[i], e.found[i], many)?
@@ -230,12 +230,15 @@ priv fn has_filter(plan: Plan, e: End) -> bool {
 /// Leaves out the nodes that don't pass all these tests.
 priv fn keep_passing(mut g: Graph, tests: [Test], mut nodes: Vec<NodeRef>, mut work: Work) needs { std.sys.Fs, Patience } fails { Error } {
     if tests.is_empty() { return }
-    let reads = tests.any({ t => needs_record(t) })
+    let parts = Parts {}
+    for t in tests { add_needs(mut parts, t) }
+    let reads = needs_more(parts)
+    let sweep = is_most(g, nodes.len())
     let kept: u64 = 0
     let from: u64 = 0
     while from < nodes.len() {
         let records = Records {}
-        let n = if reads { read_nodes(mut g, nodes[from..], read_ahead(work), mut records)? } else { nodes.len() - from }
+        let n = if reads { read_nodes(mut g, nodes[from..], parts, read_ahead(work), sweep, mut records)? } else { nodes.len() - from }
         spend(mut work, n)?
         let bytes = records.bytes.len()
         hold(mut work, bytes)?

@@ -2,7 +2,7 @@ namespace capillary
 
 priv fn error_of(move got: Result<(), Error>) -> Option<Error> { got.err() }
 
-priv fn number_of(g: Graph, id: str) -> u32 { if find_node(g, id) is .Some(node) { node.number } else { 0 } }
+priv fn number_of(mut g: Graph, id: str) -> u32 needs { std.sys.Fs } fails { Error } { if find_node(mut g, id)? is .Some(node) { node.number } else { 0 } }
 
 test "a number is never given out twice, also after closing" {
     provide { std.sys.MemFs } {
@@ -14,13 +14,13 @@ test "a number is never given out twice, also after closing" {
             // The same id each time, so nothing else could tell an old node from a new one.
             for _ in 0..2 {
                 g.apply_all([.Put(Node { id: "a" }), .Put(Node { id: "b" }), .Connect(Link { from: "a", kind: "k", to: "b" })])?
-                assert number_of(g, "a") > last && number_of(g, "b") > number_of(g, "a")
-                last = number_of(g, "b")
+                assert number_of(mut g, "a")? > last && number_of(mut g, "b")? > number_of(mut g, "a")?
+                last = number_of(mut g, "b")?
                 let .Some(k) = find_kind(g, "k") else { assert false; return }
                 assert k.number > kind
                 kind = k.number
                 g.apply_all([.Remove { id: "a" }, .Remove { id: "b" }])?
-                assert faults_in(g)? == "" && tags_in(g)? == "cv"
+                assert faults_in(mut g)? == "" && tags_in(g)? == "cev"
             }
         }
     }
@@ -31,45 +31,73 @@ test "removing a node and adding it again in one list gives it a new number" {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         g.apply_all([.Put(Node { id: "a" }), .Put(Node { id: "b" }), .Connect(Link { from: "a", kind: "k", to: "b" })])?
-        let before = number_of(g, "a")
+        let before = number_of(mut g, "a")?
         g.apply_all([.Remove { id: "a" }, .Put(Node { id: "a" }), .Connect(Link { from: "b", kind: "k", to: "a" })])?
-        assert number_of(g, "a") > before
+        assert number_of(mut g, "a")? > before
         assert g.targets("a", "k")?.is_empty() && g.sources("a", "k")? == ["b"]
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
     }
 }
 
+/// As if so many nodes had come and gone that this is the next number. Only the first page and the last one can have
+/// others that are still there.
+priv fn skip_numbers(mut g: Graph, next: u32) needs { std.sys.Fs } fails { Error } {
+    let p = nothing_pending(g)
+    p.next_node = next
+    let b = builder_for(g, p)
+    let size = page_size(g.sizes)
+    for number in 0..(next.to_u64() + size - 2) / size {
+        let i = open_page(mut b, g, number)
+        let given = given_out(g.sizes, number, next)
+        if number > 0 && given == size {
+            b.pages[i].page.lost = size.to_u32()
+            continue
+        }
+        for at in 0..given {
+            if is_node(g, NodeRef { number: block_first(g.sizes, number, 1, 0) + at.to_u32() }) { continue }
+            set_bit(mut b.pages[i].page.gone, at)
+            b.pages[i].page.lost += 1
+        }
+    }
+    add_pages(mut b, g)
+    add_counters(mut b, g, p)?
+    commit(mut g, move b)?
+}
+
+/// Big pages, because there are very many numbers.
+priv fn big_pages() -> Sizes { Sizes { page_bits: 16 } }
+
 test "running out of numbers is an error, and changes nothing" {
     provide { std.sys.MemFs } {
-        let g = Graph.open("/g")?
+        let g = open_sized("/g", big_pages())?
         defer g.close_quiet()
         g.put("a", "T")?
-        g.next_node = LAST_PIECE - 2
+        skip_numbers(mut g, LAST_PIECE - 2)?
         g.next_kind = LAST_PIECE - 1
         // The highest numbers work like any other.
         g.apply_all([.Put(Node { id: "x" }), .Put(Node { id: "y" }), .Connect(Link { from: "x", kind: "last", to: "y", props: since(1) }), .Connect(Link { from: "a", kind: "last", to: "y" })])?
-        assert number_of(g, "y") == LAST_PIECE - 1
+        assert number_of(mut g, "y")? == LAST_PIECE - 1
         assert g.sources("y", "last")? == ["a", "x"]
-        let before = picture_of(g)?
+        let before = picture_of(mut g)?
         assert error_of(try g.put("z", "T")) == .Some(.OutOfNumbers { what: "node" })
         assert error_of(try g.connect("a", "more", "x")) == .Some(.OutOfNumbers { what: "kind of link" })
         assert error_of(try g.apply_all([.Remove { id: "x" }, .Put(Node { id: "x" })])) == .Some(.OutOfNumbers { what: "node" })
-        assert picture_of(g)? == before && faults_in(g)? == ""
+        assert picture_of(mut g)? == before && faults_in(mut g)? == ""
         // What needs no new number still works.
         g.put("a", "U")?
         g.connect("y", "last", "a")?
         g.apply(.Remove { id: "y" })?
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
     }
     // The first number that doesn't fit isn't forgotten either.
     provide { std.sys.MemFs } {
         {
-            let g = Graph.open("/g")?
+            let g = open_sized("/g", big_pages())?
             defer g.close_quiet()
-            g.next_node = LAST_PIECE - 1
+            skip_numbers(mut g, LAST_PIECE - 1)?
             g.put("last", "T")?
         }
-        let g = Graph.open("/g")?
+        let g = open_sized("/g", big_pages())?
         defer g.close_quiet()
         assert error_of(try g.put("more", "T")) == .Some(.OutOfNumbers { what: "node" })
     }
@@ -96,15 +124,15 @@ test "a graph of another version isn't opened, and isn't changed" {
     provide { std.sys.MemFs } {
         // The first layout had no version. Its keys had a zero byte after the first one.
         make_store("/first", [("n\0ali", "\0"), ("l\0Person\0ali", "")])?
-        make_store("/newer", [("v", "\u{3}"), ("n\0ali", "\0")])?
+        make_store("/newer", [("v", "\u{4}"), ("n\0ali", "\0")])?
         make_store("/much_newer", [("v", "\u{ac}\u{2}")])?
-        for (dir, found) in [("/first", 1u64), ("/newer", 3u64)] {
+        for (dir, found) in [("/first", 1u64), ("/newer", 4u64)] {
             assert open_error(dir) == .Some(.OtherVersion { found, needed: VERSION })
             // Whoever made it can still open it: nothing was written, and it isn't locked.
             let db = kv.KvDb.open(dir)?
             defer db.close_quiet()
             assert db.contains("n\0ali")?
-            assert db.contains("v")? == (found == 3)
+            assert db.contains("v")? == (found == 4)
         }
         assert open_error("/much_newer") is .Some(.OtherVersion { .. })
         // An empty folder and an empty store are both new graphs.
@@ -140,15 +168,15 @@ test "a node with 100,000 links can be changed one link at a time, in lists, and
         assert g.sources("hub", "k")?.len() == n
         for i in gone { assert g.link("p$i", "k", "hub")? is .Some(l) && l.props == since(7) }
         assert g.link("p3", "k", "hub")? is .Some(l) && l.props == since(3)
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
         // Most of them in one list, and then everything.
         let less: Vec<Change> = [.Disconnect { from: "p$i", kind: "k", to: "hub" } for i in 100..n - 100]
         g.apply_all(less)?
         assert g.sources("hub", "k")?.len() == 200
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
         g.apply(.Remove { id: "hub" })?
         assert g.targets("p1", "k")?.is_empty() && g.sources("p1", "k")?.is_empty()
-        assert tags_in(g)? == "cntv" && faults_in(g)? == ""
+        assert tags_in(g)? == "bcehv" && faults_in(mut g)? == ""
     }
 }
 
@@ -174,12 +202,12 @@ test "a list is cut by how many links and how many bytes it has, and joined agai
         let long = records_of_first(g, 'O')?
         assert records_of_first(g, 'o')?.len() == long.len() && long.len() >= 13 && long.len() <= 20
         assert long.all({ record => record.len() < 4200 })
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
         let less: Vec<Change> = []
         for i in 0..1000 { if i % 100 > 0 { less.push(.Disconnect { from: "p0", kind: "k", to: "p$i" }) } }
         g.apply_all(less)?
         assert records_of_first(g, 'o')?.len() == 1 && g.targets("p0", "k")?.len() == 10
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
     }
 }
 
@@ -194,7 +222,7 @@ test "names of properties that no link uses anymore don't stay" {
         assert records_of_first(g, 'O')?[0].len() > 3000
         for i in 0..30 {
             g.apply(.Connect(Link { from: "p0", kind: "k", to: "p$i", props: since(i.to_i64()) }))?
-            assert faults_in(g)? == ""
+            assert faults_in(mut g)? == ""
         }
         assert records_of_first(g, 'O')?[0].len() < 200
     }
@@ -210,16 +238,16 @@ test "many kinds of link between the same nodes stay apart" {
         // Numbers up to 127 take one byte in a key, and higher ones two.
         for i in 0..300 { for to in ["b", "c", "d"] { changes.push(.Connect(Link { from: "a", kind: "kind$i", to: to.clone(), props: since(i.to_i64()) })) } }
         g.apply_all(changes)?
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
         for i in 0..150 { g.apply(.Disconnect { from: "a", kind: "kind${i * 2}", to: "b" })? }
         assert g.targets("a", "kind128")? == ["c", "d"] && g.targets("a", "kind129")? == ["b", "c", "d"]
         assert g.link("a", "kind299", "d")? is .Some(l) && l.props == since(299)
         // A question that names no kind follows all of them.
         let count = Query.at("a").follow(Follow {}).show([.count()])
         assert g.rows(count)? == [[.Some(.Int(750))]]
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
         g.apply(.Remove { id: "a" })?
-        assert tags_in(g)? == "clntv" && faults_in(g)? == "" && g.kinds.by_name.len() == 0
+        assert tags_in(g)? == "bcehlv" && faults_in(mut g)? == "" && g.kinds.by_name.len() == 0
     }
 }
 
@@ -234,7 +262,7 @@ test "long properties of links are kept once, and read from both ends" {
         for i in 0..6 { for j in 0..6 { changes.push(.Connect(Link { from: "n$i", kind: "k", to: "n$j", props: noted("x".repeat(if i == j { 1_000_000 } else { 1 << (i + j) }))})) } }
         g.apply_all(changes)?
         assert edit_model(mut m, changes)
-        assert picture_of(g)? == picture(m) && faults_in(g)? == ""
+        assert picture_of(mut g)? == picture(m) && faults_in(mut g)? == ""
         // The long ones only once.
         let bytes: u64 = 0
         for r in every_record(g)? { bytes += r.value.len() }
@@ -245,7 +273,7 @@ test "long properties of links are kept once, and read from both ends" {
         let short: Vec<Change> = [.Connect(Link { from: "n2", kind: "k", to: "n2", props: noted("y") })]
         g.apply_all(short)?
         assert edit_model(mut m, short)
-        assert picture_of(g)? == picture(m) && faults_in(g)? == ""
+        assert picture_of(mut g)? == picture(m) && faults_in(mut g)? == ""
     }
 }
 
@@ -258,18 +286,18 @@ test "records that are read together stop at a few megabytes" {
         for i in 0..6 {
             g.apply(.Put(Node { id: "n$i", labels: ["Big"], props: [Prop { name: "text", value: .Text("$big$i") }] }))?
             g.apply(.Connect(Link { from: "n0", kind: "k", to: "n$i", props: noted("$big$i") }))?
-            nodes.push(NodeRef { number: number_of(g, "n$i") })
+            nodes.push(NodeRef { number: number_of(mut g, "n$i")? })
         }
         // One record goes past the limit of 4 MB, and then it stops.
         let hits: Vec<Hit> = []
         let records = Records {}
-        let range = all_nodes()
-        assert next_records(g, mut range, 1024, g.sizes.bytes, mut hits, mut records)? == 2 && records.bytes.len() < 8_000_000
+        let next: u64 = 0
+        assert next_records(mut g, mut next, 1024, whole_node(), g.sizes.bytes, mut hits, mut records)? == 2 && records.bytes.len() < 8_000_000
         for (in_place, run) in [(true, 2u64), (false, 2), (false, 100)] {
             g.sizes.in_place = .Some(in_place)
             g.sizes.run = run
             clear_records(mut records)
-            assert read_nodes(mut g, nodes, g.sizes.bytes, mut records)? == 2
+            assert read_nodes(mut g, nodes, whole_node(), g.sizes.bytes, false, mut records)? == 2
         }
         let links = Links {}
         for back in [false, true] {
@@ -288,7 +316,7 @@ test "records that are read together stop at a few megabytes" {
         assert g.ask(Query.at("n0").follow(Follow { keep: .EndsWith("note", "x4") }))? == ["n4"]
         assert g.ask(Query.at("n0").out("k").keep(.Not(.EndsWith("text", "x4"))))?.len() == 5
         assert g.rows(Query.at("n0").out("k").show([.id()]).sort_down("text").limit(1))? == [[.Some(.Text("n5"))]]
-        assert faults_in(g)? == ""
+        assert faults_in(mut g)? == ""
     }
 }
 
@@ -311,8 +339,8 @@ test "less memory for loading gives the same graph" {
             let g = Graph.open("/g$memory")?
             defer g.close_quiet()
             assert g.load_json("/rows", LoadOptions { memory })? == Loaded { nodes: 200, links: 4000 }
-            assert faults_in(g)? == ""
-            let now = picture_of(g)?
+            assert faults_in(mut g)? == ""
+            let now = picture_of(mut g)?
             assert first.is_empty() || now == first
             first = now
         }
@@ -341,7 +369,7 @@ test "nothing stays mapped or locked after closing" {
             tidy(mut g, std.u64.MAX)
             // The new files are mapped right after the merge, and those from before it no longer.
             assert !linux || uses_of(folder)? == 1
-            assert g.targets("n1", "k1")?.len() > 0 && faults_in(g)? == ""
+            assert g.targets("n1", "k1")?.len() > 0 && faults_in(mut g)? == ""
         }
         assert !linux || uses_of(folder)? == 0
         assert open_error(folder) is .None
@@ -355,7 +383,7 @@ test "a file that a write makes is mapped right away" {
         defer dir.close_quiet()
         let folder = dir.join("graph")?
         // `kv` starts a new file after every few writes.
-        let g = open_graph(folder, kv.Config { memtable_bytes: 2000, blob_threshold: 0 })?
+        let g = open_graph(folder, kv.Config { memtable_bytes: 2000, blob_threshold: 0 }, Sizes {})?
         defer g.close_quiet()
         let most: u64 = 0
         for i in 0..100 {

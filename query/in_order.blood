@@ -40,7 +40,7 @@ priv fn in_order(mut g: Graph, plan: Plan) -> Option<InOrder> needs { std.sys.Fs
     let .Some((name, down)) = sorts_first(plan) else { return .None }
     let out: view Output = plan.output
     // The label that the fewest nodes have says how many there are to choose from.
-    let nodes = g.ids.nodes
+    let nodes = g.nodes.count
     for t in plan.stages[0].tests { if t is .Labelled { label, known } { nodes = std.num.min(nodes, if known is .Nothing { count_labelled(g, known_label(g, label)) } else { count_labelled(g, known) }) } }
     if g.sizes.by_index is .None && out.end.saturating_mul(8) > nodes { return .None }
     let .Some(at) = learn_stretches(mut g, name)? else { return .None }
@@ -55,7 +55,7 @@ priv fn in_order(mut g: Graph, plan: Plan) -> Option<InOrder> needs { std.sys.Fs
         is_needed = true
     }
     // Nodes without the property come first going down, and last going up.
-    let is_all = is_needed || total == g.ids.nodes
+    let is_all = is_needed || total == g.nodes.count
     if out.bound is .Some(bound) {
         // After one of those, an index says nothing. Going down, all of them came before any other.
         if bound.first[0] == MISSING { return .None }
@@ -81,7 +81,7 @@ priv fn in_order(mut g: Graph, plan: Plan) -> Option<InOrder> needs { std.sys.Fs
 /// Whether a test only asks for ids and labels, which are in memory unless there's too much of them.
 priv fn is_about_names(t: Test) -> bool {
     match t {
-        .Id(_) | .Labelled { .. } => true
+        .Id { .. } | .Labelled { .. } => true
         .All(ts) | .Any(ts) => ts.all({ inner => is_about_names(inner) })
         .Not(inner) => is_about_names(inner)
         _ => false
@@ -97,6 +97,9 @@ priv struct Runs {
     priv high: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
+/// A node that shares its value with others. `start` has the first bytes of its id, as in [[IdStart]].
+priv struct Tied { priv start: u64, priv node: NodeRef, priv id: str }
+
 /// The nodes that were found and wait to be looked at.
 priv struct Found {
     priv waiting: Vec<Hit> = []
@@ -104,13 +107,16 @@ priv struct Found {
     priv sure: u64 = 0
     /// Nodes that share the value it's at, when only the first of them by id can be answers, and the last of those
     /// that are still needed.
-    priv tied: Vec<IdStart> = []
-    priv worst: Option<IdStart> = .None
+    priv tied: Vec<Tied> = []
+    priv worst: Option<Tied> = .None
     /// How many entries went by.
     priv entries: u64 = 0
     /// How many nodes to look at together, when that says whether they are answers.
     priv target: u64
     priv held: u64 = 0
+    /// How long the ids in `tied` are together, and how much memory was counted for those.
+    priv id_bytes: u64 = 0
+    priv ids_held: u64 = 0
 }
 
 /// Goes through the index until there are enough answers. Returns false when that would take too long, or when
@@ -120,7 +126,7 @@ priv fn start_in_order(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder) -> boo
     let (left, bytes_left) = (w.work.left, w.work.bytes_left)
     let q = Found { target: plan.output.end }
     if go_in_order(mut g, plan, mut w, s, mut q)? {
-        free(mut w.work, q.held)
+        free(mut w.work, q.held + q.ids_held)
         return true
     }
     w.answer = Answer {}
@@ -197,15 +203,25 @@ priv fn read_runs(g: Graph, move range: Range, mut into: Runs) needs { std.sys.F
 /// Adds nodes that share a value. When that's the one where the last page ended, some of them were on it.
 priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found, hits: [Hit], is_bound: bool) needs { std.sys.Fs, Patience } fails { Error } {
     let need = plan.output.end.saturating_sub(w.answer.len.saturating_add(q.sure))
-    for hit in hits {
-        if is_bound && hit.sure && s.by_id is .Some(down) && is_past(g, plan.output, hit.node, down) { continue }
+    let names = Names {}
+    let first: u64 = 0
+    for i in 0..hits.len {
+        let hit = hits[i]
+        if (s.is_free || is_bound) && s.by_id is .Some(_) && i % g.sizes.batch == 0 {
+            first = i
+            names = names_of(mut g, [next.node for next in hits[i..std.num.min(i + g.sizes.batch, hits.len)]], is_most(g, hits.len))?
+        }
+        if is_bound && hit.sure && s.by_id is .Some(down) && is_past(plan.output, name_at(names, i - first)?, down) { continue }
         if s.is_free && !is_named_right(g, mut w.work, plan.stages[0].tests, s.answered, hit.node)? { continue }
         // Values that share a cut off key aren't the same.
         if s.is_free && hit.sure && s.by_id is .Some(down) {
-            let start = IdStart { start: eight_bytes(id_bytes(g.ids, hit.node), 0), node: hit.node }
-            if q.worst is .Some(worst) && !(by_ids(g, start, worst, down) is .Less) { continue }
-            q.tied.push(start)
-            if q.tied.len() >= need.saturating_mul(2).saturating_add(FEW_TIED) { keep_first(g, mut q, need, down)? }
+            let id = name_at(names, i - first)?
+            let start = eight_bytes(id, 0)
+            if q.worst is .Some(worst) && !(by_ids(start, id, worst, down) is .Less) { continue }
+            q.tied.push(Tied { start, node: hit.node, id: text_of(id)? })
+            q.id_bytes += id.len
+            hold_most(mut w.work, mut q.ids_held, q.tied.len() * TIED_ROOM + q.id_bytes)?
+            if q.tied.len() >= need.saturating_mul(2).saturating_add(FEW_TIED) { keep_first(mut q, need, down)? }
         } else {
             q.waiting.push(hit)
             if s.is_free && hit.sure && !is_bound { q.sure += 1 }
@@ -215,10 +231,10 @@ priv fn add_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found,
     if q.waiting.len() >= g.sizes.batch { look_at_found(mut g, plan, mut w, s, mut q)? }
 }
 
-/// Whether a node was on the last page, or on one before, if it has the value where that page ended.
-priv fn is_past(g: Graph, out: Output, node: NodeRef, down: bool) -> bool {
+/// Whether the node with this id was on the last page, or on one before, if it has the value where that page ended.
+priv fn is_past(out: Output, id: [u8], down: bool) -> bool {
     let .Some(bound) = out.bound else { return false }
-    let order = std.bytes.cmp(id_bytes(g.ids, node), bound.id)
+    let order = std.bytes.cmp(id, bound.id)
     !(if down { order is .Less } else { order is .Greater })
 }
 
@@ -232,10 +248,11 @@ priv fn is_named_right(g: Graph, mut work: Work, tests: [Test], answered: [u64],
 priv fn end_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let end = plan.output.end
     if !q.tied.is_empty() {
-        keep_first(g, mut q, end.saturating_sub(w.answer.len.saturating_add(q.sure)), s.by_id == .Some(true))?
+        keep_first(mut q, end.saturating_sub(w.answer.len.saturating_add(q.sure)), s.by_id == .Some(true))?
         q.sure += q.tied.len()
         for tied in q.tied { q.waiting.push(Hit { node: tied.node, sure: true }) }
         q.tied.clear()
+        q.id_bytes = 0
         q.worst = .None
     }
     // What isn't sure has to be looked at, once there might be enough of it.
@@ -250,19 +267,23 @@ priv fn end_run(mut g: Graph, plan: Plan, mut w: Walk, s: InOrder, mut q: Found)
 }
 
 /// Keeps only the first `n` of the nodes that share a value.
-priv fn keep_first(g: Graph, mut q: Found, n: u64, down: bool) needs { Patience } fails { Error } {
+priv fn keep_first(mut q: Found, n: u64, down: bool) needs { Patience } fails { Error } {
     if q.tied.len() <= n { return }
     Patience.check()?
-    q.tied.sort_by { a, b => by_ids(g, a, b, down) }
+    q.tied.sort_by { a, b => by_ids(a.start, a.id, b, down) }
     q.tied.truncate(n)
-    if n > 0 { q.worst = .Some(q.tied[n - 1]) }
+    q.id_bytes = q.tied.fold(0u64) { bytes, tied => bytes + tied.id.len() }
+    if n > 0 { q.worst = .Some(q.tied[n - 1].clone()) }
 }
 
 @inline
-priv fn by_ids(g: Graph, a: IdStart, b: IdStart, down: bool) -> std.Ordering {
-    let order = if a.start != b.start { a.start.cmp(b.start) } else { std.bytes.cmp(id_bytes(g.ids, a.node), id_bytes(g.ids, b.node)) }
+priv fn by_ids(start: u64, id: [u8], other: Tied, down: bool) -> std.Ordering {
+    let order = if start != other.start { start.cmp(other.start) } else { std.bytes.cmp(id, other.id) }
     if down { order.reverse() } else { order }
 }
+
+/// About how much memory one of them takes besides its id.
+priv const TIED_ROOM: u64 = 48
 
 /// How many nodes with the same value may wait beyond twice as many as are needed.
 priv const FEW_TIED: u64 = 64

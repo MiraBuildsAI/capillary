@@ -28,15 +28,17 @@ test "work with long values looks at the clock" {
         let ways = all.clone()
         for _ in 0..5 { ways = ways.follow(Follow { kinds: kinds.clone() }) }
         let different = Column { field: .Prop("text"), tally: .Some(.Count), distinct: true }
+        let behind: Vec<Filter> = [.Is("short", .Int(60 + i)) for i in 0..100i64]
+        behind.push(.Has("list"))
         let sorted = all.clone()
         for i in 0..100 { sorted = if i % 2 == 0 { sorted.sort("text") } else { sorted.sort_down("text") } }
         // Each handles about ten million bytes, or two or three times as many, and looks at least this often.
         let questions: Vec<(str, Query, u64)> = [
             ("a list", all.clone().keep(.Any([.Includes("list", .Int(60 + i)) for i in 0..100i64])), 35)
-            ("a comparison", all.clone().keep(.Any([.More("text", .Text("1$i")) for i in 0..100])), 50)
+            ("a comparison", all.clone().keep(.Any([.More("text", .Text("1$i")) for i in 0..100])), 35)
             ("a part of a text", all.clone().keep(.Any([.Contains("text", "x$i") for i in 0..100])), 50)
-            ("a long part of a text", all.clone().keep(.Any([.Contains("text", "${"0123456789".repeat(500)}x$i") for i in 0..100])), 90)
-            ("behind a list", all.clone().keep(.Any([.Is("short", .Int(60 + i)) for i in 0..100i64])), 35)
+            ("a long part of a text", all.clone().keep(.Any([.Contains("text", "${"0123456789".repeat(500)}x$i") for i in 0..100])), 75)
+            ("behind a list", all.clone().keep(.Any(behind)), 35)
             ("cells", all.clone().show([.prop("text") for _ in 0..100]), 65)
             ("sorting", sorted, 35)
             ("groups", all.clone().show([.prop("text") for _ in 0..50]).once(), 35)
@@ -134,17 +136,16 @@ test "filters that read a lot count as more visits" {
         let g = heavy()?
         defer g.close_quiet()
         let all = Query.all("Person")
-        // The node, and one for every 4 KB. A text only counts when it's read. All nodes have the label, so
-        // nobody looks for that.
-        assert visits(mut g, all.clone().keep(.Not(.Has("none")))) == 1 + 24
+        // The node, and one for every 4 KB that a filter reads. All nodes have the label, so nobody looks for that.
+        assert visits(mut g, all.clone().keep(.Not(.Has("none")))) == 1
         assert visits(mut g, all.clone().keep(.Includes("list", .Int(99)))) == 1 + 24
-        assert visits(mut g, all.clone().keep(.Contains("text", "x"))) == 1 + 48
+        assert visits(mut g, all.clone().keep(.Contains("text", "x"))) == 1 + 24
         assert visits(mut g, all.clone().keep(.All([.Includes("list", .Int(1)), .Contains("text", "x")]))) == 1 + 73
 
         // Now there's a node without it, so the entry of the label counts too. How many other labels a node
         // has doesn't matter.
         g.apply(.Put(Node { id: "many", labels: ["label $i" for i in 0..1000], props: [prop("i", .Int(1))] }))?
-        assert visits(mut g, all.clone().keep(.Not(.Has("none")))) == 2 + 24
+        assert visits(mut g, all.clone().keep(.Not(.Has("none")))) == 2
         assert visits(mut g, Query.at("many").keep(.Labelled("other"))) == 2
         assert visits(mut g, Query.at("many").keep(.Labelled("label 7"))) == 2
 

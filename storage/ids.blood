@@ -1,234 +1,230 @@
-/// The id of every node, kept in memory, so that an answer doesn't have to look up each id in the
-/// store, and a link can find the numbers of its ends.
-///
-/// The ids of 1024 numbers in a row share one page. A page without nodes takes almost nothing, so
-/// numbers that are no longer used don't fill the memory.
-namespace capillary
-
-priv const PAGE_IDS: u64 = 1024
-
-/// A page starts with this many bytes for each number:
+/// Finds nodes by their ids. The hash of an id says which list it's in, so there's always one record to read:
 ///
 /// ```text
-/// 0            there's no such node
-/// n id         an id of n bytes, at most 15
-/// 255          a longer id. Its length is in bytes 4 to 8, and its place in the page in bytes 8 to 12
+/// count      how many ids there are
+/// bytes      how many bytes all of them take
+/// checks     four bytes of the hash of each
+/// numbers    the number of each node, in four bytes
+/// ends       where each id ends, in two bytes or in four
+/// ids        the ids themselves
 /// ```
 ///
-/// Most ids are short, and then finding one takes a single look at memory outside the processor.
-priv const ENTRY: u64 = 16
-priv const LONG_ID: u8 = 255
+/// There are always enough lists for the nodes that there are. When there have to be more, one list after the
+/// other is cut in two. So the graph can grow without ever writing all of them again (Litwin's linear hashing).
+/// They only go when no node is left.
+namespace capillary
 
-priv struct IdPage {
-    /// The entries, and then the long ids.
-    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv nodes: u64 = 0
-    /// How many bytes belong to long ids of nodes that were removed.
-    priv unused: u64 = 0
-}
-
-priv struct Ids {
-    priv pages: Vec<IdPage> = []
-    /// Finds a number by its id. Each slot holds the upper half of the id's hash and the number, or 0
-    /// when it's free. A node is in the first free slot after the one that its hash points to.
-    priv slots: Vec<u64> = []
-    priv nodes: u64 = 0
-}
-
-/// The id of a node, or nothing when there's no such node.
-priv fn id_bytes(ids: Ids, node: NodeRef) -> [u8] from { ids } {
-    let at = node.number.to_u64() / PAGE_IDS
-    if at >= ids.pages.len() { return b"" }
-    let page = ids.pages[at].bytes.view_of()
-    if page.len == 0 { b"" } else { page_id(page, node.number.to_u64() % PAGE_IDS) }
-}
-
-/// The number after the next `max` nodes from number `from` on, or `.None` when there are at most that
-/// many.
-priv fn after_nodes(ids: Ids, from: u32, max: u64) -> Option<u32> {
-    let left = max
-    let at = std.num.max(from, 1).to_u64()
-    while at / PAGE_IDS < ids.pages.len() {
-        let page: view IdPage = ids.pages[at / PAGE_IDS]
-        if page.nodes == 0 || at % PAGE_IDS == 0 && page.nodes < left {
-            left -= page.nodes
-            at = (at / PAGE_IDS + 1) * PAGE_IDS
-            continue
-        }
-        // Most pages have no gaps, so there's nothing to count. No node has the number 0.
-        if page.nodes == PAGE_IDS || at < PAGE_IDS && page.nodes == PAGE_IDS - 1 {
-            if left < PAGE_IDS - at % PAGE_IDS { return .Some((at + left).to_u32()) }
-            left -= PAGE_IDS - at % PAGE_IDS
-            at = (at / PAGE_IDS + 1) * PAGE_IDS
-            continue
-        }
-        for i in at % PAGE_IDS..PAGE_IDS {
-            if left == 0 { return .Some((at / PAGE_IDS * PAGE_IDS + i).to_u32()) }
-            if page.bytes.view_of()[i * ENTRY] != 0 { left -= 1 }
-        }
-        at = (at / PAGE_IDS + 1) * PAGE_IDS
-    }
-    .None
-}
-
-/// Adds the next nodes that there are, at most `max`, and returns how many. `next` is the first number to
-/// look at, and it becomes the highest number there is at the end.
-priv fn next_ids(ids: Ids, mut next: u64, max: u64, mut into: Vec<Hit>) -> u64 {
-    let n: u64 = 0
-    while next / PAGE_IDS < ids.pages.len() {
-        let page: view IdPage = ids.pages[next / PAGE_IDS]
-        let after = (next / PAGE_IDS + 1) * PAGE_IDS
-        if page.nodes == 0 { next = after }
-        while next < after {
-            if page.bytes.view_of()[next % PAGE_IDS * ENTRY] != 0 {
-                if n == max { return n }
-                into.push(Hit { node: NodeRef { number: next.to_u32() }, sure: true })
-                n += 1
-            }
-            next += 1
-        }
-    }
-    next = std.u64.MAX
-    n
-}
-
-/// Whether a node has this number.
+/// Four bytes of the hash of an id.
 @inline
-priv fn is_node(ids: Ids, node: NodeRef) -> bool {
-    let at = node.number.to_u64() / PAGE_IDS
-    if at >= ids.pages.len() { return false }
-    let page = ids.pages[at].bytes.view_of()
-    page.len > 0 && page[node.number.to_u64() % PAGE_IDS * ENTRY] != 0
-}
+priv fn check_of(seed: u64, id: [u8]) -> u32 { std.hash.wyhash(id, seed).to_u32() }
 
+/// The list that an id is in when there are so many lists. There has to be one.
 @inline
-priv fn page_id(page: [u8], at: u64) -> [u8] from { page } {
-    let from = at * ENTRY
-    let len = page[from].to_u64()
-    if len < ENTRY { return page[from + 1..from + 1 + len] }
-    let start = std.bytes.load_u32_le(page, from + 8).to_u64()
-    page[start..start + std.bytes.load_u32_le(page, from + 4).to_u64()]
+priv fn list_of(check: u32, lists: u64) -> u32 {
+    let mask = std.u64.MAX >> (lists - 1 | 1).leading_zeros()
+    let list = check.to_u64() & mask
+    // This list isn't there yet, so its ids are still in the one that will be cut.
+    if list >= lists { list -= mask / 2 + 1 }
+    list.to_u32()
 }
 
-priv fn hash_of(id: [u8]) -> u64 { std.hash.wyhash(id, 0) >> 32 }
-
-/// The node with this id.
-priv fn find_id(ids: Ids, id: [u8]) -> Option<NodeRef> {
-    if ids.slots.is_empty() { return .None }
-    let hash = hash_of(id)
-    let mask = ids.slots.len() - 1
-    let at = hash & mask
-    while ids.slots[at] != 0 {
-        if ids.slots[at] >> 32 == hash {
-            let node = NodeRef { number: ids.slots[at].to_u32() }
-            if std.bytes.eq(id_bytes(ids, node), id) { return .Some(node) }
-        }
-        at = (at + 1) & mask
-    }
-    .None
-}
-
-/// Adds a node. Neither its number nor its id may be there already.
-priv fn add_id(mut ids: Ids, node: NodeRef, id: [u8]) {
-    if (ids.nodes + 1) * 4 > ids.slots.len() * 3 { widen_slots(mut ids) }
-    ids.nodes += 1
-    put_slot(mut ids.slots, (hash_of(id) << 32) | node.number.to_u64())
-    let n = node.number.to_u64()
-    for _ in ids.pages.len()..=n / PAGE_IDS { ids.pages.push(IdPage {}) }
-    write_id(mut ids.pages[n / PAGE_IDS], n % PAGE_IDS, id)
-}
-
-priv fn write_id(mut page: IdPage, at: u64, id: [u8]) {
-    if page.nodes == 0 { page.bytes = std.bytes.Bytes.zeroed(PAGE_IDS * ENTRY) }
-    page.nodes += 1
-    let from = at * ENTRY
-    if id.len < ENTRY {
-        page.bytes.set(from, id.len.to_u8())
-        page.bytes.copy_from_slice(from + 1, id, 0, id.len)
-        return
-    }
-    let place: [u8; 8] = [0u8; 8]
-    std.bytes.store_u32_le_slice(mut place, 0, id.len.to_u32())
-    std.bytes.store_u32_le_slice(mut place, 4, page.bytes.len().to_u32())
-    page.bytes.set(from, LONG_ID)
-    page.bytes.copy_from_slice(from + 4, place, 0, 8)
-    page.bytes.push_bytes(id)
-}
-
-priv fn put_slot(mut slots: Vec<u64>, slot: u64) {
-    let mask = slots.len() - 1
-    let at = (slot >> 32) & mask
-    while slots[at] != 0 { at = (at + 1) & mask }
-    slots.items.set(at, slot)
-}
-
-priv fn widen_slots(mut ids: Ids) {
-    let old = std.mem.replace(mut ids.slots, Vec.filled(std.num.max(ids.slots.len() * 2, 16), 0))
-    for slot in old { if slot != 0 { put_slot(mut ids.slots, slot) } }
-}
-
-/// Drops a node that is there.
-priv fn drop_id(mut ids: Ids, node: NodeRef) {
-    let id = id_bytes(ids, node)
-    let len = id.len
-    let mask = ids.slots.len() - 1
-    let hole = hash_of(id) & mask
-    while ids.slots[hole].to_u32() != node.number { hole = (hole + 1) & mask }
-    // Whatever was moved on because this slot was taken moves back, so that searches still find it.
-    let at = (hole + 1) & mask
-    while ids.slots[at] != 0 {
-        let home = (ids.slots[at] >> 32) & mask
-        if (at.wrapping_sub(home) & mask) >= (at.wrapping_sub(hole) & mask) {
-            ids.slots.items.set(hole, ids.slots[at])
-            hole = at
-        }
-        at = (at + 1) & mask
-    }
-    ids.slots.items.set(hole, 0)
-    ids.nodes -= 1
-    let n = node.number.to_u64()
-    clear_entry(mut ids.pages[n / PAGE_IDS], n % PAGE_IDS, len)
-}
-
-/// Takes out an id of `len` bytes.
-priv fn clear_entry(mut page: IdPage, at: u64, len: u64) {
-    page.bytes.set(at * ENTRY, 0)
-    page.nodes -= 1
-    if len >= ENTRY { page.unused += len }
-    if page.nodes == 0 {
-        page = IdPage {}
-    } else if page.unused * 2 > page.bytes.len() {
-        let old = std.mem.replace(mut page, IdPage {})
-        for i in 0..PAGE_IDS { if old.bytes.view_of()[i * ENTRY] != 0 { write_id(mut page, i, page_id(old.bytes.view_of(), i)) } }
-    }
-}
-
-/// The id of a node. Only a damaged record leads to a number that has none.
-priv fn id_of(g: Graph, node: NodeRef) -> str fails { Error } {
-    let id = id_bytes(g.ids, node)
-    if id.len == 0 { fail damaged("node") }
-    text_of(id)?
-}
-
-priv fn has_id(g: Graph, node: NodeRef, id: str) -> bool { std.bytes.eq(id_bytes(g.ids, node), id) }
-
-priv fn push_id(mut out: std.bytes.Bytes, g: Graph, node: NodeRef) fails { Error } {
-    let id = id_bytes(g.ids, node)
-    if id.len == 0 { fail damaged("node") }
-    out.push_bytes(id)
-}
-
-priv fn find_node(g: Graph, id: str) -> Option<NodeRef> { find_id(g.ids, id) }
-
-/// The first eight bytes of an id as a number, and the node. Most ids differ there already, and
-/// following each of them to its text takes much longer.
+/// How a list is laid out.
 @derive(Copy)
-priv struct IdStart { priv start: u64, priv node: NodeRef }
+priv struct IdList { priv count: u64, priv checks: u64, priv numbers: u64, priv ends: u64, priv width: u64, priv ids: u64 }
+
+@inline
+priv fn read_ids(row: [u8]) -> IdList fails { Error } {
+    let at: u64 = 0
+    let count = read_count(row, mut at)?
+    let bytes = read_count(row, mut at)?
+    if count > row.len || bytes > row.len { fail damaged("id") }
+    let width = end_width(bytes)
+    let ends = at + 8 * count
+    let ids = ends + width * count
+    if ids + bytes != row.len { fail damaged("id") }
+    IdList { count, checks: at, numbers: at + 4 * count, ends, width, ids }
+}
+
+priv fn check_id_list(row: [u8]) fails { Error } { let _ = read_ids(row)? }
+
+/// The id at place `i` in a list.
+@inline
+priv fn id_in(row: [u8], l: IdList, i: u64) -> [u8] from { row } fails { Error } {
+    let from = if i == 0 { 0 } else { packed_number(row, l.ends, l.width, i - 1) }
+    let to = packed_number(row, l.ends, l.width, i)
+    if from >= to || to > row.len - l.ids { fail damaged("id") }
+    row[l.ids + from..l.ids + to]
+}
+
+/// The number of the node with this id, or 0 when it isn't in the list.
+@overflow(wrap)
+priv fn find_in_list(row: [u8], check: u32, id: [u8]) -> u32 fails { Error } {
+    let l = read_ids(row)?
+    let i: u64 = 0
+    let all = std.simd.u32x8.splat(check)
+    while i + 8 <= l.count {
+        let same = (std.simd.u32x8.load(row, l.checks + 4 * i) == all).bitmask()
+        while same != 0 {
+            let k = i + same.trailing_zeros().to_u64()
+            if std.bytes.eq(id_in(row, l, k)?, id) { return std.bytes.load_u32_le(row, l.numbers + 4 * k) }
+            same &= same - 1
+        }
+        i += 8
+    }
+    while i < l.count {
+        if std.bytes.load_u32_le(row, l.checks + 4 * i) == check && std.bytes.eq(id_in(row, l, i)?, id) { return std.bytes.load_u32_le(row, l.numbers + 4 * i) }
+        i += 1
+    }
+    0
+}
+
+/// The node with this id, or `.None`. A `sweep` looks for very many of them, as in [[Memory]].
+priv fn find_node(mut g: Graph, id: str, sweep: bool = false) -> Option<NodeRef> needs { std.sys.Fs } fails { Error } {
+    if g.nodes.held_ids.is_empty() { return .None }
+    let check = check_of(g.nodes.seed, id)
+    let place = hold_ids(mut g, list_of(check, g.nodes.held_ids.len()), sweep)?
+    let number = find_in_list(g.nodes.memory.rows[place].bytes.view_of(), check, id)?
+    if number == 0 { return .None }
+    let node = NodeRef { number }
+    if !is_node(g, node) { fail damaged("id") }
+    .Some(node)
+}
+
+/// The id of a node.
+priv fn id_of(mut g: Graph, node: NodeRef) -> str needs { std.sys.Fs } fails { Error } {
+    let found = Records {}
+    let _ = read_nodes(mut g, [node], only_id(), std.u64.MAX, false, mut found)?
+    text_of(node_id(record(found, 0))?)?
+}
+
+/// The ids of many nodes.
+priv struct Names {
+    /// The records with the id of each node, and which of them belongs to each that was asked about.
+    priv records: Records = Records {}
+    priv places: Vec<u32> = []
+}
+
+@inline
+priv fn name_at(names: Names, i: u64) -> [u8] from { names } fails { Error } { node_id(record(names.records, names.places[i].to_u64()))? }
+
+/// Reads the ids of these nodes, which can be in any order. Each is only read once.
+priv fn names_of(mut g: Graph, nodes: [NodeRef], sweep: bool) -> Names needs { std.sys.Fs } fails { Error } {
+    let order = Vec.with_capacity<u64>(nodes.len)
+    let is_sorted: bool = true
+    for i in 0..nodes.len {
+        order.push(nodes[i].number.to_u64() << 32 | i)
+        is_sorted = is_sorted && (i == 0 || nodes[i - 1].number <= nodes[i].number)
+    }
+    if !is_sorted { order.sort_u64() }
+    let names = Names { places: Vec.filled(nodes.len, 0u32) }
+    let once: Vec<NodeRef> = []
+    for o in order {
+        let node = NodeRef { number: (o >> 32).to_u32() }
+        if once.is_empty() || once[once.len() - 1] != node { once.push(node) }
+        names.places.items.set(o & 0xffff_ffff, (once.len() - 1).to_u32())
+    }
+    let _ = read_nodes(mut g, once, only_id(), std.u64.MAX, sweep, mut names.records)?
+    names
+}
+
+/// The first eight bytes of an id as a number, and its place. Most ids differ there already, and following each
+/// of them to its text takes much longer.
+@derive(Copy)
+priv struct IdStart { priv start: u64, priv at: u64 }
 
 /// The ids of these nodes, sorted.
-priv fn sorted_ids(g: Graph, nodes: [NodeRef]) -> Vec<str> fails { Error } {
+priv fn sorted_ids(mut g: Graph, nodes: [NodeRef]) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let names = names_of(mut g, nodes, is_most(g, nodes.len))?
     let starts = Vec.with_capacity<IdStart>(nodes.len)
-    for node in nodes { starts.push(IdStart { start: eight_bytes(id_bytes(g.ids, node), 0), node }) }
-    starts.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { std.bytes.cmp(id_bytes(g.ids, a.node), id_bytes(g.ids, b.node)) } }
-    [id_of(g, s.node)? for s in starts]
+    for at in 0..nodes.len { starts.push(IdStart { start: eight_bytes(name_at(names, at)?, 0), at }) }
+    starts.sort_by({ a, b => if a.start != b.start { a.start.cmp(b.start) } else { std.bytes.cmp(name_at(names, a.at)?, name_at(names, b.at)?) } })?
+    [text_of(name_at(names, s.at)?)? for s in starts]
+}
+
+/// An id that will be in one of the lists that are written again.
+@derive(Copy)
+priv struct IdEntry { priv check: u32, priv number: u32, priv from: u64, priv to: u64 }
+
+/// Writes every list again in which a write changes something.
+priv fn change_ids(mut g: Graph, mut b: Builder, ids: [str], edits: [NodeEdit]) needs { std.sys.Fs } fails { Error } {
+    let before = g.nodes.held_ids.len()
+    b.id_lists = if b.count == 0 { 0 } else { std.num.max(before, (b.count + g.sizes.list_ids - 1) / g.sizes.list_ids) }
+    if b.id_lists == 0 {
+        for list in 0..before {
+            set_number_key(mut b.key, 'h', list.to_u32())
+            b.batch.delete(b.key.view_of())
+            b.new_lists.push(list.to_u32())
+        }
+        return
+    }
+    let bytes = std.bytes.Bytes.new()
+    let entries: Vec<IdEntry> = []
+    // The lists to write, each as often as something changes in it.
+    let lists: Vec<u64> = []
+    let gone: Set<u32> = Set.new()
+    for i in 0..edits.len {
+        let e = edits[i]
+        if e.number == e.stored { continue }
+        let check = check_of(g.nodes.seed, ids[i])
+        if before > 0 { lists.push(list_of(check, before).to_u64()) }
+        if e.stored != 0 { let _ = gone.insert(e.stored) }
+        if e.number != 0 {
+            let from = bytes.len()
+            bytes.push_str(ids[i])
+            entries.push(IdEntry { check, number: e.number, from, to: bytes.len() })
+        }
+    }
+    // What will be in a new list is in the list that it's cut from until now.
+    if before > 0 { for list in before..b.id_lists { lists.push(list_of(list.to_u32(), before).to_u64()) } }
+    lists.sort_u64()
+    lists.dedup()
+    let taken: u64 = 0
+    for list in lists {
+        let place = hold_ids(mut g, list.to_u32(), lists.len() * 8 > before)?
+        let row = g.nodes.memory.rows[place].bytes.view_of()
+        let l = read_ids(row)?
+        for i in 0..l.count {
+            let number = std.bytes.load_u32_le(row, l.numbers + 4 * i)
+            if gone.contains(number) {
+                taken += 1
+                continue
+            }
+            let from = bytes.len()
+            bytes.push_bytes(id_in(row, l, i)?)
+            entries.push(IdEntry { check: std.bytes.load_u32_le(row, l.checks + 4 * i), number, from, to: bytes.len() })
+        }
+    }
+    if taken != gone.len() { fail damaged("id") }
+    for list in before..b.id_lists { lists.push(list) }
+    let order = Vec.with_capacity<u64>(entries.len())
+    for i in 0..entries.len() { order.push(list_of(entries[i].check, b.id_lists).to_u64() << 32 | i) }
+    order.sort_u64()
+    let at: u64 = 0
+    let row = std.bytes.Bytes.new()
+    for list in lists {
+        let from = at
+        while at < order.len() && order[at] >> 32 == list { at += 1 }
+        set_number_key(mut b.key, 'h', list.to_u32())
+        row.clear()
+        push_ids(mut row, bytes.view_of(), entries, order.view_of()[from..at])
+        seal(b.key.view_of(), mut row)
+        b.batch.put(b.key.view_of(), row.view_of())
+        b.new_lists.push(list.to_u32())
+    }
+}
+
+/// Adds a list with the entries that the lower halves of `chosen` say.
+priv fn push_ids(mut row: std.bytes.Bytes, bytes: [u8], entries: [IdEntry], chosen: [u64]) {
+    let len: u64 = 0
+    for c in chosen { len += entries[c & 0xffff_ffff].to - entries[c & 0xffff_ffff].from }
+    push_count(mut row, chosen.len)
+    push_count(mut row, len)
+    for c in chosen { row.push_u32_le(entries[c & 0xffff_ffff].check) }
+    for c in chosen { row.push_u32_le(entries[c & 0xffff_ffff].number) }
+    let end: u64 = 0
+    for c in chosen {
+        end += entries[c & 0xffff_ffff].to - entries[c & 0xffff_ffff].from
+        push_packed(mut row, end_width(len), end)
+    }
+    for c in chosen { row.push_bytes(bytes[entries[c & 0xffff_ffff].from..entries[c & 0xffff_ffff].to]) }
 }

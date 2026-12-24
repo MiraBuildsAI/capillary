@@ -35,8 +35,9 @@ priv struct Stage {
     /// One of the tests looks at the node, and one even at its record.
     priv looks: bool = false
     priv reads: bool = false
-    /// One of them follows links.
-    priv links: bool = false
+    /// Which parts of a node are read when the walk gets there. That's what the tests need, and at the end also what
+    /// the columns do.
+    priv parts: Parts = Parts {}
     /// How many names that are used later this node has.
     priv names: u64 = 0
     priv hop: Option<Hop> = .None
@@ -63,6 +64,8 @@ priv struct Output {
     priv sources: u64
     /// Which sources decide the order of rows that tie. The first is the node where the question ends.
     priv ties: Vec<u64>
+    /// Which parts of each source are read for all of this.
+    priv needs: Vec<Parts>
     priv order: Vec<SortKey>
     priv skip: u64
     /// Where the last answer ends, counted before leaving out the first `skip`.
@@ -106,7 +109,7 @@ priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
     // Which name is the first one after the last link.
     let last: u64 = 0
     match q.start {
-        .Id(id) => stage.tests.push(.Id(id.clone()))
+        .Id(id) => stage.tests.push(.Id { id: id.clone(), node: .None })
         .Label(label) => stage.tests.push(compile_label(label)?)
         .Everything => {}
     }
@@ -161,7 +164,6 @@ priv fn end_stage(mut stages: Vec<Stage>, move stage: Stage) {
 priv fn set_needs(mut stage: Stage) {
     stage.looks = stage.tests.any({ t => needs_look(t) })
     stage.reads = stage.tests.any({ t => needs_record(t) })
-    stage.links = stage.tests.any({ t => needs_links(t) })
 }
 
 /// Adds a test to those that all have to be true.
@@ -226,7 +228,7 @@ priv fn output_for(q: Query, called: [Name], wanted: Shape, marks: u64) -> Outpu
     }
     let end: u64 = if q.limit is .Some(n) { q.skip.saturating_add(n) } else { std.u64.MAX }
     let keyed = parts.count({ p => p.tally is .None })
-    let out = Output { shape, parts, asked: [], wanted: [], keyed, shown, sources: 0, ties: [source for source in 0..=marks], order, skip: q.skip, end, bound: bound_for(q, parts, order, shape)? }
+    let out = Output { shape, parts, asked: [], wanted: [], keyed, shown, sources: 0, ties: [source for source in 0..=marks], needs: [], order, skip: q.skip, end, bound: bound_for(q, parts, order, shape)? }
     note_sources(mut out)
     out
 }
@@ -242,6 +244,36 @@ priv fn note_sources(mut out: Output) {
         for i in 0..out.parts.len() { if out.parts[i].source == source && out.parts[i].field is .Prop(name) { out.wanted.push(WantedProp { part: i, name: std.bytes.of_str(name) }) } }
         if out.wanted.len() > from { out.asked.push(AskedSource { source, from, to: out.wanted.len() }) }
     }
+}
+
+/// Notes which parts of nodes the walk has to read. This comes last, when the plan is ready.
+priv fn note_parts(mut plan: Plan) {
+    let needs: Vec<Parts> = []
+    let sources = plan.output.sources
+    for source in plan.output.ties { sources = std.num.max(sources, source + 1) }
+    for _ in 0..sources { needs.push(Parts {}) }
+    for p in plan.output.parts {
+        match p.field {
+            .Prop(name) => add_parts(mut needs[p.source], Parts { names: [name.clone()] })
+            .Labels => needs[p.source].labels = true
+            // Groups go by the number of a node, and so does counting.
+            .Id | .From | .To => needs[p.source].id = needs[p.source].id || !(plan.output.shape is .Groups) || p.tally is .Some(.Smallest | .Largest)
+            .Kind => {}
+        }
+    }
+    if plan.output.shape is .Ids { needs[plan.output.ties[0]].id = true }
+    if !plan.early && !(plan.output.shape is .Groups) { for source in plan.output.ties { needs[source].id = true } }
+    for stage in mut plan.stages { stage.parts = needed_by(stage.tests) }
+    let last = plan.stages.len() - 1
+    add_parts(mut plan.stages[last].parts, needs[0])
+    plan.output.needs = move needs
+}
+
+/// Which parts of a node these tests read.
+priv fn needed_by(tests: [Test]) -> Parts {
+    let parts = Parts {}
+    for t in tests { add_needs(mut parts, t) }
+    parts
 }
 
 priv fn part_for(c: Column, names: [Name]) -> Part fails { Error } {
@@ -275,9 +307,9 @@ priv fn entry_for(tests: [Test]) -> Entry {
 priv fn ids_in(t: Test) -> Vec<str> {
     let ids: Vec<str> = []
     match t {
-        .Id(id) => ids.push(id.clone())
+        .Id { id, .. } => ids.push(id.clone())
         .Any(ts) => for inner in ts {
-            let .Id(id) = inner else { return [] }
+            let .Id { id, .. } = inner else { return [] }
             ids.push(id.clone())
         }
         _ => {}

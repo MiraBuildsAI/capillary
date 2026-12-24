@@ -16,41 +16,18 @@ priv fn tags_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     text_of(out.view_of())?
 }
 
-/// The ids by number in the store, compared with those in memory. Returns the numbers.
-priv fn check_ids_kept(g: Graph, all: [kv.Entry], mut wrong: str) -> Set<u32> fails { Error } {
-    let numbers: Set<u32> = Set.new()
-    for r in all {
-        if r.key[0] != 't' { continue }
-        let id = text_of(r.key.view_of()[1..r.key.len()])?
-        if r.value.len() != 4 {
-            wrong.push("$id has no number\n")
-            continue
-        }
-        let node = NodeRef { number: std.bytes.load_u32_be(r.value.view_of(), 0) }
-        if !numbers.insert(node.number) { wrong.push("two ids share number ${node.number}\n") }
-        if node.number == 0 || node.number >= g.next_node { wrong.push("$id has a number that wasn't given out\n") }
-        if find_node(g, id) != .Some(node) { wrong.push("$id isn't found in memory\n") }
-        if !has_id(g, node, id) { wrong.push("number ${node.number} isn't $id in memory\n") }
-    }
-    if g.ids.nodes != numbers.len() { wrong.push("${g.ids.nodes} ids in memory, ${numbers.len()} in the store\n") }
-    numbers
-}
-
-/// Every node has an id, and exactly the index entries that belong to it.
-priv fn check_records(numbers: Set<u32>, all: [kv.Entry], mut wrong: str) fails { Error } {
+/// The indexes have exactly the entries that belong to these nodes.
+priv fn check_index(nodes: StoredNodes, all: [kv.Entry], mut wrong: str) fails { Error } {
     let wanted: Set<Vec<u8>> = Set.new()
-    let nodes: u64 = 0
     let key = std.bytes.Bytes.new()
-    for r in all {
-        if r.key[0] != 'n' { continue }
-        nodes += 1
-        let node = node_in(r.key.view_of())?
-        if !numbers.contains(node.number) { wrong.push("a node without an id\n") }
-        for label in read_labels(r.value.view_of())? {
+    for i in 0..nodes.records.len() {
+        let node = NodeRef { number: nodes.records.keys_view()[i] }
+        let record: [u8] = nodes.records.values_view()[i]
+        for label in read_labels(record)? {
             set_label_key(mut key, label, node)
             let _ = wanted.insert(std.slice.to_vec(key.view_of()))
         }
-        let props = node_props(r.value.view_of())?
+        let props = node_props(record)?
         let at: u64 = 0
         while at < props.len {
             let name = read_sized(props, mut at)?
@@ -58,7 +35,6 @@ priv fn check_records(numbers: Set<u32>, all: [kv.Entry], mut wrong: str) fails 
             let _ = wanted.insert(std.slice.to_vec(key.view_of()))
         }
     }
-    if nodes != numbers.len() { wrong.push("$nodes nodes and ${numbers.len()} ids\n") }
     let entries: u64 = 0
     for r in all {
         if r.key[0] != 'l' && r.key[0] != 'p' { continue }
@@ -205,11 +181,13 @@ priv fn check_lists(s: Sizes, numbers: Set<u32>, all: [kv.Entry], tag: u8, mut w
 priv const MANY_BYTES: u64 = 1_000_000
 
 /// What is wrong with the store, or with what is in memory. Empty when all is well.
-priv fn faults_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
+priv fn faults_in(mut g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let wrong: str = ""
     let all = every_record(g)?
-    let numbers = check_ids_kept(g, all, mut wrong)?
-    check_records(numbers, all, mut wrong)?
+    let nodes = check_nodes(mut g, all, mut wrong)?
+    check_index(nodes, all, mut wrong)?
+    let numbers: Set<u32> = Set.new()
+    for number in nodes.records.keys_view() { let _ = numbers.insert(number) }
     check_labels(g, all, mut wrong)?
     check_stretches(g, all, mut wrong)?
     let out = check_lists(g.sizes, numbers, all, 'o', mut wrong)?
@@ -229,7 +207,7 @@ priv fn faults_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let kinds: u64 = 0
     for r in all {
         let key = r.key.view_of()
-        if !b"vctnlpkoOiI".any({ tag => tag == key[0] }) { wrong.push("an unknown record\n") }
+        if !b"vcbehnrxlpkoOiI".any({ tag => tag == key[0] }) { wrong.push("an unknown record\n") }
         if key[0] == 'k' {
             kinds += 1
             let at: u64 = 0
@@ -245,6 +223,9 @@ priv fn faults_in(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     wrong
 }
 
+/// Opens a graph that works with other sizes. It has to get the same ones each time.
+priv fn open_sized(dir: str, sizes: Sizes) -> Graph needs { std.sys.Fs } fails { Error } { open_graph(dir, store_config(), sizes)? }
+
 /// Whether the files that `kv` made since the graph was opened are mapped. It starts a new log with each.
 priv fn is_mapped(g: Graph) -> bool { g.log == g.db.stats().wal_id }
 
@@ -257,9 +238,9 @@ priv fn picture(m: Model) -> str {
 }
 
 /// Everything in a graph, in the same form.
-priv fn picture_of(g: Graph) -> str needs { std.sys.Fs } fails { Error } {
+priv fn picture_of(mut g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     let m = Model { nodes: Map.new(), links: [] }
-    each_node(g) { n => m.nodes.insert(n.id.clone(), n.clone()); .Ok(()) }?
-    each_link(g) { l => m.links.push(l.clone()); .Ok(()) }?
+    each_node(mut g) { n => m.nodes.insert(n.id.clone(), n.clone()); .Ok(()) }?
+    each_link(mut g) { l => m.links.push(l.clone()); .Ok(()) }?
     picture(m)
 }

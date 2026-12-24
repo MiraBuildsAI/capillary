@@ -434,53 +434,57 @@ priv fn has_link(mut g: Graph, from: NodeRef, kind: KindRef, to: NodeRef) -> boo
 @derive(Copy)
 priv struct WaitingPiece { priv key: PieceKey, priv from: u64, priv to: u64, priv has_props: bool }
 
-/// Visits the links of every node, a piece at a time, with the properties ready for the first of them,
-/// until a visit fails. It also fails when there are more or fewer links of a kind than there should be.
+/// The links of every node, while they are read a part at a time.
 ///
 /// The numbers and the properties are read by turns, both from beginning to end, which is much faster
 /// than looking up the properties of each piece.
-priv fn each_piece(g: Graph, visit: (NodeRef, KindRef, [NodeRef], mut PropsPiece) -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
-    let range = by_node(everything_in('o'))
-    let props_range = by_node(everything_in('O'))
-    let numbers: Vec<NodeRef> = []
-    let pieces: Vec<WaitingPiece> = []
-    // The records with properties for some of those pieces, each after its key.
-    let records = Records {}
-    let used: u64 = 0
-    let key = std.bytes.Bytes.new()
-    let props = PropsPiece {}
-    let order = PieceOrder {}
-    let counts: Map<u32, u64> = Map.new()
-    while !is_done(range) {
-        numbers.clear()
-        pieces.clear()
-        read_waiting(g, mut range, mut order, mut numbers, mut pieces)?
-        for p in pieces {
-            let i = counts.ensure(p.key.kind.number, 0)
-            counts.with_value_mut(i) { mut n => n += p.to - p.from }
-            props.bytes.clear()
-            if p.has_props {
-                if used == records.ends.len() {
-                    used = 0
-                    next_props_records(g, mut props_range, mut records)?
-                }
-                set_list_key(mut key, 'O', p.key.node, p.key.kind, p.key.highest)
-                if records.ends.is_empty() || !std.bytes.eq(record(records, used), key) { fail damaged("links") }
-                props.bytes.push_bytes(record(records, used + 1))
-                used += 2
-            }
-            start_props(mut props)?
-            visit(p.key.node, p.key.kind, numbers.view_of()[p.from..p.to], mut props)?
-        }
+priv struct AllLinks {
+    priv range: Range
+    priv props_range: Range
+    /// The pieces that were read last, and where their links lead.
+    priv pieces: Vec<WaitingPiece> = []
+    priv numbers: Vec<NodeRef> = []
+    /// The records with properties for some of those pieces, each after its key.
+    priv records: Records = Records {}
+    priv used: u64 = 0
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv order: PieceOrder = PieceOrder {}
+    /// How many links of each kind there were.
+    priv counts: Map<u32, u64> = Map.new()
+}
+
+priv fn all_links() -> AllLinks { AllLinks { range: by_node(everything_in('o')), props_range: by_node(everything_in('O')) } }
+
+/// Reads the next pieces, and returns false when there are no more. That fails when there are more or fewer links
+/// of a kind than there should be. The properties of each piece have to be read before this goes on.
+priv fn next_waiting(g: Graph, mut a: AllLinks) -> bool needs { std.sys.Fs } fails { Error } {
+    a.numbers.clear()
+    a.pieces.clear()
+    if !is_done(a.range) { read_waiting(g, mut a.range, mut a.order, mut a.numbers, mut a.pieces)? }
+    for p in a.pieces {
+        let i = a.counts.ensure(p.key.kind.number, 0)
+        a.counts.with_value_mut(i) { mut n => n += p.to - p.from }
     }
-    end_pieces(order)?
+    if !a.pieces.is_empty() || !is_done(a.range) { return true }
+    end_pieces(a.order)?
     // Everything there is has to belong to one of those pieces.
-    if used == records.ends.len() {
-        used = 0
-        next_props_records(g, mut props_range, mut records)?
+    if a.used == a.records.ends.len() { next_props_records(g, mut a)? }
+    if a.used < a.records.ends.len() || a.counts.len() != g.kinds.names.len() { fail damaged("links") }
+    for kind in g.kinds.by_name.values_view() { if a.counts.lookup(kind.number) != .Some(kind.links) { fail damaged("links") } }
+    false
+}
+
+/// Gets the properties ready of the links in the next piece.
+priv fn open_waiting(g: Graph, mut a: AllLinks, p: WaitingPiece, mut props: PropsPiece) needs { std.sys.Fs } fails { Error } {
+    props.bytes.clear()
+    if p.has_props {
+        if a.used == a.records.ends.len() { next_props_records(g, mut a)? }
+        set_list_key(mut a.key, 'O', p.key.node, p.key.kind, p.key.highest)
+        if a.records.ends.is_empty() || !std.bytes.eq(record(a.records, a.used), a.key) { fail damaged("links") }
+        props.bytes.push_bytes(record(a.records, a.used + 1))
+        a.used += 2
     }
-    if used < records.ends.len() || counts.len() != g.kinds.names.len() { fail damaged("links") }
-    for kind in g.kinds.by_name.values_view() { if counts.lookup(kind.number) != .Some(kind.links) { fail damaged("links") } }
+    start_props(mut props)?
 }
 
 priv fn read_waiting(g: Graph, mut range: Range, mut order: PieceOrder, mut numbers: Vec<NodeRef>, mut pieces: Vec<WaitingPiece>) needs { std.sys.Fs } fails { Error } {
@@ -492,12 +496,15 @@ priv fn read_waiting(g: Graph, mut range: Range, mut order: PieceOrder, mut numb
     } })?
 }
 
-/// Reads the next records with properties into `records`, each after its key.
-priv fn next_props_records(g: Graph, mut range: Range, mut records: Records) needs { std.sys.Fs } fails { Error } {
+/// Reads the next records with properties.
+priv fn next_props_records(g: Graph, mut a: AllLinks) needs { std.sys.Fs } fails { Error } {
+    let records = std.mem.replace(mut a.records, Records {})
     clear_records(mut records)
-    sweep_on(g, mut range, { k, v =>
+    sweep_on(g, mut a.props_range, { k, v =>
         add_record(mut records, k)
         add_record(mut records, v)
         .Ok(records.bytes.len() < g.sizes.bytes)
     })?
+    a.records = move records
+    a.used = 0
 }

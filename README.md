@@ -96,7 +96,7 @@ g.save_json("copy.jsonl")?
 - You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
-- The ids of all things are kept in memory while a graph is open. With a million short ids that takes 38 MB, and opening the graph takes 0.07 s. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB. For each property that a question sorts by, it also keeps up to 4,096 places in its index, and at most 64 MB for all of them.
+- Things that a question looked at stay in memory while a graph is open, up to 128 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB. For each property that a question sorts by, it also keeps up to 4,096 places in its index, and at most 64 MB for all of them.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 

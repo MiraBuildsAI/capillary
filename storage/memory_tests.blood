@@ -1,0 +1,146 @@
+/// What stays in memory, and how changed nodes come back into their blocks.
+namespace capillary
+
+/// Pages of 16 nodes, each with a block of its own.
+priv fn small_pages(memory: u64) -> Sizes { Sizes { page_bits: 4, list_ids: 8, memory } }
+
+/// So many people, whose texts make each block a few hundred bytes long.
+priv fn some_people(n: u64) -> Vec<Change> { [.Put(Node { id: "p$i", labels: ["Person"], props: [Prop { name: "n", value: .Int(i.to_i64()) }, Prop { name: "text", value: .Text("a text about number $i") }] }) for i in 0..n] }
+
+/// The pages that have a block in memory.
+priv fn held_pages(g: Graph) -> Vec<u64> { [page for page in 0..g.nodes.pages.len() if g.nodes.pages[page].held.any({ place => place > 0 })] }
+
+test "memory stays under its limit, and a question about all nodes pushes nothing out" {
+    provide { std.sys.MemFs } {
+        let all = Query.everything().show([Column.count(), Column.largest("n")])
+        for limit in [0u64, 20_000, 60_000, 10_000_000] {
+            let g = open_sized("/g$limit", small_pages(limit))?
+            defer g.close_quiet()
+            g.apply_all(some_people(1600))?
+            // Some that are far apart, and each of them twice.
+            let used: u64 = 0
+            for i in 0..800 {
+                let id = "p${i / 2 * 611 % 1600}"
+                assert g.node(id)? is .Some(node) && node.id == id
+                assert g.nodes.memory.used <= limit
+                used = std.num.max(used, g.nodes.memory.used)
+            }
+            let held = held_pages(g)
+            assert if limit == 0 { held.is_empty() } else { used > std.num.min(limit, 100_000) / 2 && !held.is_empty() }
+            // One that reads properties, one that groups by the node, and one that finds all of them by their ids.
+            assert g.rows(all)? == [[.Some(.Int(1600)), .Some(.Int(1599))]]
+            assert g.rows(Query.everything().show([.id(), .count()]))?.len() == 1600 && g.labelled("Person")?.len() == 1600
+            g.save_json("/saved.jsonl")?
+            let after = held_pages(g)
+            for page in held { assert after.contains(page) }
+            // With room for all of them, all of them stay.
+            if limit == 10_000_000 { assert after.len() == 100 }
+            assert g.nodes.memory.used <= limit && faults_in(mut g)? == ""
+        }
+    }
+}
+
+test "a node that was asked for again stays longer than others" {
+    provide { std.sys.MemFs } {
+        let g = open_sized("/g", small_pages(40_000))?
+        defer g.close_quiet()
+        g.apply_all(some_people(1600))?
+        let often = NodeRef { number: 1 }
+        let kept: u64 = 0
+        for i in 0..400 {
+            let _ = id_of(mut g, often)?
+            let _ = id_of(mut g, NodeRef { number: (i * 611 % 1600 + 1).to_u32() })?
+            if held_pages(g).contains(0) { kept += 1 }
+        }
+        assert kept > 390
+    }
+}
+
+test "changes are put back a few pages at a time, and nobody notices" {
+    provide { std.sys.MemFs } {
+        let g = open_sized("/g", small_pages(100_000))?
+        defer g.close_quiet()
+        g.apply_all(some_people(160))?
+        assert g.nodes.changed == 0 && tags_in(g)? == "bchlpv"
+        // One in each page changes, and one goes.
+        for page in 0..10 {
+            g.apply(.Put(Node { id: "p${page * 16 + 3}", labels: ["Person"], props: [Prop { name: "n", value: .Int(-1) }] }))?
+            g.apply(.Remove { id: "p${page * 16 + 5}" })?
+        }
+        let before = picture_of(mut g)?
+        assert g.nodes.changed == 10 && tags_in(g)? == "bcehlnpv"
+        for left in [7u64, 4, 1] {
+            assert put_back(mut g, 3)?
+            assert g.nodes.changed == left && picture_of(mut g)? == before && faults_in(mut g)? == ""
+        }
+        assert !put_back(mut g, 3)?
+        assert g.nodes.changed == 0 && g.nodes.count == 150 && tags_in(g)? == "bcehlpv"
+        assert picture_of(mut g)? == before && faults_in(mut g)? == ""
+        // Then there's nothing to do, so nothing is written.
+        g.tidy()?
+        assert g.settled && !put_back(mut g, 3)? && g.settled
+        assert picture_of(mut g)? == before && faults_in(mut g)? == ""
+    }
+}
+
+test "a page with very long nodes is put back in several parts" {
+    provide { std.sys.MemFs } {
+        let sizes = Sizes { direct: 0, back_bytes: 100_000 }
+        let g = open_sized("/g", sizes)?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "p$i", props: noted("$i".repeat(20_000)) }) for i in 0..30]
+        g.apply_all(changes)?
+        assert g.nodes.changed == 30
+        let before = picture_of(mut g)?
+        let turns: u64 = 0
+        while put_back(mut g, 100)? {
+            turns += 1
+            assert g.nodes.changed <= 30 - turns
+            assert faults_in(mut g)? == "" && picture_of(mut g)? == before
+        }
+        assert turns >= 5 && turns < 20 && g.nodes.changed == 0
+        assert picture_of(mut g)? == before && faults_in(mut g)? == ""
+    }
+}
+
+/// Nodes that hold as much as a node can, in one long text or in very many short ones, and a small one.
+priv fn giants(mark: str) -> Vec<Node> {
+    let half = MAX_RECORD / 2
+    let many: Vec<Prop> = []
+    let bytes = 0u64
+    while bytes < half {
+        let name = "a property with a name $bytes"
+        bytes += name.len() + 8
+        many.push(Prop { name, value: .Int(bytes.to_i64()) })
+    }
+    [
+        Node { id: "one", props: noted("$mark${"x".repeat(MAX_RECORD - 2000)}") }
+        Node { id: "two", labels: ["Big"], props: [Prop { name: "a", value: .Text("$mark${"y".repeat(half)}") }, Prop { name: "b", value: .Int(1) }, Prop { name: "c", value: .Text("z".repeat(half - 2000)) }] }
+        Node { id: "many", props: many }
+        Node { id: "labels", labels: ["$mark, label number $i" for i in 0..50_000] }
+        Node { id: "small", labels: ["Big"], props: [Prop { name: "b", value: .Int(1) }] }
+    ]
+}
+
+test "a node can hold as much as before, in a block or not" {
+    provide { std.sys.MemFs } {
+        let sum = Query.all("Big").show([.sum("b")])
+        for direct in [4u64, 0] {
+            let g = open_sized("/g$direct", Sizes { direct })?
+            defer g.close_quiet()
+            for mark in ["first", "second"] {
+                for n in giants(mark) { g.apply(.Put(n.clone()))? }
+                for n in giants(mark) { assert g.node(n.id)? == .Some(n.clone()) }
+                assert g.rows(sum)? == [[.Some(.Int(2))]]
+                assert faults_in(mut g)? == ""
+            }
+            g.tidy()?
+            for n in giants("second") { assert g.node(n.id)? == .Some(n.clone()) }
+            assert g.nodes.changed == 0 && faults_in(mut g)? == ""
+            // None of it is in a block, only that it's there.
+            assert g.nodes.memory.used < 20_000
+            for n in giants("") { g.apply(.Remove { id: n.id.clone() })? }
+            assert tags_in(g)? == "cev" && faults_in(mut g)? == ""
+        }
+    }
+}

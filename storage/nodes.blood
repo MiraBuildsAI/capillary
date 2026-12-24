@@ -1,4 +1,4 @@
-/// Records of nodes, and the indexes that find nodes.
+/// Reads nodes, wherever they are, and the indexes that find them.
 namespace capillary
 
 /// A node that a range led to. When it isn't `sure`, the value was too long for its key and the node
@@ -33,9 +33,7 @@ priv fn add_hit(key: [u8], head: u64, mut into: Vec<Hit>) -> Result<bool, Error>
     }
 }
 
-/// In a loop of its own the processor fetches many ids from memory at once. During the scan it would wait
-/// for each.
-priv fn check_hits(g: Graph, hits: Vec<Hit>, first: u64) fails { Error } { for i in first..hits.len() { if !is_node(g.ids, hits[i].node) { fail damaged("index") } } }
+priv fn check_hits(g: Graph, hits: Vec<Hit>, first: u64) fails { Error } { for i in first..hits.len() { if !is_node(g, hits[i].node) { fail damaged("index") } } }
 
 /// Visits the next entries of an index, at most `max`, and returns how many. There may be none although
 /// the range isn't over yet.
@@ -50,7 +48,7 @@ priv fn next_entries(g: Graph, mut r: Range, max: u64, visit: ([u8], [u8]) -> Re
     while n < max && passed < g.sizes.entries && !is_done(r) {
         let stride = std.num.min(std.num.max(r.stride, max - n), g.sizes.entries)
         let is_last: bool = true
-        if after_nodes(g.ids, node_from(r), stride) is .Some(node) {
+        if after_nodes(g, node_from(r), stride) is .Some(node) {
             set_cut(mut cut, r, node)
             is_last = false
         }
@@ -70,7 +68,7 @@ priv fn sweep_on(g: Graph, mut r: Range, visit: ([u8], [u8]) -> Result<bool, Err
     let is_over: bool = false
     while !is_over && !is_done(r) {
         r.stride = std.num.max(r.stride, 1)
-        if after_nodes(g.ids, node_from(r), r.stride) is .Some(node) { set_cut(mut cut, r, node) } else {
+        if after_nodes(g, node_from(r), r.stride) is .Some(node) { set_cut(mut cut, r, node) } else {
             cut.clear()
             cut.push_bytes(r.to.view_of())
         }
@@ -83,146 +81,230 @@ priv fn sweep_on(g: Graph, mut r: Range, visit: ([u8], [u8]) -> Result<bool, Err
     }
 }
 
-/// Records of nodes or links, one after the other.
-priv struct Records {
-    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv ends: Vec<u64> = []
-}
-
-priv fn record(r: Records, i: u64) -> [u8] {
-    let from = if i == 0 { 0 } else { r.ends[i - 1] }
-    r.bytes.view_range(from, r.ends[i])
-}
-
-priv fn add_record(mut r: Records, bytes: [u8]) {
-    r.bytes.push_bytes(bytes)
-    r.ends.push(r.bytes.len())
-}
-
-priv fn clear_records(mut r: Records) {
-    r.bytes.clear()
-    r.ends.clear()
-}
-
-/// Adds the records of the next nodes in a range from [[all_nodes]], at most `max`, and returns how
-/// many. It stops early once the records have `most` bytes.
-priv fn next_records(g: Graph, mut r: Range, max: u64, most: u64, mut into: Vec<Hit>, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
-    let cut = std.bytes.Bytes.new()
-    if after_nodes(g.ids, node_from(r), max) is .Some(node) { set_cut(mut cut, r, node) } else { cut.push_bytes(r.to.view_of()) }
-    sweep(g, mut r, cut.view_of(), max, { k, v => try {
-        let node = node_in(k)?
-        if !is_node(g.ids, node) { fail damaged("node") }
-        into.push(Hit { node, sure: true })
-        add_record(mut records, v)
-        records.bytes.len() < most
-    } })?
-}
-
-/// Reads the record of a node into `out`.
-priv fn read_node(mut g: Graph, node: NodeRef, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
-    let key = std.bytes.Bytes.new()
-    set_node_key(mut key, node)
-    if !fetch(mut g, key, mut out)? { fail damaged("node") }
-}
-
-/// Adds the records of the first of these nodes, in the same order, and returns how many. That's all of
-/// them, unless their records have `most` bytes before that.
-priv fn read_nodes(mut g: Graph, nodes: [NodeRef], most: u64, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
-    let done: u64 = 0
-    let key = std.bytes.Bytes.new()
-    let found = std.bytes.Bytes.new()
-    let run: u64 = 0
-    while done < nodes.len && (done == 0 || into.bytes.len() < most) {
-        if done >= run {
-            run = end_of_run(g, nodes, done)
-            if run - done > 1 {
-                done += read_run(g, nodes[done..run], most, mut into)?
-                continue
-            }
-        }
-        set_node_key(mut key, nodes[done])
-        if !fetch(mut g, key, mut found)? { fail damaged("node") }
-        add_record(mut into, found.view_of())
-        done += 1
+/// Adds the next nodes that there are, at most `max`, with the parts of their records that somebody needs, and
+/// returns how many. `next` is the first number to look at. It stops early once `most` bytes were read.
+priv fn next_records(mut g: Graph, mut next: u64, max: u64, w: Parts, most: u64, mut into: Vec<Hit>, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+    let first = into.len()
+    let n = next_numbers(g, mut next, max, mut into)
+    let nodes = Vec.with_capacity<NodeRef>(n)
+    for i in first..into.len() { nodes.push(into[i].node) }
+    let done = read_nodes(mut g, nodes, w, most, true, mut records)?
+    if done < n {
+        next = nodes[done].number.to_u64()
+        into.truncate(first + done)
     }
     done
 }
 
-/// How far to read on from `nodes[from]` before the next one is better looked up. Finding a record takes as
-/// long as going past many others, unless `kv` has to copy those.
-priv fn end_of_run(g: Graph, nodes: [NodeRef], from: u64) -> u64 {
-    let in_place = is_in_place(g)
-    let gap: u64 = if in_place { g.sizes.gap } else { 1 }
-    let to = from + 1
-    while to < nodes.len && to - from < g.sizes.batch && nodes[to].number >= nodes[to - 1].number && (nodes[to].number - nodes[to - 1].number).to_u64() <= gap { to += 1 }
-    if in_place || to - from >= g.sizes.run { to } else { from + 1 }
+/// Reads the whole record of a node into `out`.
+priv fn read_node(mut g: Graph, node: NodeRef, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let found = Records {}
+    let _ = read_nodes(mut g, [node], whole_node(), std.u64.MAX, false, mut found)?
+    std.mem.swap(mut out, mut found.bytes)
 }
 
-/// Adds the records of nodes in order, with a scan from the first to the last of them.
-priv fn read_run(g: Graph, nodes: [NodeRef], most: u64, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
-    let range = all_nodes()
-    set_node_key(mut range.from, nodes[0])
-    let cut = std.bytes.Bytes.new()
-    set_cut(mut cut, range, nodes[nodes.len - 1].number + 1)
+/// Whether a node has a record of its own because it changed.
+@inline
+priv fn is_changed(g: Graph, node: NodeRef) -> bool {
+    let (page, at) = page_of(g.sizes, node)
+    bit_in(g.nodes.pages[page].changed, at)
+}
+
+/// Adds the records of the first of these nodes, in the same order, and returns how many. That's all of
+/// them, unless `most` bytes were read before that. Only the parts that somebody needs are in them. A `sweep` is a
+/// question that goes through very many nodes, as in [[Memory]].
+priv fn read_nodes(mut g: Graph, nodes: [NodeRef], w: Parts, most: u64, sweep: bool, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+    let r = NodeReader { most, sweep }
     let done: u64 = 0
-    let _ = sweep(g, mut range, cut.view_of(), std.u64.MAX, { k, v => try {
-        let node = node_in(k)?
-        while done < nodes.len && node == nodes[done] && into.bytes.len() < most {
-            add_record(mut into, v)
-            done += 1
+    while done < nodes.len && (done == 0 || into.bytes.len() + r.passed < most) {
+        let (page, at) = page_of(g.sizes, nodes[done])
+        if !is_node(g, nodes[done]) { fail damaged("node") }
+        let part = page_size(g.sizes) / g.nodes.pages[page].cut.to_u64()
+        let first = (page << g.sizes.page_bits) + at / part * part
+        // Those that come from the same block are read together.
+        let to = done
+        let changed: u64 = 0
+        let given = given_out(g.sizes, page, g.next_node)
+        while to < nodes.len && to - done < g.sizes.batch && nodes[to].number.to_u64().wrapping_sub(first + 1) < part {
+            let i = nodes[to].number.to_u64() - 1 - (page << g.sizes.page_bits)
+            if i >= given || is_gone(g.nodes.pages[page], i) { fail damaged("node") }
+            if bit_in(g.nodes.pages[page].changed, i) { changed += 1 }
+            to += 1
         }
-        if done < nodes.len && node.number > nodes[done].number { fail damaged("node") }
-        done < nodes.len && into.bytes.len() < most
-    } })?
-    if done < nodes.len && into.bytes.len() < most { fail damaged("node") }
+        r.has_changed = changed > 0
+        if changed > 0 { read_changed(mut g, nodes[done..to], changed, mut r)? }
+        if changed < to - done { r.place = hold_block(mut g, page, at / part, sweep)? }
+        r.has_picks = false
+        done += read_together(mut g, nodes[done..to], w, first + 1, mut r, mut into)?
+    }
     done
 }
 
-/// The part of a node's record that holds its properties.
-priv fn node_props(record: [u8]) -> [u8] fails { Error } {
+/// What [[read_nodes]] keeps while it goes on.
+priv struct NodeReader {
+    priv most: u64
+    priv sweep: bool
+    /// Where the block is in memory, and which of its strips are needed.
+    priv place: u64 = 0
+    priv picks: Vec<bool> = []
+    priv has_picks: bool = false
+    /// Whether some nodes of this block changed. The records of those, when they were read together, and how many of
+    /// them were used.
+    priv has_changed: bool = false
+    priv changed: Records = Records {}
+    priv used: u64 = 0
+    /// How many bytes were read that aren't in the answer.
+    priv passed: u64 = 0
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv found: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Reads the nodes that changed together, when that takes less time than finding each of them.
+priv fn read_changed(mut g: Graph, nodes: [NodeRef], changed: u64, mut r: NodeReader) needs { std.sys.Fs } fails { Error } {
+    clear_records(mut r.changed)
+    r.used = 0
+    if changed < 2 { return }
+    let wanted: Vec<NodeRef> = []
+    for node in nodes {
+        if !is_changed(g, node) { continue }
+        // Only a scan forwards can find them together.
+        if !wanted.is_empty() && wanted[wanted.len() - 1].number >= node.number { return }
+        wanted.push(node)
+    }
+    let (page, from) = page_of(g.sizes, wanted[0])
+    let (_, to) = page_of(g.sizes, wanted[wanted.len() - 1])
+    let between: u64 = 0
+    for i in from..=to { if bit_in(g.nodes.pages[page].changed, i) { between += 1 } }
+    if between > (if is_in_place(g) { changed * g.sizes.gap } else if changed >= g.sizes.run { changed } else { 0 }) { return }
+    let range = changed_nodes()
+    set_number_key(mut range.from, 'n', wanted[0].number)
+    set_number_key(mut range.to, 'n', wanted[wanted.len() - 1].number)
+    range.to.push_byte(0)
+    let end = range.to.clone()
+    let most = std.num.max(r.most, 1)
+    let _ = sweep(g, mut range, end.view_of(), std.u64.MAX, { k, v => try {
+        let at = r.changed.ends.len()
+        if at < wanted.len() && number_in(k, "node")? == wanted[at].number { add_record(mut r.changed, unsealed(k, v, "node")?) }
+        // The rest is read one by one, so that nobody needs too much memory.
+        r.changed.bytes.len() < most
+    } })?
+    if r.changed.ends.len() < wanted.len() && r.changed.bytes.len() < most { fail damaged("node") }
+}
+
+/// Adds the records of the first of some nodes that are in one block, unless they changed. `first` is the first
+/// number of the block.
+priv fn read_together(mut g: Graph, nodes: [NodeRef], w: Parts, first: u64, mut r: NodeReader, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    while done < nodes.len && (done == 0 || into.bytes.len() + r.passed < r.most) {
+        let node = nodes[done]
+        if r.has_changed && is_changed(g, node) {
+            if r.used < r.changed.ends.len() {
+                push_parts(mut into.bytes, record(r.changed, r.used), w)?
+                r.passed += record(r.changed, r.used).len
+                r.used += 1
+            } else {
+                set_number_key(mut r.key, 'n', node.number)
+                if !fetch_sealed(mut g, r.key, "node", mut r.found)? { fail damaged("node") }
+                push_parts(mut into.bytes, r.found.view_of(), w)?
+                r.passed += r.found.len()
+            }
+            into.ends.push(into.bytes.len())
+            done += 1
+            continue
+        }
+        let (n, rest) = read_slots(g, nodes[done..], w, first, mut r, mut into)?
+        done += n
+        match rest {
+            .Here => {}
+            .OwnRecord => {
+                set_number_key(mut r.key, 'r', nodes[done].number)
+                if !fetch_sealed(mut g, r.key, "node", mut r.found)? { fail damaged("node") }
+                let row: view HeldRow = g.nodes.memory.rows[r.place]
+                let id = id_at(row.bytes.view_of(), row.block, nodes[done].number.to_u64() - first)?
+                if !std.bytes.eq(node_id(r.found.view_of())?, id) { fail damaged("node") }
+                push_parts(mut into.bytes, r.found.view_of(), w)?
+                r.passed += r.found.len()
+                into.ends.push(into.bytes.len())
+                done += 1
+            }
+            .LongValues => {
+                let from = if into.ends.len() > 1 { into.ends[into.ends.len() - 2] } else { 0 }
+                r.found.clear()
+                r.found.push_bytes(into.bytes.view_range(from, into.bytes.len()))
+                into.bytes.truncate(from)
+                fill_long(mut g, nodes[done - 1], r.found.view_of(), mut r.key, mut into.bytes)?
+                into.ends[into.ends.len() - 1] = into.bytes.len()
+            }
+        }
+    }
+    done
+}
+
+/// Adds nodes from the block in memory, until one changed or needs something that isn't there. Returns how many
+/// were added, and what is missing. With `.LongValues` that's of the last one, and with `.OwnRecord` of the next.
+priv fn read_slots(g: Graph, nodes: [NodeRef], w: Parts, first: u64, mut r: NodeReader, mut into: Records) -> (u64, Rest) fails { Error } {
+    let row: view HeldRow = g.nodes.memory.rows[r.place]
+    let bytes = row.bytes.view_of()
+    if !needs_more(w) {
+        for i in 0..nodes.len {
+            if i > 0 && (r.has_changed && is_changed(g, nodes[i]) || into.bytes.len() + r.passed >= r.most) { return (i, .Here) }
+            push_only_id(mut into.bytes, bytes, row.block, nodes[i].number.to_u64() - first)?
+            into.ends.push(into.bytes.len())
+        }
+        return (nodes.len, .Here)
+    }
+    if !r.has_picks {
+        pick_strips(bytes, row.block, w, mut r.picks)?
+        r.has_picks = true
+    }
+    for i in 0..nodes.len {
+        if i > 0 && (r.has_changed && is_changed(g, nodes[i]) || into.bytes.len() + r.passed >= r.most) { return (i, .Here) }
+        let rest = push_slot(mut into.bytes, bytes, row.block, w, r.picks, nodes[i].number.to_u64() - first)?
+        if rest is .OwnRecord { return (i, rest) }
+        into.ends.push(into.bytes.len())
+        if rest is .LongValues { return (i + 1, rest) }
+    }
+    (nodes.len, .Here)
+}
+
+/// Adds a record from a block, with the long values in it that were only marked there.
+priv fn fill_long(mut g: Graph, node: NodeRef, raw: [u8], mut key: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     let at: u64 = 0
-    read_sized(record, mut at)?
-}
-
-priv fn has_label(record: [u8], label: [u8]) -> bool fails { Error } {
-    let at: u64 = 0
-    let _ = read_sized(record, mut at)?
-    while at < record.len { if std.bytes.eq(read_sized(record, mut at)?, label) { return true } }
-    false
-}
-
-priv fn read_labels(record: [u8]) -> Vec<str> fails { Error } {
-    let out: Vec<str> = []
-    let at: u64 = 0
-    let _ = read_sized(record, mut at)?
-    while at < record.len { out.push(text_of(read_sized(record, mut at)?)?) }
-    out
-}
-
-priv fn to_node(id: str, record: [u8]) -> Node fails { Error } {
-    let n = Node { id: id.clone(), labels: read_labels(record)?, props: read_props(node_props(record)?)? }
-    // Nothing was stored that breaks these rules.
-    try { check_node(n)? } catch { _ => fail damaged("node") }
-    n
-}
-
-/// Adds the record of a node.
-priv fn push_node(mut out: std.bytes.Bytes, n: Node) {
-    let props = std.bytes.Bytes.new()
-    push_props(mut props, n.props)
-    push_sized(mut out, props.view_of())
-    for label in n.labels { push_sized(mut out, label) }
+    let _ = read_sized(raw, mut at)?
+    let _ = read_sized(raw, mut at)?
+    out.push_bytes(raw[0..at])
+    let value = std.bytes.Bytes.new()
+    while at < raw.len {
+        let from = at
+        let name = read_sized(raw, mut at)?
+        let head = at
+        step_over_raw(raw, mut at)?
+        if raw[head] != LONG {
+            out.push_bytes(raw[from..at])
+            continue
+        }
+        let inside = head + 1
+        let len = read_count(raw, mut inside)?
+        set_long_key(mut key, name, node)
+        if !fetch_sealed(mut g, key, "node", mut value)? || value.len() != len { fail damaged("node") }
+        inside = 0
+        skip_value(value.view_of(), mut inside)?
+        if inside != value.len() { fail damaged("node") }
+        out.push_bytes(raw[from..head])
+        out.push_bytes(value.view_of())
+    }
 }
 
 /// Puts everything that finds a node with this record by label or property, or takes it out.
 priv fn index_node(mut b: Builder, sorted: Sorted, node: NodeRef, record: [u8], put: bool) fails { Error } {
     let at: u64 = 0
-    let props = read_sized(record, mut at)?
-    while at < record.len {
-        set_label_key(mut b.key, read_sized(record, mut at)?, node)
+    let labels = node_labels(record)?
+    while at < labels.len {
+        set_label_key(mut b.key, read_sized(labels, mut at)?, node)
         if put { b.batch.put(b.key.view_of(), b"") } else { b.batch.delete(b.key.view_of()) }
     }
     at = 0
+    let props = node_props(record)?
     while at < props.len {
         let name = read_sized(props, mut at)?
         set_prop_key(mut b.key, name, props, mut at, node)?

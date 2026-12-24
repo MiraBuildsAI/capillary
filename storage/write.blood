@@ -1,10 +1,24 @@
 /// Writes what waits, all of it or nothing, and then brings what is kept in memory up to date.
 namespace capillary
 
-/// One write to the store while it's put together.
+/// One write to the store while it's put together, and what will be in memory after it.
 priv struct Builder {
     priv batch: kv.WriteBatch = kv.WriteBatch.new()
     priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sealed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv next_node: u32
+    priv next_kind: u32
+    /// How many nodes there will be, how many of them have a record because they changed, and how many lists of
+    /// ids there will be.
+    priv count: u64
+    priv changed: u64
+    priv id_lists: u64
+    /// The pages in which something changes, as they will be, and the place of each in that list.
+    priv pages: Vec<NewPage> = []
+    priv page_at: Map<u64, u64> = Map.new()
+    priv page_writer: PageWriter = PageWriter {}
+    /// The lists of ids that are written or deleted.
+    priv new_lists: Vec<u32> = []
     /// Links that go because the node at their other end goes: out of the lists of what a node links to,
     /// and out of the lists of what links to it.
     priv leaving: Vec<Edit> = []
@@ -12,7 +26,7 @@ priv struct Builder {
     /// How many links of each kind are added and removed.
     priv counts: Map<u32, (u64, u64)> = Map.new()
     /// Every kind that will have more or fewer links than before.
-    priv changed: Vec<(str, LinkKind)> = []
+    priv new_kinds: Vec<(str, LinkKind)> = []
     /// What happens to each label.
     priv labels: Map<Vec<u8>, LabelEdit> = Map.new()
     /// What happens to the indexes that questions sorted by.
@@ -20,13 +34,20 @@ priv struct Builder {
     priv work: ListWork = ListWork {}
 }
 
+/// A page as it will be after a write. When it's `built`, its blocks are other ones than before.
+priv struct NewPage { priv number: u64, priv page: Page, priv is_built: bool = false }
+
+priv fn builder_for(g: Graph, p: Pending) -> Builder {
+    Builder { next_node: p.next_node, next_kind: p.next_kind, count: g.nodes.count, changed: g.nodes.changed, id_lists: g.nodes.held_ids.len() }
+}
+
 /// Writes everything that waits.
 priv fn write(mut g: Graph, p: Pending) needs { std.sys.Fs } fails { Error } {
-    let b = Builder {}
+    let b = builder_for(g, p)
     add_nodes(mut g, mut b, p)?
     add_links(mut g, mut b, p, 0, p.links.len(), std.u64.MAX)?
     add_counters(mut b, g, p)?
-    commit(mut g, p, b, true)?
+    commit(mut g, move b)?
 }
 
 /// Writes what waits in several parts that take at most about `most` bytes each: first the nodes, and
@@ -35,18 +56,18 @@ priv fn write(mut g: Graph, p: Pending) needs { std.sys.Fs } fails { Error } {
 priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
     let written: u64 = 0
     if !p.nodes.is_empty() {
-        let b = Builder {}
+        let b = builder_for(g, p)
         add_nodes(mut g, mut b, p)?
         add_counters(mut b, g, p)?
-        commit(mut g, p, b, true)?
         written += b.batch.byte_len()
+        commit(mut g, move b)?
         saved.nodes += p.puts
     }
     let from: u64 = 0
     let size = p.links.len()
     while from < p.links.len() {
         let to = std.num.min(from + size, p.links.len())
-        let b = Builder {}
+        let b = builder_for(g, p)
         add_links(mut g, mut b, p, from, to, if to - from == 1 { std.u64.MAX } else { most })?
         // One link more can mean writing two whole pieces again, so it's hard to tell beforehand.
         if b.batch.byte_len() > most && to - from > 1 {
@@ -54,8 +75,8 @@ priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u
             continue
         }
         add_counters(mut b, g, p)?
-        commit(mut g, p, b, false)?
         written += b.batch.byte_len()
+        commit(mut g, move b)?
         saved.links += to - from
         from = to
     }
@@ -66,58 +87,149 @@ priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u
 /// same is put back.
 priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs } fails { Error } {
     let edits: [NodeEdit] = p.nodes.values_view()
-    let stored: Vec<NodeRef> = []
-    let places: Vec<u64> = []
-    for i in 0..edits.len {
-        if edits[i].stored == 0 { continue }
-        stored.push(NodeRef { number: edits[i].stored })
-        places.push(i)
-    }
+    if edits.len == 0 { return }
     let same = [false for _ in 0..edits.len]
+    let order: Vec<u64> = []
+    for i in 0..edits.len { if edits[i].stored != 0 { order.push(edits[i].stored.to_u64() << 32 | i) } }
+    order.sort_u64()
+    let stored: Vec<NodeRef> = [NodeRef { number: (o >> 32).to_u32() } for o in order]
     let done: u64 = 0
     let records = Records {}
     while done < stored.len() {
         clear_records(mut records)
-        let n = read_nodes(mut g, stored.view_of()[done..stored.len()], g.sizes.bytes, mut records)?
+        let n = read_nodes(mut g, stored.view_of()[done..], whole_node(), g.sizes.bytes, stored.len() > g.sizes.batch, mut records)?
         for i in 0..n {
-            let e = edits[places[done + i]]
-            let node = stored[done + i]
+            let at = order[done + i] & 0xffff_ffff
+            let e = edits[at]
             if e.number == e.stored && std.bytes.eq(record(records, i), p.records.view_range(e.from, e.to)) {
-                same[places[done + i]] = true
+                same[at] = true
                 continue
             }
+            let node = stored[done + i]
             index_node(mut b, g.sorted, node, record(records, i), false)?
             if g.labels.by_name.len() > 0 { note_labels(mut b.labels, node, record(records, i), false)? }
-            if e.number == e.stored { continue }
-            set_node_key(mut b.key, node)
-            b.batch.delete(b.key.view_of())
-            drop_lists(g, mut b, p, node)?
+            drop_records(mut g, mut b, node)?
+            if e.number != e.stored { drop_lists(g, mut b, p, node)? }
         }
         done += n
     }
-    let ids: [str] = p.nodes.keys_view()
+    b.count += (p.next_node - g.next_node).to_u64()
+    for number in p.removed.items_view() {
+        let (page, at) = page_of(g.sizes, NodeRef { number })
+        let i = open_page(mut b, g, page)
+        set_bit(mut b.pages[i].page.gone, at)
+        b.pages[i].page.lost += 1
+        b.pages[i].page.stale += 1
+        b.count -= 1
+    }
+    let news: Vec<NewNode> = []
     for i in 0..edits.len {
         let e = edits[i]
-        if same[i] || (e.stored == 0 && e.number == 0) { continue }
-        set_id_key(mut b.key, ids[i])
-        if e.number == 0 {
-            b.batch.delete(b.key.view_of())
-            continue
-        }
-        let node = NodeRef { number: e.number }
-        if e.number != e.stored { b.batch.put(b.key.view_of(), number_bytes(node)) }
+        if same[i] || e.number == 0 { continue }
         let new = p.records.view_range(e.from, e.to)
-        set_node_key(mut b.key, node)
-        b.batch.put(b.key.view_of(), new)
+        let node = NodeRef { number: e.number }
         index_node(mut b, g.sorted, node, new, true)?
         if g.labels.by_name.len() > 0 { note_labels(mut b.labels, node, new, true)? }
+        news.push(NewNode { number: e.number, from: e.from, to: e.to })
+    }
+    news.sort_by { x, y => x.number.cmp(y.number) }
+    place_nodes(mut g, mut b, p, news)?
+    change_ids(mut g, mut b, p.nodes.keys_view(), edits)?
+    add_pages(mut b, g)
+}
+
+/// Deletes the records that only this version of a node has, besides its place in a block.
+priv fn drop_records(mut g: Graph, mut b: Builder, node: NodeRef) needs { std.sys.Fs } fails { Error } {
+    let (page, at) = page_of(g.sizes, node)
+    if is_changed(g, node) {
+        set_number_key(mut b.key, 'n', node.number)
+        b.batch.delete(b.key.view_of())
+        let i = open_page(mut b, g, page)
+        clear_bit(mut b.pages[i].page.changed, at)
+        b.pages[i].page.changes -= 1
+        b.changed -= 1
+        return
+    }
+    let part = page_size(g.sizes) / g.nodes.pages[page].cut.to_u64()
+    let place = hold_block(mut g, page, at / part, false)?
+    let row: view HeldRow = g.nodes.memory.rows[place]
+    let picks: Vec<bool> = []
+    pick_strips(row.bytes.view_of(), row.block, whole_node(), mut picks)?
+    let raw = std.bytes.Bytes.new()
+    match push_slot(mut raw, row.bytes.view_of(), row.block, whole_node(), picks, at % part)? {
+        .Here => {}
+        .OwnRecord => {
+            set_number_key(mut b.key, 'r', node.number)
+            b.batch.delete(b.key.view_of())
+        }
+        .LongValues => {
+            let props = node_props(raw.view_of())?
+            let i: u64 = 0
+            while i < props.len {
+                let name = read_sized(props, mut i)?
+                if props[i] == LONG {
+                    set_long_key(mut b.key, name, node)
+                    b.batch.delete(b.key.view_of())
+                }
+                step_over_raw(props, mut i)?
+            }
+        }
     }
 }
 
-priv fn number_bytes(node: NodeRef) -> [u8; 4] {
-    let out: [u8; 4] = [0u8; 4]
-    std.bytes.store_u32_be_slice(mut out, 0, node.number)
-    out
+/// The place of a page in `b.pages`, where it's added when it wasn't there.
+priv fn open_page(mut b: Builder, g: Graph, number: u64) -> u64 {
+    if b.page_at.lookup(number) is .Some(i) { return i }
+    let page = if number < g.nodes.pages.len() { Page { held: [], ..g.nodes.pages[number].clone() } } else { Page {} }
+    b.page_at.insert(number, b.pages.len())
+    b.pages.push(NewPage { number, page: move page })
+    b.pages.len() - 1
+}
+
+/// Puts new versions of nodes into their pages. When that's a good part of a page, its blocks are made again.
+/// Otherwise each gets a record of its own.
+priv fn place_nodes(mut g: Graph, mut b: Builder, p: Pending, news: [NewNode]) needs { std.sys.Fs } fails { Error } {
+    let from: u64 = 0
+    while from < news.len {
+        let (page, _) = page_of(g.sizes, NodeRef { number: news[from].number })
+        let to = from + 1
+        while to < news.len && page_of(g.sizes, NodeRef { number: news[to].number }).0 == page { to += 1 }
+        let i = open_page(mut b, g, page)
+        let nodes = given_out(g.sizes, page, b.next_node) - b.pages[i].page.lost.to_u64()
+        if (to - from) * g.sizes.direct >= nodes { build_page(mut g, mut b, i, p, news[from..to])? } else {
+            for new in news[from..to] {
+                set_number_key(mut b.key, 'n', new.number)
+                put_sealed(mut b, p.records.view_range(new.from, new.to))
+                let (_, at) = page_of(g.sizes, NodeRef { number: new.number })
+                set_bit(mut b.pages[i].page.changed, at)
+                b.pages[i].page.changes += 1
+                b.changed += 1
+            }
+        }
+        from = to
+    }
+    // Nothing is left of a page without nodes.
+    for i in 0..b.pages.len() {
+        let lost = b.pages[i].page.lost.to_u64()
+        if b.pages[i].is_built || lost < given_out(g.sizes, b.pages[i].number, b.next_node) { continue }
+        build_page(mut g, mut b, i, p, [])?
+        if lost == page_size(g.sizes) { b.pages[i].page.gone = [] }
+    }
+}
+
+/// Adds what is special about each page, when that changed.
+priv fn add_pages(mut b: Builder, g: Graph) {
+    let (old, new) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in 0..b.pages.len() {
+        let number = b.pages[i].number
+        old.clear()
+        new.clear()
+        if number < g.nodes.pages.len() { push_page(mut old, g.nodes.pages[number], page_size(g.sizes)) }
+        push_page(mut new, b.pages[i].page, page_size(g.sizes))
+        if std.bytes.eq(old, new) { continue }
+        set_number_key(mut b.key, 'e', number.to_u32())
+        if new.is_empty() { b.batch.delete(b.key.view_of()) } else { put_sealed(mut b, new.view_of()) }
+    }
 }
 
 /// Adds the waiting links from `from` up to `to` to the lists at both of their ends, and stops soon
@@ -137,18 +249,18 @@ priv fn add_links(mut g: Graph, mut b: Builder, p: Pending, from: u64, to: u64, 
     }
 }
 
-/// Adds how many links of each kind there will be, and the next numbers.
+/// Adds how many links of each kind there will be, and the other numbers that are kept.
 priv fn add_counters(mut b: Builder, g: Graph, p: Pending) fails { Error } {
-    b.changed = changed_kinds(b, g, p)?
-    for (name, kind) in b.changed {
+    b.new_kinds = changed_kinds(b, g, p)?
+    for (name, kind) in b.new_kinds {
         set_kind_key(mut b.key, name)
         if kind.links == 0 { b.batch.delete(b.key.view_of()) } else { b.batch.put(b.key.view_of(), kind_record(kind)) }
     }
-    if p.next_node == g.next_node && p.next_kind == g.next_kind { return }
-    let next = std.bytes.Bytes.new()
-    next.push_u32_be(p.next_node)
-    next.push_u32_be(p.next_kind)
-    b.batch.put(b"c", next.view_of())
+    if b.next_node == g.next_node && b.next_kind == g.next_kind && b.count == g.nodes.count && b.changed == g.nodes.changed && b.id_lists == g.nodes.held_ids.len() { return }
+    let c = std.bytes.Bytes.new()
+    for n in [b.next_node.to_u64(), b.next_kind.to_u64(), b.count, b.changed, b.id_lists, g.nodes.seed] { push_count(mut c, n) }
+    start_key(mut b.key, 'c')
+    put_sealed(mut b, c.view_of())
 }
 
 priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> fails { Error } {
@@ -168,23 +280,53 @@ priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> 
 }
 
 /// Writes the batch. Only when that worked does anything in memory change.
-priv fn commit(mut g: Graph, p: Pending, b: Builder, with_nodes: bool) needs { std.sys.Fs } fails { Error } {
+priv fn commit(mut g: Graph, move b: Builder) needs { std.sys.Fs } fails { Error } {
     if b.batch.len() == 0 { return }
-    if with_nodes { g.has_id_prop = .None }
     try { g.db.write_batch(b.batch)? } catch { e => fail .Storage { cause: e } }
-    if with_nodes {
-        let edits: [NodeEdit] = p.nodes.values_view()
-        let ids: [str] = p.nodes.keys_view()
-        // An id can move to a new number, so the old ones go first.
-        for e in edits { if e.stored != 0 && e.number != e.stored { drop_id(mut g.ids, NodeRef { number: e.stored }) } }
-        for i in 0..edits.len { if edits[i].number != 0 && edits[i].number != edits[i].stored { add_id(mut g.ids, NodeRef { number: edits[i].number }, ids[i]) } }
-    }
-    for (name, kind) in b.changed { set_kind(mut g.kinds, name, kind) }
+    if !b.pages.is_empty() { g.has_id_prop = .None }
+    for (name, kind) in b.new_kinds { set_kind(mut g.kinds, name, kind) }
     change_labels(mut g, b.labels)
     change_stretches(mut g, b.sorted)
-    g.next_node = p.next_node
-    g.next_kind = p.next_kind
+    g.next_node = b.next_node
+    g.next_kind = b.next_kind
+    change_pages(mut g.nodes, move b)
     map_new_tables(mut g)
+}
+
+/// Brings the pages in memory up to date, and drops every row that is another one now.
+priv fn change_pages(mut n: Nodes, move b: Builder) {
+    // The row that doesn't stay can be any.
+    n.memory.rows[0].of = .Nothing
+    for list in b.new_lists { drop_ids(mut n, list) }
+    n.held_ids.truncate(b.id_lists)
+    for _ in n.held_ids.len()..b.id_lists { n.held_ids.push(0) }
+    for new in move b.pages {
+        for _ in n.pages.len()..=new.number { n.pages.push(Page {}) }
+        if new.is_built { drop_blocks(mut n, new.number) }
+        new.page.held = std.mem.take(mut n.pages[new.number].held)
+        n.pages[new.number] = std.mem.replace(mut new.page, Page {})
+    }
+    n.count = b.count
+    n.changed = b.changed
+}
+
+/// Puts nodes that changed back into the blocks of their pages, and leaves out those that were removed. It writes
+/// the blocks of at most `most` pages, all of them or none, and fewer when that gets too long. Returns whether there
+/// are more. Nothing in the graph changes, only where it is.
+priv fn put_back(mut g: Graph, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let p = nothing_pending(g)
+    let b = builder_for(g, p)
+    let has_more = for page in 0..g.nodes.pages.len() {
+        if g.nodes.pages[page].changes == 0 && g.nodes.pages[page].stale == 0 || g.nodes.pages[page].lost.to_u64() == page_size(g.sizes) { continue }
+        if b.pages.len() == most || b.batch.byte_len() > g.sizes.back_bytes { break true }
+        let i = open_page(mut b, g, page)
+        build_page(mut g, mut b, i, p, [])?
+        if b.pages[i].page.changes > 0 { break true }
+    } else { false }
+    add_pages(mut b, g)
+    add_counters(mut b, g, p)?
+    commit(mut g, move b)?
+    has_more
 }
 
 /// Looking something up in a mapped file is several times faster, but `kv` doesn't map the files it
@@ -196,15 +338,23 @@ priv fn map_new_tables(mut g: Graph) needs { std.sys.Fs } {
     g.settled = stats.mem_entries == 0 && stats.wal_id == g.log
 }
 
-/// Merges everything in the store into one sorted run, after `written` bytes were added to it. Only when
-/// that's a good part of the store, because this writes all of it again.
+/// Puts all changes back and merges everything in the store into one sorted run, after `written` bytes were added
+/// to it. Only when that's a good part of the store, because this writes all of it again.
 priv fn tidy(mut g: Graph, written: u64) needs { std.sys.Fs } {
     let stored: u64 = 0
     for bytes in g.db.stats().level_bytes { stored += bytes }
     if written < MIN_TIDY || written < stored / 4 { return }
     // Nothing is lost when this fails, because all of it was written before.
-    if (try g.db.compact()).is_ok() { map_new_tables(mut g) }
+    if (try settle(mut g)).is_ok() { map_new_tables(mut g) }
 }
 
 /// Writing less than this never leads to a merge.
 priv const MIN_TIDY: u64 = 4_194_304
+/// How many pages are written together when all changes are put back.
+priv const PAGES_AT_ONCE: u64 = 256
+
+/// Puts all changes back and merges the store.
+priv fn settle(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    while put_back(mut g, PAGES_AT_ONCE)? {}
+    try { g.db.compact()? } catch { e => fail .Storage { cause: e } }
+}

@@ -1,0 +1,132 @@
+/// The record of a node: its id, its labels together, and then its properties. The id and the labels start with
+/// their length, and so does each label.
+///
+/// This is how a node waits to be written, how it's stored when it has a record of its own, and how the rest of
+/// the library reads it from a block. Then the parts that nobody asked for are empty.
+namespace capillary
+
+/// Which parts of a node somebody needs.
+@derive(Eq)
+priv struct Parts {
+    priv id: bool = false
+    priv labels: bool = false
+    /// All properties, or only those with these names.
+    priv all: bool = false
+    priv names: Vec<str> = []
+}
+
+priv fn whole_node() -> Parts { Parts { id: true, labels: true, all: true } }
+
+priv fn only_id() -> Parts { Parts { id: true } }
+
+/// Whether somebody needs more than the id.
+priv fn needs_more(w: Parts) -> bool { w.labels || w.all || !w.names.is_empty() }
+
+priv fn needs_nothing(w: Parts) -> bool { !w.id && !needs_more(w) }
+
+/// Makes `w` ask for what `other` needs too.
+priv fn add_parts(mut w: Parts, other: Parts) {
+    w.id = w.id || other.id
+    w.labels = w.labels || other.labels
+    w.all = w.all || other.all
+    for name in other.names { if !w.names.contains(name) { w.names.push(name.clone()) } }
+}
+
+/// Adds the record of a node.
+priv fn push_node(mut out: std.bytes.Bytes, n: Node) {
+    push_sized(mut out, n.id)
+    let labels = std.bytes.Bytes.new()
+    for label in n.labels { push_sized(mut labels, label) }
+    push_sized(mut out, labels.view_of())
+    push_props(mut out, n.props)
+}
+
+@inline
+priv fn node_id(record: [u8]) -> [u8] fails { Error } {
+    let at: u64 = 0
+    read_sized(record, mut at)?
+}
+
+/// The labels of a node, each with its length.
+@inline
+priv fn node_labels(record: [u8]) -> [u8] fails { Error } {
+    let at: u64 = 0
+    let _ = read_sized(record, mut at)?
+    read_sized(record, mut at)?
+}
+
+/// The properties of a node.
+@inline
+priv fn node_props(record: [u8]) -> [u8] fails { Error } {
+    let at: u64 = 0
+    let _ = read_sized(record, mut at)?
+    let _ = read_sized(record, mut at)?
+    record[at..record.len]
+}
+
+priv fn has_label(record: [u8], label: [u8]) -> bool fails { Error } {
+    let labels = node_labels(record)?
+    let at: u64 = 0
+    while at < labels.len { if std.bytes.eq(read_sized(labels, mut at)?, label) { return true } }
+    false
+}
+
+priv fn read_labels(record: [u8]) -> Vec<str> fails { Error } {
+    let labels = node_labels(record)?
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < labels.len { out.push(text_of(read_sized(labels, mut at)?)?) }
+    out
+}
+
+/// The node with a whole record.
+priv fn to_node(record: [u8]) -> Node fails { Error } {
+    let n = Node { id: text_of(node_id(record)?)?, labels: read_labels(record)?, props: read_props(node_props(record)?)? }
+    // Nothing was stored that breaks these rules.
+    try { check_node(n)? } catch { _ => fail damaged("node") }
+    n
+}
+
+/// Adds the record of a node with only the parts that somebody needs, from a whole one.
+priv fn push_parts(mut out: std.bytes.Bytes, record: [u8], w: Parts) fails { Error } {
+    if w.id && w.labels && w.all { return out.push_bytes(record) }
+    let at: u64 = 0
+    let id = read_sized(record, mut at)?
+    if w.id { push_sized(mut out, id) } else { out.push_byte(0) }
+    let labels = read_sized(record, mut at)?
+    if w.labels { push_sized(mut out, labels) } else { out.push_byte(0) }
+    if w.all { return out.push_bytes(record[at..record.len]) }
+    let left = w.names.len()
+    while left > 0 && at < record.len {
+        let from = at
+        let name = read_sized(record, mut at)?
+        let is_needed = w.names.any({ n => std.bytes.eq(n, name) })
+        step_over(record, mut at)?
+        if is_needed {
+            out.push_bytes(record[from..at])
+            left -= 1
+        }
+    }
+}
+
+/// Records, one after the other.
+priv struct Records {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ends: Vec<u64> = []
+}
+
+@inline
+priv fn record(r: Records, i: u64) -> [u8] {
+    let from = if i == 0 { 0 } else { r.ends[i - 1] }
+    r.bytes.view_range(from, r.ends[i])
+}
+
+priv fn add_record(mut r: Records, bytes: [u8]) {
+    r.bytes.push_bytes(bytes)
+    r.ends.push(r.bytes.len())
+}
+
+priv fn clear_records(mut r: Records) {
+    r.bytes.clear()
+    r.ends.clear()
+}

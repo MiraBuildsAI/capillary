@@ -1,13 +1,18 @@
 /// Where everything is kept in the key/value store. Only the files in `storage` know what a key looks
 /// like, and the rest of the library holds on to nodes as a [[NodeRef]].
 ///
-/// Every node has a number, and so has every kind of link. The first byte of a key says what it is:
+/// Every node has a number, and so has every kind of link. A thousand numbers in a row are a page, and the
+/// nodes of a page are together in a block, or in a few. The first byte of a key says what it is:
 ///
 /// ```text
 /// v                         the version of this layout
-/// c                         the next number for a node, and the next one for a kind of link
-/// t id                      the number of the node with this id
-/// n node                    the node: its properties, then its labels
+/// c                         the next numbers and how many there are, as in `storage/open.blood`
+/// b first                   a block of nodes, as in `storage/node_blocks.blood`
+/// e page                    what is special about a page, as in `storage/pages.blood`
+/// n node                    a node that changed since its block was made
+/// r node                    a node that is too big for a block
+/// x name 0 node             a value that is too long for a block
+/// h row                     finds nodes by id, as in `storage/ids.blood`
 /// l label 0 node            finds nodes by label
 /// p name 0 value 0 node     finds nodes by property, with the value in its sorted form
 /// k name                    a kind of link: its number, and how many links there are
@@ -17,8 +22,8 @@
 /// I node kind highest       the properties of those links again
 /// ```
 ///
-/// Nodes take four bytes, the highest one first, so keys are in the order of the numbers. The key `v`
-/// has to keep its place and meaning in every later version.
+/// Nodes and other numbers take four bytes, the highest one first, so keys are in the order of the numbers. The
+/// key `v` has to keep its place and meaning in every later version.
 namespace capillary
 
 /// The longest piece of a sorted value that goes into a key. Values with a longer sorted form share a
@@ -56,13 +61,17 @@ priv fn start_key(mut key: std.bytes.Bytes, tag: u8) {
     key.push_byte(tag)
 }
 
-priv fn set_id_key(mut key: std.bytes.Bytes, id: str) {
-    start_key(mut key, 't')
-    key.push_str(id)
+/// The key of a record that is about one number.
+priv fn set_number_key(mut key: std.bytes.Bytes, tag: u8, number: u32) {
+    start_key(mut key, tag)
+    key.push_u32_be(number)
 }
 
-priv fn set_node_key(mut key: std.bytes.Bytes, node: NodeRef) {
-    start_key(mut key, 'n')
+/// The key of a value that has a record of its own.
+priv fn set_long_key(mut key: std.bytes.Bytes, name: [u8], node: NodeRef) {
+    start_key(mut key, 'x')
+    key.push_bytes(name)
+    key.push_byte(0)
     key.push_u32_be(node.number)
 }
 
@@ -90,10 +99,10 @@ priv fn set_kind_key(mut key: std.bytes.Bytes, name: str) {
     key.push_str(name)
 }
 
-/// The node that the key of a node is about.
-priv fn node_in(key: [u8]) -> NodeRef fails { Error } {
-    if key.len != 5 { fail damaged("node") }
-    NodeRef { number: std.bytes.load_u32_be(key, 1) }
+/// The number that a key from [[set_number_key]] is about.
+priv fn number_in(key: [u8], what: str) -> u32 fails { Error } {
+    if key.len != 5 { fail damaged(what) }
+    std.bytes.load_u32_be(key, 1)
 }
 
 /// The node that a key of the label or property index leads to.
@@ -116,7 +125,8 @@ priv fn everything_in(tag: u8) -> Range {
     range_under(move key)
 }
 
-priv fn all_nodes() -> Range { by_node(everything_in('n')) }
+/// Every node that changed since its block was made.
+priv fn changed_nodes() -> Range { by_node(everything_in('n')) }
 
 /// The same range, when every key in it goes on with the number of a node after what `from` has now.
 priv fn by_node(move r: Range) -> Range {
@@ -138,9 +148,6 @@ priv fn set_cut(mut key: std.bytes.Bytes, r: Range, node: u32) {
     key.push_bytes(r.from.view_range(0, r.node_at))
     key.push_u32_be(node)
 }
-
-/// Every id, in order.
-priv fn all_ids() -> Range { everything_in('t') }
 
 priv fn name_range(tag: u8, name: str) -> Range {
     let key = std.bytes.Bytes.new()

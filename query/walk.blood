@@ -15,12 +15,14 @@ priv struct Batch {
     priv ways: Vec<u64> = []
     /// Places for which the index left some tests open, or nothing when there are none.
     priv unsure: Vec<bool> = []
-    /// The records of the nodes, for the places from `from` up to `to`. That's all of them, unless they
-    /// take a lot of memory.
+    /// The parts of the nodes that this stage needs, for the places from `from` up to `to`. That's all of them,
+    /// unless they take a lot of memory.
     priv records: Records = Records {}
     priv has_records: bool = false
     /// Looking at these nodes was counted already.
     priv is_counted: bool = false
+    /// The question goes through so many nodes that they shouldn't push others out of memory.
+    priv is_sweep: bool = false
     priv from: u64 = 0
     priv to: u64 = 0
 }
@@ -52,9 +54,10 @@ priv fn answer_rows(mut g: Graph, q: Query, options: Options) -> Vec<Vec<Option<
 priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
     let work = work_for(g, options)
     let plan = plan_for(g, q, shape)?
-    know_labels(mut g, mut plan)?
+    know_names(mut g, mut plan)?
     if g.sizes.weighs { weigh_ends(mut plan) }
     plan = choose_end(mut g, move plan, mut work)?
+    note_parts(mut plan)
     let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
     for _ in plan.stages {
         w.waiting.push(Waiting { width: width_at(plan, w.waiting.len()) })
@@ -66,7 +69,7 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
         for i in 1..plan.stages.len() { if !drain(mut g, plan, mut w, i)? { break } }
     }
     let answer = std.mem.replace(mut w.answer, Answer {})
-    finish(g, plan, mut w.work, move answer)?
+    finish(mut g, plan, mut w.work, move answer)?
 }
 
 /// How many marks a walk has left when it comes to stage `i`.
@@ -83,22 +86,23 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
     if entry.named_by is .Some(by) {
         spend(mut w.work, entry.ids.len())?
         let hits: Vec<Hit> = []
-        for node in nodes_named(g, entry) { hits.push(Hit { node, sure: true }) }
+        for node in nodes_named(mut g, entry)? { hits.push(Hit { node, sure: true }) }
         return hits.is_empty() || send(mut g, plan, mut w, [by], move hits, Batch {})? && search(mut g, plan, mut w, 0)?
     }
     let best = best_finder(g, entry.finders, plan.early, mut w.work)?
     let all = best == entry.finders.len()
-    if all && g.sizes.at_once && works_at_once(plan) { return start_at_once(mut g, plan, mut w)? }
-    // The numbers of all nodes are in memory, so their records are only read here when a test needs them.
-    let reads = all && plan.stages[0].reads
-    let finder = if all { Finder { range: all_nodes(), known: if reads { .Nothing } else { .Everyone } } } else { entry.finders[best].clone() }
+    // The numbers of all nodes are in memory, so the nodes are only read here when a test needs them, or when all of
+    // them are answers.
+    let ends_here = plan.stages.len() == 1 && plan.after is .None && plan.ahead is .None
+    let reads = all && (plan.stages[0].reads || ends_here && !needs_nothing(plan.output.needs[0]))
+    let finder = if all { Finder { range: changed_nodes(), known: .Everyone } } else { entry.finders[best].clone() }
     let size = if plan.early { g.sizes.first_batch } else { g.sizes.batch }
     let seen: u64 = 0
     while !is_used_up(finder) {
         let hits: Vec<Hit> = []
-        let batch = Batch { has_records: reads, is_counted: all }
+        let batch = Batch { has_records: reads, is_counted: all, is_sweep: all || is_most(g, seen) }
         let want = allowed(w.work, size)
-        let n = if reads { next_records(g, mut finder.range, want, read_ahead(w.work), mut hits, mut batch.records)? } else { next_found(g, mut finder, want, mut hits)? }
+        let n = if reads { next_records(mut g, mut finder.next, want, plan.stages[0].parts, read_ahead(w.work), mut hits, mut batch.records)? } else { next_found(g, mut finder, want, mut hits)? }
         spend(mut w.work, n)?
         if !send(mut g, plan, mut w, finder.answers, move hits, move batch)? { return false }
         if plan.early && !search(mut g, plan, mut w, 0)? { return false }
@@ -106,73 +110,14 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
         size = std.num.min((if reads && n < want { std.num.max(n, 1) } else { size }) * 2, g.sizes.batch)
         seen += n
     }
-    if all && seen != g.ids.nodes { fail damaged("node") }
+    if all && seen != g.nodes.count { fail damaged("node") }
     search(mut g, plan, mut w, 0)?
-}
-
-/// Whether all nodes can be tested while they are read, without a copy of their records. Then those that go on
-/// are only a number, or a part of the answer already.
-priv fn works_at_once(plan: Plan) -> bool {
-    let first: view Stage = plan.stages[0]
-    plan.ahead is .None && !first.links && (first.reads || plan.stages.len() == 1 && plan.after is .None && needs_source(plan.output, 0))
-}
-
-priv fn start_at_once(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let answered: Vec<u64> = [t for t in 0..plan.stages[0].tests.len()]
-    let ends_here = plan.stages.len() == 1 && plan.after is .None
-    let most = if ends_here { g.sizes.entries } else { g.sizes.batch }
-    let size = if plan.early { g.sizes.first_batch } else { most }
-    let range = all_nodes()
-    let cut = std.bytes.Bytes.new()
-    let row = OpenRow {}
-    defer free(mut w.work, row.held)
-    let seen: u64 = 0
-    while !is_done(range) {
-        let batch = Batch { is_counted: true }
-        let want = allowed(w.work, size)
-        if after_nodes(g.ids, node_from(range), want) is .Some(node) { set_cut(mut cut, range, node) } else {
-            cut.clear()
-            cut.push_bytes(range.to.view_of())
-        }
-        let is_enough: bool = false
-        let n = sweep(g, mut range, cut.view_of(), want, { k, v => try {
-            let node = node_in(k)?
-            if !is_node(g.ids, node) { fail damaged("node") }
-            if is_wanted(g, mut w.work, plan.stages[0].tests, node, v)? {
-                if ends_here {
-                    is_enough = !add_place(g, plan, mut w.work, mut w.answer, Place { node, marks: [], here: v, props: node_props(v)?, sources: [], at: 0, ways: 1 }, true, mut row)?
-                } else {
-                    batch.nodes.push(node)
-                    batch.ways.push(1)
-                }
-            }
-            !is_enough
-        } })?
-        note_looks(mut g, mut w.work)
-        spend(mut w.work, n)?
-        if is_enough { return false }
-        if !batch.nodes.is_empty() && !pass(mut g, plan, mut w, 0, answered, move batch)? { return false }
-        if plan.early && !search(mut g, plan, mut w, 0)? { return false }
-        size = std.num.min(size * 2, most)
-        seen += n
-    }
-    if seen != g.ids.nodes { fail damaged("node") }
-    search(mut g, plan, mut w, 0)?
-}
-
-/// Whether a node with this record passes all tests, none of which looks at links.
-priv fn is_wanted(g: Graph, mut work: Work, tests: [Test], node: NodeRef, record: [u8]) -> bool needs { Patience } fails { Error } {
-    if tests.len == 0 { return true }
-    let s = subject_of(record)?
-    work.read = 0
-    for t in tests { if look(g, mut work, t, node, s)? != .Some(true) { return false } }
-    true
 }
 
 /// The nodes that an entry names by their ids, each one once.
-priv fn nodes_named(g: Graph, entry: Entry) -> Vec<NodeRef> {
+priv fn nodes_named(mut g: Graph, entry: Entry) -> Vec<NodeRef> needs { std.sys.Fs } fails { Error } {
     let out: Vec<NodeRef> = []
-    for id in entry.ids { if find_node(g, id) is .Some(node) && !out.contains(node) { out.push(node) } }
+    for id in entry.ids { if find_node(mut g, id)? is .Some(node) && !out.contains(node) { out.push(node) } }
     out
 }
 
@@ -204,8 +149,9 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
     // Without a hurry, records and lists are read in the order in which they are stored.
     if plan.early { w.room[i] = std.num.min(w.room[i] * 2, 1 << 32) } else { sort_places(mut places) }
     let from: u64 = 0
+    let is_sweep = is_most(g, places.len)
     loop {
-        let batch = Batch {}
+        let batch = Batch { is_sweep }
         next_places(mut places, mut from, g.sizes.batch, mut batch)
         if batch.nodes.is_empty() { break }
         if !pass(mut g, plan, mut w, i, [], move batch)? { return false }
@@ -235,7 +181,7 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         batch.to = batch.nodes.len()
         if reads {
             clear_records(mut batch.records)
-            batch.to = batch.from + read_nodes(mut g, batch.nodes.view_of()[batch.from..], read_ahead(w.work), mut batch.records)?
+            batch.to = batch.from + read_nodes(mut g, batch.nodes.view_of()[batch.from..], plan.stages[i].parts, read_ahead(w.work), batch.is_sweep, mut batch.records)?
             spend(mut w.work, if batch.is_counted { 0 } else { batch.to - batch.from })?
         }
         let held = batch.records.bytes.len()

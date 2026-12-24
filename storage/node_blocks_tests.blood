@@ -1,0 +1,167 @@
+/// Checks that every node comes out of a block as it went in, and that a damaged block can't do harm.
+namespace capillary
+
+/// What the values of one property look like in a whole block.
+@derive(Copy)
+priv struct Taste {
+    priv sort: u64
+    priv spread: u64
+    /// Every so many nodes have it, or most of them when it's 0.
+    priv often: u64
+}
+
+priv fn draw_taste(mut t: std.Tape) -> Taste { Taste { sort: t.pick(9), spread: choose(mut t, [1u64, 3, 200, 60_000]), often: choose(mut t, [0u64, 1, 1, 2, 20]) } }
+
+priv fn draw_like(mut t: std.Tape, like: Taste) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n = t.pick(like.spread)
+    let sort = if like.sort == 8 { t.pick(8) } else { like.sort }
+    match sort {
+        0 => push_value(mut out, .Int(n.to_i64() - 100))
+        1 => push_value(mut out, .Int(if n % 3 == 0 { std.i64.MIN + n.to_i64() } else { std.i64.MAX - n.to_i64() }))
+        2 => push_value(mut out, .Float((n.to_f64() - 50.0) / 4.0))
+        3 => push_value(mut out, .Date(Date { year: 2020, month: 1 + (n % 12).to_u8(), day: 1 + (n % 28).to_u8() }))
+        4 => push_value(mut out, .Text("$n"))
+        5 => push_value(mut out, .Text("a text that is a bit longer than most others $n"))
+        6 => push_value(mut out, .List([.Int(n.to_i64()), .Text("$n")]))
+        _ => {
+            if n % 2 == 0 { push_value(mut out, .Bool(n % 4 == 0)) } else {
+                out.push_byte(LONG)
+                push_count(mut out, 300 + n)
+            }
+        }
+    }
+    out
+}
+
+/// A block, and what should come out of it.
+priv struct Sample {
+    priv src: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv entries: Vec<InBlock> = []
+    priv block: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn draw_sample(mut t: std.Tape, mut w: BlockWriter) -> Sample fails { Error } {
+    let s = Sample {}
+    let names = ["a", "bc", "name", "", "zz"]
+    let tastes: Vec<Taste> = [draw_taste(mut t) for _ in 0..5]
+    let slot = t.pick(3)
+    let is_sparse = t.bool()
+    for _ in 0..1 + choose(mut t, [t.pick(4), t.pick(30), t.pick(300)]) {
+        let from = s.src.len()
+        push_sized(mut s.src, choose(mut t, ["$slot", "an id that's longer than most $slot"]))
+        let sets: Vec<Vec<u8>> = [[], [1, 'T'], [1, 'T', 2, 'U', 'V']]
+        push_sized(mut s.src, sets[t.pick(sets.len())].view_of())
+        // Now and then the properties come in another order.
+        let turned = t.pick(10) == 0
+        for i in 0..5 {
+            let k = if turned { 4 - i } else { i }
+            if (if tastes[k].often == 0 { t.pick(10) == 9 } else { t.pick(tastes[k].often) != 0 }) { continue }
+            let name = if k == 3 { "p$i" } else { names[k] }
+            push_sized(mut s.src, name)
+            s.src.push_bytes(draw_like(mut t, tastes[k]).view_of())
+        }
+        s.entries.push(InBlock { slot: slot.to_u32(), from: from.to_u32(), to: s.src.len().to_u32(), is_big: t.pick(50) == 0 })
+        slot += 1 + (if is_sparse && t.pick(6) == 0 { t.pick(50) } else { 0 })
+    }
+    push_block(mut w, s.src.view_of(), s.entries, mut s.block)?
+    s
+}
+
+/// Reads every node again, whole and in parts, and says what is wrong.
+priv fn sample_trouble(s: Sample, mut forms: [u64; 10]) -> str fails { Error } {
+    let bytes = s.block.view_of()
+    let b = NodeBlock {}
+    read_block(bytes, mut b)?
+    for strip in b.strips { forms[strip.form.to_u64() + (if strip.gaps { 5 } else { 0 })] += 1 }
+    let all: Vec<bool> = []
+    pick_strips(bytes, b, whole_node(), mut all)?
+    let some: Vec<bool> = []
+    let part = Parts { labels: true, names: ["bc", "zz"] }
+    pick_strips(bytes, b, part, mut some)?
+    let k: u64 = 0
+    for slot in 0..b.slots + 2 {
+        if k == s.entries.len() || s.entries[k].slot.to_u64() != slot {
+            if shape_at(bytes, b, slot) != NO_NODE { return "there's a node in slot $slot" }
+            continue
+        }
+        let e = s.entries[k]
+        k += 1
+        let record = s.src.view_range(e.from.to_u64(), e.to.to_u64())
+        if !std.bytes.eq(id_at(bytes, b, slot)?, node_id(record)?) { return "slot $slot has another id" }
+        let out = std.bytes.Bytes.new()
+        let rest = push_slot(mut out, bytes, b, whole_node(), all, slot)?
+        if e.is_big != (rest == .OwnRecord) || e.is_big && !out.is_empty() { return "slot $slot isn't as big as before" }
+        if e.is_big { continue }
+        if !std.bytes.eq(out, record) { return "slot $slot has another record" }
+        out.clear()
+        let _ = push_slot(mut out, bytes, b, part, some, slot)?
+        let read: u64 = 0
+        for name in ["a", "bc", "zz"] {
+            let want = if name == "a" { Option<Vec<u8>>.None } else { find_raw(node_props(record)?, name)? }
+            if find_raw(node_props(out.view_of())?, name)? != want { return "slot $slot has another $name" }
+        }
+        if !std.bytes.eq(node_labels(out.view_of())?, node_labels(record)?) { return "slot $slot has other labels" }
+        read += 1
+    }
+    if k != s.entries.len() { return "some nodes are missing" }
+    ""
+}
+
+/// A value as it's in a block, where it can be the mark of a long one.
+priv fn find_raw(props: [u8], name: str) -> Option<Vec<u8>> fails { Error } {
+    let at: u64 = 0
+    while at < props.len {
+        let is_it = std.bytes.eq(read_sized(props, mut at)?, name)
+        let from = at
+        step_over_raw(props, mut at)?
+        if is_it { return .Some(props[from..at].to_vec()) }
+    }
+    .None
+}
+
+test "nodes come out of a block as they went in, in every form" {
+    let forms: [u64; 10] = [0u64; 10]
+    let w = BlockWriter {}
+    let proof = verify.check(name: "blocks", seed: 20261224, trials: 1500, shrink_replays: 300) { mut t =>
+        let trouble = try {
+            let s = draw_sample(mut t, mut w)?
+            sample_trouble(s, mut forms)?
+        }
+        trouble == .Ok("")
+    }
+    proof.assert_ok()
+    // Whole numbers, codes, texts and other values, all of them there or not, and then few of them.
+    for i in 0..10 { if i != 4 { assert forms[i] > 0 } }
+}
+
+/// Reads all there is in a block that may be damaged.
+priv fn read_everything(bytes: [u8]) fails { Error } {
+    let b = NodeBlock {}
+    read_block(bytes, mut b)?
+    let all: Vec<bool> = []
+    pick_strips(bytes, b, whole_node(), mut all)?
+    let out = std.bytes.Bytes.new()
+    for slot in 0..std.num.min(b.slots, 400) {
+        out.clear()
+        if shape_at(bytes, b, slot) != NO_NODE { let _ = try push_slot(mut out, bytes, b, whole_node(), all, slot) }
+    }
+}
+
+test "a damaged block is refused or read wrong, but never past its end" {
+    let w = BlockWriter {}
+    let refused: u64 = 0
+    let proof = verify.check(name: "damaged blocks", seed: 7_000_000, trials: 1500, shrink_replays: 300) { mut t =>
+        let sample = try draw_sample(mut t, mut w)
+        let .Ok(s) = sample else { return false }
+        for _ in 0..8 {
+            let bytes = s.block.view_of().to_vec()
+            for _ in 0..1 + t.pick(3) { bytes[choose(mut t, [t.pick(bytes.len()), t.pick(std.num.min(bytes.len(), 40))])] = choose(mut t, [0u8, 1, 127, 128, 255, t.pick(256).to_u8()]) }
+            if t.pick(4) == 0 { bytes.truncate(t.pick(bytes.len())) }
+            if (try read_everything(bytes)).is_err() { refused += 1 }
+        }
+        true
+    }
+    proof.assert_ok()
+    assert refused > 1000
+}

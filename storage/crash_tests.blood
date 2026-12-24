@@ -1,8 +1,9 @@
 /// Cuts the power at every disk write, one after the other, and checks what is left.
 namespace capillary
 
-/// Pieces of two links, and about as little memory for loading as there can be.
-priv fn few_links() -> Sizes { Sizes { piece: 2, piece_bytes: 60, far_props: 12, bytes: 50, run: 2 } }
+/// Pieces of two links, pages of four nodes, and about as little memory for loading as there can be. Some values are
+/// too long for a block, and some nodes too big. How often a page is made again changes with `turn`.
+priv fn few_links(turn: u64 = 0) -> Sizes { Sizes { piece: 2, piece_bytes: 60, far_props: 12, bytes: 50, run: 2, page_bits: 2, block_bytes: 100, long_value: 10, big_node: 40, list_ids: 3, direct: [1u64, 0, 2, 4][turn % 4], back_bytes: 60 } }
 
 priv fn since(year: i64) -> Vec<Prop> { [Prop { name: "since", value: .Int(year) }] }
 
@@ -29,7 +30,8 @@ priv fn edits() -> Vec<Vec<Change>> {
     [
         move fill
         [
-            .Put(Node { id: "hub", labels: ["Person", "Moon"], props: [Prop { name: "n", value: .Text("x") }] })
+            .Put(Node { id: "hub", labels: ["Person", "Moon"], props: [Prop { name: "n", value: .Text("x") }, Prop { name: "long", value: .Text("too long for a block") }] })
+            .Put(Node { id: "p6", labels: ["Person"], props: [Prop { name: "p$i", value: .Text("eight $i") } for i in 0..5] })
             .Connect(Link { from: "hub", kind: "k", to: "p3", props: noted("this one is also longer than that") })
             .Connect(Link { from: "p0", kind: "k", to: "hub" })
         ]
@@ -48,24 +50,27 @@ priv fn edits() -> Vec<Vec<Change>> {
 
 priv fn empty_model() -> Model { Model { nodes: Map.new(), links: [] } }
 
-priv fn seed_star() needs { std.sys.Fs } fails { Error } {
-    let g = Graph.open("/g")?
+/// Writes the star, and then one node again that has a record of its own from then on, unless its page is made again.
+priv fn seed_star(sizes: Sizes) needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
     defer g.close_quiet()
-    g.sizes = few_links()
     g.apply_all(star())?
+    g.apply(.Put(Node { id: "p5" }))?
+    g.apply(star()[6])?
 }
 
 /// Makes the changes on a disk that is about to fail, or merges the store when there are none. With a
 /// `text`, that makes them. Returns whether the changes were reported as written, and what went wrong with
 /// a graph that stayed open.
-priv fn edit_star(changes: [Change], text: str, before: str) -> (bool, str) needs { std.sys.Fs } {
-    let opened = try Graph.open("/g")
+priv fn edit_star(changes: [Change], text: str, before: str, sizes: Sizes) -> (bool, str) needs { std.sys.Fs } {
+    let opened = try open_sized("/g", sizes)
     let g = match move opened {
         .Ok(g) => move g
         .Err(_) => return (false, "")
     }
     defer g.close_quiet()
-    g.sizes = few_links()
+    // All of it is in memory when the disk breaks.
+    let _ = try picture_of(mut g)
     let done = if !text.is_empty() {
         let stopped: Option<str> = try {
             let _ = g.write(text)?
@@ -78,24 +83,23 @@ priv fn edit_star(changes: [Change], text: str, before: str) -> (bool, str) need
     } else if changes.len == 0 {
         tidy(mut g, std.u64.MAX)
         let s = g.db.stats()
-        s.mem_entries == 0 && s.level_counts[0] == 0
+        s.mem_entries == 0 && s.level_counts[0] == 0 && g.nodes.changed == 0
     } else { (try g.apply_all(changes)).is_ok() }
     if done { return (true, "") }
     // The disk works again. The graph refuses to write now, but it must still know what it knew.
-    let said = match (try faults_in(g)) {
-        .Ok(wrong) => if (try picture_of(g)).ok() == .Some(before.clone()) { wrong.clone() } else { "the open graph changed" }
+    let said = match (try faults_in(mut g)) {
+        .Ok(wrong) => if (try picture_of(mut g)).ok() == .Some(before.clone()) { wrong.clone() } else { "the open graph changed" }
         .Err(e) => std.text.show(e)
     }
     (false, said)
 }
 
 /// What is in the folder now, after checking all of it.
-priv fn left_behind() -> str needs { std.sys.Fs } fails { Error } {
-    let g = Graph.open("/g")?
+priv fn left_behind(sizes: Sizes) -> str needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
     defer g.close_quiet()
-    g.sizes = few_links()
-    let wrong = faults_in(g)?
-    if wrong.is_empty() { picture_of(g)? } else { wrong }
+    let wrong = faults_in(mut g)?
+    if wrong.is_empty() { picture_of(mut g)? } else { wrong }
 }
 
 /// Cuts the power at every disk write while these changes are made. Returns what is wrong when only a part
@@ -109,16 +113,17 @@ priv fn fault_after_crash(changes: [Change], text: str, seed: u64) -> str fails 
     let whole: u64 = 0
     let undone: u64 = 0
     let finished: u64 = 0
-    // Filling the graph takes about 20 disk writes, an edit 3, and a merge about 15.
-    for at in 16..=45 {
+    let sizes = few_links(seed)
+    // Filling the graph takes about 26 disk writes, an edit 3, putting changes back a few, and a merge about 15.
+    for at in 22..=65 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
-            seed_star()?
+            seed_star(sizes)?
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-            let (done, wrong) = edit_star(changes, text, before)
+            let (done, wrong) = edit_star(changes, text, before, sizes)
             if !wrong.is_empty() { return "write $at: $wrong" }
             std.sim.Disk.crash(seed * 100 + at)
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-            let left = left_behind()?
+            let left = left_behind(sizes)?
             if left != after && (done || left != before) { return "write $at: $left" }
             if done { finished += 1 } else if left == after { whole += 1 } else { undone += 1 }
         }
@@ -146,8 +151,8 @@ priv fn edit_texts() -> Vec<str> {
 test "power loss while a text changes the graph leaves all of it or nothing" (seed: u64) {
     for text in edit_texts() {
         let changes = provide { std.sys.MemFs } {
-            seed_star()?
-            let g = Graph.open("/g")?
+            seed_star(few_links())?
+            let g = open_sized("/g", few_links())?
             defer g.close_quiet()
             WriteText.parse(text)?.to_changes(mut g)?
         }
@@ -205,14 +210,13 @@ priv fn some_rows() -> Vec<(str, Loaded)> {
 }
 
 /// Loads the file and says how many rows are in the graph for sure, and whether all of it worked.
-priv fn load_rows() -> (Loaded, bool) needs { std.sys.Fs } {
-    let opened = try Graph.open("/g")
+priv fn load_rows(sizes: Sizes) -> (Loaded, bool) needs { std.sys.Fs } {
+    let opened = try open_sized("/g", sizes)
     let g = match move opened {
         .Ok(g) => move g
         .Err(_) => return (Loaded {}, false)
     }
     defer g.close_quiet()
-    g.sizes = few_links()
     let got = try load_lines(mut g, "/rows", LoadOptions { memory: 1000 }, 64)
     match got {
         .Ok(n) => (n, true)
@@ -230,16 +234,16 @@ test "power loss at any disk write while loading keeps the first rows, and loadi
         provide { std.sim.SimDisk, std.sys.SimFs } {
             std.sys.write_text("/rows", text)?
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-            let (saved, done) = load_rows()
+            let (saved, done) = load_rows(few_links(seed))
             std.sim.Disk.crash(seed * 100 + at)
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
             if !std.sys.Fs.exists("/rows")? { continue }
-            let left = left_behind()?
+            let left = left_behind(few_links(seed))?
             // Rows that are there twice can lead to the same picture in several ways.
             assert all.any({ some => some.0 == left && some.1.nodes >= saved.nodes && some.1.links >= saved.links })
             if done { finished += 1 } else { let _ = stopped.insert(left) }
-            assert load_rows() == (every_row, true)
-            assert left_behind()? == whole
+            assert load_rows(few_links(seed)) == (every_row, true)
+            assert left_behind(few_links(seed))? == whole
         }
     }
     // It was stopped after several different numbers of rows, and not at all in the end.

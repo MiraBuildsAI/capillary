@@ -1,0 +1,246 @@
+/// Checks every rule about how nodes and their ids are stored, and that memory holds what the store does.
+namespace capillary
+
+/// What the store says about nodes, put together again.
+priv struct StoredNodes {
+    /// The whole record of every node, by its number.
+    priv records: Map<u32, Vec<u8>> = Map.new()
+    /// The values and the big nodes that have to have a record of their own, by the key of that, and how long a
+    /// value has to be.
+    priv apart: Map<Vec<u8>, Option<u64>> = Map.new()
+}
+
+priv fn body_of(r: kv.Entry, mut wrong: str) -> Vec<u8> {
+    match (try unsealed(r.key, r.value, "row")) {
+        .Ok(body) => body.to_vec()
+        .Err(_) => {
+            wrong.push("a sum that is wrong under ${shown_key(r.key)}\n")
+            []
+        }
+    }
+}
+
+/// Goes through everything that is stored about nodes. Returns the records of all nodes there are.
+priv fn check_nodes(mut g: Graph, all: [kv.Entry], mut wrong: str) -> StoredNodes needs { std.sys.Fs } fails { Error } {
+    let s = StoredNodes {}
+    let rows: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for r in all { if b"bcehnrx".any({ tag => tag == r.key[0] }) { rows.insert(r.key.clone(), body_of(r, mut wrong)) } }
+    let c = std.bytes.Bytes.new()
+    for n in [g.next_node.to_u64(), g.next_kind.to_u64(), g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.seed] { push_count(mut c, n) }
+    if rows.get_view([99]) is .Some(stored) { if !std.bytes.eq(stored.view_of(), c) { wrong.push("other counters in memory\n") } } else if g.next_node > 1 || g.next_kind > 1 { wrong.push("no counters\n") }
+    let size = page_size(g.sizes)
+    let numbers = g.next_node.to_u64() - 1
+    if g.nodes.pages.len() != (numbers + size - 1) / size { wrong.push("${g.nodes.pages.len()} pages for $numbers numbers\n") }
+    let (count, changed): (u64, u64) = (0, 0)
+    for page in 0..g.nodes.pages.len() {
+        check_page(g, page, rows, mut s, mut wrong)?
+        count += given_out(g.sizes, page, g.next_node) - g.nodes.pages[page].lost.to_u64()
+        changed += g.nodes.pages[page].changes.to_u64()
+    }
+    if count != g.nodes.count || changed != g.nodes.changed || s.records.len() != count { wrong.push("$count nodes, $changed of them changed, and ${s.records.len()} in the store\n") }
+    // Whatever wasn't needed for that shouldn't be there.
+    for r in all {
+        let key = r.key.view_of()
+        let is_known: bool = match key[0] {
+            'e' => number_in(key, "page")?.to_u64() < g.nodes.pages.len()
+            'n' => is_node(g, NodeRef { number: number_in(key, "node")? }) && is_changed(g, NodeRef { number: number_in(key, "node")? })
+            'r' | 'x' => s.apart.contains(r.key)
+            'b' => {
+                let (page, at) = page_of(g.sizes, NodeRef { number: number_in(key, "node")? })
+                page < g.nodes.pages.len() && g.nodes.pages[page].lost.to_u64() < size && at % (size / g.nodes.pages[page].cut.to_u64()) == 0
+            }
+            'h' => number_in(key, "id")?.to_u64() < g.nodes.held_ids.len()
+            _ => true
+        }
+        if !is_known { wrong.push("a record that nothing belongs to: ${shown_key(key)}\n") }
+    }
+    for i in 0..s.apart.len() {
+        let key = s.apart.keys_view()[i]
+        let .Some(row) = rows.get_view(key) else {
+            wrong.push("a record that is missing: ${shown_key(key)}\n")
+            continue
+        }
+        if s.apart.values_view()[i] is .Some(len) && row.len() != len { wrong.push("a long value has another length\n") }
+    }
+    check_id_lists(mut g, s, rows, mut wrong)?
+    check_memory(g, rows, mut wrong)?
+    s
+}
+
+priv fn row_key(tag: u8, number: u32) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    set_number_key(mut key, tag, number)
+    std.bytes.Bytes.into_vec(move key)
+}
+
+/// Checks the blocks of a page and the nodes in it that changed.
+priv fn check_page(g: Graph, page: u64, rows: Map<Vec<u8>, Vec<u8>>, mut s: StoredNodes, mut wrong: str) fails { Error } {
+    let p: view Page = g.nodes.pages[page]
+    let size = page_size(g.sizes)
+    let given = given_out(g.sizes, page, g.next_node)
+    let row = std.bytes.Bytes.new()
+    push_page(mut row, p, size)
+    if rows.get_view(row_key('e', page.to_u32())) is .Some(stored) { if !std.bytes.eq(stored.view_of(), row) || row.is_empty() { wrong.push("page $page is another one in the store\n") } } else if !row.is_empty() { wrong.push("page $page has no record\n") }
+    if p.lost.to_u64() == size {
+        if !p.gone.is_empty() || p.changes > 0 || !p.held.is_empty() { wrong.push("page $page has more than an empty one\n") }
+        return
+    }
+    let (lost, changes): (u64, u64) = (0, 0)
+    for at in 0..size {
+        let is_changed = bit_in(p.changed, at)
+        if at < given && is_gone(p, at) { lost += 1 } else if at >= given && bit_in(p.gone, at) { wrong.push("a number is gone that wasn't given out\n") }
+        if is_changed { changes += 1 }
+        if is_changed && (at >= given || is_gone(p, at)) { wrong.push("a node changed that isn't there\n") }
+        if !is_changed { continue }
+        let number = block_first(g.sizes, page, 1, 0) + at.to_u32()
+        if rows.get_view(row_key('n', number)) is .Some(stored) { s.records.insert(number, stored.to_owned()) } else { wrong.push("node $number changed, but there's no record\n") }
+    }
+    if lost != p.lost.to_u64() || changes != p.changes.to_u64() { wrong.push("page $page counts ${p.lost} gone and ${p.changes} changed, not $lost and $changes\n") }
+    let cut = p.cut.to_u64()
+    let stale: u64 = 0
+    for i in 0..cut {
+        let first = block_first(g.sizes, page, cut, i)
+        let needed: u64 = 0
+        for at in i * (size / cut)..(i + 1) * (size / cut) { if at < given && !is_gone(p, at) && !bit_in(p.changed, at) { needed += 1 } }
+        let .Some(stored) = rows.get_view(row_key('b', first)) else {
+            if needed > 0 { wrong.push("block $first is missing\n") }
+            continue
+        }
+        let bytes = stored.view_of()
+        let block = NodeBlock {}
+        read_block(bytes, mut block)?
+        if cut == 1 && size > 1 && bytes.len() > g.sizes.block_bytes { wrong.push("a block of ${bytes.len()} bytes that isn't cut\n") }
+        if block.slots > size / cut || shape_at(bytes, block, block.slots - 1) == NO_NODE { wrong.push("a block with ${block.slots} slots\n") }
+        let picks: Vec<bool> = []
+        pick_strips(bytes, block, whole_node(), mut picks)?
+        for slot in 0..block.slots {
+            let at = i * (size / cut) + slot
+            if shape_at(bytes, block, slot) == NO_NODE { continue }
+            if is_gone(p, at) { stale += 1 }
+            if at >= given || is_gone(p, at) || bit_in(p.changed, at) { continue }
+            needed -= 1
+            check_slot(g, bytes, block, picks, slot, NodeRef { number: first + slot.to_u32() }, rows, mut s, mut wrong)?
+        }
+        if needed > 0 { wrong.push("$needed nodes aren't in block $first\n") }
+    }
+    if stale > p.stale.to_u64() { wrong.push("$stale nodes in the blocks are gone, not ${p.stale}\n") }
+}
+
+/// Puts a node from a block together, and notes what it needs besides.
+priv fn check_slot(g: Graph, bytes: [u8], block: NodeBlock, picks: [bool], slot: u64, node: NodeRef, rows: Map<Vec<u8>, Vec<u8>>, mut s: StoredNodes, mut wrong: str) fails { Error } {
+    let raw = std.bytes.Bytes.new()
+    let whole = std.bytes.Bytes.new()
+    if push_slot(mut raw, bytes, block, whole_node(), picks, slot)? == .OwnRecord {
+        let key = row_key('r', node.number)
+        whole.push_bytes(rows.lookup(key) ?? [])
+        if whole.is_empty() || !std.bytes.eq(node_id(whole.view_of())?, id_at(bytes, block, slot)?) { wrong.push("a big node with another id\n") }
+        s.apart.insert(key, .None)
+    } else {
+        let at: u64 = 0
+        let _ = read_sized(raw.view_of(), mut at)?
+        let _ = read_sized(raw.view_of(), mut at)?
+        whole.push_bytes(raw.view_range(0, at))
+        while at < raw.len() {
+            let from = at
+            let name = read_sized(raw.view_of(), mut at)?
+            let value = at
+            step_over_raw(raw.view_of(), mut at)?
+            if raw.view_of()[value] != LONG {
+                if at - value > g.sizes.long_value { wrong.push("a long value in a block\n") }
+                whole.push_bytes(raw.view_range(from, at))
+                continue
+            }
+            value += 1
+            let len = read_count(raw.view_of(), mut value)?
+            if len <= g.sizes.long_value { wrong.push("a short value with a record of its own\n") }
+            let key = std.bytes.Bytes.new()
+            set_long_key(mut key, name, node)
+            push_sized(mut whole, name)
+            whole.push_bytes(rows.lookup(key.view_of().to_vec()) ?? [])
+            s.apart.insert(key.view_of().to_vec(), .Some(len))
+        }
+    }
+    // Without its long values, a node is big or it isn't.
+    let left: u64 = 0
+    let at: u64 = 0
+    let _ = read_sized(whole.view_of(), mut at)?
+    let _ = read_sized(whole.view_of(), mut at)?
+    left = at
+    while at < whole.len() {
+        let from = at
+        let _ = read_sized(whole.view_of(), mut at)?
+        let value = at
+        skip_value(whole.view_of(), mut at)?
+        left += if at - value > g.sizes.long_value { value - from + 1 + count_len(at - value) } else { at - from }
+    }
+    if (left > g.sizes.big_node) != (shape_at(bytes, block, slot) == BIG_NODE) { wrong.push("a node with $left bytes in the wrong place\n") }
+    s.records.insert(node.number, whole.view_of().to_vec())
+}
+
+/// Every node is in the list where its id belongs, and nothing else is.
+priv fn check_id_lists(mut g: Graph, s: StoredNodes, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) needs { std.sys.Fs } fails { Error } {
+    let lists = g.nodes.held_ids.len()
+    if (lists == 0) != (g.nodes.count == 0) || g.nodes.count > lists * g.sizes.list_ids { wrong.push("$lists lists for ${g.nodes.count} ids\n") }
+    let seen: Set<u32> = Set.new()
+    for list in 0..lists {
+        let .Some(stored) = rows.get_view(row_key('h', list.to_u32())) else {
+            wrong.push("list $list of ids is missing\n")
+            continue
+        }
+        let row = stored.view_of()
+        let l = read_ids(row)?
+        for i in 0..l.count {
+            let number = std.bytes.load_u32_le(row, l.numbers + 4 * i)
+            let id = text_of(id_in(row, l, i)?)?
+            let check = check_of(g.nodes.seed, id)
+            if std.bytes.load_u32_le(row, l.checks + 4 * i) != check || list_of(check, lists).to_u64() != list { wrong.push("$id is in the wrong list\n") }
+            if !seen.insert(number) { wrong.push("number $number has two ids\n") }
+            if s.records.get_view(number) is .Some(record) { if !std.bytes.eq(node_id(record.view_of())?, id) { wrong.push("node $number isn't $id\n") } } else { wrong.push("$id has no node\n") }
+            if find_node(mut g, id)? != .Some(NodeRef { number }) { wrong.push("$id isn't found\n") }
+        }
+    }
+    if seen.len() != s.records.len() { wrong.push("${seen.len()} ids for ${s.records.len()} nodes\n") }
+}
+
+/// What is in memory is what the store has.
+priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fails { Error } {
+    let m: view Memory = g.nodes.memory
+    let used: u64 = 0
+    let free: u64 = 0
+    let held: u64 = 0
+    for place in 0..m.rows.len() {
+        let row: view HeldRow = m.rows[place]
+        let key: Vec<u8> = match row.of {
+            .Nothing => {
+                if place > 0 { free += 1 }
+                continue
+            }
+            .Ids(list) => {
+                if place > 0 && g.nodes.held_ids[list.to_u64()].to_u64() != place { wrong.push("list $list isn't where it should be in memory\n") }
+                row_key('h', list)
+            }
+            .Block { page, at } => {
+                let p: view Page = g.nodes.pages[page.to_u64()]
+                if place > 0 && (at.to_u64() >= p.held.len() || p.held[at.to_u64()].to_u64() != place) { wrong.push("block $at of page $page isn't where it should be in memory\n") }
+                row_key('b', block_first(g.sizes, page.to_u64(), p.cut.to_u64(), at.to_u64()))
+            }
+        }
+        if place > 0 {
+            used += row.size
+            held += 1
+        }
+        if rows.get_view(key) is .Some(stored) && std.bytes.eq(stored.view_of(), row.bytes.view_of()) {} else { wrong.push("another row in memory than under ${shown_key(key)}\n") }
+        if row.of is .Block { .. } {
+            let block = NodeBlock {}
+            read_block(row.bytes.view_of(), mut block)?
+            if block.slots != row.block.slots || block.strips.len() != row.block.strips.len() || block.order != row.block.order { wrong.push("another head in memory\n") }
+        }
+    }
+    let noted: u64 = 0
+    for place in g.nodes.held_ids { if place > 0 { noted += 1 } }
+    for p in g.nodes.pages {
+        if p.held.len() > 0 && p.held.len() != p.cut.to_u64() { wrong.push("${p.held.len()} places for ${p.cut} blocks\n") }
+        for place in p.held { if place > 0 { noted += 1 } }
+    }
+    if noted != held || used != m.used || used > g.nodes.limit || free != m.free.len() { wrong.push("$held rows in memory and $noted noted, ${m.used} bytes and not $used of ${g.nodes.limit}\n") }
+}

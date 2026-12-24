@@ -1,16 +1,16 @@
-/// Gets the labels that a question asks about into memory, before it runs.
+/// Looks up the names in a question before it runs: the labels, and the nodes that it names by their ids.
 namespace capillary
 
 /// Learns what a question needs to know about its labels, and leaves out every test for a label that all
-/// nodes have.
+/// nodes have. Also finds the nodes that it names.
 ///
 /// In a big graph that takes a while the first time. So there it's only done for a question that goes
 /// through all nodes with a label anyway, for one that may go through an index in order, and once questions
 /// have looked up many labels in records. A test is only left out for a reason that doesn't depend on what was
 /// asked before, because that saves visits.
-priv fn know_labels(mut g: Graph, mut plan: Plan) needs { std.sys.Fs, Patience } fails { Error } {
-    let drops = g.ids.nodes <= g.sizes.easy || goes_through_all(plan)
-    let learns = drops || g.labels.looked > g.ids.nodes / g.sizes.few_looks || sorts_first(plan) is .Some(_)
+priv fn know_names(mut g: Graph, mut plan: Plan) needs { std.sys.Fs, Patience } fails { Error } {
+    let drops = g.nodes.count <= g.sizes.easy || goes_through_all(plan)
+    let learns = drops || g.labels.looked > g.nodes.count / g.sizes.few_looks || sorts_first(plan) is .Some(_)
     for i in 0..plan.stages.len() {
         let tests = std.mem.take(mut plan.stages[i].tests)
         know_all(mut g, mut tests, learns)?
@@ -37,19 +37,19 @@ priv fn goes_through_all(plan: Plan) -> bool {
 priv fn says_where(tests: [Test]) -> bool { tests.any({ t => t is .Compare { .. } | .Has(_) | .Text { op: .StartsWith, .. } || !ids_in(t).is_empty() }) }
 
 priv fn know_all(mut g: Graph, mut tests: Vec<Test>, learns: bool) needs { std.sys.Fs, Patience } fails { Error } {
-    for i in 0..tests.len() { if is_about_labels(tests[i]) { tests[i] = know_label(mut g, std.mem.replace(mut tests[i], .All([])), learns)? } }
+    for i in 0..tests.len() { if names_something(tests[i]) { tests[i] = know_name(mut g, std.mem.replace(mut tests[i], .All([])), learns)? } }
 }
 
-priv fn is_about_labels(t: Test) -> bool {
+priv fn names_something(t: Test) -> bool {
     match t {
-        .Labelled { .. } => true
-        .All(ts) | .Any(ts) => ts.any({ inner => is_about_labels(inner) })
-        .Not(inner) => is_about_labels(inner)
+        .Labelled { .. } | .Id { .. } | .Linked { .. } => true
+        .All(ts) | .Any(ts) => ts.any({ inner => names_something(inner) })
+        .Not(inner) => names_something(inner)
         _ => false
     }
 }
 
-priv fn know_label(mut g: Graph, move t: Test, learns: bool) -> Test needs { std.sys.Fs, Patience } fails { Error } {
+priv fn know_name(mut g: Graph, move t: Test, learns: bool) -> Test needs { std.sys.Fs, Patience } fails { Error } {
     match move t {
         .Labelled { label, .. } => {
             let known = if learns { learn_label(mut g, label)? } else { known_label(g, label) }
@@ -63,7 +63,15 @@ priv fn know_label(mut g: Graph, move t: Test, learns: bool) -> Test needs { std
             know_all(mut g, mut ts, learns)?
             .Any(move ts)
         }
-        .Not(inner) => .Not(know_label(mut g, move inner, learns)?)
+        .Not(inner) => .Not(know_name(mut g, move inner, learns)?)
+        .Id { id, .. } => {
+            let node = find_node(mut g, id)?
+            .Id { id: move id, node }
+        }
+        .Linked { kind, to, .. } => {
+            let node = find_node(mut g, to)?
+            .Linked { kind: move kind, to: move to, node }
+        }
         other => other
     }
 }

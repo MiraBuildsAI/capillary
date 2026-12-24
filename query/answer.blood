@@ -33,7 +33,6 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
     let is_once = batch.width == 0 && !plan.early
     let row = OpenRow {}
     defer free(mut w.work, row.held)
-    let has_here = batch.has_records && needs_source(out, 0)
     let done: u64 = 0
     let want = passed.len
     while done < passed.len {
@@ -42,7 +41,7 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
         for at in 0..n {
             let j = passed[done + at]
             let marks: [Mark] = batch.marks.view_of()[j * batch.width..(j + 1) * batch.width]
-            let here: [u8] = if has_here { node_record(batch, j) } else if needs_source(out, 0) { record(sources[0], at) } else { b"" }
+            let here: [u8] = if batch.has_records { node_record(batch, j) } else if needs_nothing(out.needs[0]) { b"" } else { record(sources[0], at) }
             let p = Place { node: batch.nodes[j], marks, here, props: if here.len == 0 { here } else { node_props(here)? }, sources, at, ways: batch.ways[j] }
             if !add_place(g, plan, mut w.work, mut w.answer, p, is_once, mut row)? { return false }
         }
@@ -75,7 +74,7 @@ priv fn row_grew(mut work: Work, mut row: OpenRow, before: u64) needs { Patience
 
 priv fn bytes_of(sources: Vec<Records>) -> u64 { sources.fold(0u64) { n, records => n + records.bytes.len() } }
 
-/// Whether a column looks at the record behind this source.
+/// Whether a column looks at more than the id behind this source. That's a visit.
 priv fn needs_source(out: Output, source: u64) -> bool { out.parts.any({ p => p.source == source && (p.field is .Prop(_) | .Labels) }) }
 
 /// The records that the columns need, for each source and then for the first places in `passed`, and how
@@ -84,11 +83,12 @@ priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, pas
     let out: Vec<Records> = []
     let n = passed.len
     let charged: u64 = 0
-    for source in 0..plan.output.sources {
+    for source in 0..plan.output.needs.len() {
         let records = Records {}
-        if needs_source(plan.output, source) && !(source == 0 && batch.has_records) {
-            if source > 0 || !batch.is_counted { charged += 1 }
-            n = read_source(mut g, batch, passed[..n], source, read_ahead(work), mut records)?
+        let needs: view Parts = plan.output.needs[source]
+        if !needs_nothing(needs) && !(source == 0 && batch.has_records) {
+            if needs_source(plan.output, source) && (source > 0 || !batch.is_counted) { charged += 1 }
+            n = read_source(mut g, batch, passed[..n], source, needs, read_ahead(work), mut records)?
         }
         hold(mut work, records.bytes.len())?
         out.push(move records)
@@ -99,27 +99,40 @@ priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, pas
     (move out, n)
 }
 
-/// Reads the records of one source, and returns for how many places.
-priv fn read_source(mut g: Graph, batch: Batch, passed: [u64], source: u64, most: u64, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+/// Reads the parts that are needed of one source, and returns for how many places.
+priv fn read_source(mut g: Graph, batch: Batch, passed: [u64], source: u64, needs: Parts, most: u64, mut records: Records) -> u64 needs { std.sys.Fs } fails { Error } {
     let nodes: Vec<NodeRef> = []
-    let props = std.bytes.Bytes.new()
+    let ends: Vec<NodeRef> = []
     for j in passed {
         match if source == 0 { Mark.Node(batch.nodes[j]) } else { batch.marks[j * batch.width + source - 1] } {
             .Node(node) => nodes.push(node)
-            .Link { from, kind, to } => {
-                if records.bytes.len() >= most { break }
-                if !read_link(mut g, from, kind, to, mut props)? { fail damaged("link") }
-                add_record(mut records, props.view_of())
+            .Link { from, to, .. } => {
+                ends.push(from)
+                ends.push(to)
             }
         }
     }
-    if nodes.is_empty() { records.ends.len() } else { read_nodes(mut g, nodes, most, mut records)? }
+    if ends.is_empty() { return read_nodes(mut g, nodes, needs, most, batch.is_sweep, mut records)? }
+    let names = if needs.id { names_of(mut g, ends, batch.is_sweep)? } else { Names {} }
+    let props = std.bytes.Bytes.new()
+    for j in passed {
+        let .Link { from, kind, to } = batch.marks[j * batch.width + source - 1] else { continue }
+        let at = records.ends.len()
+        if at > 0 && records.bytes.len() >= most { break }
+        for end in [0u64, 1] { if needs.id { push_sized(mut records.bytes, name_at(names, 2 * at + end)?) } else { records.bytes.push_byte(0) } }
+        if !needs.names.is_empty() {
+            if !read_link(mut g, from, kind, to, mut props)? { fail damaged("link") }
+            records.bytes.push_bytes(props.view_of())
+        }
+        records.ends.push(records.bytes.len())
+    }
+    records.ends.len()
 }
 
 /// The answers in their final order, with the first `skip` left out.
-priv fn finish(g: Graph, plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { Patience } fails { Error } {
+priv fn finish(mut g: Graph, plan: Plan, mut work: Work, move a: Answer) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
     let out: view Output = plan.output
-    if out.shape is .Groups { groups_to_rows(g, out, mut work, mut a)? }
+    if out.shape is .Groups { groups_to_rows(mut g, out, mut work, mut a)? }
     if !plan.early { sort_kept(mut work, mut a.kept)? }
     // One answer stands for a row for each way, and there can be far more ways than things to look at.
     // So the limits count those rows too, before there is any memory for them. A piece of a list whose links

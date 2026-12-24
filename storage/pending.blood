@@ -55,9 +55,16 @@ priv fn nothing_pending(g: Graph) -> Pending { Pending { next_node: g.next_node,
 priv fn waiting_bytes(p: Pending) -> u64 { p.records.len() + p.props.len() + p.nodes.len() * 160 + p.links.len() * 16 }
 
 /// The node as it will be, if it will be there.
-priv fn node_after(g: Graph, p: Pending, id: str) -> Option<NodeRef> {
+priv fn node_after(mut g: Graph, p: Pending, id: str) -> Option<NodeRef> needs { std.sys.Fs } fails { Error } {
     if !p.nodes.is_empty() && p.nodes.get_view_str(id) is .Some(e) { return if e.number == 0 { .None } else { .Some(NodeRef { number: e.number }) } }
-    find_node(g, id)
+    find_node(mut g, id)?
+}
+
+/// The number of a node in the store, and the one it will have. Each is 0 when there's no such node then.
+priv fn numbers_of(mut g: Graph, p: Pending, id: str) -> (u32, u32) needs { std.sys.Fs } fails { Error } {
+    if p.nodes.get_view_str(id) is .Some(e) { return (e.stored, e.number) }
+    let number = if find_node(mut g, id)? is .Some(node) { node.number } else { 0 }
+    (number, number)
 }
 
 /// Gives out the next number. The highest one isn't used, because [[LAST_PIECE]] means something else.
@@ -68,28 +75,29 @@ priv fn take_number(mut next: u32, what: str) -> u32 fails { Error } {
 }
 
 /// Checks one change and adds it to those that wait. A change that is refused adds nothing.
-priv fn stage(g: Graph, mut p: Pending, change: Change) fails { Error } {
+priv fn stage(mut g: Graph, mut p: Pending, change: Change) needs { std.sys.Fs } fails { Error } {
     if p.props.len() > MAX_WAITING { fail .TooBig { bytes: p.props.len() } }
     match change {
         .Put(n) => {
             check_node(n)?
-            let now = node_after(g, p, n.id)
-            let number = if now is .Some(node) { node.number } else { take_number(mut p.next_node, "node")? }
+            let (stored, now) = numbers_of(mut g, p, n.id)?
+            let number = if now != 0 { now } else { take_number(mut p.next_node, "node")? }
             let from = p.records.len()
             push_node(mut p.records, n)
-            set_node(mut p, g, n.id, number, from, p.records.len())
+            p.nodes.insert(n.id.clone(), NodeEdit { stored, number, from, to: p.records.len() })
             p.puts += 1
         }
         .Remove { id } => {
-            let .Some(node) = node_after(g, p, id) else { return }
-            let _ = p.removed.insert(node.number)
-            set_node(mut p, g, id, 0, 0, 0)
+            let (stored, now) = numbers_of(mut g, p, id)?
+            if now == 0 { return }
+            let _ = p.removed.insert(now)
+            p.nodes.insert(id.clone(), NodeEdit { stored, number: 0, from: 0, to: 0 })
         }
         .Connect(l) => {
             check_link(l.from, l.kind, l.to)?
             let _ = check_props(l.props)?
-            let from = need_node(g, p, l.from)?
-            let to = need_node(g, p, l.to)?
+            let from = need_node(mut g, p, l.from)?
+            let to = need_node(mut g, p, l.to)?
             let kind = if kind_after(g, p, l.kind) is .Some(kind) { kind } else {
                 let number = take_number(mut p.next_kind, "kind of link")?
                 p.kinds.insert(l.kind.clone(), number)
@@ -103,7 +111,7 @@ priv fn stage(g: Graph, mut p: Pending, change: Change) fails { Error } {
         }
         .Disconnect { from, kind, to } => {
             check_link(from, kind, to)?
-            if node_after(g, p, from) is .Some(a) && node_after(g, p, to) is .Some(b) && kind_after(g, p, kind) is .Some(k) {
+            if node_after(mut g, p, from)? is .Some(a) && node_after(mut g, p, to)? is .Some(b) && kind_after(g, p, kind) is .Some(k) {
                 p.links.push(LinkEdit { from: a, kind: k, to: b, at: p.props.len().to_u32() })
                 p.props.push_byte(0)
             }
@@ -111,12 +119,7 @@ priv fn stage(g: Graph, mut p: Pending, change: Change) fails { Error } {
     }
 }
 
-priv fn set_node(mut p: Pending, g: Graph, id: str, number: u32, from: u64, to: u64) {
-    let stored = if p.nodes.get_view_str(id) is .Some(e) { e.stored } else if find_node(g, id) is .Some(node) { node.number } else { 0 }
-    p.nodes.insert(id.clone(), NodeEdit { stored, number, from, to })
-}
-
-priv fn need_node(g: Graph, p: Pending, id: str) -> NodeRef fails { Error } { node_after(g, p, id) ?? fail .NoSuchNode { id: id.clone() } }
+priv fn need_node(mut g: Graph, p: Pending, id: str) -> NodeRef needs { std.sys.Fs } fails { Error } { node_after(mut g, p, id)? ?? fail .NoSuchNode { id: id.clone() } }
 
 priv fn kind_after(g: Graph, p: Pending, name: str) -> Option<KindRef> {
     if find_kind(g, name) is .Some(kind) { return .Some(kind) }

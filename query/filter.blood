@@ -16,9 +16,10 @@ priv enum Test {
     Text { name: str, op: TextOp, text: str }
     Includes { name: str, value: std.bytes.Bytes }
     Has(str)
-    Id(str)
+    /// The node with this id, once [[know_names]] looked it up.
+    Id { id: str, node: Option<NodeRef> }
     Labelled { label: str, known: Known }
-    Linked { kind: str, to: str }
+    Linked { kind: str, to: str, node: Option<NodeRef> }
     All(Vec<Test>)
     Any(Vec<Test>)
     Not(Test)
@@ -57,9 +58,9 @@ priv fn compile(f: Filter, on_link: bool, depth: u64) -> Test fails { Error } {
             .Has(name.clone())
         }
         .Id(_) | .Labelled(_) | .Linked { .. } if on_link => fail .BadQuery { why: "a filter on a link can only look at its properties" }
-        .Id(id) => .Id(id.clone())
+        .Id(id) => .Id { id: id.clone(), node: .None }
         .Labelled(label) => compile_label(label)?
-        .Linked { kind, to } => .Linked { kind: kind.clone(), to: to.clone() }
+        .Linked { kind, to } => .Linked { kind: kind.clone(), to: to.clone(), node: .None }
         .All(fs) => .All(compile_all(fs, on_link, depth)?)
         .Any(fs) => .Any(compile_all(fs, on_link, depth)?)
         .Not(inner) => .Not(compile(inner, on_link, depth + 1)?)
@@ -97,7 +98,7 @@ priv fn compile_text(name: str, op: TextOp, text: str) -> Test fails { Error } {
 /// Whether the test looks at the node's record, or only at its id, its links and what is in memory.
 priv fn needs_record(t: Test) -> bool {
     match t {
-        .Id(_) | .Linked { .. } => false
+        .Id { .. } | .Linked { .. } => false
         .Labelled { known, .. } => known is .Nothing
         .All(ts) | .Any(ts) => ts.any({ inner => needs_record(inner) })
         .Not(inner) => needs_record(inner)
@@ -108,10 +109,22 @@ priv fn needs_record(t: Test) -> bool {
 /// Whether the test looks at the node itself. That's one visit, wherever its labels are found.
 priv fn needs_look(t: Test) -> bool {
     match t {
-        .Id(_) | .Linked { .. } => false
+        .Id { .. } | .Linked { .. } => false
         .All(ts) | .Any(ts) => ts.any({ inner => needs_look(inner) })
         .Not(inner) => needs_look(inner)
         _ => true
+    }
+}
+
+/// Notes which parts of a node a test looks at.
+priv fn add_needs(mut w: Parts, t: Test) {
+    match t {
+        .Compare { name, .. } | .Text { name, .. } | .Includes { name, .. } => add_parts(mut w, Parts { names: [name.clone()] })
+        .Has(name) => add_parts(mut w, Parts { names: [name.clone()] })
+        .Labelled { known, .. } => w.labels = w.labels || known is .Nothing
+        .Id { .. } | .Linked { .. } => {}
+        .All(ts) | .Any(ts) => for inner in ts { add_needs(mut w, inner) }
+        .Not(inner) => add_needs(mut w, inner)
     }
 }
 
@@ -131,24 +144,14 @@ priv fn value_in(s: Subject, name: str, mut read: u64) -> Option<[u8]> from { s 
     if s.names is .Some(names) { find_packed(s.record, names, s.props, name, place_of_name(s.record, names, name), mut read)? } else { find_prop(s.props, name, mut read)? }
 }
 
-/// Whether a test looks at the links of a node.
-priv fn needs_links(t: Test) -> bool {
-    match t {
-        .Linked { .. } => true
-        .All(ts) | .Any(ts) => ts.any({ inner => needs_links(inner) })
-        .Not(inner) => needs_links(inner)
-        _ => false
-    }
-}
-
 /// True, false, or `.None` when it can't be known. `Not`, `All` and `Any` treat unknown the way Cypher
 /// and SQL do.
 priv fn eval(mut g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
     match t {
-        .Linked { kind, to } => {
+        .Linked { kind, node: to, .. } => {
             spend(mut w, 1)?
             let .Some(k) = find_kind(g, kind) else { return .Some(false) }
-            let .Some(other) = find_node(g, to) else { return .Some(false) }
+            let .Some(other) = to else { return .Some(false) }
             .Some(has_link(mut g, node, k, other)?)
         }
         .Not(inner) => if eval(mut g, mut w, inner, node, s)? is .Some(yes) { .Some(!yes) } else { .None }
@@ -207,7 +210,7 @@ priv fn look(g: Graph, mut w: Work, t: Test, node: NodeRef, s: Subject) -> Optio
             count_read(mut w, read)?
             .Some(found is .Some(_))
         }
-        .Id(id) => .Some(has_id(g, node, id))
+        .Id { node: named, .. } => .Some(named == .Some(node))
         .Labelled { label, known } => {
             if known != .Nothing { return .Some(is_labelled(g, known, node)) }
             busy(mut w, s.record.len - s.props.len)?
