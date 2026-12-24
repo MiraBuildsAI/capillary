@@ -1,0 +1,194 @@
+/// Checks that entries come out of the rows of an index as they went in, and that a damaged row can't do harm.
+namespace capillary
+
+/// Different values in order, with the nodes of each.
+priv fn draw_entries(mut t: std.Tape) -> Entries {
+    let values: Vec<Vec<u8>> = []
+    let count = choose(mut t, [1u64, 1, 1 + t.pick(3), 1 + t.pick(30), 1 + t.pick(200)])
+    let start = std.bytes.of_str(choose(mut t, ["", "", "a start", "\u{6}\0"]))
+    let end = std.bytes.of_str(choose(mut t, ["", "\0", "\0\0", "an end"]))
+    let is_even = t.bool()
+    let letters = choose(mut t, [2u64, 26, 254])
+    for _ in 0..count {
+        let v = start.clone()
+        for _ in 0..if is_even { 3 } else { t.pick(6) } { v.push(1 + t.pick(letters).to_u8()) }
+        // Then no value is the start of another one.
+        v.push(0)
+        v.append_copy(end)
+        values.push(move v)
+    }
+    // A label has one empty value.
+    if count == 1 && t.bool() { values[0] = [] }
+    values.sort_by { x, y => std.bytes.cmp(x, y) }
+    let e = Entries {}
+    let step = choose(mut t, [1u64, 1, 2, 20, 300, 60_000, 9_000_000])
+    let is_ones = t.pick(3) == 0
+    for i in 0..values.len() {
+        if i > 0 && values[i] == values[i - 1] { continue }
+        add_record(mut e.values, values[i])
+        let number: u64 = 0
+        for _ in 0..if is_ones { 1 } else { 1 + choose(mut t, [0u64, t.pick(3), t.pick(40), t.pick(400)]) } {
+            number += 1 + t.pick(step)
+            if number > 0xffff_fff0 { break }
+            e.nodes.push(NodeRef { number: number.to_u32() })
+        }
+        e.ends.push(e.nodes.len())
+    }
+    e
+}
+
+/// Each entry as its key.
+priv fn entry_keys(e: Entries) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let key = std.bytes.Bytes.new()
+    for i in 0..e.ends.len() {
+        for k in value_start(e, i)..e.ends[i] {
+            set_entry(mut key, record(e.values, i), e.nodes[k])
+            out.push(key.view_of().to_vec())
+        }
+    }
+    out
+}
+
+priv fn is_below(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Less }
+
+/// A key that is one of these, or close to one.
+priv fn draw_key(mut t: std.Tape, keys: Vec<Vec<u8>>) -> Vec<u8> {
+    let key = choose(mut t, keys)
+    match t.pick(5) {
+        0 => key.truncate(t.pick(key.len() + 1))
+        1 => key.push(t.pick(3).to_u8())
+        2 => if !key.is_empty() {
+            let i = key.len() - 1 - t.pick(std.num.min(key.len(), 5))
+            key[i] = t.pick(256).to_u8()
+        }
+        _ => {}
+    }
+    key
+}
+
+/// Cuts the entries into leaves, reads those, and says what is wrong.
+priv fn leaf_trouble(mut t: std.Tape, e: Entries, mut rows: Vec<Vec<u8>>, mut forms: [u64; 4]) -> str fails { Error } {
+    let keys = entry_keys(e)
+    let room = choose(mut t, [1u64, 30, 100, 500, 4096])
+    let cuts: Vec<LeafCut> = []
+    cut_entries(e, room, mut cuts)
+    let done: u64 = 0
+    for cut in cuts {
+        if cut.from != done || cut.to <= cut.from { return "a cut that doesn't go on" }
+        done = cut.to
+        let row = std.bytes.Bytes.new()
+        push_leaf(mut row, e, cut)
+        if row.len() > cut.size + 12 || row.len() + 30 < cut.size { return "${row.len()} bytes instead of ${cut.size}" }
+        if cut.size > room && cut.to - cut.from > 1 { return "${cut.size} bytes for ${cut.to - cut.from} entries" }
+        let l = read_leaf(row.view_of())?
+        forms[l.form.to_u64()] += 1
+        let mine = keys.view_of()[cut.from..cut.to]
+        let highest: u32 = 0
+        for node in e.nodes.view_of()[cut.from..cut.to] { highest = std.num.max(highest, node.number) }
+        let all = Entries {}
+        let last = EntryAt { value: l.values.count }
+        read_entries(row.view_of(), l, EntryAt {}, last, highest, true, mut all)?
+        if entry_keys(all) != mine.to_vec() || l.nodes != mine.len { return "other entries" }
+        if !((try read_entries(row.view_of(), l, EntryAt {}, last, highest - 1, true, mut all)) is .Err(.Damaged { .. })) { return "a node that isn't there" }
+        for _ in 0..4 {
+            let (from, to) = (draw_key(mut t, mine.to_vec()), draw_key(mut t, mine.to_vec()))
+            let (a, b) = (entry_at(row.view_of(), l, from)?, entry_at(row.view_of(), l, to)?)
+            let want: Vec<Vec<u8>> = [k.clone() for k in mine if !is_below(k, from) && is_below(k, to)]
+            let some = Entries {}
+            read_entries(row.view_of(), l, a, b, highest, true, mut some)?
+            if entry_keys(some) != want || some.ends.len() != some.values.ends.len() { return "other entries from ${std.text.show(from)} to ${std.text.show(to)}" }
+            if entries_between(row.view_of(), l, a, b)? != want.len() { return "another count from ${std.text.show(from)} to ${std.text.show(to)}" }
+            let nodes = Entries {}
+            read_entries(row.view_of(), l, a, b, highest, false, mut nodes)?
+            if nodes.nodes != some.nodes || !nodes.ends.is_empty() { return "other nodes without their values" }
+        }
+        rows.push(row.view_of().to_vec())
+    }
+    if done == keys.len() { "" } else { "some entries are missing" }
+}
+
+/// Makes a branch that begins its rows where the values of these entries do, and says what is wrong with it.
+priv fn branch_trouble(mut t: std.Tape, e: Entries, mut rows: Vec<Vec<u8>>, mut forms: [u64; 4]) -> str fails { Error } {
+    let b = BranchRows { keys: e.values.clone(), rows: [i.to_u32() * 7 + 1 for i in 0..e.values.ends.len()] }
+    let from: u64 = 0
+    let room = choose(mut t, [1u64, 60, 200, 4096])
+    while from < b.rows.len() {
+        let to = rows_that_fit(b, from, room)
+        if to < std.num.min(from + 2, b.rows.len()) || to > b.rows.len() { return "$to rows fit after $from" }
+        let row = std.bytes.Bytes.new()
+        push_branch(mut row, b, from, to)
+        forms[3] += 1
+        let got = read_branch_rows(row.view_of())?
+        if got.rows != b.rows.view_of()[from..to].to_vec() { return "other rows" }
+        for i in 1..got.rows.len() { if !std.bytes.eq(record(got.keys, i), record(b.keys, from + i)) { return "another key" } }
+        let head = read_branch(row.view_of())?
+        for i in from + 1..to {
+            let key = record(b.keys, i)
+            if keys_before(row.view_of(), head.keys, key, true)? != i - from || keys_before(row.view_of(), head.keys, key, false)? != i - from - 1 { return "key $i is elsewhere" }
+        }
+        rows.push(row.view_of().to_vec())
+        from = to
+    }
+    ""
+}
+
+/// Reads whatever a wrong row still says. That has to be an error, or no more than the row can hold.
+priv fn reads_wrong(row: [u8], keys: Vec<Vec<u8>>, mut t: std.Tape) -> bool {
+    let read = try {
+        if row.len > 0 && row[0] == BRANCH {
+            let b = read_branch(row)?
+            if b.keys.count > row.len { return false }
+            let _ = keys_before(row, b.keys, draw_key(mut t, keys), t.bool())?
+            let _ = read_branch_rows(row)?
+        } else {
+            let l = read_leaf(row)?
+            if l.nodes > row.len * 8 || l.values.count > row.len { return false }
+            let all = Entries {}
+            let _ = try read_entries(row, l, EntryAt {}, EntryAt { value: l.values.count }, 0xffff_fffe, true, mut all)
+            if all.nodes.len() > row.len * 8 + 1 || all.values.bytes.len() > (row.len + 1) * (row.len + 1) { return false }
+            let (a, b) = (entry_at(row, l, draw_key(mut t, keys))?, entry_at(row, l, draw_key(mut t, keys))?)
+            let some = Entries {}
+            read_entries(row, l, a, b, 0xffff_fffe, t.bool(), mut some)?
+            let _ = entries_between(row, l, a, b)?
+        }
+    }
+    read is .Ok(_) || read is .Err(.Damaged { .. })
+}
+
+test "entries come out of the rows of an index as they went in" {
+    let forms: [u64; 4] = [0; 4]
+    let proof = verify.check(name: "index_rows", seed: 20261224, trials: 1200, shrink_replays: 300) { mut t =>
+        let rows: Vec<Vec<u8>> = []
+        let e = draw_entries(mut t)
+        let got = try {
+            let wrong = leaf_trouble(mut t, e, mut rows, mut forms)?
+            if wrong.is_empty() { wrong = branch_trouble(mut t, e, mut rows, mut forms)? }
+            if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
+            wrong.is_empty()
+        }
+        let is_right = got is .Ok(true)
+        let keys = entry_keys(e)
+        for _ in 0..8 {
+            let bytes = choose(mut t, rows)
+            for _ in 0..3 {
+                let at = if t.bool() { t.pick(std.num.min(bytes.len(), 12)) } else { t.pick(bytes.len()) }
+                bytes[at] = choose(mut t, [0u8, 1, 2, 3, 127, 128, 255, bytes[at] ^ 1, t.pick(256).to_u8()])
+                is_right = is_right && reads_wrong(bytes, keys, mut t)
+            }
+            is_right = is_right && reads_wrong(bytes[..t.pick(bytes.len())], keys, mut t)
+        }
+        is_right
+    }
+    proof.assert_ok()
+    // Every form came up often.
+    assert forms.all { n => n > 200 }
+}
+
+test "the shortest key between two entries" {
+    for (below, above, key) in [("ab", "b", "b"), ("ab", "abc", "abc"), ("a", "bcd", "b"), ("abc", "abdd", "abd"), ("", "xyz", "x")] {
+        let out = Records {}
+        push_between(mut out, below, above)
+        assert std.bytes.eq(record(out, 0), key)
+    }
+}

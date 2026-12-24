@@ -1,0 +1,604 @@
+/// The rows that an index is made of. A leaf says which nodes have which values, and a branch leads to other rows.
+///
+/// An entry of an index is a value in its sorted form and the number of a node. All entries are in order: by their
+/// value, and then by their node. This is a leaf, which holds some that come one after the other:
+///
+/// ```text
+/// form      ONES, LISTS or BITS
+/// nodes     how many entries there are
+/// values    the different values, as a list of keys
+/// ```
+///
+/// With ONES each value has one node. Then come how many bytes a number takes, the lowest one, and how far each of them
+/// is above it. LISTS say for each value where its nodes end: up to which entry, and after how many bytes, in two bytes
+/// each. Then come the nodes, as steps from one to the next, and the first number of each value is whole. BITS are for
+/// a single value: the first number, and then a bit for each number from there on.
+///
+/// This is a branch:
+///
+/// ```text
+/// form      BRANCH
+/// keys      where each row begins, without the first one, as a list of keys
+/// rows      the number of each row, in four bytes
+/// ```
+///
+/// Such a key is a value with the number after it, highest byte first, but only as much of that as it takes to tell the
+/// rows apart. A list of keys:
+///
+/// ```text
+/// count     how many there are
+/// start     what all of them start with, with its length
+/// end       what all of them end with, with its length
+/// length    one more than how much is left of each, or 0 when that isn't the same for all
+/// ends      where each of them ends, in two bytes, but only with a 0 before it
+/// keys      what is left of them
+/// ```
+namespace capillary
+
+priv const ONES: u8 = 0
+priv const LISTS: u8 = 1
+priv const BITS: u8 = 2
+priv const BRANCH: u8 = 3
+
+/// Where the keys of a list are in a row.
+priv struct KeyList {
+    priv count: u64 = 0
+    priv start: Span = Span {}
+    priv end: Span = Span {}
+    /// How many bytes are left of each, when that's the same for all.
+    priv length: u64 = 0
+    priv is_even: bool = true
+    priv ends: u64 = 0
+    priv data: u64 = 0
+}
+
+/// Finds a list of keys and checks its sizes. `at` moves past it.
+priv fn read_keys(row: [u8], mut at: u64) -> KeyList fails { Error } {
+    let k = KeyList { count: read_count(row, mut at)? }
+    let len = read_sized(row, mut at)?.len
+    k.start = Span { from: at - len, to: at }
+    len = read_sized(row, mut at)?.len
+    k.end = Span { from: at - len, to: at }
+    let length = read_count(row, mut at)?
+    // No two keys are the same, so only one of them can be empty.
+    if k.count > row.len || length > row.len || length == 1 && k.count > 1 { fail damaged("index") }
+    k.is_even = length > 0
+    k.ends = at
+    if k.is_even {
+        k.length = length - 1
+        k.data = at
+        at += k.count * k.length
+    } else {
+        k.data = at + 2 * k.count
+        if k.data > row.len { fail damaged("index") }
+        at = k.data + (if k.count == 0 { 0 } else { std.bytes.load_u16_le(row, k.data - 2).to_u64() })
+    }
+    if at > row.len { fail damaged("index") }
+    k
+}
+
+/// What is left of the key at place `i`.
+@inline
+priv fn key_middle(row: [u8], k: KeyList, i: u64) -> [u8] from { row } fails { Error } {
+    if k.is_even {
+        let from = k.data + i * k.length
+        return row[from..from + k.length]
+    }
+    let from = if i == 0 { 0 } else { std.bytes.load_u16_le(row, k.ends + 2 * (i - 1)).to_u64() }
+    let to = std.bytes.load_u16_le(row, k.ends + 2 * i).to_u64()
+    if from > to || k.data + to > row.len { fail damaged("index") }
+    row[k.data + from..k.data + to]
+}
+
+/// How many bytes the key at place `i` has.
+priv fn key_len(row: [u8], k: KeyList, i: u64) -> u64 fails { Error } { k.start.to - k.start.from + key_middle(row, k, i)?.len + k.end.to - k.end.from }
+
+/// Adds the key at place `i`.
+@inline
+priv fn push_key(mut out: std.bytes.Bytes, row: [u8], k: KeyList, i: u64) fails { Error } {
+    out.push_bytes(row[k.start.from..k.start.to])
+    out.push_bytes(key_middle(row, k, i)?)
+    out.push_bytes(row[k.end.from..k.end.to])
+}
+
+/// How many of the keys come before `target`. With `or_same` it also counts one that is the same.
+priv fn keys_before(row: [u8], k: KeyList, target: [u8], or_same: bool) -> u64 fails { Error } {
+    let start = row[k.start.from..k.start.to]
+    let same = std.num.min(start.len, target.len)
+    match std.bytes.cmp(target[..same], start[..same]) {
+        .Less => return 0
+        .Greater => return k.count
+        .Equal => if target.len < start.len { return 0 }
+    }
+    let rest = target[start.len..]
+    let end = row[k.end.from..k.end.to]
+    let low: u64 = 0
+    let high = k.count
+    while low < high {
+        let middle = (low + high) / 2
+        let key = key_middle(row, k, middle)?
+        let part = std.num.min(key.len, rest.len)
+        let order = std.bytes.cmp(key[..part], rest[..part])
+        if order is .Equal { order = if key.len > part { .Greater } else { std.bytes.cmp(end, rest[part..]) } }
+        if order is .Less || or_same && order is .Equal { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Adds a list of the keys from place `from` up to `to`. They have to be different and in order.
+priv fn push_keys(mut out: std.bytes.Bytes, keys: Records, from: u64, to: u64) {
+    push_count(mut out, to - from)
+    let shared = shared_by_keys(keys, from, to)
+    let first: [u8] = if from == to { b"" } else { record(keys, from) }
+    push_sized(mut out, first[..shared.start])
+    push_sized(mut out, first[first.len - shared.end..])
+    push_count(mut out, if shared.is_even { first.len - shared.start - shared.end + 1 } else { 0 })
+    if !shared.is_even {
+        let end: u64 = 0
+        for i in from..to {
+            end += record(keys, i).len - shared.start - shared.end
+            out.push_u16_le(end.to_u16())
+        }
+    }
+    for i in from..to {
+        let key = record(keys, i)
+        out.push_bytes(key[shared.start..key.len - shared.end])
+    }
+}
+
+/// How many bytes at the start and at the end some keys have in common, and whether all are of the same length.
+@derive(Copy)
+priv struct Shared { priv start: u64 = 0, priv end: u64 = 0, priv is_even: bool = true }
+
+priv fn shared_by_keys(keys: Records, from: u64, to: u64) -> Shared {
+    if from == to { return Shared {} }
+    let first = record(keys, from)
+    let s = Shared { start: first.len, end: 0 }
+    // They're in order, so whatever the first and the last start with, the others start with too.
+    if to - from > 1 { s.start = same_start(first, record(keys, to - 1)) }
+    s.end = first.len - s.start
+    for i in from + 1..to {
+        let key = record(keys, i)
+        s.is_even = s.is_even && key.len == first.len
+        s.end = same_end(first, key, std.num.min(s.end, key.len - s.start))
+    }
+    s
+}
+
+/// How many bytes two texts have in common at their start.
+priv fn same_start(a: [u8], b: [u8]) -> u64 {
+    let most = std.num.min(a.len, b.len)
+    let i: u64 = 0
+    while i < most && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// How many bytes two texts have in common at their end, up to `most`.
+priv fn same_end(a: [u8], b: [u8], most: u64) -> u64 {
+    let i: u64 = 0
+    while i < most && a[a.len - 1 - i] == b[b.len - 1 - i] { i += 1 }
+    i
+}
+
+/// Where everything is in a leaf.
+priv struct IndexLeaf {
+    priv form: u8 = 0
+    priv nodes: u64 = 0
+    priv values: KeyList = KeyList {}
+    /// How many bytes a number of ONES takes, and the lowest number there or in BITS.
+    priv width: u64 = 0
+    priv lowest: u64 = 0
+    /// Where the numbers, the ends or the bits start, and where the lists do.
+    priv at: u64 = 0
+    priv lists: u64 = 0
+}
+
+/// Finds everything in a leaf and checks its sizes. After that nothing in it can lead out of the row, or to more than it
+/// holds.
+priv fn read_leaf(row: [u8]) -> IndexLeaf fails { Error } {
+    if row.len == 0 || row[0] > BITS { fail damaged("index") }
+    let at: u64 = 1
+    let l = IndexLeaf { form: row[0], nodes: read_count(row, mut at)? }
+    l.values = read_keys(row, mut at)?
+    let values = l.values.count
+    if values == 0 || l.nodes < values || l.nodes > row.len * 8 { fail damaged("index") }
+    if l.form == LISTS {
+        l.at = at
+        l.lists = at + 4 * values
+        if l.lists > row.len || run_end(row, l, values - 1) != (l.nodes, row.len - l.lists) { fail damaged("index") }
+        return l
+    }
+    if l.form == ONES { l.width = read_count(row, mut at)? }
+    l.lowest = read_count(row, mut at)?
+    l.at = at
+    if l.lowest > LAST_NUMBER.to_u64() { fail damaged("index") }
+    let is_right = if l.form == ONES { l.nodes == values && l.width <= 4 && l.width != 3 && at + values * l.width == row.len } else { values == 1 && (row.len - at) % 8 == 0 && l.nodes <= (row.len - at) * 8 }
+    if !is_right { fail damaged("index") }
+    l
+}
+
+/// Up to which entry a value goes in LISTS, and up to which byte of the lists.
+@inline
+priv fn run_end(row: [u8], l: IndexLeaf, i: u64) -> (u64, u64) {
+    let both = std.bytes.load_u32_le(row, l.at + 4 * i)
+    ((both & 0xffff).to_u64(), (both >> 16).to_u64())
+}
+
+/// How many entries come before the value at place `i`.
+priv fn entries_before(row: [u8], l: IndexLeaf, i: u64) -> u64 { if i == 0 { 0 } else if l.form == LISTS { run_end(row, l, i - 1).0 } else if l.form == ONES { i } else { l.nodes } }
+
+/// A place between two entries of a leaf: before the node with this number that has the value at place `value`, or
+/// before the next one after that.
+@derive(Copy, Eq, Show)
+priv struct EntryAt { priv value: u64 = 0, priv node: u64 = 0 }
+
+/// The place of the first entry that isn't below `key`.
+priv fn entry_at(row: [u8], l: IndexLeaf, key: [u8]) -> EntryAt fails { Error } {
+    let i = keys_before(row, l.values, key, true)?
+    if i == 0 { return EntryAt {} }
+    // No value is the start of another one, so only the last one before the key can be the start of the key.
+    let start = row[l.values.start.from..l.values.start.to]
+    let end = row[l.values.end.from..l.values.end.to]
+    let middle = key_middle(row, l.values, i - 1)?
+    let len = start.len + middle.len + end.len
+    if len <= key.len && std.bytes.starts_with(key, start) && std.bytes.starts_with(key[start.len..], middle) && std.bytes.eq(key[len - end.len..len], end) { EntryAt { value: i - 1, node: node_after_key(key[len..]) } } else { EntryAt { value: i } }
+}
+
+/// The lowest number whose four bytes don't come before the rest of a key.
+priv fn node_after_key(rest: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..4 { n = n << 8 | (if i < rest.len { rest[i].to_u64() } else { 0 }) }
+    if rest.len > 4 { n + 1 } else { n }
+}
+
+/// Entries of an index: different values in order, and the nodes of each.
+priv struct Entries {
+    priv values: Records = Records {}
+    /// Up to which node each value goes.
+    priv ends: Vec<u64> = []
+    priv nodes: Vec<NodeRef> = []
+}
+
+priv fn clear_entries(mut e: Entries) {
+    clear_records(mut e.values)
+    e.ends.clear()
+    e.nodes.clear()
+}
+
+/// Where the nodes of a value start.
+@inline
+priv fn value_start(e: Entries, i: u64) -> u64 { if i == 0 { 0 } else { e.ends[i - 1] } }
+
+/// Adds the entries of a leaf from one place up to another. Their numbers can't be above `highest`. Without
+/// `with_values` it only adds the nodes.
+priv fn read_entries(row: [u8], l: IndexLeaf, from: EntryAt, to: EntryAt, highest: u32, with_values: bool, mut into: Entries) fails { Error } {
+    let i = from.value
+    if l.form == ONES && from.node == 0 && i < to.value {
+        let first = into.nodes.len()
+        read_ones(row, l, i, to.value, highest, mut into.nodes)?
+        while i < to.value && with_values {
+            push_key(mut into.values.bytes, row, l.values, i)?
+            into.values.ends.push(into.values.bytes.len())
+            i += 1
+            into.ends.push(first + i - from.value)
+        }
+        i = to.value
+    }
+    while i < l.values.count && (i < to.value || i == to.value && to.node > 0) {
+        let first = into.nodes.len()
+        let (least, most) = (if i == from.value { from.node } else { 0 }, if i == to.value { to.node } else { std.u64.MAX })
+        read_run(row, l, i, highest, least, most, mut into.nodes)?
+        if with_values && into.nodes.len() > first {
+            push_key(mut into.values.bytes, row, l.values, i)?
+            into.values.ends.push(into.values.bytes.len())
+            into.ends.push(into.nodes.len())
+        }
+        i += 1
+    }
+}
+
+/// Adds the nodes of the values from one place up to another, when each has one.
+priv fn read_ones(row: [u8], l: IndexLeaf, from: u64, to: u64, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
+    let wrong: bool = false
+    for i in from..to {
+        let n = l.lowest + packed_number(row, l.at, l.width, i)
+        wrong = wrong || n == 0 || n > highest.to_u64()
+        into.push(NodeRef { number: (n & 0xffff_ffff).to_u32() })
+    }
+    if wrong { fail damaged("index") }
+}
+
+/// Adds the nodes of the value at place `i` that have a number from `least` up to but not including `most`.
+priv fn read_run(row: [u8], l: IndexLeaf, i: u64, highest: u32, least: u64, most: u64, mut into: Vec<NodeRef>) fails { Error } {
+    let first = into.len()
+    if l.form == ONES { read_ones(row, l, i, i + 1, highest, mut into)? } else if l.form == BITS { read_bits(row, l, highest, mut into)? } else {
+        let (node, byte) = if i == 0 { (0u64, 0u64) } else { run_end(row, l, i - 1) }
+        let (last_node, last_byte) = run_end(row, l, i)
+        if node >= last_node || byte > last_byte || l.lists + last_byte > row.len { fail damaged("index") }
+        try { unpack(row[..l.lists + last_byte], l.lists + byte, highest, false, mut into)? } catch { _ => fail damaged("index") }
+        if into.len() - first != last_node - node { fail damaged("index") }
+    }
+    // Usually all of them are asked for.
+    if most <= highest.to_u64() {
+        let end = into.len()
+        while end > first && into[end - 1].number.to_u64() >= most { end -= 1 }
+        into.truncate(end)
+    }
+    if least == 0 { return }
+    let kept = first
+    for k in first..into.len() {
+        if into[k].number.to_u64() < least { continue }
+        into[kept] = into[k]
+        kept += 1
+    }
+    into.truncate(kept)
+}
+
+@overflow(wrap)
+priv fn read_bits(row: [u8], l: IndexLeaf, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
+    let first = into.len()
+    let base = l.lowest
+    if base + (row.len - l.at) * 8 > 0x1_0000_0000 { fail damaged("index") }
+    let at = l.at
+    while at < row.len {
+        let word = std.bytes.load_u64_le(row, at)
+        while word != 0 {
+            into.push(NodeRef { number: (base + word.trailing_zeros()).to_u32() })
+            word &= word - 1
+        }
+        base += 64
+        at += 8
+    }
+    let n = into.len()
+    if n - first != l.nodes || into[first].number == 0 || into[n - 1].number > highest { fail damaged("index") }
+}
+
+/// How many entries there are from one place up to another.
+priv fn entries_between(row: [u8], l: IndexLeaf, from: EntryAt, to: EntryAt) -> u64 fails { Error } {
+    if from.node == 0 && to.node == 0 {
+        let (before, all) = (entries_before(row, l, from.value), entries_before(row, l, to.value))
+        if before > all && from.value <= to.value { fail damaged("index") }
+        return all.saturating_sub(before)
+    }
+    let some = Entries {}
+    read_entries(row, l, from, to, LAST_NUMBER, false, mut some)?
+    some.nodes.len()
+}
+
+/// Some entries that will be a leaf: from `from` up to `to`, where the first one has the value at place `value`.
+@derive(Copy, Eq, Show)
+priv struct LeafCut { priv value: u64, priv from: u64, priv to: u64, priv size: u64 }
+
+/// How long a leaf gets, while more and more entries go into it.
+priv struct LeafSize {
+    priv value: u64
+    priv values: u64 = 0
+    /// How many bytes the values take, and what they have in common.
+    priv bytes: u64 = 0
+    priv shared: Shared = Shared {}
+    priv nodes: u64 = 0
+    priv lowest: u32 = 0
+    priv highest: u32 = 0
+    /// How many bytes the steps from node to node take.
+    priv steps: u64 = 0
+}
+
+/// About how many bytes a leaf takes besides its values and its nodes.
+priv const LEAF_HEAD: u64 = 12
+
+/// The form that takes the fewest bytes, and about how many the leaf takes then.
+priv fn size_with(s: LeafSize) -> (u8, u64) {
+    let shared = s.shared.start + s.shared.end
+    let bytes = LEAF_HEAD + s.bytes - (s.values - 1) * shared + (if s.shared.is_even { 0 } else { 2 * s.values })
+    if s.nodes == s.values { return (ONES, bytes + s.nodes * number_width(s)) }
+    let lists = 4 * s.values + s.steps
+    if s.values > 1 { return (LISTS, bytes + lists) }
+    let bits = ((s.highest / 64 - s.lowest / 64).to_u64() + 1) * 8
+    if bits < lists { (BITS, bytes + bits) } else { (LISTS, bytes + lists) }
+}
+
+priv fn number_width(s: LeafSize) -> u64 { packed_width((s.highest - s.lowest).to_u64()) }
+
+/// The size when these nodes come next. They have the value at place `i`, which isn't there yet.
+priv fn with_nodes(s: LeafSize, e: Entries, i: u64, from: u64, to: u64) -> LeafSize {
+    let value = record(e.values, i)
+    let nodes = e.nodes.view_of()[from..to]
+    let out = s
+    out.values += 1
+    out.bytes += value.len
+    if out.values == 1 {
+        out.shared = Shared { start: value.len }
+        out.lowest = nodes[0].number
+        out.highest = nodes[0].number
+    } else {
+        let first = record(e.values, s.value)
+        let start = same_start(first[..s.shared.start], value)
+        // What was the start of the only value until now can also be the end of all.
+        let end = if s.values == 1 { std.num.min(first.len, value.len) - start } else { std.num.min(s.shared.end, std.num.min(first.len, value.len) - start) }
+        out.shared = Shared { start, end: same_end(first, value, end), is_even: s.shared.is_even && value.len == first.len }
+    }
+    out.nodes += nodes.len
+    out.steps += steps_of(nodes)
+    out.lowest = std.num.min(out.lowest, nodes[0].number)
+    out.highest = std.num.max(out.highest, nodes[nodes.len - 1].number)
+    out
+}
+
+/// How many bytes it takes to say these numbers, which rise.
+@overflow(wrap)
+priv fn steps_of(nodes: [NodeRef]) -> u64 {
+    let bytes: u64 = 0
+    let last: u32 = 0
+    for node in nodes {
+        let step = node.number - last
+        bytes += 1 + (if step >= 1 << 7 { 1 } else { 0 }) + (if step >= 1 << 14 { 1 } else { 0 }) + (if step >= 1 << 21 { 1 } else { 0 }) + (if step >= 1 << 28 { 1 } else { 0 })
+        last = node.number
+    }
+    bytes
+}
+
+/// Says how to cut entries into leaves of at most `room` bytes each. A leaf always gets one entry, however long that
+/// is, and every leaf but the last is as full as it can be, except that the nodes of a value stay together when they fit
+/// into one.
+priv fn cut_entries(e: Entries, room: u64, mut into: Vec<LeafCut>) {
+    into.clear()
+    let s = LeafSize { value: 0 }
+    let start: u64 = 0
+    let size: u64 = 0
+    for i in 0..e.ends.len() {
+        let (from, to) = (value_start(e, i), e.ends[i])
+        let next = with_nodes(s, e, i, from, to)
+        let (_, bytes) = size_with(next)
+        if bytes <= room {
+            s = next
+            size = bytes
+            continue
+        }
+        if s.values > 0 { into.push(LeafCut { value: s.value, from: start, to: from, size }) }
+        // The whole value alone, or as many pieces of it as it takes.
+        start = from
+        loop {
+            let end = nodes_that_fit(e, i, start, to, room)
+            s = with_nodes(LeafSize { value: i }, e, i, start, end)
+            size = size_with(s).1
+            if end == to { break }
+            into.push(LeafCut { value: i, from: start, to: end, size })
+            start = end
+        }
+    }
+    if s.values > 0 { into.push(LeafCut { value: s.value, from: start, to: e.nodes.len(), size }) }
+}
+
+/// Up to where the nodes of the value at place `i` fit into a leaf that starts at `from`.
+priv fn nodes_that_fit(e: Entries, i: u64, from: u64, to: u64, room: u64) -> u64 {
+    let nodes = e.nodes.view_of()
+    let left = room.saturating_sub(LEAF_HEAD + record(e.values, i).len)
+    let first = nodes[from].number
+    let last: u32 = 0
+    let steps: u64 = 4
+    let k = from
+    while k < to {
+        steps += count_len((nodes[k].number - last).to_u64())
+        let bits = ((nodes[k].number / 64 - first / 64).to_u64() + 1) * 8
+        if steps > left && bits > left { break }
+        last = nodes[k].number
+        k += 1
+    }
+    std.num.max(k, from + 1)
+}
+
+/// Adds the leaf for some of these entries.
+priv fn push_leaf(mut out: std.bytes.Bytes, e: Entries, cut: LeafCut) {
+    let nodes = e.nodes.view_of()[cut.from..cut.to]
+    let s = LeafSize { value: cut.value }
+    let end = cut.value
+    let from = cut.from
+    while from < cut.to {
+        let to = std.num.min(e.ends[end], cut.to)
+        s = with_nodes(s, e, end, from, to)
+        end += 1
+        from = to
+    }
+    let (form, _) = size_with(s)
+    out.push_byte(form)
+    push_count(mut out, nodes.len)
+    push_keys(mut out, e.values, cut.value, end)
+    if form == ONES {
+        let width = number_width(s)
+        push_count(mut out, width)
+        push_count(mut out, s.lowest.to_u64())
+        for node in nodes { push_packed(mut out, width, (node.number - s.lowest).to_u64()) }
+        return
+    }
+    if form == BITS {
+        let base = s.lowest / 64 * 64
+        push_count(mut out, base.to_u64())
+        let word: u64 = 0
+        for node in nodes {
+            while node.number - base >= 64 {
+                out.push_u64_le(word)
+                word = 0
+                base += 64
+            }
+            word = word | 1u64 << node.number - base
+        }
+        out.push_u64_le(word)
+        return
+    }
+    let bytes: u64 = 0
+    from = cut.from
+    for i in cut.value..end {
+        let to = std.num.min(e.ends[i], cut.to)
+        bytes += steps_of(e.nodes.view_of()[from..to])
+        out.push_u16_le((to - cut.from).to_u16())
+        out.push_u16_le(bytes.to_u16())
+        from = to
+    }
+    from = cut.from
+    for i in cut.value..end {
+        let to = std.num.min(e.ends[i], cut.to)
+        let last: u32 = 0
+        for node in e.nodes.view_of()[from..to] {
+            push_count(mut out, (node.number - last).to_u64())
+            last = node.number
+        }
+        from = to
+    }
+}
+
+/// The key of an entry.
+priv fn set_entry(mut key: std.bytes.Bytes, value: [u8], node: NodeRef) {
+    key.clear()
+    key.push_bytes(value)
+    key.push_u32_be(node.number)
+}
+
+/// Where a branch leads.
+priv struct IndexBranch { priv keys: KeyList = KeyList {}, priv rows: u64 = 0 }
+
+priv fn read_branch(row: [u8]) -> IndexBranch fails { Error } {
+    if row.len == 0 || row[0] != BRANCH { fail damaged("index") }
+    let at: u64 = 1
+    let keys = read_keys(row, mut at)?
+    if at + 4 * (keys.count + 1) != row.len { fail damaged("index") }
+    IndexBranch { keys, rows: at }
+}
+
+priv fn branch_row(row: [u8], b: IndexBranch, i: u64) -> u32 { std.bytes.load_u32_le(row, b.rows + 4 * i) }
+
+/// Rows that a branch leads to: the number of each, and where it begins. Where the first one begins means nothing.
+priv struct BranchRows { priv keys: Records = Records {}, priv rows: Vec<u32> = [] }
+
+priv fn read_branch_rows(row: [u8]) -> BranchRows fails { Error } {
+    let b = read_branch(row)?
+    let out = BranchRows {}
+    add_record(mut out.keys, b"")
+    for i in 0..b.keys.count {
+        push_key(mut out.keys.bytes, row, b.keys, i)?
+        out.keys.ends.push(out.keys.bytes.len())
+    }
+    for i in 0..=b.keys.count { out.rows.push(branch_row(row, b, i)) }
+    out
+}
+
+/// Adds the branch that leads to these rows from place `from` up to `to`.
+priv fn push_branch(mut out: std.bytes.Bytes, b: BranchRows, from: u64, to: u64) {
+    out.push_byte(BRANCH)
+    push_keys(mut out, b.keys, from + 1, to)
+    for row in b.rows.view_of()[from..to] { out.push_u32_le(row) }
+}
+
+/// Up to which row they fit into a branch of at most about `room` bytes that starts at `from`. It takes two rows even when
+/// they don't, so that every branch makes the tree smaller.
+priv fn rows_that_fit(b: BranchRows, from: u64, room: u64) -> u64 {
+    let bytes = LEAF_HEAD
+    let to = from
+    while to < b.rows.len() && (to < from + 2 || bytes < room) {
+        bytes += 6 + record(b.keys, to).len
+        to += 1
+    }
+    to
+}
+
+/// The shortest key that tells two entries apart: it's above the first one, and not above the second.
+priv fn push_between(mut out: Records, below: [u8], above: [u8]) { add_record(mut out, above[..same_start(below, above) + 1]) }
