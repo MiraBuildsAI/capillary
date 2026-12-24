@@ -10,7 +10,7 @@ priv struct NewIndex {
     priv x: Index
     /// What changes, when this is the index of a label.
     priv edits: Edits = Edits {}
-    /// Rows in memory that say something else from then on, and how many entries wait for some leaves then.
+    /// Rows in memory that say something else from then on, and how much waits for some leaves then.
     priv changed: Vec<u32> = []
     priv counts: Vec<(u32, u64)> = []
     /// The keys of entries that wait from then on, and of those that don't anymore.
@@ -22,7 +22,7 @@ priv struct NewIndex {
 priv struct NewWaiter {
     /// The leaf that this is about.
     priv row: u32
-    /// How many wait for that leaf then, or 0 when nobody counted.
+    /// How much waits for that leaf then, as in [[entry_weight]], or 0 when nobody counted.
     priv many: u64
     priv node: NodeRef
     priv put: bool
@@ -37,7 +37,7 @@ priv struct IndexWork {
     priv edits: Edits
     /// The edits that are put into the leaves now, one part for each leaf.
     priv parts: Vec<EditPart> = []
-    /// The edits that will wait, the leaf that each part of them is about, and how many wait for that then.
+    /// The edits that will wait, the leaf that each part of them is about, and how much waits for that then.
     priv later: Vec<(EditPart, u32, u64)> = []
     priv new: NewIndex
     priv cuts: Vec<LeafCut> = []
@@ -73,12 +73,15 @@ priv fn add_index_edits(mut g: Graph, mut b: Builder) needs { std.sys.Fs } fails
 /// Lets the changes of an index wait when it's only an entry or two, which is so in most small writes. Returns false when
 /// that isn't enough.
 priv fn let_few_wait(mut g: Graph, mut b: Builder, e: IndexEdits) -> bool needs { std.sys.Fs } fails { Error } {
-    let edits = e.added.len() + e.taken.len()
     if e.added.len() > 1 || e.taken.len() > 1 { return false }
-    if edits == 2 && e.added[0] == e.taken[0] { return true }
+    if e.added.len() + e.taken.len() == 2 && e.added[0] == e.taken[0] { return true }
     let .Some(i) = find_index(mut g, e.key)? else { return false }
     let enough = enough_changes(g.sizes, g.nodes.indexes.all[i])
     if is_never_waiting(g, g.nodes.indexes.all[i]) || g.nodes.indexes.all[i].nodes <= 1 { return false }
+    let weight: u64 = 0
+    for span in e.values.spans { weight += entry_weight(span.to - span.from + 4) }
+    // Both can have the same value.
+    if e.values.spans.len() < e.added.len() + e.taken.len() { weight *= 2 }
     let first = b.waiters.len()
     for put in [false, true] {
         let some: view Vec<u64> = if put { e.added } else { e.taken }
@@ -87,7 +90,7 @@ priv fn let_few_wait(mut g: Graph, mut b: Builder, e: IndexEdits) -> bool needs 
         let node = NodeRef { number: (some[0] & 0xffff_ffff).to_u32() }
         set_entry(mut b.entries.key, e.bytes.view_range(span.from, span.to), node)
         find_leaf(mut g, i, .Some(b.entries.key.view_of()), false, mut b.entries.leaf)?
-        let many = waiting_then(g, g.nodes.indexes.all[i], i, b.entries.leaf, edits, enough)
+        let many = waiting_then(g, g.nodes.indexes.all[i], i, b.entries.leaf, weight, enough)
         if many >= enough {
             b.waiters.truncate(first)
             return false
@@ -149,7 +152,7 @@ priv fn change_index(mut g: Graph, mut b: Builder, key: [u8], move edits: Edits,
     b.indexes.push(std.mem.replace(mut w.new, NewIndex { x: Index { key: [] } }))
 }
 
-/// How many changes make it worth to make a leaf again.
+/// How many changes make it worth to make a leaf again, when they are short.
 priv fn enough_changes(s: Sizes, x: Index) -> u64 { std.num.clamp(x.stored / x.next.to_u64() / ENTRIES_FOR_ONE, s.index_waits, s.index_waits * WAITS_MORE) }
 
 /// Whether this entry of a node waits, and if so whether it's added.
@@ -161,11 +164,18 @@ priv fn waits_already(g: Graph, node: NodeRef, key: WaitingKey) -> Option<bool> 
 /// Whether nothing should wait for this index, because it's small or because too much does already.
 priv fn is_never_waiting(g: Graph, x: Index) -> bool { x.root == 0 && x.bytes <= g.sizes.small_index || g.nodes.indexes.waiting_bytes > g.nodes.limit / WAITING_PART }
 
-/// How many entries wait for a leaf when `many` more of them do, or a few more than that. It's 0 when they can't be
-/// `enough`, and then nobody counted. The index is at place `i`.
+/// For how many short entries one with so many bytes counts. Together with what waits for it, a leaf in memory can be longer
+/// than one in the store, but where its values end still has to fit into two bytes.
+priv fn entry_weight(bytes: u64) -> u64 { 1 + bytes / 32 }
+
+/// No entry counts for more than this. The longest have two values that were cut off, and a node.
+priv const MOST_WEIGHT: u64 = 1 + (2 * MAX_INDEXED + 4) / 32
+
+/// How much waits for a leaf when `many` more does, or a bit more than that. It's 0 when that can't be `enough`, and then
+/// nobody counted. The index is at place `i`.
 priv fn waiting_then(g: Graph, x: Index, i: u64, leaf: LeafAt, many: u64, enough: u64) -> u64 {
-    if g.nodes.indexes.counts.lookup(i << 32 | leaf.row.to_u64()) is .Some(n) { if n.to_u64() + many < enough { return n.to_u64() + many } } else if many + x.waiting < enough { return 0 }
-    many + count_waiting(g, x, leaf.from.view_of(), if leaf.is_last { .None } else { .Some(leaf.to.view_of()) })
+    if g.nodes.indexes.counts.lookup(i << 32 | leaf.row.to_u64()) is .Some(n) { if n.to_u64() + many < enough { return n.to_u64() + many } } else if many + x.waiting * MOST_WEIGHT < enough { return 0 }
+    many + weigh_waiting(g, x, leaf.from.view_of(), if leaf.is_last { .None } else { .Some(leaf.to.view_of()) })
 }
 
 /// Finds the leaf of each edit. Those for a leaf that isn't made again now will wait.
@@ -181,9 +191,21 @@ priv fn sort_out_leaves(mut g: Graph, mut w: IndexWork, all: bool) needs { std.s
         let (mine, others) = if leaf.is_last { (rest, EditPart {}) } else { split_edits(w.edits, rest, leaf.to.view_of()) }
         if mine.from == mine.to { fail damaged("index") }
         rest = others
-        let many = if never { enough } else { waiting_then(g, w.new.x, w.index, leaf, mine.to - mine.from, enough) }
+        let many = if never { enough } else { waiting_then(g, w.new.x, w.index, leaf, weigh_edits(w.edits, mine), enough) }
         if many >= enough { w.parts.push(mine) } else { w.later.push((mine, leaf.row, many)) }
     }
+}
+
+priv fn weigh_edits(e: Edits, part: EditPart) -> u64 {
+    let weight: u64 = 0
+    let (value, at) = (part.value, part.from)
+    while at < part.to {
+        let end = std.num.min(e.entries.ends[value], part.to)
+        weight += (end - at) * entry_weight(record(e.entries.values, value).len + 4)
+        at = end
+        value += 1
+    }
+    weight
 }
 
 /// Lets these edits wait. One that takes back what waits already takes that out instead.
