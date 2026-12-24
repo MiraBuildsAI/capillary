@@ -191,6 +191,34 @@ test "links stay under the same limit, and a question about all of them pushes n
     }
 }
 
+/// Where all links lead, one list after the other, while something else is read after each of them.
+priv fn all_others(mut g: Graph, sweep: bool) -> Vec<NodeRef> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<NodeRef> = []
+    let nodes: Vec<NodeRef> = [NodeRef { number: 1 + i.to_u32() } for i in 0..g.nodes.count]
+    let s = scan_lists(g, [.None], false, sweep)
+    while next_list(mut g, mut s, nodes)? is .Some(f) {
+        add_others(g, s, f, mut out)?
+        for i in 0..3 { let _ = id_of(mut g, NodeRef { number: (1 + (out.len() * 31 + i * 200) % nodes.len()).to_u32() })? }
+    }
+    out
+}
+
+test "reading lists goes on when their row was pushed out of memory" {
+    provide { std.sys.MemFs } {
+        let g = open_sized("/g", small_pages(10_000_000))?
+        defer g.close_quiet()
+        g.apply_all(some_people(800))?
+        g.apply_all(some_links(800))?
+        let all = all_others(mut g, true)?
+        assert all.len() == 8000
+        for limit in [0u64, 5_000, 8_000, 12_000, 20_000] {
+            g.nodes.limit = limit
+            while g.nodes.memory.used > limit { drop_oldest(mut g.nodes, g.sizes) }
+            for sweep in [false, true] { assert all_others(mut g, sweep)? == all && g.nodes.memory.used <= limit }
+        }
+    }
+}
+
 test "changed lists are put back a few pages at a time, and nobody notices" {
     provide { std.sys.MemFs } {
         let g = open_sized("/g", small_pages(1_000_000))?

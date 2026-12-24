@@ -40,6 +40,7 @@ priv fn check_links(g: Graph, nodes: StoredNodes, all: [kv.Entry], mut wrong: st
             for i in 0..std.num.max(c.cuts.len(), c.places.len()) {
                 let page = (chunk << g.sizes.chunk_bits) + i
                 let place = if i < c.places.len() { c.places[i].to_u64() } else { 0 }
+                if place > 0 && l.pages[place].changes == 0 && !l.pages[place].held.any({ held => held > 0 }) { wrong.push("page $page has a place in memory, but nothing there\n") }
                 if place > 0 && (l.pages[place].table != table || l.pages[place].page != page) { wrong.push("page $page of table $table is lost in memory\n") }
                 if i >= c.cuts.len() || c.cuts[i] == 0 {
                     if place > 0 { wrong.push("page $page has no lists, but a place in memory\n") }
@@ -89,6 +90,8 @@ priv fn check_list_page(g: Graph, nodes: StoredNodes, rows: Map<Vec<u8>, Vec<u8>
         row.bytes.push_bytes(stored.view_of())
         read_list_row(row.bytes.view_of(), mut row.list, mut row.block)?
         let last = row.list.slots - 1
+        let taken = LIST_ROOM * row.list.lists + 3 * row.list.links + (if row.list.has_props { bytes_of_props(row)? } else { 0 })
+        if size > 1 && taken > 2 * s.list_bytes { wrong.push("a row with $taken bytes of links that isn't cut\n") }
         if row.list.slots > size || last > 0 && links_in(row.bytes.view_of(), row.list, last)? == 0 { wrong.push("a row with ${row.list.slots} slots for $size nodes\n") }
         for slot in 0..size {
             let at = part * size + slot
@@ -115,6 +118,14 @@ priv fn check_list_page(g: Graph, nodes: StoredNodes, rows: Map<Vec<u8>, Vec<u8>
     if changes != p.changes { wrong.push("$changes lists of page $page changed, not ${p.changes}\n") }
     if lists == 0 && changes == 0 { wrong.push("page $page has rows without lists\n") }
     changes
+}
+
+/// How many bytes the properties of all links in a row take before they're in strips.
+priv fn bytes_of_props(row: HeldRow) -> u64 fails { Error } {
+    let raw = std.bytes.Bytes.new()
+    let picks: Vec<bool> = []
+    for i in 0..row.list.links { let _ = push_raw(mut raw, row, mut picks, i)? }
+    raw.len()
 }
 
 /// Checks the list of one node, and returns 1 when it has links.
