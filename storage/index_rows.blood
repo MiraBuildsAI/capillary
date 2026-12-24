@@ -80,14 +80,21 @@ priv fn read_keys(row: [u8], mut at: u64) -> KeyList fails { Error } {
 /// What is left of the key at place `i`.
 @inline
 priv fn key_middle(row: [u8], k: KeyList, i: u64) -> [u8] from { row } fails { Error } {
+    let s = key_span(row, k, i)?
+    row[s.from..s.to]
+}
+
+/// Where that is in the row.
+@inline(always)
+priv fn key_span(row: [u8], k: KeyList, i: u64) -> Span fails { Error } {
     if k.is_even {
         let from = k.data + i * k.length
-        return row[from..from + k.length]
+        return Span { from, to: from + k.length }
     }
     let from = if i == 0 { 0 } else { std.bytes.load_u16_le(row, k.ends + 2 * (i - 1)).to_u64() }
     let to = std.bytes.load_u16_le(row, k.ends + 2 * i).to_u64()
     if from > to || k.data + to > row.len { fail damaged("index") }
-    row[k.data + from..k.data + to]
+    Span { from: k.data + from, to: k.data + to }
 }
 
 /// How many bytes the key at place `i` has.
@@ -112,12 +119,23 @@ priv fn keys_before(row: [u8], k: KeyList, target: [u8], or_same: bool) -> u64 f
     }
     let rest = target[start.len..]
     let end = row[k.end.from..k.end.to]
+    let head = eight_bytes(rest, 0)
     let low: u64 = 0
     let high = k.count
     while low < high {
         let middle = (low + high) / 2
-        let key = key_middle(row, k, middle)?
-        let part = std.num.min(key.len, rest.len)
+        let span = key_span(row, k, middle)?
+        let part = std.num.min(span.to - span.from, rest.len)
+        // Mostly the first few bytes are enough, and up to eight are compared at once.
+        if part > 0 && span.from + 8 <= row.len {
+            let skip = (64 - std.num.min(part, 8) * 8).to_u32()
+            let (mine, other) = (std.bytes.load_u64_be(row, span.from) >> skip, head >> skip)
+            if mine != other {
+                if mine < other { low = middle + 1 } else { high = middle }
+                continue
+            }
+        }
+        let key = row[span.from..span.to]
         let order = std.bytes.cmp(key[..part], rest[..part])
         if order is .Equal { order = if key.len > part { .Greater } else { std.bytes.cmp(end, rest[part..]) } }
         if order is .Less || or_same && order is .Equal { low = middle + 1 } else { high = middle }
@@ -273,9 +291,9 @@ priv fn value_start(e: Entries, i: u64) -> u64 { if i == 0 { 0 } else { e.ends[i
 /// `with_values` it only adds the nodes.
 priv fn read_entries(row: [u8], l: IndexLeaf, from: EntryAt, to: EntryAt, highest: u32, with_values: bool, mut into: Entries) fails { Error } {
     let i = from.value
-    if l.form == ONES && from.node == 0 && i < to.value {
+    if l.form != BITS && from.node == 0 && i < to.value && (l.form == ONES || !with_values) {
         let first = into.nodes.len()
-        read_ones(row, l, i, to.value, highest, mut into.nodes)?
+        if l.form == LISTS { read_runs(row, l, i, to.value, highest, mut into.nodes)? } else { read_ones(row, l, i, to.value, highest, mut into.nodes)? }
         while i < to.value && with_values {
             push_key(mut into.values.bytes, row, l.values, i)?
             into.values.ends.push(into.values.bytes.len())
@@ -306,6 +324,26 @@ priv fn read_ones(row: [u8], l: IndexLeaf, from: u64, to: u64, highest: u32, mut
         into.push(NodeRef { number: (n & 0xffff_ffff).to_u32() })
     }
     if wrong { fail damaged("index") }
+}
+
+/// Adds all nodes of the values from one place up to another, from LISTS.
+priv fn read_runs(row: [u8], l: IndexLeaf, from: u64, to: u64, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
+    let first = into.len()
+    let (node, byte) = if from == 0 { (0u64, 0u64) } else { run_end(row, l, from - 1) }
+    let at = l.lists + byte
+    for i in from..to {
+        let (last_node, last_byte) = run_end(row, l, i)
+        let end = l.lists + last_byte
+        if end > row.len || at >= end { fail damaged("index") }
+        let number: u64 = 0
+        while at < end {
+            let step = one_step(row, mut at)?
+            if step == 0 { fail damaged("index") }
+            number += step
+            into.push(NodeRef { number: number.to_u32() })
+        }
+        if at != end || number > highest.to_u64() || into.len() - first + node != last_node { fail damaged("index") }
+    }
 }
 
 /// Adds the nodes of the value at place `i` that have a number from `least` up to but not including `most`.
@@ -351,6 +389,14 @@ priv fn read_bits(row: [u8], l: IndexLeaf, highest: u32, mut into: Vec<NodeRef>)
     }
     let n = into.len()
     if n - first != l.nodes || into[first].number == 0 || into[n - 1].number > highest { fail damaged("index") }
+}
+
+/// Whether BITS have this node.
+priv fn has_bit_for(row: [u8], l: IndexLeaf, node: NodeRef) -> bool {
+    let n = node.number.to_u64()
+    if n < l.lowest { return false }
+    let at = l.at + (n - l.lowest) / 8
+    at < row.len && row[at] >> ((n - l.lowest) % 8).to_u8() & 1 == 1
 }
 
 /// How many entries there are from one place up to another.

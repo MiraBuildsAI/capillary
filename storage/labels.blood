@@ -6,6 +6,8 @@
 namespace capillary
 
 priv struct Label {
+    /// How many nodes have it.
+    priv nodes: u64 = 0
     /// One bit for each number.
     priv bits: Vec<u64> = []
     /// The first number that wasn't read yet. It's [[LAST_NUMBER]] once the whole index was.
@@ -13,6 +15,7 @@ priv struct Label {
 }
 
 priv struct Labels {
+    /// Those that a question asked about and some node has.
     priv by_name: Map<Vec<u8>, Label> = Map.new()
     /// How many words all bits take.
     priv words: u64 = 0
@@ -39,16 +42,19 @@ priv fn count_labelled(mut g: Graph, name: str) -> u64 needs { std.sys.Fs } fail
 /// What there is to know about a label. With `reads` it's read from its index, unless that was done before. When the time
 /// runs out, the next question goes on from there, so nobody can make this happen again and again.
 priv fn learn_label(mut g: Graph, name: str, reads: bool) -> Known needs { std.sys.Fs, Patience } fails { Error } {
-    let nodes = count_labelled(mut g, name)?
-    if nodes == 0 { return .Nobody }
-    if nodes == g.nodes.count { return .Everyone }
     let at = g.labels.by_name.index_of_slice_opt(name)
-    if at is .Some(i) && g.labels.by_name.values_view()[i].next == LAST_NUMBER { return .At(i) }
+    let nodes = if at is .Some(i) { g.labels.by_name.values_view()[i].nodes } else { count_labelled(mut g, name)? }
+    if nodes == 0 { return .Nobody }
+    if at is .None { g.labels.by_name.insert(std.bytes.of_str(name), Label { nodes }) }
+    if nodes == g.nodes.count { return .Everyone }
+    let i = at ?? g.labels.by_name.len() - 1
+    let l: view Label = g.labels.by_name.values_view()[i]
+    if l.next == LAST_NUMBER { return .At(i) }
     if !reads && nodes > g.sizes.few_nodes + g.labels.looked.saturating_mul(g.sizes.few_looks) { return .Nothing }
+    if l.bits.is_empty() && g.labels.words + words_for(g) > g.sizes.label_words { return .Nothing }
     let label = Label {}
-    if at is .Some(i) { g.labels.by_name.with_value_mut(i) { mut l => std.mem.swap(mut l, mut label) } } else if g.labels.words + words_for(g) > g.sizes.label_words { return .Nothing }
+    g.labels.by_name.with_value_mut(i) { mut l => std.mem.swap(mut l, mut label) }
     let read = try read_label(mut g, name, mut label)
-    let i = at ?? g.labels.by_name.ensure(std.bytes.of_str(name), Label {})
     g.labels.by_name.with_value_mut(i) { mut l => std.mem.swap(mut l, mut label) }
     count_words(mut g)
     if read is .Err(e) { fail e.clone() }
@@ -83,7 +89,7 @@ priv fn clear_label(mut l: Label, node: NodeRef) {
     if at < l.bits.len() { l.bits.items.set(at, l.bits[at] & ~(1u64 << (node.number % 64).to_u64())) }
 }
 
-@inline
+@inline(always)
 priv fn has_bit(l: Label, node: NodeRef) -> bool {
     let at = (node.number / 64).to_u64()
     at < l.bits.len() && l.bits[at] >> (node.number % 64).to_u64() & 1 == 1
@@ -96,6 +102,7 @@ priv fn count_words(mut g: Graph) {
 }
 
 /// Whether a node has a label that something is known about.
+@inline(always)
 priv fn is_labelled(g: Graph, known: Known, node: NodeRef) -> bool { known is .Everyone || known is .At(i) && has_bit(g.labels.by_name.values_view()[i], node) }
 
 /// Brings the labels in memory up to date after a write.
@@ -113,8 +120,9 @@ priv fn change_labels(mut g: Graph, indexes: [NewIndex]) {
             if node.number >= l.next { continue }
             if e.acts[j] == ADDED { set_label(mut l, node) } else if e.acts[j] == TAKEN { clear_label(mut l, node) }
         } }
+        g.labels.by_name.with_value_mut(at) { mut l => l.nodes = indexes[i].x.nodes }
         count_words(mut g)
-        if g.labels.words > g.sizes.label_words {
+        if g.labels.words > g.sizes.label_words || indexes[i].x.nodes == 0 {
             let _ = g.labels.by_name.remove(name.to_vec())
             count_words(mut g)
         }

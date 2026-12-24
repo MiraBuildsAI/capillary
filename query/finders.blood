@@ -139,15 +139,15 @@ priv fn count_found(mut g: Graph, f: Finder, most: u64) -> u64 needs { std.sys.F
 }
 
 /// Which finder leads to the fewest nodes. It looks for a short one first, and then for longer ones, so that finding out
-/// never costs much more than the best one does.
-priv fn best_finder(mut g: Graph, finders: [Finder], early: bool) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
-    if finders.len < 2 { return 0 }
+/// never costs much more than the best one does. Without `early` it also says how many nodes that has.
+priv fn best_finder(mut g: Graph, finders: [Finder], early: bool) -> (u64, u64) needs { std.sys.Fs, Patience } fails { Error } {
+    if finders.len < 2 { return (0, if early { 0 } else { count_found(mut g, finders[0], g.nodes.count)? }) }
     let look = g.sizes.look
     while !early || look <= g.sizes.long_look {
-        if shortest_of(mut g, finders, look)? is .Some((at, _)) { return at }
+        if shortest_of(mut g, finders, look)? is .Some(best) { return best }
         look = look.saturating_mul(4)
     }
-    0
+    (0, 0)
 }
 
 /// The finder with the fewest nodes and how many those are, if that's at most `most`.
@@ -167,8 +167,9 @@ priv fn shortest_of(mut g: Graph, finders: [Finder], most: u64) -> Option<(u64, 
 @derive(Copy)
 priv struct Helper {
     priv finder: u64
-    /// How many nodes it has.
+    /// How many nodes it has, and how many of those have to be read at most.
     priv count: u64
+    priv reads: u64
 }
 
 /// Chooses the indexes that help with the nodes of the finder `best`, because going through them is less work than reading
@@ -186,8 +187,10 @@ priv fn helpers_for(mut g: Graph, plan: Plan, best: u64, count: u64) -> Vec<Help
         if f.answers.all({ a => answered.contains(a) }) { continue }
         let n = count_found(mut g, f, count.saturating_mul(g.sizes.node_entries))?
         let gain = if can_answer { count } else { scaled(count, g.nodes.count.saturating_sub(n), g.nodes.count) }
-        if if f.is_even { gain < count / 16 } else { n > gain.saturating_mul(g.sizes.node_entries) } { continue }
-        out.push(Helper { finder: i, count: n })
+        // One with a single value only has to be read where the others are. Of that, bits take no time at all.
+        let reads = if !f.is_even { n } else if n.saturating_mul(8) > g.nodes.count { count } else { std.num.min(n, count.saturating_mul(g.sizes.index_bytes)) }
+        if reads > gain.saturating_mul(g.sizes.node_entries) { continue }
+        out.push(Helper { finder: i, count: n, reads })
         for a in f.answers { if !answered.contains(a) { answered.push(a) } }
     }
     out
@@ -198,7 +201,7 @@ priv fn scaled(n: u64, part: u64, all: u64) -> u64 { (n.to_f64() * part.to_f64()
 
 /// All nodes of a finder that has `count` of them.
 priv fn nodes_in(mut g: Graph, f: Finder, count: u64, mut work: Work) -> NodeSet needs { std.sys.Fs, Patience } fails { Error } {
-    let out = NodeSet {}
+    let out = set_for(count, g.next_node)
     let held: u64 = 0
     let range = f.range.clone()
     let found = Entries {}

@@ -33,19 +33,27 @@ priv struct Index {
 }
 
 priv struct Indexes {
-    /// Those that somebody asked about, and the place of each.
+    /// Those that somebody asked about, and the place of each, or [[NO_INDEX]] when there's none.
     priv all: Vec<Index> = []
     priv places: Map<Vec<u8>, u32> = Map.new()
     /// Where their rows are in memory, by the place of the index and then the number of the row.
     priv held: Map<u64, u32> = Map.new()
+    /// The leaf that was found last, and of which index. Most questions look for the same one again at once.
+    priv near: LeafAt = LeafAt {}
+    priv near_index: u64 = std.u64.MAX
     /// The keys of all entries that wait, and whether each is added or taken out.
     priv waiting: std.BTreeMap<Vec<u8>, bool> = std.BTreeMap.new()
     /// About how many bytes those take.
     priv waiting_bytes: u64 = 0
+    /// Whether some node has a property that is called `id`, once somebody asked.
+    priv has_id: Option<bool> = .None
     /// Properties that have no index, and pairs of them that have one together.
     priv without: Vec<str> = []
     priv pairs: Vec<(str, str)> = []
 }
+
+/// The place of an index that isn't there.
+priv const NO_INDEX: u32 = std.u32.MAX
 
 /// No tree has more branches above each other.
 priv const MOST_LEVELS: u64 = 32
@@ -63,12 +71,17 @@ priv fn is_off(g: Graph, name: str) -> bool { g.nodes.indexes.without.any({ off 
 
 /// The place of an index, or `.None` when it has no entries. It's only good until somebody asks for another one.
 priv fn find_index(mut g: Graph, key: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    if g.nodes.indexes.places.index_of_slice_opt(key) is .Some(i) { return .Some(g.nodes.indexes.places.values_view()[i].to_u64()) }
+    if g.nodes.indexes.places.index_of_slice_opt(key) is .Some(i) {
+        let place = g.nodes.indexes.places.values_view()[i]
+        return if place == NO_INDEX { .None } else { .Some(place.to_u64()) }
+    }
     let name = std.bytes.Bytes.new()
     name.push_bytes(key)
     let row = std.bytes.Bytes.new()
     if !fetch_sealed(mut g, name, "index", mut row)? {
         if !waiting_in(g, Index { key: key.to_vec() }, b"", .None).is_empty() { fail damaged("index") }
+        make_room(mut g.nodes, g.sizes)
+        g.nodes.indexes.places.insert(key.to_vec(), NO_INDEX)
         return .None
     }
     let x = read_index(key, row.view_of())?
@@ -103,11 +116,13 @@ priv fn read_index(key: [u8], row: [u8]) -> Index fails { Error } {
 priv fn push_index(mut out: std.bytes.Bytes, x: Index) { for n in [x.level, x.stored, x.next.to_u64(), x.root.to_u64()] { push_count(mut out, n) } }
 
 priv fn add_index(mut n: Nodes, s: Sizes, move x: Index) -> u64 {
-    if n.indexes.all.len() >= s.indexes { forget_indexes(mut n, s) }
+    make_room(mut n, s)
     n.indexes.places.insert(x.key.clone(), n.indexes.all.len().to_u32())
     n.indexes.all.push(move x)
     n.indexes.all.len() - 1
 }
+
+priv fn make_room(mut n: Nodes, s: Sizes) { if std.num.max(n.indexes.all.len(), n.indexes.places.len()) >= s.indexes { forget_indexes(mut n, s) } }
 
 /// Forgets everything about indexes except the entries that wait.
 priv fn forget_indexes(mut n: Nodes, s: Sizes) {
@@ -115,6 +130,7 @@ priv fn forget_indexes(mut n: Nodes, s: Sizes) {
     if n.memory.rows[0].of is .Index { .. } { n.memory.rows[0].of = .Nothing }
     n.indexes.all.clear()
     n.indexes.places.clear()
+    n.indexes.near_index = std.u64.MAX
 }
 
 /// The key of an entry that waits, or the start of all such keys.
@@ -154,6 +170,8 @@ priv fn find_leaf(mut g: Graph, index: u64, key: Option<[u8]>, before: bool, mut
     leaf.from.clear()
     leaf.to.clear()
     leaf.is_last = true
+    if g.nodes.indexes.all[index].level == 0 { return }
+    if key is .Some(k) && g.nodes.indexes.near_index == index && is_in_leaf(g.nodes.indexes.near, k, before) { return copy_leaf(g.nodes.indexes.near, mut leaf) }
     for _ in 0..g.nodes.indexes.all[index].level {
         let place = hold_index_row(mut g, index, leaf.row, false)?
         let row = g.nodes.memory.rows[place].bytes.view_of()
@@ -170,6 +188,26 @@ priv fn find_leaf(mut g: Graph, index: u64, key: Option<[u8]>, before: bool, mut
         }
         leaf.row = branch_row(row, b, i)
     }
+    copy_leaf(leaf, mut g.nodes.indexes.near)
+    g.nodes.indexes.near_index = index
+}
+
+/// Whether [[find_leaf]] would find this one.
+priv fn is_in_leaf(leaf: LeafAt, key: [u8], before: bool) -> bool {
+    let low = std.bytes.cmp(leaf.from, key)
+    if low is .Greater || before && low is .Equal { return false }
+    if leaf.is_last { return true }
+    let high = std.bytes.cmp(key, leaf.to)
+    high is .Less || before && high is .Equal
+}
+
+priv fn copy_leaf(leaf: LeafAt, mut into: LeafAt) {
+    into.row = leaf.row
+    into.is_last = leaf.is_last
+    into.from.clear()
+    into.from.push_bytes(leaf.from.view_of())
+    into.to.clear()
+    into.to.push_bytes(leaf.to.view_of())
 }
 
 priv fn set_index_key(mut key: std.bytes.Bytes, index: [u8], row: u32) {
