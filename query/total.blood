@@ -1,29 +1,38 @@
 /// Adding up the values of a group. The result never depends on the order in which they come.
 namespace capillary
 
-/// A whole number of 128 bits, without a sign.
-@derive(Copy)
-priv struct Wide { priv hi: u64 = 0, priv lo: u64 = 0 }
-
 /// What is known so far about the values of one column in one group.
 priv struct Total {
     /// How many there are.
     priv count: u64 = 0
-    /// The whole numbers above zero, and those below it.
-    priv above: Wide = Wide {}
-    priv below: Wide = Wide {}
-    priv has_float: bool = false
-    /// Something didn't fit even in 128 bits.
-    priv is_huge: bool = false
+    /// The sum of the whole numbers, in 128 bits. As many of them as can be counted always fit.
+    priv low: u64 = 0
+    priv high: u64 = 0
+    /// The sum of the decimal numbers, when all of them are about equally large.
+    priv decimals: Decimals = Decimals {}
     /// One of these when it's needed, and nothing otherwise. There can be a total for every node of a graph,
     /// and few of them need more than a count and a sum.
     priv more: Vec<More> = []
 }
 
+/// An exact sum of decimal numbers. Each of those is a whole number times a power of two. When the powers are close to
+/// each other, the numbers can be moved to the lowest of them and added up as whole ones. They never need
+/// more than 192 bits.
+@derive(Copy)
+priv struct Decimals {
+    /// Which 32 powers these are, or 0 when there's nothing yet.
+    priv range: u32 = 0
+    /// Whether there was a decimal number at all, also when it didn't count because an equal one was there before.
+    priv any: bool = false
+    priv low: u64 = 0
+    priv middle: u64 = 0
+    priv high: u64 = 0
+}
+
 /// What only some totals need.
 priv struct More {
-    /// Every number that isn't a whole one, with how often it came.
-    priv floats: Vec<(f64, u64)> = []
+    /// The decimal numbers that are much larger or smaller than the first one.
+    priv others: Vec<Decimals> = []
     /// The smallest or largest value: its sorted form and its stored form.
     priv best: Option<(Vec<u8>, Vec<u8>)> = .None
     /// Every value that took part, when each may do so only once. Nodes go by their number.
@@ -43,7 +52,7 @@ priv fn add_total(mut work: Work, mut t: Total, tally: Tally, part: Part, stored
     let adds = tally is .Sum | .Average
     if adds && stored[0] != INT && stored[0] != FLOAT { fail .BadValue { why: "only numbers can be added up, not ${shown_value(value_of(stored)?)} in ${field_name(part.field)}" } }
     // Also when the same number was there already as an `Int`.
-    if stored[0] == FLOAT { t.has_float = true }
+    if stored[0] == FLOAT { t.decimals.any = true }
     let times: u64 = if part.distinct { 1 } else { ways }
     if part.distinct {
         need_more(mut work, mut t)?
@@ -60,12 +69,7 @@ priv fn add_total(mut work: Work, mut t: Total, tally: Tally, part: Part, stored
     t.count = t.count.saturating_add(times)
     if !adds { return }
     let inside: u64 = 1
-    if stored[0] == INT { return add_whole(mut t, stored_int(stored, mut inside)?, times) }
-    let x = stored_float(stored, inside)?
-    if x.trunc() == x && x < TWO_63 && x >= -TWO_63 { return add_whole(mut t, x.to_i64(), times) }
-    need_more(mut work, mut t)?
-    hold(mut work, FLOAT_ROOM)?
-    t.more[0].floats.push((x, times))
+    if stored[0] == INT { add_whole(mut t, stored_int(stored, mut inside)?, times) } else { add_decimal(mut work, mut t, stored_float(stored, inside)?, times)? }
 }
 
 /// Counts a node, unless it was counted before.
@@ -123,67 +127,170 @@ priv fn keep_best(mut work: Work, mut t: Total, largest: bool, stored: [u8]) fai
     t.more[0].best = .Some((std.bytes.Bytes.into_vec(move sorted), stored.to_vec()))
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn add_whole(mut t: Total, n: i64, times: u64) {
-    // Most numbers are small, and so are their sums.
-    if n >= 0 && n < 1 << 31 && times < 1 << 31 && t.above.lo < 1 << 63 {
-        t.above.lo += n.to_u64() * times
-        return
+    let low = n.to_u64()
+    let high = (n >> 63).to_u64()
+    if times != 1 {
+        let product = low.mul_wide(times)
+        low = product.lo
+        high = product.hi + high * times
     }
-    let size: u64 = if n < 0 { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
-    let product = size.mul_wide(times)
-    let sum: Wide = if n < 0 { t.below } else { t.above }
-    let lo = sum.lo.wrapping_add(product.lo)
-    let carry: u64 = if lo < sum.lo { 1 } else { 0 }
-    let hi = sum.hi.saturating_add(product.hi).saturating_add(carry)
-    if hi == std.u64.MAX { t.is_huge = true }
-    if n < 0 { t.below = Wide { hi, lo } } else { t.above = Wide { hi, lo } }
+    let (sum, carry) = std.u64.add_carry(t.low, low, 0)
+    t.low = sum
+    t.high += high + carry
+}
+
+/// The powers in a range are 32 times its number and the next ones, minus this. So the numbers from 0.01 up to
+/// many millions are in the same one.
+priv const FIRST_POWER: u64 = 40
+
+/// Adds a decimal number so many times.
+@inline
+@overflow(wrap)
+priv fn add_decimal(mut work: Work, mut t: Total, x: f64, times: u64) fails { Error } {
+    let bits = std.f64.to_bits(x)
+    let power = bits >> 52 & 0x7ff
+    let digits = bits & ((1 << 52) - 1)
+    // The numbers next to zero have the power of the ones above them, without the first digit.
+    if power == 0 { power = 1 } else { digits |= 1 << 52 }
+    let by = (power + FIRST_POWER) & 31
+    let d = Decimals { range: ((power + FIRST_POWER) >> 5).to_u32(), any: true, low: digits << by, middle: digits >> 1 >> (63 - by) }
+    if times != 1 {
+        let low = d.low.mul_wide(times)
+        let high = d.middle.mul_wide(times)
+        let (middle, carry) = std.u64.add_carry(low.hi, high.lo, 0)
+        d.low = low.lo
+        d.middle = middle
+        d.high = high.hi + carry
+    }
+    if bits >> 63 == 1 {
+        let (low, first) = std.u64.add_carry(~d.low, 1, 0)
+        let (middle, second) = std.u64.add_carry(~d.middle, 0, first)
+        d.low = low
+        d.middle = middle
+        d.high = ~d.high + second
+    }
+    add_decimals(mut work, mut t, d)?
+}
+
+/// Adds a sum of decimal numbers, or one of them.
+@inline(always)
+priv fn add_decimals(mut work: Work, mut t: Total, d: Decimals) fails { Error } {
+    if t.decimals.range == d.range { return add_same_range(mut t.decimals, d) }
+    if t.decimals.range == 0 { t.decimals = d } else { add_other_range(mut work, mut t, d)? }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_same_range(mut sum: Decimals, d: Decimals) {
+    let (low, first) = std.u64.add_carry(sum.low, d.low, 0)
+    let (middle, second) = std.u64.add_carry(sum.middle, d.middle, first)
+    sum.low = low
+    sum.middle = middle
+    sum.high += d.high + second
+}
+
+@inline(never)
+priv fn add_other_range(mut work: Work, mut t: Total, d: Decimals) fails { Error } {
+    need_more(mut work, mut t)?
+    for sum in mut t.more[0].others { if sum.range == d.range { return add_same_range(mut sum, d) } }
+    hold(mut work, RANGE_ROOM)?
+    t.more[0].others.push(d)
 }
 
 priv fn total(t: Total, tally: Tally) -> Option<Value> fails { Error } {
-    if t.is_huge || t.count > std.i64.MAX.to_u64() { fail .BadValue { why: "a count or a sum is too big" } }
+    if t.count > std.i64.MAX.to_u64() { fail .BadValue { why: "a count or a sum is too big" } }
     match tally {
         .Count => .Some(.Int(t.count.to_i64()))
         .Smallest | .Largest => if t.more.get_view(0) is .Some(more) && more.best is .Some((_, stored)) { .Some(value_of(stored.view_of())?) } else { .None }
-        .Sum if !t.has_float => .Some(.Int(whole_sum(t)?))
-        .Sum => .Some(.Float(finite(float_sum(t))?))
+        .Sum if !t.decimals.any => if is_short(t) { .Some(.Int(t.low.to_i64())) } else { fail .BadValue { why: "a sum doesn't fit in 64 bits" } }
+        .Sum => .Some(.Float(finite(decimal_sum(t))?))
         .Average if t.count == 0 => .None
-        .Average => .Some(.Float(finite(float_sum(t) / t.count.to_f64())?))
+        .Average => .Some(.Float(finite(decimal_sum(t) / t.count.to_f64())?))
     }
 }
 
 priv fn finite(x: f64) -> f64 fails { Error } { if x.is_finite() { x } else { fail .BadValue { why: "a sum is too big" } } }
 
-priv fn is_less(a: Wide, b: Wide) -> bool { a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) }
+/// All ones for a number below zero, and all zeros for others.
+@inline(always)
+priv fn sign_of(high: u64) -> u64 { (high.to_i64() >> 63).to_u64() }
 
-/// The whole numbers added up: how far from zero, and whether below it.
-priv fn difference(t: Total) -> (Wide, bool) {
-    let below = is_less(t.above, t.below)
-    let (big, small) = if below { (t.below, t.above) } else { (t.above, t.below) }
-    let borrow: u64 = if big.lo < small.lo { 1 } else { 0 }
-    (Wide { hi: big.hi - small.hi - borrow, lo: big.lo.wrapping_sub(small.lo) }, below)
-}
+/// Whether the whole numbers add up to one that is stored in 64 bits.
+priv fn is_short(t: Total) -> bool { t.high == sign_of(t.low) }
 
-priv fn whole_sum(t: Total) -> i64 fails { Error } {
-    let (size, below) = difference(t)
-    let most: u64 = if below { 1 << 63 } else { std.i64.MAX.to_u64() }
-    if size.hi > 0 || size.lo > most { fail .BadValue { why: "a sum doesn't fit in 64 bits" } }
-    if below { 0u64.wrapping_sub(size.lo).to_i64() } else { size.lo.to_i64() }
-}
+/// The power of two that the lowest bit of range 0 stands for.
+priv const LOWEST_POWER: i64 = -1115
 
-/// Adds from the smallest number to the largest, and keeps track of what each step rounds away
-/// (Neumaier's sum).
-priv fn float_sum(t: Total) -> f64 {
-    let (size, below) = difference(t)
-    let whole = size.hi.to_f64() * TWO_63 * 2.0 + size.lo.to_f64()
-    let sum: f64 = if below { -whole } else { whole }
-    let lost: f64 = 0.0
-    let floats: Vec<(f64, u64)> = if t.more.get_view(0) is .Some(more) { more.floats.clone() } else { [] }
-    floats.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
-    for (x, times) in floats {
-        let y = x * times.to_f64()
-        let next = sum + y
-        lost += if sum.abs() >= y.abs() { (sum - next) + y } else { (y - next) + sum }
-        sum = next
+/// Everything added up, as the nearest `f64`. Between two of them it's the even one, as always.
+priv fn decimal_sum(t: Total) -> f64 {
+    let is_whole = t.decimals.range == 0
+    if is_whole && is_short(t) { return t.low.to_i64().to_f64() }
+    let has_others = if t.more.get_view(0) is .Some(more) { !more.others.is_empty() } else { false }
+    if t.low == 0 && t.high == 0 && !has_others {
+        let words = [t.decimals.low, t.decimals.middle, t.decimals.high]
+        return rounded(mut words, LOWEST_POWER + 32 * t.decimals.range.to_i64())
     }
-    sum + lost
+    // Enough for all ranges together.
+    let words = [0u64; 37]
+    add_at(mut words, (0 - LOWEST_POWER).to_u64(), [t.low, t.high, sign_of(t.high)])
+    add_at(mut words, 32 * t.decimals.range.to_u64(), [t.decimals.low, t.decimals.middle, t.decimals.high])
+    if t.more.get_view(0) is .Some(more) { for d in more.others { add_at(mut words, 32 * d.range.to_u64(), [d.low, d.middle, d.high]) } }
+    rounded(mut words, LOWEST_POWER)
+}
+
+/// Adds a number of 192 bits to a longer one, so many bits from its end.
+priv fn add_at(mut words: [u64], bit: u64, number: [u64; 3]) {
+    let by = bit % 64
+    let sign = sign_of(number[2])
+    let below: u64 = 0
+    let carry: u64 = 0
+    for i in bit / 64..words.len {
+        let k = i - bit / 64
+        let word = if k < 3 { number[k] } else { sign }
+        let (sum, next) = std.u64.add_carry(words[i], if by == 0 { word } else { word << by | below >> (64 - by) }, carry)
+        words[i] = sum
+        carry = next
+        below = word
+    }
+}
+
+/// The nearest `f64` to a whole number times two to the power of `power`. The lowest bits come first.
+@overflow(wrap)
+priv fn rounded(mut words: [u64], power: i64) -> f64 {
+    let is_negative = words[words.len - 1] >> 63 == 1
+    if is_negative {
+        let carry: u64 = 1
+        for word in mut words {
+            let (turned, next) = std.u64.add_carry(~word, 0, carry)
+            word = turned
+            carry = next
+        }
+    }
+    let len = words.len
+    while len > 0 && words[len - 1] == 0 { len -= 1 }
+    if len == 0 { return 0.0 }
+    let zeros = words[len - 1].leading_zeros()
+    let first = words[len - 1] << zeros
+    let rest = false
+    if len > 1 {
+        if zeros > 0 { first |= words[len - 2] >> (64 - zeros) }
+        rest = words[len - 2] << zeros != 0
+        for i in 0..len - 2 { rest = rest || words[i] != 0 }
+    }
+    // There's room for 53 bits.
+    let digits = first >> 11
+    let left = first & 0x7ff
+    if left > 0x400 || left == 0x400 && (rest || digits & 1 == 1) { digits += 1 }
+    let size = times_power(digits.to_f64(), power + 64 * len.to_i64() - zeros.to_i64() - 53)
+    if is_negative { -size } else { size }
+}
+
+/// A number times two to the power of `power`. It takes two steps because the smallest numbers need powers that no
+/// `f64` has. Neither of them rounds anything.
+priv fn times_power(x: f64, power: i64) -> f64 {
+    let half = power / 2
+    x * std.f64.from_bits((half + 1023).to_u64() << 52) * std.f64.from_bits((power - half + 1023).to_u64() << 52)
 }

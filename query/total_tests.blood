@@ -33,8 +33,66 @@ test "sums are exact, whatever the order" {
     assert both_orders(.Sum, [(.Float(1e16), 1), (.Float(0.1), 1), (.Float(-1e16), 1)], false)? == .Some(.Float(0.1))
     assert both_orders(.Sum, [(.Float(1e20), 1), (.Float(0.1), 1), (.Float(-1e20), 1)], false)? == .Some(.Float(0.1))
     assert both_orders(.Sum, [(.Float(0.5), 3), (.Int(1), 2)], false)? == .Some(.Float(3.5))
+    // Right in the middle between two numbers, whatever is added decides, no matter how small it is.
+    let small: f64 = 1.0 / 9_007_199_254_740_992.0
+    let next = 1.0 + small * 2.0
+    assert both_orders(.Sum, [(.Float(1.0), 1), (.Float(small), 1)], false)? == .Some(.Float(1.0))
+    assert both_orders(.Sum, [(.Float(next), 1), (.Float(small), 1)], false)? == .Some(.Float(1.0 + small * 4.0))
+    for more in [small / 1024.0, small / 1_048_576.0, small / 1e9, 1e-40, 1e-90, 5e-324] {
+        assert both_orders(.Sum, [(.Float(1.0), 1), (.Float(small), 1), (.Float(more), 1)], false)? == .Some(.Float(next))
+        assert both_orders(.Sum, [(.Float(next), 1), (.Float(small), 1), (.Float(-more), 1)], false)? == .Some(.Float(next))
+    }
     // One decimal number makes the sum decimal.
     assert both_orders(.Sum, [(.Float(2.0), 1), (.Int(1), 1)], false)? == .Some(.Float(3.0))
+}
+
+/// A whole number that stands for a decimal one: it's how often 2^-1074 fits in there.
+priv fn steps(x: f64) -> std.bigint.BigInt {
+    let bits = std.f64.to_bits(x)
+    let power = bits >> 52 & 0x7ff
+    let digits = bits & ((1 << 52) - 1)
+    let n = if power == 0 { std.bigint.BigInt.from_u64(digits) } else { std.bigint.BigInt.from_u64(digits | 1 << 52).shl(power - 1) }
+    if bits >> 63 == 1 { n.neg() } else { n }
+}
+
+test "a sum of decimal numbers is the nearest one to the exact sum" {
+    provide { Patience = NoRush } {
+        let seed: u64 = 1
+        let work = Work { left: std.u64.MAX, max: std.u64.MAX, bytes_left: std.u64.MAX, max_bytes: std.u64.MAX, sizes: Sizes {} }
+        let nearest: u64 = 0
+        for round in 0..2000u64 {
+            let t = Total {}
+            let sum = std.bigint.BigInt.zero()
+            for i in 0..1 + round % 7 {
+                seed = std.hash.wyhash(b"number", seed)
+                // From a few powers to all of them, with the numbers next to zero.
+                let powers = [1u64, 3, 40, 200, 2047][round % 5]
+                let power = if round % 11 == 0 { seed >> 52 & 1 } else { (seed >> 52) % powers + (if powers == 2047 { 0 } else { 900 }) }
+                let digits = if round % 3 == 0 { seed & 3 } else { seed & ((1 << 52) - 1) }
+                let x = std.f64.from_bits((seed >> 40 & 1) << 63 | power << 52 | digits)
+                let times: u64 = if round % 4 == 0 { 1 + seed % 1000 } else if round % 4 == 1 && i == 0 { std.hash.wyhash(b"times", seed) >> 1 } else { 1 }
+                add_decimal(mut work, mut t, x, times)?
+                sum = sum.add(steps(x).mul(std.bigint.BigInt.from_u64(times)))
+                if round % 6 == 5 {
+                    add_whole(mut t, seed.to_i64(), times)
+                    sum = sum.add(std.bigint.BigInt.from_i64(seed.to_i64()).shl(1074).mul(std.bigint.BigInt.from_u64(times)))
+                }
+            }
+            let got = decimal_sum(t)
+            if !got.is_finite() { continue }
+            nearest += 1
+            // The next numbers on both sides aren't closer, and when one of them is as close, this one is even.
+            let off = sum.sub(steps(got)).abs()
+            let bits = std.f64.to_bits(got.abs())
+            for other in [bits + 1, bits.saturating_sub(1)] {
+                let next = steps(std.f64.from_bits(other))
+                let far = sum.abs().sub(next).abs()
+                assert off <= far
+                assert other == bits || off < far || bits % 2 == 0
+            }
+        }
+        assert nearest > 1800
+    }
 }
 
 test "a tally over each different value counts 1 and 1.0 once" {
@@ -42,6 +100,8 @@ test "a tally over each different value counts 1 and 1.0 once" {
     assert both_orders(.Count, values, true)? == .Some(.Int(2))
     assert both_orders(.Sum, values, true)? == .Some(.Float(3.5))
     assert both_orders(.Count, values, false)? == .Some(.Int(10))
+    // The sum is a decimal number, also when that one didn't count.
+    assert both_orders(.Sum, [(.Int(1), 1), (.Float(1.0), 1)], true)? == .Some(.Float(1.0))
 }
 
 test "of 1 and 1.0, the whole number is shown" {
