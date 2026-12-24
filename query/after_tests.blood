@@ -89,13 +89,16 @@ test "going on after an answer needs to know which one" {
         // Questions that were written down before this existed can still be read.
         assert std.json.decode<Query>(std.json.encode(q).replace("\"after\":null,", ""))? == q
         assert !std.json.encode(q).replace("\"after\":null,", "").contains("after")
-        let friends = Query.at("sara").out("knows").sort("age").after([.None], "ali")
-        assert (try g.rows(friends)).is_ok()
+        // One friend can come more than once, so the number of the link has to say which row was the last.
+        let friends = Query.at("sara").follow(Follow { kinds: ["knows"], name: .Some("r") }).sort("age")
+        assert (try g.rows(friends.clone().sort_by(Column { field: .Number }.of("r")).after([.None, .Some(.Int(0))], "ali"))).is_ok()
+        assert (try g.ask(friends.clone().after([.None], "ali"))).is_ok()
         assert (try g.rows(Query.at("sara").reach("knows", 3).sort("age").after([.None], "ali"))).is_ok()
         let two = Query.at("sara").out("knows").out("knows").sort("age").after([.None], "ali")
         assert (try g.ask(two)).is_ok()
         let wrong = [
             two
+            friends.after([.None], "ali")
             Query.all("Person").out("knows").after([], "ali")
             Query.at("sara").both("knows").after([], "ali")
             Query.at("sara").follow(Follow {}).after([], "ali")
@@ -108,5 +111,30 @@ test "going on after an answer needs to know which one" {
         for w in wrong { assert (try g.rows(w)).err() is .Some(.BadQuery { .. }) }
         assert (try g.rows(q.clone().after([.None], ""))).err() is .Some(.BadName { .. })
         assert (try g.rows(q.after([.Some(.List([.List([])]))], "ali"))).err() is .Some(.BadValue { .. })
+    }
+}
+
+test "pages have every link between the same two nodes" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        for id in ["a", "b", "c"] { g.put(id, "T")? }
+        g.apply_all([.Connect(Link { from: "a", kind: "called", to: if i < 5 { "b" } else { "c" }, number: 3 * i }) for i in 0..8])?
+        let q = Query.at("a").follow(Follow { kinds: ["called"], name: .Some("r") }).show([.id(), Column { field: .Number }.of("r")]).sort_by(Column { field: .Number }.of("r"))
+        let all = g.rows(q.clone())?
+        assert all.len() == 8
+        for size in 1..5 {
+            let rows: Vec<Vec<Option<Value>>> = []
+            let page = q.clone().limit(size)
+            loop {
+                let some = g.rows(page.clone())?
+                if some.is_empty() { break }
+                let last = some[some.len() - 1].clone()
+                let .Some(.Text(id)) = last[0] else { assert false }
+                page = page.after([last[1].clone()], id)
+                rows.append_move(move some)
+            }
+            assert rows == all
+        }
     }
 }
