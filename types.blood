@@ -11,7 +11,7 @@ pub const MAX_RECORD: u64 = 4_194_304
 /// The highest number that a link can have, so that it always fits into [[Value]].
 pub const MAX_NUMBER: u64 = 0x7fff_ffff_ffff_ffff
 
-/// A day, without a time of day or a time zone. Years go from 0 to 9999.
+/// A day, without a time of day or a time zone. [[DateTime]] has both. Years go from 0 to 9999.
 @derive(Copy, Eq, Ord, Show, std.Json)
 pub struct Date { pub year: u16, pub month: u8, pub day: u8 }
 
@@ -32,6 +32,72 @@ pub fn Date.to_str(d: Date) -> str {
     out
 }
 
+/// A moment: a day and a time of day, exact to the microsecond and always in UTC. Years go from 0 to 9999.
+///
+/// `micros` counts from the start of 1970, and is below zero before that. So the moment it is now has
+/// `std.time.wall_ns() / 1000` of them.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct DateTime { pub micros: i64 }
+
+/// Reads a moment written like `2026-12-24T18:30:00Z`, or `2026-12-24T18:30:00.25Z` with up to six digits after the
+/// point. An offset like `+01:00` in the place of the `Z` is taken off, so it becomes UTC. One of the two has to be
+/// there, because nobody else can know which place on earth a time is about.
+pub fn DateTime.from_str(text: str) -> DateTime fails { Error } {
+    if moment_in(text) is .Some(moment) { return moment }
+    if moment_in("${text}Z") is .Some(_) { fail .BadValue { why: "${quoted(text)} needs a Z at its end when it's in UTC, or else an offset like +01:00" } }
+    if is_too_fine(text) { fail .BadValue { why: "${quoted(text)} is more exact than a microsecond, so leave out what comes after the sixth digit" } }
+    fail .BadValue { why: "${quoted(text)} isn't a moment like 2026-12-24T18:30:00Z" }
+}
+
+/// Writes the moment like `2026-12-24T18:30:00Z`, with a point and more digits only when the second isn't a whole one.
+pub fn DateTime.to_str(d: DateTime) -> str {
+    let day = d.micros.div_floor(DAY_MICROS)
+    let rest = (d.micros % DAY_MICROS + DAY_MICROS) % DAY_MICROS
+    let second = rest / 1_000_000
+    std.time.format_datetime_utc(std.time.DateTime {
+        date: std.time.civil_from_days(day)
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour((second / 3600).to_u8())
+            minute: std.time.Minute((second / 60 % 60).to_u8())
+            second: std.time.Second((second % 60).to_u8())
+            nano: std.time.Nano((rest % 1_000_000 * 1000).to_u32())
+        }
+    })
+}
+
+priv const DAY_MICROS: i64 = 86_400_000_000
+/// The first moment of the year 0 and the last one of the year 9999.
+priv const FIRST_MOMENT: i64 = -62_167_219_200_000_000
+priv const LAST_MOMENT: i64 = 253_402_300_799_999_999
+
+/// The moment that a text names, or `.None` when it doesn't name one that a graph can hold.
+priv fn moment_in(text: str) -> Option<DateTime> {
+    let bytes: [u8] = text
+    // There are no leap seconds here, and 60 is the only number of seconds that starts with a 6.
+    if bytes.len < 20 || bytes.any({ b => b >= 128 }) || bytes[17] == '6' || is_too_fine(text) { return .None }
+    let day = (try std.time.parse_date(text[0..10])).ok()?
+    // `std` reads all of it only from 1677 to 2262. So it gets the time of day alone, on a day that it knows.
+    let time = (try std.time.parse_rfc3339("1970-01-01${text[10..]}")).ok()?
+    let micros = std.time.days_from_civil(day) * DAY_MICROS + time.ns.div_floor(1000)
+    let moment = DateTime { micros }
+    if is_in_years(moment) { .Some(moment) } else { .None }
+}
+
+/// Whether it's in the years from 0 to 9999. Everything else is no moment for a graph.
+@inline
+priv fn is_in_years(d: DateTime) -> bool { d.micros >= FIRST_MOMENT && d.micros <= LAST_MOMENT }
+
+/// Whether there's something other than zeros after the sixth digit of a second.
+priv fn is_too_fine(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len < 27 || bytes[19] != '.' { return false }
+    for b in bytes[26..] {
+        if !std.text.is_ascii_digit(b) { return false }
+        if b != '0' { return true }
+    }
+    false
+}
+
 priv fn push_padded(mut out: str, n: u64, width: u64) {
     let digits = "$n"
     for _ in digits.len()..width { out.push("0") }
@@ -50,6 +116,8 @@ pub enum Value {
     Float(f64)
     Bool(bool)
     Date(Date)
+    /// A day with a time of day. It never equals a `Date`, and only another moment comes before or after it.
+    DateTime(DateTime)
     /// Several values, which may be of different types. A list can't hold another list.
     List(Vec<Value>)
 }
@@ -139,6 +207,7 @@ priv fn check_value(value: Value) fails { Error } {
     match value {
         .Float(x) => if !x.is_finite() { fail .BadValue { why: "a number has to be finite" } }
         .Date(d) => check_date(d)?
+        .DateTime(d) => if !is_in_years(d) { fail .BadValue { why: "${d.to_str()} isn't in the years from 0 to 9999" } }
         .List(items) => for item in items {
             if item is .List(_) { fail .BadValue { why: "a list can't hold another list" } }
             check_value(item)?

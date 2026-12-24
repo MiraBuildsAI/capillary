@@ -4,19 +4,20 @@
 /// values are equal when their sorted bytes are, and sorted bytes are in the order of the values. So
 /// the index, filters, sorting and grouping all agree on what "equal" and "less" mean.
 ///
-/// The order across types is the one Cypher uses: lists, dates, text, false, true, numbers. A whole
+/// The order across types is the one Cypher uses: lists, moments, dates, text, false, true, numbers. A whole
 /// number and a decimal number with the same value have the same sorted bytes.
 namespace capillary
 
 // The first byte of both forms. Numbers share NUMBER in the sorted form.
 priv const LIST: u8 = 1
-priv const DATE: u8 = 2
-priv const TEXT: u8 = 3
-priv const FALSE: u8 = 4
-priv const TRUE: u8 = 5
-priv const INT: u8 = 6
-priv const FLOAT: u8 = 7
-priv const NUMBER: u8 = 6
+priv const MOMENT: u8 = 2
+priv const DATE: u8 = 3
+priv const TEXT: u8 = 4
+priv const FALSE: u8 = 5
+priv const TRUE: u8 = 6
+priv const INT: u8 = 7
+priv const FLOAT: u8 = 8
+priv const NUMBER: u8 = 7
 /// Sorts after every value, for a property that isn't there.
 priv const MISSING: u8 = 255
 
@@ -128,6 +129,10 @@ priv fn push_value(mut out: std.bytes.Bytes, value: Value) {
             out.push_byte(DATE)
             out.push_u32_be((d.year.to_u32() << 9) | (d.month.to_u32() << 5) | d.day.to_u32())
         }
+        .DateTime(d) => {
+            out.push_byte(MOMENT)
+            out.push_u64_be(moment_rank(d))
+        }
         .List(items) => {
             out.push_byte(LIST)
             push_count(mut out, items.len())
@@ -135,6 +140,10 @@ priv fn push_value(mut out: std.bytes.Bytes, value: Value) {
         }
     }
 }
+
+/// The number that stands for a moment. Later ones have higher numbers, also those before 1970.
+@inline
+priv fn moment_rank(d: DateTime) -> u64 { d.micros.to_u64() ^ (1 << 63) }
 
 @inline
 priv fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
@@ -151,7 +160,7 @@ priv fn skip_value(src: [u8], mut at: u64) fails { Error } {
     match tag {
         TEXT => { let _ = read_sized(src, mut at)? }
         INT => { let _ = read_count(src, mut at)? }
-        FLOAT => at += 8
+        FLOAT | MOMENT => at += 8
         DATE => at += 4
         FALSE | TRUE => {}
         LIST => for _ in 0..read_count(src, mut at)? {
@@ -187,6 +196,11 @@ priv fn read_value(src: [u8], mut at: u64) -> Value fails { Error } {
             let d = std.bytes.load_u32_be(src, inside)
             if d >> 9 > 9999 { fail damaged("date") }
             .Date(Date { year: (d >> 9).to_u16(), month: ((d >> 5) & 15).to_u8(), day: (d & 31).to_u8() })
+        }
+        MOMENT => {
+            let d = DateTime { micros: (std.bytes.load_u64_be(src, inside) ^ (1 << 63)).to_i64() }
+            if !is_in_years(d) { fail damaged("value") }
+            .DateTime(d)
         }
         LIST => {
             // This many items were just skipped, so a damaged list can't ask for too much memory here.

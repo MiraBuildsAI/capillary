@@ -83,3 +83,91 @@ test "whole numbers and decimals compare exactly, also where decimals skip whole
     }
     proof.assert_ok()
 }
+
+priv fn moment_micros(text: str) -> Option<i64> { if (try DateTime.from_str(text)) is .Ok(d) { .Some(d.micros) } else { .None } }
+
+test "a moment is read exactly, and comes back as the same text" {
+    let same: Vec<(str, i64)> = [
+        ("1970-01-01T00:00:00Z", 0)
+        ("1970-01-01T00:00:00.000001Z", 1)
+        ("1969-12-31T23:59:59.999999Z", -1)
+        ("2026-12-24T18:30:00Z", 1_798_137_000_000_000)
+        ("2026-12-24T18:30:00.25Z", 1_798_137_000_250_000)
+        ("0000-01-01T00:00:00Z", -62_167_219_200_000_000)
+        ("9999-12-31T23:59:59.999999Z", 253_402_300_799_999_999)
+    ]
+    for (text, micros) in same {
+        assert moment_micros(text) == .Some(micros)
+        assert DateTime { micros }.to_str() == text
+    }
+    // Other ways to write one.
+    assert moment_micros("2026-12-24T19:30:00+01:00") == .Some(1_798_137_000_000_000)
+    assert moment_micros("2026-12-24t12:59:59.7500000000-05:30") == .Some(1_798_136_999_750_000)
+    assert moment_micros("2026-12-25T00:15:00+05:45") == .Some(1_798_137_000_000_000)
+    // An offset can lead out of the years there are, or into them.
+    assert moment_micros("0000-01-01T00:59:59+01:00") == .None && moment_micros("0000-01-01T01:00:00+01:00") == .Some(-62_167_219_200_000_000)
+    assert moment_micros("9999-12-31T23:00:00-01:00") == .None && moment_micros("9999-12-31T22:59:59-01:00") == .Some(253_402_300_799_000_000)
+}
+
+test "a text that isn't a moment is refused, and the error says what to write" {
+    let bad: Vec<(str, str)> = [
+        ("2026-12-24T18:30:00", "needs a Z at its end when it's in UTC, or else an offset like +01:00")
+        ("2026-12-24T18:30:00.5", "needs a Z at its end")
+        ("2026-12-24", "isn't a moment like 2026-12-24T18:30:00Z")
+        ("2026-12-24 18:30:00Z", "isn't a moment")
+        ("2026-12-24T18:30Z", "isn't a moment")
+        ("2026-02-29T18:30:00Z", "isn't a moment")
+        ("2026-12-24T24:00:00Z", "isn't a moment")
+        ("2016-12-31T23:59:60Z", "isn't a moment")
+        ("1970-01-01T23:59:60Z", "isn't a moment")
+        ("2026-12-24T18:30:00.Z", "isn't a moment")
+        ("2026-12-24T18:30:00.1234567Z", "is more exact than a microsecond")
+        ("2026-12-24T18:30:00.0000000001Z", "is more exact than a microsecond")
+        ("2026-12-24T18:30:00+1:00", "isn't a moment")
+        ("2026-12-24T18:30:00+01:00[Europe/Berlin]", "isn't a moment")
+        ("2026-12-24T18:30:00Zé", "isn't a moment")
+        ("12026-12-24T18:30:00Z", "isn't a moment")
+        ("-001-12-24T18:30:00Z", "isn't a moment")
+        ("", "isn't a moment")
+        ("é026-12-24T18:30:00Z", "isn't a moment")
+    ]
+    for (text, why) in bad {
+        let got = try DateTime.from_str(text)
+        assert got is .Err(.BadValue { why: said }) && said.contains(why)
+    }
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        for micros in [std.i64.MIN, -62_167_219_200_000_001, 253_402_300_800_000_000, std.i64.MAX] {
+            assert (try g.apply(.Put(Node { id: "a", props: [prop("x", .DateTime(DateTime { micros }))] }))).err() is .Some(.BadValue { why }) && why.contains("isn't in the years from 0 to 9999")
+        }
+    }
+}
+
+test "moments agree with the calendar of the standard library" {
+    let proof = verify.check(name: "moments", seed: 20261224, trials: 3000, shrink_replays: 300) { mut t =>
+        let day = t.pick(3_652_425).to_i64() - 719_528
+        let micros = day * 86_400_000_000 + choose(mut t, [0u64, 1, 86_399_999_999, 45_000_000_000, t.pick(86_400_000_000)]).to_i64()
+        let text = DateTime { micros }.to_str()
+        let date = std.time.civil_from_days(day)
+        let is_known = date.year > 1677 && date.year < 2262
+        let says = if is_known { if (try std.time.parse_rfc3339(text)) is .Ok(at) { at.ns == micros * 1000 } else { false } } else { true }
+        moment_micros(text) == .Some(micros) && text.starts_with("${std.time.format_date(date)}T") && says
+    }
+    proof.assert_ok()
+}
+
+test "a day and a moment never compare, and a moment comes back from a question" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "a", labels: ["T"], props: [prop("x", .Date(Date { year: 2026, month: 12, day: 24 }))] }), .Put(Node { id: "b", labels: ["T"], props: [prop("x", .DateTime(DateTime.from_str("2026-12-24T00:00:00Z")?))] })])?
+        let one = "MATCH (n:T) WHERE n.x"
+        assert g.read("$one >= date('2000-01-01') RETURN n.x")?.rows == [[.Some(.Date(Date { year: 2026, month: 12, day: 24 }))]]
+        assert g.read("$one <= datetime('2026-12-24T01:00:00+01:00') RETURN n.x")?.rows == [[.Some(.DateTime(DateTime.from_str("2026-12-24T00:00:00Z")?))]]
+        assert g.read("$one = datetime('2026-12-24T00:00:00.000001Z') RETURN n.x")?.rows == []
+        // Moments come before days, like in Cypher.
+        assert g.read("MATCH (n:T) RETURN id(n) ORDER BY n.x")?.rows == [[.Some(.Text("b"))], [.Some(.Text("a"))]]
+        assert g.read("EXPLAIN $one = datetime('2026-12-24T01:00:00+01:00') RETURN n.x")?.rows.any({ row => std.text.show(row).contains("Finds 1 node with the index") })
+    }
+}

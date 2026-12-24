@@ -4,7 +4,8 @@
 /// Each strip is written in the form that takes the fewest bytes:
 ///
 /// ```text
-/// NUMBERS   how far each number is above the lowest one. They all have the same type
+/// NUMBERS   how far each number is above the lowest one. They all have the same type. Moments are counted in the
+///           longest of [[MOMENT_STEPS]] that fits all of them
 /// CODES     the place of each value in a list of the different ones
 /// TEXTS     where each text ends, and then the texts
 /// VALUES    where each value ends, and then the values as they are stored
@@ -28,7 +29,7 @@ priv const GAPS: u8 = 8
 
 /// The first byte of a value in a block when the value itself is in a record of its own. How many bytes it has
 /// comes next.
-priv const LONG: u8 = 8
+priv const LONG: u8 = 9
 
 /// What a block says about a strip, and where it is.
 priv struct Strip {
@@ -36,8 +37,9 @@ priv struct Strip {
     priv name: Span = Span {}
     priv form: u8 = 0
     priv gaps: bool = false
-    /// The type of the numbers.
+    /// The type of the numbers, and how far a number is above the one before it.
     priv tag: u8 = 0
+    priv step: u64 = 1
     /// How many bytes one number or one end takes.
     priv width: u64 = 0
     /// The lowest and the highest number.
@@ -73,6 +75,11 @@ priv fn read_strip(block: [u8], mut at: u64, slots: u64, named: bool, mut listed
         s.low = std.bytes.load_u64_le(numbers, 1)
         s.high = std.bytes.load_u64_le(numbers, 9)
         at += 17
+        if s.tag == MOMENT {
+            let step = read_count(block, mut at)?
+            if step >= MOMENT_STEPS.len { fail damaged("property") }
+            s.step = MOMENT_STEPS[step]
+        }
         return s
     }
     if s.form == CODES {
@@ -118,6 +125,11 @@ priv fn packed_number(block: [u8], at: u64, width: u64, i: u64) -> u64 {
     if width == 4 { std.bytes.load_u32_le(block, at + 4 * i).to_u64() } else { std.bytes.load_u64_le(block, at + 8 * i) }
 }
 
+/// What a number in NUMBERS stands for. See [[rank_of]].
+@inline(always)
+@overflow(wrap)
+priv fn rank_in(s: Strip, n: u64) -> u64 { s.low + n * s.step }
+
 /// The value at place `i` in one of the last three forms.
 @inline
 priv fn value_at(block: [u8], ends: u64, s: Strip, i: u64) -> [u8] from { block } fails { Error } {
@@ -142,7 +154,7 @@ priv fn push_from_strip(mut out: std.bytes.Bytes, block: [u8], s: Strip, listed:
             if n == 0 { fail damaged("property") }
             n -= 1
         }
-        if s.form == NUMBERS { return push_ranked(mut out, s.tag, s.low.wrapping_add(n))? }
+        if s.form == NUMBERS { return push_ranked(mut out, s.tag, rank_in(s, n))? }
         if n >= s.count { fail damaged("property") }
         let code = listed[s.first + n]
         return out.push_bytes(block[code.from..code.to])
@@ -180,9 +192,9 @@ priv fn few_below(block: [u8], s: Strip, slots: u64, slot: u64) -> u64 {
     low
 }
 
-// Whole numbers, days and decimal numbers become numbers without a sign here, in an order that fits them.
+// Whole numbers, days, moments and decimal numbers become numbers without a sign here, in an order that fits them.
 
-priv fn is_ranked(tag: u8) -> bool { tag == INT || tag == DATE || tag == FLOAT }
+priv fn is_ranked(tag: u8) -> bool { tag == INT || tag == DATE || tag == MOMENT || tag == FLOAT }
 
 /// The number that stands for a stored value.
 @inline
@@ -190,6 +202,7 @@ priv fn rank_of(value: [u8]) -> u64 fails { Error } {
     let inside: u64 = 1
     if value[0] == INT { return stored_int(value, mut inside)?.to_u64() ^ (1 << 63) }
     if value[0] == DATE { return std.bytes.load_u32_be(cut(value, 1, 5)?, 0).to_u64() }
+    if value[0] == MOMENT { return std.bytes.load_u64_be(cut(value, 1, 9)?, 0) }
     let bits = std.f64.to_bits(stored_float(value, inside)?)
     if bits >> 63 == 1 { ~bits } else { bits | (1 << 63) }
 }
@@ -204,7 +217,7 @@ priv fn push_ranked(mut out: std.bytes.Bytes, tag: u8, rank: u64) fails { Error 
     } else if tag == DATE {
         if rank > std.u32.MAX.to_u64() { fail damaged("date") }
         out.push_u32_be(rank.to_u32())
-    } else if tag == FLOAT { out.push_u64_le(std.f64.to_bits(decimal_of(rank))) } else { fail damaged("property") }
+    } else if tag == MOMENT { out.push_u64_be(rank) } else if tag == FLOAT { out.push_u64_le(std.f64.to_bits(decimal_of(rank))) } else { fail damaged("property") }
 }
 
 /// The decimal number that this one stands for.
@@ -290,6 +303,16 @@ priv struct StripWriter {
     priv numbers: Vec<u64> = []
     priv codes: Vec<u64> = []
     priv different: Pieces = Pieces {}
+}
+
+/// What moments are counted in, in microseconds: those, thousandths of a second, seconds, minutes, hours and days.
+priv const MOMENT_STEPS: [u64; 6] = [1, 1_000, 1_000_000, 60_000_000, 3_600_000_000, 86_400_000_000]
+
+/// The place of the longest step that leads from the lowest of these numbers to all others.
+priv fn step_for(numbers: [u64], low: u64) -> u64 {
+    let step = MOMENT_STEPS.len - 1
+    for n in numbers { while (n - low) % MOMENT_STEPS[step] != 0 { step -= 1 } }
+    step
 }
 
 /// Adds a strip that has a number for every node.
@@ -389,6 +412,9 @@ priv fn add_strip(mut w: StripWriter, src: [u8], cells: [Cell], slots: u64) fail
     }
     let low = std.u64.MAX
     let high: u64 = 0
+    let step: u64 = 0
+    // How far the highest number is above the lowest one, in steps.
+    let range: u64 = 0
     w.numbers.clear()
     if is_same && is_ranked(tag) {
         for c in cells {
@@ -397,15 +423,24 @@ priv fn add_strip(mut w: StripWriter, src: [u8], cells: [Cell], slots: u64) fail
             low = std.num.min(low, n)
             high = std.num.max(high, n)
         }
-        if high - low < std.u64.MAX && slots * packed_width(high - low + gaps) <= least {
+        range = high - low
+        if tag == MOMENT {
+            step = step_for(w.numbers, low)
+            range /= MOMENT_STEPS[step]
+        }
+        if range < std.u64.MAX && slots * packed_width(range + gaps) <= least {
             form = NUMBERS
-            least = slots * packed_width(high - low + gaps)
+            least = slots * packed_width(range + gaps)
         }
     }
     if (form != NUMBERS || least > slots) && find_codes(mut w, src, cells, slots, gaps, least) { form = CODES }
     if form == NUMBERS {
-        let width = packed_width(high - low + gaps)
+        let width = packed_width(range + gaps)
         push_numbers_line(mut w.lines, mark, width, tag, low, high)
+        if tag == MOMENT {
+            push_count(mut w.lines, step)
+            for n in mut w.numbers { n = low + (n - low) / MOMENT_STEPS[step] }
+        }
         return push_in_slots(mut w.data, w.numbers, cells, slots, width, low, gaps)
     }
     if form == CODES {

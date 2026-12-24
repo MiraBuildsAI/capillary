@@ -7,12 +7,13 @@
 /// {"from":"sara","kind":"knows","to":"ali","props":{"since":2019}}
 /// ```
 ///
-/// A property can be a text, a number, true or false, a list, or a date like `{"date":"2019-05-01"}`.
+/// A property can be a text, a number, true or false, a list, a date like `{"date":"2019-05-01"}`
+/// or a moment like `{"datetime":"2026-12-24T18:30:00Z"}`.
 /// A number with a point or an exponent is a decimal one, so `1` and `1.0` both come back as they were.
 ///
 /// CSV needs one file for nodes and one for links. The first line names the columns. Columns other than
-/// these are properties, and are text unless the name ends in `:int`, `:float`, `:bool`, `:date` or
-/// `:list`. A list is written as in JSON:
+/// these are properties, and are text unless the name ends in `:int`, `:float`, `:bool`, `:date`,
+/// `:datetime` or `:list`. A list is written as in JSON:
 ///
 /// ```csv
 /// id,labels,city,age:int,joined:date,languages:list
@@ -469,10 +470,14 @@ priv fn read_json(mut row: std.json.Pull) -> Value fails { Error, std.json.Bad }
         }
         .Object => {
             row.enter_object()?
-            let day: Option<str> = .None
-            if row.next_field_key()? is .Some(key) && std.json.key_eq(key, "date") && row.peek_kind()? is .Str { day = .Some(row.read_str()?) }
-            if day is .Some(text) && row.next_field_key()? is .None { return .Date(row_date(text)?) }
-            fail Error.BadRow { why: "the only object a property can be is a date, like {\"date\":\"2019-05-01\"}" }
+            let is_day: bool = false
+            let time: Option<str> = .None
+            if row.next_field_key()? is .Some(key) {
+                is_day = std.json.key_eq(key, "date")
+                if (is_day || std.json.key_eq(key, "datetime")) && row.peek_kind()? is .Str { time = .Some(row.read_str()?) }
+            }
+            if time is .Some(text) && row.next_field_key()? is .None { return if is_day { .Date(row_date(text)?) } else { .DateTime(row_moment(text)?) } }
+            fail Error.BadRow { why: "the only objects a property can be are a date, like {\"date\":\"2019-05-01\"}, and a moment, like {\"datetime\":\"2026-12-24T18:30:00Z\"}" }
         }
         .Null => fail Error.BadRow { why: "a property can't be null, so leave it out" }
     }
@@ -489,8 +494,15 @@ priv fn row_date(text: str) -> Date fails { Error } {
     try { Date.from_str(text)? } catch { _ => fail .BadRow { why: "${quoted(text)} isn't a day like 2019-05-01" } }
 }
 
+priv fn row_moment(text: str) -> DateTime fails { Error } {
+    try { DateTime.from_str(text)? } catch {
+        Error.BadValue { why } => fail .BadRow { why }
+        e => fail e
+    }
+}
+
 @derive(Eq, Show, Copy)
-priv enum Kind { Text, Int, Float, Bool, Date, List }
+priv enum Kind { Text, Int, Float, Bool, Date, DateTime, List }
 
 @derive(Eq, Show)
 priv enum CsvColumn { Id, Labels, From, Kind, To, Number, Prop { name: str, kind: Kind } }
@@ -593,7 +605,7 @@ priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<CsvC
 
 /// Splits `age:int` into its name and type. Only a known type counts, so `a:b` is a whole name.
 priv fn prop_column(name: str) -> CsvColumn {
-    for (end, kind) in [(":text", Kind.Text), (":int", Kind.Int), (":float", Kind.Float), (":bool", Kind.Bool), (":date", Kind.Date), (":list", Kind.List)] {
+    for (end, kind) in [(":text", Kind.Text), (":int", Kind.Int), (":float", Kind.Float), (":bool", Kind.Bool), (":date", Kind.Date), (":datetime", Kind.DateTime), (":list", Kind.List)] {
         if name.ends_with(end) { return .Prop { name: name[0..name.len() - end.len()].clone(), kind } }
     }
     .Prop { name: name.clone(), kind: .Text }
@@ -652,6 +664,7 @@ priv fn csv_value(text: str, name: str, kind: Kind) -> Value fails { Error } {
             .Float(x)
         }
         .Date => .Date(row_date(text)?)
+        .DateTime => .DateTime(row_moment(text)?)
         .List => {
             let row = std.json.Pull.new(text)
             let list: Option<Value> = try { if row.next_doc()? is .Some(.Array) { .Some(read_json(mut row)?) } else { .None } } catch {
