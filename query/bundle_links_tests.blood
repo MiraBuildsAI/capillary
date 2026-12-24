@@ -76,9 +76,16 @@ priv fn strip_walk(mut seed: u64) -> Query {
         for _ in 0..1 + strip_pick(mut seed, 3) { ends.push(strip_column(mut seed, true)) }
         return q.show(ends)
     }
+    if strip_pick(mut seed, 5) == 0 {
+        // Several ways, each with sums of its own, meet at a node and go on from there.
+        q = q.named("a").follow(strip_follow(mut seed, .Some("r"))).follow(strip_follow(mut seed, .Some("s")))
+        q = q.show([if strip_pick(mut seed, 3) == 0 { named_column(.prop("kind"), "a") } else { Column { of: "a" } }])
+        return q.show([named_column(strip_column(mut seed, true), name) for name in ["a", "r", "s"]])
+    }
     if strip_pick(mut seed, 4) == 0 { q = q.follow(strip_follow(mut seed, .None)) }
-    q = q.named("a").follow(strip_follow(mut seed, .Some("r")))
-    let names: Vec<str> = ["a", "r", "r", "r"]
+    q = q.named("a").named("c").follow(strip_follow(mut seed, .Some("r")))
+    let names: Vec<str> = ["a", "r", "r", if strip_pick(mut seed, 4) == 0 { "c" } else { "r" }]
+    if strip_pick(mut seed, 8) == 0 { q = q.follow(Follow { hops: .Some(2), ..strip_follow(mut seed, .None) }) }
     if strip_pick(mut seed, 3) == 0 {
         q = q.named("b").follow(strip_follow(mut seed, if strip_pick(mut seed, 2) == 0 { .Some("s") } else { .None }))
         names = ["a", "r", "r", "b", if has_link_named(q, "s") { "s" } else { "b" }]
@@ -114,6 +121,8 @@ test "whole strips of links add up to the same as records" {
         for i in 0..700u64 {
             if i == 200 { change_strip_links(mut g)? }
             if i == 500 { g.tidy()? }
+            // With so few, many questions need a table to find the places where nodes wait.
+            g.sizes.links = if i % 2 == 0 { 100 } else { 4096 }
             if !same_both_ways(mut g, strip_walk(mut seed)) { wrong.push("$i") }
         }
         assert std.text.join(wrong, " ") == ""
@@ -126,12 +135,12 @@ test "adding up whole strips never takes more visits" {
         defer g.close_quiet()
         let seed: u64 = 8
         let wrong: Vec<str> = []
-        for i in 0..45u64 {
-            if i == 15 { change_strip_links(mut g)? }
-            if i == 35 { g.tidy()? }
+        for i in 0..120u64 {
+            if i == 40 { change_strip_links(mut g)? }
+            if i == 90 { g.tidy()? }
             let q = strip_walk(mut seed)
-            if (try g.rows(q)).is_err() { continue }
             g.sizes.in_blocks = false
+            if (try g.rows(q, Options { max_visits: 10_000 })).is_err() { continue }
             let before = visits(mut g, q)
             g.sizes.in_blocks = true
             let after = visits(mut g, q)
@@ -180,9 +189,9 @@ test "how the graph is stored doesn't change the limits of a question" {
         change_strip_links(mut g)?
         let seed: u64 = 9
         let asked: Vec<(Query, u64, u64)> = []
-        for i in 0..40u64 {
+        for i in 0..60u64 {
             let q = if i % 2 == 0 { strip_walk(mut seed) } else { strip_question(mut seed) }
-            if (try g.rows(q)).is_err() { continue }
+            if (try g.rows(q, Options { max_visits: 20_000 })).is_err() { continue }
             let (looks, bytes) = (visits(mut g, q), room_for(mut g, q))
             asked.push((move q, looks, bytes))
         }
