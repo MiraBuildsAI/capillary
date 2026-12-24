@@ -68,7 +68,7 @@ priv fn draw_key(mut t: std.Tape, keys: Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 /// Cuts the entries into leaves, reads those, and says what is wrong.
-priv fn leaf_trouble(mut t: std.Tape, e: Entries, mut rows: Vec<Vec<u8>>, mut forms: [u64; 4]) -> str fails { Error } {
+priv fn leaf_trouble(mut t: std.Tape, e: Entries, mut rows: Vec<Vec<u8>>, mut forms: [u64; 4], mut changed: [u64; 4]) -> str fails { Error } {
     let keys = entry_keys(e)
     let room = choose(mut t, [1u64, 30, 100, 500, 4096])
     let cuts: Vec<LeafCut> = []
@@ -102,10 +102,59 @@ priv fn leaf_trouble(mut t: std.Tape, e: Entries, mut rows: Vec<Vec<u8>>, mut fo
             let nodes = Entries {}
             read_entries(row.view_of(), l, a, b, highest, false, mut nodes)?
             if nodes.nodes != some.nodes || !nodes.ends.is_empty() { return "other nodes without their values" }
+            // A few of them, and then a few more.
+            let few = Entries {}
+            let at = a
+            let most = 1 + t.pick(want.len() + 2)
+            for part in [most, std.u64.MAX] {
+                let had = few.nodes.len()
+                at = read_first(row.view_of(), l, at, b, highest, true, part, mut few)?
+                if few.nodes.len() - had != std.num.min(part, want.len() - had) { return "${few.nodes.len()} of ${want.len()} entries after asking for $part" }
+            }
+            if entry_keys(few) != want { return "other entries when they come in two parts" }
+            if a.value <= b.value {
+                let start = last_values(row.view_of(), l, LeafPart { place: 0, from: a, to: b }, most)
+                if start != a && (start.node != 0 || entries_between(row.view_of(), l, start, EntryAt { value: b.value })? < most) { return "too few of the last entries" }
+            }
         }
+        if change_trouble(mut t, row, mine.to_vec(), mut changed)? is .Some(why) { return why }
         rows.push(row.view_of().to_vec())
     }
     if done == keys.len() { "" } else { "some entries are missing" }
+}
+
+/// Changes a leaf in memory a few times, and says what is wrong with it.
+priv fn change_trouble(mut t: std.Tape, row: std.bytes.Bytes, move keys: Vec<Vec<u8>>, mut changed: [u64; 4]) -> Option<str> fails { Error } {
+    let held = row.clone()
+    for _ in 0..12 {
+        let key = choose(mut t, keys)
+        // Often it's a new one near one that is there.
+        if t.pick(3) > 0 {
+            let n = std.bytes.load_u32_be(key, key.len() - 4).to_u64() + 1 + t.pick(choose(mut t, [2u64, 40, 5000]))
+            key.truncate(key.len() - 4)
+            for by in [24u64, 16, 8, 0] { key.push((n >> by & 0xff).to_u8()) }
+        }
+        let place = keys.count({ k => is_below(k, key) })
+        let is_there = place < keys.len() && keys[place] == key
+        let put = if t.pick(20) == 0 { is_there } else { !is_there }
+        let before = held.view_of().to_vec()
+        if !change_held_leaf(mut held, key, put) {
+            if held.view_of().to_vec() != before { return .Some("a leaf that changed although it couldn't") }
+            continue
+        }
+        if put == is_there { return .Some("an entry changed that couldn't") }
+        keys.retain { k => k != key }
+        if put {
+            keys.push(key)
+            keys.sort_by { a, b => std.bytes.cmp(a, b) }
+        }
+        let l = read_leaf(held.view_of())?
+        let all = Entries {}
+        read_entries(held.view_of(), l, EntryAt {}, EntryAt { value: l.values.count }, std.u32.MAX - 1, true, mut all)?
+        if entry_keys(all) != keys || l.nodes != keys.len() { return .Some("other entries after a change, put $put") }
+        changed[l.form.to_u64()] += 1
+    }
+    .None
 }
 
 /// Makes a branch that begins its rows where the values of these entries do, and says what is wrong with it.
@@ -151,6 +200,9 @@ priv fn reads_wrong(row: [u8], keys: Vec<Vec<u8>>, mut t: std.Tape) -> bool {
             let some = Entries {}
             read_entries(row, l, a, b, 0xffff_fffe, t.bool(), mut some)?
             let _ = entries_between(row, l, a, b)?
+            let _ = try read_first(row, l, a, b, 0xffff_fffe, t.bool(), 1 + t.pick(40), mut some)
+            let held = std.bytes.Bytes.from_vec(row.to_vec())
+            let _ = change_held_leaf(mut held, draw_key(mut t, keys), t.bool())
         }
     }
     read is .Ok(_) || read is .Err(.Damaged { .. })
@@ -158,11 +210,12 @@ priv fn reads_wrong(row: [u8], keys: Vec<Vec<u8>>, mut t: std.Tape) -> bool {
 
 test "entries come out of the rows of an index as they went in" {
     let forms: [u64; 4] = [0; 4]
+    let changed: [u64; 4] = [0; 4]
     let proof = verify.check(name: "index_rows", seed: 20261224, trials: 1200, shrink_replays: 300) { mut t =>
         let rows: Vec<Vec<u8>> = []
         let e = draw_entries(mut t)
         let got = try {
-            let wrong = leaf_trouble(mut t, e, mut rows, mut forms)?
+            let wrong = leaf_trouble(mut t, e, mut rows, mut forms, mut changed)?
             if wrong.is_empty() { wrong = branch_trouble(mut t, e, mut rows, mut forms)? }
             if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
             wrong.is_empty()
@@ -183,6 +236,39 @@ test "entries come out of the rows of an index as they went in" {
     proof.assert_ok()
     // Every form came up often.
     assert forms.all { n => n > 200 }
+    // And leaves with lists and with bits were changed in memory.
+    assert changed[LISTS.to_u64()] > 10_000 && changed[BITS.to_u64()] > 1000
+}
+
+test "a leaf in memory doesn't change once its ends have no room for more" {
+    // The first value has a few nodes, and the second one so many that their list takes about 40,000 bytes.
+    let e = Entries {}
+    add_record(mut e.values, "a\0")
+    for i in 0..5u32 { e.nodes.push(NodeRef { number: 1 + 9 * i }) }
+    e.ends.push(5)
+    add_record(mut e.values, "b\0")
+    for i in 1..=20_000u32 { e.nodes.push(NodeRef { number: 300 * i }) }
+    e.ends.push(20_005)
+    let row = std.bytes.Bytes.new()
+    push_leaf(mut row, e, LeafCut { value: 0, from: 0, to: 20_005, size: 0 })
+    let key = std.bytes.Bytes.new()
+    let done: u32 = 0
+    loop {
+        set_entry(mut key, "b\0", NodeRef { number: 300 * (done + 1) + 140 })
+        if done == 20_000 || !change_held_leaf(mut row, key.view_of(), true) { break }
+        done += 1
+    }
+    let l = read_leaf(row.view_of())?
+    assert l.form == LISTS && l.nodes == 20_005 + done.to_u64()
+    assert row.len() - l.lists > 65_000 && row.len() - l.lists <= 65_535
+    let all = Entries {}
+    read_entries(row.view_of(), l, EntryAt {}, EntryAt { value: 2 }, 300 * 20_000 + 200, true, mut all)?
+    assert all.ends.len() == 2 && all.ends[0] == 5 && all.nodes.len() == l.nodes
+    for i in 0..done.to_u64() { assert all.nodes[6 + 2 * i].number == 300 * (i.to_u32() + 1) + 140 }
+    // There's still room when something goes.
+    set_entry(mut key, "a\0", NodeRef { number: 10 })
+    assert change_held_leaf(mut row, key.view_of(), false)
+    assert read_leaf(row.view_of())?.nodes == l.nodes - 1
 }
 
 test "the shortest key between two entries" {

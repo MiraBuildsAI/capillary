@@ -1,0 +1,99 @@
+/// Makes a small change in a leaf of an index that is in memory.
+///
+/// Entries that changed wait beside their leaf, and whoever reads it puts them in first. Without this, a program that
+/// changes a node and asks for the next one, again and again, would put the same leaf together each time.
+namespace capillary
+
+/// How many more bytes BITS may get for one new node.
+priv const MORE_BITS: u64 = 256
+
+/// Adds one entry to a leaf, or takes it out. Returns false when that would change more than one list or one bit. Then the
+/// leaf stays as it is, and has to be read again.
+priv fn change_held_leaf(mut row: std.bytes.Bytes, entry: [u8], put: bool) -> bool {
+    try {
+        if row.is_empty() { return false }
+        let l = read_leaf(row.view_of())?
+        let at = entry_at(row.view_of(), l, entry)?
+        // Without a node, the value isn't there.
+        if at.node == 0 || at.value >= l.values.count { return false }
+        match l.form {
+            BITS => change_bit(mut row, l, at.node, put)
+            LISTS => change_run(mut row, l, at, put)?
+            _ => false
+        }
+    } catch { _ => false }
+}
+
+/// Writes how many nodes a leaf has. Returns false when that takes more bytes than before, or fewer.
+priv fn set_leaf_nodes(mut row: std.bytes.Bytes, before: u64, after: u64) -> bool {
+    if count_len(before) != count_len(after) { return false }
+    let count = std.bytes.Bytes.new()
+    push_count(mut count, after)
+    for i in 0..count.len() { row.set(1 + i, count.view_of()[i]) }
+    true
+}
+
+priv fn change_bit(mut row: std.bytes.Bytes, l: IndexLeaf, node: u64, put: bool) -> bool {
+    if node < l.lowest { return false }
+    let (at, bit) = (l.at + (node - l.lowest) / 8, 1u8 << ((node - l.lowest) % 8).to_u8())
+    if at >= row.len() && (!put || at >= row.len() + MORE_BITS) { return false }
+    // A leaf without entries has no form.
+    if at < row.len() && (row.view_of()[at] & bit != 0) == put || !put && l.nodes == 1 { return false }
+    if !set_leaf_nodes(mut row, l.nodes, if put { l.nodes + 1 } else { l.nodes - 1 }) { return false }
+    while at >= row.len() { row.push_u64_le(0) }
+    row.set(at, row.view_of()[at] ^ bit)
+    true
+}
+
+priv fn change_run(mut row: std.bytes.Bytes, l: IndexLeaf, at: EntryAt, put: bool) -> bool fails { Error } {
+    let from = l.lists + (if at.value == 0 { 0 } else { run_end(row.view_of(), l, at.value - 1).1 })
+    let to = l.lists + run_end(row.view_of(), l, at.value).1
+    if from > to || to > row.len() { return false }
+    // The step that goes to the node or past it, and the numbers before and after that step.
+    let (start, end) = (from, from)
+    let (before, after) = (0u64, 0u64)
+    while end < to && after < at.node {
+        start = end
+        before = after
+        after += one_step(row.view_of()[..to], mut end)?
+    }
+    let steps = std.bytes.Bytes.new()
+    if put {
+        if after == at.node { return false }
+        if after < at.node {
+            start = end
+            push_count(mut steps, at.node - after)
+        } else {
+            push_count(mut steps, at.node - before)
+            push_count(mut steps, after - at.node)
+        }
+    } else {
+        if after != at.node || start == from && end == to { return false }
+        // The next step has to go the whole way.
+        if end < to { push_count(mut steps, after - before + one_step(row.view_of()[..to], mut end)?) }
+    }
+    let (nodes, bytes) = (if put { l.nodes + 1 } else { l.nodes - 1 }, row.len() - l.lists + steps.len() - (end - start))
+    // There's room for this much in the ends.
+    if nodes > std.u16.MAX.to_u64() || bytes > std.u16.MAX.to_u64() { return false }
+    let out = std.bytes.Bytes.with_capacity(l.lists + bytes)
+    out.push_bytes(row.view_of()[..l.lists])
+    if !set_leaf_nodes(mut out, l.nodes, nodes) { return false }
+    out.push_bytes(row.view_of()[l.lists..start])
+    out.push_bytes(steps.view_of())
+    out.push_bytes(row.view_of()[end..])
+    move_ends(mut out.slice_mut(l.at + 4 * at.value, l.lists), put, steps.len(), end - start)
+    row = move out
+    true
+}
+
+/// Moves the ends of a list and of all that come after it: one more node or one less, and more or fewer bytes.
+@overflow(wrap)
+priv fn move_ends(mut ends: [u8], put: bool, more: u64, less: u64) {
+    for i in 0..ends.len / 4 {
+        let both = std.bytes.load_u32_le(ends, 4 * i)
+        let nodes = if put { both + 1 } else { both - 1 } & 0xffff
+        let bytes = (both >> 16) + more.to_u32() - less.to_u32()
+        let moved = nodes | bytes << 16
+        for k in 0..4u64 { ends[4 * i + k] = (moved >> (8 * k).to_u32() & 0xff).to_u8() }
+    }
+}
