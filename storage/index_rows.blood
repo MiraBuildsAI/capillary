@@ -315,6 +315,77 @@ priv fn read_entries(row: [u8], l: IndexLeaf, from: EntryAt, to: EntryAt, highes
     }
 }
 
+/// The same for the first `most` entries at most. Returns the place of the next one.
+priv fn read_first(row: [u8], l: IndexLeaf, from: EntryAt, to: EntryAt, highest: u32, with_values: bool, most: u64, mut into: Entries) -> EntryAt fails { Error } {
+    let first = into.nodes.len()
+    let at = from
+    while at.value < l.values.count && (at.value < to.value || at.value == to.value && at.node < to.node) {
+        let had = into.nodes.len()
+        if had - first >= most { break }
+        let is_whole = read_run_start(row, l, at, highest, if at.value == to.value { to.node } else { std.u64.MAX }, most - (had - first), mut into.nodes)?
+        if with_values && into.nodes.len() > had {
+            push_key(mut into.values.bytes, row, l.values, at.value)?
+            into.values.ends.push(into.values.bytes.len())
+            into.ends.push(into.nodes.len())
+        }
+        at = if is_whole { EntryAt { value: at.value + 1 } } else { EntryAt { value: at.value, node: into.nodes[into.nodes.len() - 1].number.to_u64() + 1 } }
+    }
+    at
+}
+
+/// Where the last values start that have at least `most` entries together, or all of a part.
+priv fn last_values(row: [u8], l: IndexLeaf, part: LeafPart, most: u64) -> EntryAt {
+    let all = entries_before(row, l, part.to.value)
+    let i = part.to.value
+    while i > part.from.value && all - entries_before(row, l, i) < most { i -= 1 }
+    if i > part.from.value { EntryAt { value: i } } else { part.from }
+}
+
+/// Adds the first nodes of a value, from `at` on and with a number below `end`, but not more than `room`. Returns
+/// whether those are all.
+@overflow(wrap)
+priv fn read_run_start(row: [u8], l: IndexLeaf, at: EntryAt, highest: u32, end: u64, room: u64, mut into: Vec<NodeRef>) -> bool fails { Error } {
+    if l.form == ONES {
+        read_run(row, l, at.value, highest, at.node, end, mut into)?
+        return true
+    }
+    let last = into.len() + room
+    if l.form == BITS {
+        let n = std.num.max(at.node, l.lowest)
+        while l.at + (n - l.lowest) / 8 < row.len {
+            // The bits of the word that aren't below the number.
+            let word = std.bytes.load_u64_le(row, l.at + (n - l.lowest) / 64 * 8) >> ((n - l.lowest) % 64)
+            if word == 0 {
+                n += 64 - (n - l.lowest) % 64
+                continue
+            }
+            n += word.trailing_zeros()
+            if n >= end { return true }
+            if into.len() == last { return false }
+            if n == 0 || n > highest.to_u64() { fail damaged("index") }
+            into.push(NodeRef { number: n.to_u32() })
+            n += 1
+        }
+        return true
+    }
+    let byte = if at.value == 0 { 0 } else { run_end(row, l, at.value - 1).1 }
+    let i = l.lists + byte
+    let to = l.lists + run_end(row, l, at.value).1
+    if i >= to || to > row.len { fail damaged("index") }
+    let list = row[..to]
+    let n: u64 = 0
+    while i < to {
+        let step = one_step(list, mut i)?
+        n += step
+        if step == 0 || n > highest.to_u64() { fail damaged("index") }
+        if n < at.node { continue }
+        if n >= end { return true }
+        if into.len() == last { return false }
+        into.push(NodeRef { number: n.to_u32() })
+    }
+    true
+}
+
 /// Adds the nodes of the values from one place up to another, when each has one.
 priv fn read_ones(row: [u8], l: IndexLeaf, from: u64, to: u64, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
     let wrong: bool = false

@@ -142,12 +142,34 @@ priv fn part_of_leaf(mut g: Graph, r: IndexRange, down: bool, sweep: bool, mut l
 
 /// Adds the entries of the next leaf in the range, or with `down` of the last one, but still in their order. There may
 /// be none although the range isn't over yet. Returns whether there was a leaf.
-priv fn read_range(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool, with_values: bool, mut into: Entries) -> bool needs { std.sys.Fs } fails { Error } {
+///
+/// When the leaf has more than `most` of them, about as many stay in the range for the next time. That's for whoever may
+/// need only a few.
+priv fn read_range(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool, with_values: bool, most: u64, mut into: Entries) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(part) = next_leaf(mut g, mut r, down, sweep)? else { return false }
     let row = g.nodes.memory.rows[part.place].bytes.view_of()
     if row.len == 0 { return true }
     let first = into.nodes.len()
-    read_entries(row, read_leaf(row)?, part.from, part.to, g.next_node - 1, with_values, mut into)?
+    let l = read_leaf(row)?
+    if most >= l.nodes { read_entries(row, l, part.from, part.to, g.next_node - 1, with_values, mut into)? } else if down {
+        let from = last_values(row, l, part, most)
+        if from != part.from {
+            // What comes before this value is for the next time.
+            r.to.clear()
+            push_key(mut r.to, row, l.values, from.value)?
+            r.has_end = true
+            r.is_over = false
+        }
+        read_entries(row, l, from, part.to, g.next_node - 1, with_values, mut into)?
+    } else {
+        let stop = read_first(row, l, part.from, part.to, g.next_node - 1, with_values, most, mut into)?
+        if stop.value < part.to.value || stop.value == part.to.value && stop.node < part.to.node {
+            r.from.clear()
+            push_key(mut r.from, row, l.values, stop.value)?
+            if stop.node > 0 { r.from.push_u32_be(stop.node.to_u32()) }
+            r.is_over = false
+        }
+    }
     // Most graphs never lost a node.
     if g.nodes.count + 1 < g.next_node.to_u64() { for node in into.nodes.view_of()[first..] { if !is_node(g, node) { fail damaged("index") } } }
     true
@@ -156,7 +178,7 @@ priv fn read_range(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool, wit
 /// Adds the nodes of all entries in the range.
 priv fn read_all(mut g: Graph, move range: IndexRange, mut into: Entries) needs { std.sys.Fs } fails { Error } {
     let sweep = is_most(g, count_range(mut g, range, g.nodes.count / 8)?)
-    while read_range(mut g, mut range, false, sweep, false, mut into)? {}
+    while read_range(mut g, mut range, false, sweep, false, std.u64.MAX, mut into)? {}
 }
 
 /// How many entries are left in the range. It stops counting once there are more than `most`.
