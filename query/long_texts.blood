@@ -1,0 +1,202 @@
+/// Looks for a word in the long texts of very many nodes, without copying any of them.
+///
+/// A long value has a record of its own. Those of one property lie next to each other in the order of their nodes, so
+/// all that a block needs can be read together, right where they are. Checking the sum of a text takes longer than looking for a
+/// word in it, so that's done once for as long as the block stays in memory. `kv` does the same with its own blocks.
+namespace capillary
+
+/// Finding the first text takes about as long as going past so many others, and as long as this many texts that are
+/// looked up one by one.
+priv const START_ROWS: u64 = 32
+priv const LOOKUP_ROWS: u64 = 22
+
+/// A text that has to be read, and what was found out about it.
+@derive(Copy)
+priv struct LongText { priv node: NodeRef, priv place: u64, priv len: u64, priv checked: bool }
+
+/// Nodes in a row that come from the same block, and what a test says about their texts.
+priv struct TextRun {
+    /// Where the block is in memory, the first number in it and how many there are, and its strip with the texts.
+    priv place: u64
+    priv first: u32
+    priv part: u64
+    priv strip: u64 = 0
+    priv hits: Vec<bool> = []
+    /// Whether the test comes to a node at all. It doesn't when a label before it is missing, or when no way leads there.
+    priv asks: Vec<bool> = []
+    /// How long the value of each node is, or 0 when it has none.
+    priv lens: Vec<u64> = []
+    priv long: Vec<LongText> = []
+}
+
+/// The test about a text, when nothing else has to be read of the nodes at this stage, neither for another test that's
+/// left to do nor for the answer.
+priv fn text_test(plan: Plan, i: u64, parts: Parts, todo: [bool]) -> Option<u64> {
+    let stage: view Stage = plan.stages[i]
+    if i + 1 < plan.stages.len() || plan.after is .Some(_) || stage.own is .Some(_) || !only_rows(plan.output) { return .None }
+    if parts.id || parts.labels || parts.all || parts.names.len() != 1 { return .None }
+    let found: Option<u64> = .None
+    for t in 0..todo.len {
+        if !todo[t] || stage.tests[t] is .Labelled { .. } && !needs_record(stage.tests[t]) { continue }
+        let .Text { text, .. } = stage.tests[t] else { return .None }
+        if found is .Some(_) || text.len() > LONG_PART { return .None }
+        found = .Some(t)
+    }
+    found
+}
+
+/// Tests the next nodes of a batch that come from the same block, and adds the places of those that pass. Returns how many
+/// it tested, which is 0 when the next one has to be read in another way. All of this counts as if they were read.
+priv fn test_texts(mut g: Graph, mut work: Work, tests: [Test], todo: [bool], t: u64, batch: Batch, mut passed: Vec<u64>) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let .Text { name, op, text } = tests[t] else { return 0 }
+    let first = batch.nodes[batch.from]
+    if !is_node(g, first) { return 0 }
+    let (page, at) = page_of(g.sizes, first)
+    let part = page_size(g.sizes) / g.nodes.pages[page].cut.to_u64()
+    if is_changed(g, first) { return 0 }
+    let place = hold_block(mut g, page, at / part, batch.is_sweep)?
+    let r = TextRun { place, first: ((page << g.sizes.page_bits) + at / part * part + 1).to_u32(), part }
+    look_in_block(g, batch, tests, todo, t, read_ahead(work), mut r)?
+    if !r.long.is_empty() { read_long_texts(mut g, name, op, text, mut r)? }
+    // What the name takes in a record, and what's in there besides the property.
+    let head = count_len(name.len()) + name.len()
+    let held = r.lens.fold(0u64) { sum, len => sum + 2 + if len > 0 { head + len } else { 0 } }
+    hold(mut work, held)?
+    free(mut work, held)
+    for k in 0..r.hits.len() {
+        if !r.asks[k] { continue }
+        work.read = 0
+        count_read(mut work, if r.lens[k] == 0 { 0 } else { head + if op is .Contains { r.lens[k] } else { std.num.min(r.lens[k], text.len()) } })?
+        if r.hits[k] && has_labels(g, tests[t..], todo[t..], batch.nodes[batch.from + k]) { passed.push(batch.from + k) }
+    }
+    r.hits.len()
+}
+
+/// Up to where the nodes of a batch have to be read in another way, when [[test_texts]] couldn't test the first of them.
+priv fn end_of_odd(g: Graph, batch: Batch) -> u64 {
+    let to = batch.from + 1
+    while to < batch.nodes.len() && is_node(g, batch.nodes[to]) && is_changed(g, batch.nodes[to]) { to += 1 }
+    to
+}
+
+/// Tests the short texts in a block, and notes the long ones. It stops at a node that isn't in the block or doesn't come after
+/// the last one, and once there are `most` bytes.
+priv fn look_in_block(g: Graph, batch: Batch, tests: [Test], todo: [bool], t: u64, most: u64, mut r: TextRun) fails { Error } {
+    let .Text { name, op, text } = tests[t] else { return }
+    let row: view HeldRow = g.nodes.memory.rows[r.place]
+    let bytes = row.bytes.view_of()
+    for at in NAMED..row.block.strips.len() {
+        let inside = row.block.strips[at].name.from
+        if std.bytes.eq(read_sized(bytes, mut inside)?, name) { r.strip = at }
+    }
+    let (page, _) = page_of(g.sizes, NodeRef { number: r.first })
+    let p: view Page = g.nodes.pages[page]
+    let has_odd = p.changes > 0 || p.lost > 0
+    let checks = checks_of(g, row, r.strip)
+    let value = std.bytes.Bytes.new()
+    let sum: u64 = 0
+    let next: u64 = 0
+    for k in batch.from..batch.nodes.len() {
+        let node = batch.nodes[k]
+        let slot = node.number.to_u64().wrapping_sub(r.first.to_u64())
+        if slot >= r.part || slot < next || sum >= most { return }
+        let i = (node.number.to_u64() - 1) & (page_size(g.sizes) - 1)
+        if has_odd && (is_gone(p, i) || bit_in(p.changed, i)) || shape_at(bytes, row.block, slot) < SHAPES { return }
+        next = slot + 1
+        let len: u64 = 0
+        let is_hit: bool = false
+        let asks = batch.ways[k] > 0 && has_labels(g, tests[..t], todo[..t], node)
+        // Most strips with long values have all of them one after the other.
+        let is_here = r.strip > 0 && row.block.strips[r.strip].form == VALUES
+        value.clear()
+        if r.strip > 0 && !is_here { let _ = push_if_there(mut value, bytes, row.block, r.strip, slot)? }
+        let stored: [u8] = if is_here { value_at(bytes, row.block.strips[r.strip].at, row.block.strips[r.strip], slot)? } else { value.view_of() }
+        if stored.len > 0 {
+            if stored[0] == LONG {
+                let inside: u64 = 1
+                len = read_count(stored, mut inside)?
+                if asks { r.long.push(LongText { node, place: r.hits.len(), len, checked: slot / 64 < checks.len && checks[slot / 64] >> slot % 64 & 1 == 1 }) }
+            } else {
+                len = stored.len
+                is_hit = asks && fits_text(stored, op, text)?
+            }
+        }
+        r.hits.push(is_hit)
+        r.asks.push(asks)
+        r.lens.push(len)
+        sum += len + 2
+    }
+}
+
+/// Whether a node has every label that these tests ask for. The other tests aren't about that.
+priv fn has_labels(g: Graph, tests: [Test], todo: [bool], node: NodeRef) -> bool {
+    for t in 0..tests.len { if todo[t] && tests[t] is .Labelled { known, .. } && !is_labelled(g, known, node) { return false } }
+    true
+}
+
+/// Which texts of a strip were checked since `kv` mapped its files, one bit for each slot.
+priv fn checks_of(g: Graph, row: HeldRow, strip: u64) -> [u64] from { row } { row.checked.view_of()[if row.checked.len() > 2 && row.checked[0] == g.log.to_u64() && row.checked[1] == strip { 2 } else { row.checked.len() }..] }
+
+/// Tests the long texts. Those that were checked before are read together, if they are close enough to each other.
+priv fn read_long_texts(mut g: Graph, name: str, op: TextOp, text: str, mut r: TextRun) needs { std.sys.Fs } fails { Error } {
+    let checked = [l for l in r.long if l.checked]
+    let is_together = is_in_place(g) && !checked.is_empty() && checked.len() * LOOKUP_ROWS > START_ROWS + (checked[checked.len() - 1].node.number - checked[0].node.number).to_u64()
+    let key = std.bytes.Bytes.new()
+    if is_together {
+        let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+        set_long_key(mut range.from, name, checked[0].node)
+        set_long_key(mut range.to, name, checked[checked.len() - 1].node)
+        range.to.push_byte(0)
+        let end = range.to.clone()
+        let next: u64 = 0
+        let key_len = end.len() - 1
+        let _ = sweep(g, mut range, end.view_of(), std.u64.MAX, { k, v => try {
+            if next < checked.len() && k.len == key_len && std.bytes.load_u32_be(k, k.len - 4) == checked[next].node.number {
+                let l = checked[next]
+                if v.len != l.len + SEAL { fail damaged("node") }
+                r.hits.items.set(l.place, fits_text(v[..l.len], op, text)?)
+                next += 1
+            }
+            true
+        } })?
+        if next < checked.len() { fail damaged("node") }
+        if checked.len() == r.long.len() { return }
+    } else {}
+    let value = std.bytes.Bytes.new()
+    for l in r.long {
+        if l.checked && is_together { continue }
+        set_long_key(mut key, name, l.node)
+        if !(if l.checked { fetch(mut g, key, mut value)? } else { fetch_sealed(mut g, key, "node", mut value)? }) { fail damaged("node") }
+        if l.checked { value.truncate(value.len().saturating_sub(SEAL)) }
+        let inside: u64 = 0
+        skip_value(value.view_of(), mut inside)?
+        if value.len() != l.len || inside != l.len { fail damaged("node") }
+        r.hits.items.set(l.place, fits_text(value.view_of(), op, text)?)
+        if !l.checked { note_check(mut g, r, l.node) }
+    }
+}
+
+/// Notes that a text has the right sum.
+priv fn note_check(mut g: Graph, r: TextRun, node: NodeRef) {
+    let checked = std.mem.take(mut g.nodes.memory.rows[r.place].checked)
+    if checked.len() < 3 || checked[0] != g.log.to_u64() || checked[1] != r.strip {
+        checked = Vec.filled(3 + r.part / 64, 0u64)
+        checked[0] = g.log.to_u64()
+        checked[1] = r.strip
+    }
+    let slot = (node.number - r.first).to_u64()
+    checked[2 + slot / 64] |= 1 << slot % 64
+    g.nodes.memory.rows[r.place].checked = move checked
+}
+
+/// Tests a stored value.
+priv fn fits_text(stored: [u8], op: TextOp, text: [u8]) -> bool fails { Error } {
+    if stored.len == 0 || stored[0] != TEXT { return false }
+    let at: u64 = 1
+    let have = read_sized(stored, mut at)?
+    match op {
+        .StartsWith => std.bytes.starts_with(have, text)
+        .EndsWith => std.bytes.ends_with(have, text)
+        .Contains => text.len <= have.len && (std.bytes.find(have, 0, have.len, text) < have.len || std.bytes.ends_with(have, text))
+    }
+}

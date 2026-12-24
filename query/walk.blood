@@ -152,7 +152,7 @@ priv fn start_at_all(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.
     // The numbers of all nodes are in memory, so the nodes are only read here when a test needs them, or when all of
     // them are answers.
     let ends_here = plan.stages.len() == 1 && plan.after is .None && plan.ahead is .None
-    let reads = plan.stages[0].reads || ends_here && plan.shortcut is .None && !needs_nothing(plan.output.needs[0])
+    let reads = (plan.stages[0].reads || ends_here && plan.shortcut is .None && !needs_nothing(plan.output.needs[0])) && !(g.sizes.in_blocks && text_test(plan, 0, plan.stages[0].parts, [true for _ in plan.stages[0].tests]) is .Some(_))
     let next: u64 = 0
     let size = if plan.early { g.sizes.first_batch } else { g.sizes.batch }
     let seen: u64 = 0
@@ -249,12 +249,24 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         totals = widen_totals(mut batch, sums_after(plan, i))
         hold(mut w.work, totals)?
     }
+    let parts = if reads && !answered.is_empty() && batch.unsure.is_empty() { parts_left(plan, i, todo) } else { plan.stages[i].parts.clone() }
+    let text_at = if reads && g.sizes.in_blocks && batch.unsure.is_empty() { text_test(plan, i, parts, todo) } else { Option<u64>.None }
     while batch.to < batch.nodes.len() {
         batch.from = batch.to
-        batch.to = batch.nodes.len()
+        if text_at is .Some(t) {
+            let passed: Vec<u64> = []
+            let n = test_texts(mut g, mut w.work, plan.stages[i].tests, todo, t, batch, mut passed)?
+            if n > 0 {
+                spend(mut w.work, if batch.is_counted { 0 } else { n })?
+                if !add_answers(mut g, plan, mut w, batch, passed)? { return false }
+                batch.to += n
+                continue
+            }
+        }
+        batch.to = if text_at is .Some(_) { end_of_odd(g, batch) } else { batch.nodes.len() }
         if reads {
             clear_records(mut batch.records)
-            batch.to = batch.from + read_nodes(mut g, batch.nodes.view_of()[batch.from..], plan.stages[i].parts, read_ahead(w.work), batch.is_sweep, mut batch.records)?
+            batch.to = batch.from + read_nodes(mut g, batch.nodes.view_of()[batch.from..batch.to], parts, read_ahead(w.work), batch.is_sweep, mut batch.records)?
             spend(mut w.work, if batch.is_counted { 0 } else { batch.to - batch.from })?
         }
         let held = batch.records.bytes.len()

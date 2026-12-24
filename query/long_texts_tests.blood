@@ -1,0 +1,199 @@
+/// Checks that looking for a word in long texts gives the same answers as reading each node, and notices the same damage.
+namespace capillary
+
+priv const TEXT_NODES: u64 = 1500
+
+/// A text with some words from a short list, so that most questions have some answers.
+priv fn some_text(i: u64, turn: u64) -> str {
+    let seed = std.hash.wyhash(b"text", turn << 32 | i)
+    let words = ["red", "green", "blue", "dark", "redder", "x"]
+    let count = match seed % 12 {
+        0 => 0
+        1 | 2 | 3 => 1 + (seed >> 8) % 20
+        4 => 40 + (seed >> 8) % 20
+        5 => if (seed >> 8) % 10 == 0 { 9000 } else { 300 }
+        _ => 60 + (seed >> 8) % 300
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        seed = std.hash.wyhash(b"word", seed)
+        out.push_str(words[(seed >> 4) % 6])
+        out.push_byte(' ')
+    }
+    if seed >> 20 & 1 == 0 { out.push_str("end") }
+    out.to_str() ?? ""
+}
+
+priv fn text_node(i: u64, turn: u64) -> Node {
+    let props: Vec<Prop> = []
+    // Some have no text, or something else.
+    if i % 9 > 0 { props.push(prop("text", if i % 50 == 1 { .Int(i.to_i64()) } else { .Text(some_text(i, turn)) })) }
+    if i % 4 == 0 { props.push(prop("more", .Text(some_text(i, turn + 100)))) }
+    props.push(prop("n", .Int((i % 40).to_i64())))
+    if i % 200 == 7 { for k in 0..150 { props.push(prop("p$k", .Text("something that takes some room $k"))) } }
+    Node { id: "t$i", labels: if i % 3 == 0 { ["Text", "Third"] } else if i % 7 == 0 { [] } else { ["Text"] }, props }
+}
+
+/// `is_even` leaves all nodes in their blocks and all files where they can be read in place.
+priv fn text_graph(sizes: Sizes, is_even: bool) -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
+    errdefer g.close_quiet()
+    let changes: Vec<Change> = [.Put(text_node(i, 1)) for i in 0..TEXT_NODES]
+    for i in 0..TEXT_NODES { for to in [i * 7 % TEXT_NODES, i / 3, i % 20] { changes.push(.Connect(Link { from: "t$i", kind: "to", to: "t$to" })) } }
+    g.apply_all(changes)?
+    if is_even { settle(mut g)?; map_new_tables(mut g) }
+    g
+}
+
+priv fn text_question(mut seed: u64) -> Query {
+    let q = match strip_pick(mut seed, 4) {
+        0 => Query.everything()
+        1 => Query.all("Third")
+        _ => Query.all("Text")
+    }
+    // Then the same nodes come more than once, and not in the order of their numbers.
+    if strip_pick(mut seed, 3) == 0 { q = if strip_pick(mut seed, 2) == 0 { q.out("to") } else { q.back("to") } }
+    let name = if strip_pick(mut seed, 4) == 0 { "more" } else { "text" }
+    let word = ["red", "redder x", "end", "blue dark green", "", "dark ", "nothing", "red red red"][strip_pick(mut seed, 8)].clone()
+    if strip_pick(mut seed, 4) == 0 { q = q.keep(.Labelled("Third")) }
+    q = q.keep(match strip_pick(mut seed, 5) {
+        0 => .StartsWith(name.clone(), move word)
+        1 => .EndsWith(name.clone(), move word)
+        _ => .Contains(name.clone(), move word)
+    })
+    if strip_pick(mut seed, 4) == 0 { q = q.keep(.Labelled("Third")) }
+    if strip_pick(mut seed, 6) == 0 { q = q.keep(.More("n", .Int(20))) }
+    q.show([Column.count()])
+}
+
+/// How many rows in memory have texts that were checked.
+priv fn checked_rows(g: Graph) -> u64 { g.nodes.memory.rows.count({ row => !row.checked.is_empty() }) }
+
+/// Asks some questions in both ways, and says which had other answers or other limits.
+priv fn text_trouble(mut g: Graph, mut seed: u64, count: u64) -> str needs { std.sys.Fs } {
+    let wrong: Vec<str> = []
+    for i in 0..count {
+        let q = text_question(mut seed)
+        g.sizes.in_blocks = false
+        let want = try g.rows(q)
+        let looks = visits(mut g, q)
+        g.sizes.in_blocks = true
+        for _ in 0..2 { if (try g.rows(q)) != want { wrong.push("$i") } }
+        if visits(mut g, q) != looks { wrong.push("$i looks") }
+    }
+    std.text.join(wrong, " ")
+}
+
+test "long texts are found where they are" {
+    let turn: u64 = 0
+    for sizes in [Sizes {}, Sizes { page_bits: 4, block_bytes: 300 }, Sizes { memory: 0 }, Sizes { memory: 40_000 }, Sizes { bytes: 3000 }, Sizes { long_value: 40, few_nodes: 0, few_looks: 0 }] {
+        turn += 1
+        provide { std.sys.MemFs } {
+            let g = text_graph(sizes, true)?
+            defer g.close_quiet()
+            let seed = 7 + turn
+            assert is_in_place(g)
+            assert text_trouble(mut g, mut seed, 25) == ""
+            if sizes.memory > 40_000 { assert checked_rows(g) > 0 }
+            // Now some nodes changed, and some are gone.
+            for round in 1..4u64 {
+                let changes: Vec<Change> = [.Put(text_node(i * 13 + round, round + 1)) for i in 0..100]
+                for i in 0..10 { changes.push(.Remove { id: "t${i * 101 + round * 7}" }) }
+                g.apply_all(changes)?
+                assert text_trouble(mut g, mut seed, 12) == ""
+                if round == 2 {
+                    settle(mut g)?
+                    map_new_tables(mut g)
+                    assert is_in_place(g)
+                    assert text_trouble(mut g, mut seed, 12) == ""
+                }
+            }
+        }
+    }
+}
+
+test "a damaged long text is always noticed" {
+    let q = Query.everything().keep(.Contains("text", "blue dark green")).show([Column.count()])
+    for sizes in [Sizes {}, Sizes { memory: 0 }, Sizes { page_bits: 5, block_bytes: 600 }] {
+        for (how, node) in [(0u64, 40u32), (1, 700), (2, 1400), (3, 1400), (0, 1401)] {
+            provide { std.sys.MemFs } {
+                let (key, right) = damaged_text(sizes, how, node)?
+                let g = open_sized("/g", sizes)?
+                defer g.close_quiet()
+                for _ in 0..3 { assert (try g.rows(q)) is .Err(.Damaged { .. }) }
+                // All others are still right.
+                g.db.put(key.view_of(), right)?
+                for _ in 0..3 { assert (try g.rows(q)).is_ok() }
+            }
+        }
+    }
+}
+
+test "damage after a text was checked is noticed too" {
+    let q = Query.everything().keep(.Contains("text", "blue dark green")).show([Column.count()])
+    let other = Query.everything().keep(.Contains("more", "blue dark green")).show([Column.count()])
+    for how in 0..4u64 {
+        provide { std.sys.MemFs } {
+            let g = text_graph(Sizes {}, true)?
+            defer g.close_quiet()
+            for _ in 0..2 { let _ = g.rows(if how == 0 { other } else { q })? }
+            let (key, right, number) = next_long(mut g, "text", 1030)?
+            // Then the same node has another long text, which is right.
+            if how == 0 {
+                loop {
+                    let (_, _, next) = next_long(mut g, "more", number)?
+                    if next == number { break }
+                    let found = next_long(mut g, "text", next)?
+                    key = found.0
+                    right = found.1
+                    number = found.2
+                }
+            }
+            let value = right.clone()
+            match how {
+                0 | 3 => value[value.len() / 2] ^= 1
+                1 => value = sealed_as(key.view_of(), [TEXT, 1, 'a'])
+                _ => value.clear()
+            }
+            if value.is_empty() { g.db.delete(key.view_of())? } else { g.db.put(key.view_of(), value)? }
+            // Files that are mapped again are checked again.
+            if how == 3 {
+                g.db.compact()?
+                map_new_tables(mut g)
+            }
+            for _ in 0..3 { assert (try g.rows(q)) is .Err(.Damaged { .. }) }
+        }
+    }
+}
+
+/// Makes a graph where the next long text from this node on is damaged. Returns its key and what was there.
+priv fn damaged_text(sizes: Sizes, how: u64, node: u32) -> (std.bytes.Bytes, Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let g = text_graph(sizes, true)?
+    defer g.close_quiet()
+    let (key, right, number) = next_long(mut g, "text", node)?
+    let value = right.clone()
+    match how {
+        // Another letter, a shorter text with a right sum, no text, and the text of another node.
+        0 => value[value.len() / 2] ^= 1
+        1 => value = sealed_as(key.view_of(), [TEXT, 1, 'a'])
+        2 => value.clear()
+        _ => value = next_long(mut g, "text", number + 1)?.1
+    }
+    assert value != right
+    try {
+        if value.is_empty() { g.db.delete(key.view_of())? } else { g.db.put(key.view_of(), value)? }
+        g.db.compact()?
+    } catch { e => fail .Storage { cause: e } }
+    (key, right)
+}
+
+/// The first long value of a node with at least this number, its key and its node.
+priv fn next_long(mut g: Graph, name: str, from: u32) -> (std.bytes.Bytes, Vec<u8>, u32) needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    for node in from..from + 100 {
+        set_long_key(mut key, name, NodeRef { number: node })
+        let found = try { g.db.get(key.view_of())? } catch { e => fail .Storage { cause: e } }
+        if found is .Some(value) { return (key, value, node) }
+    }
+    fail damaged("test")
+}
