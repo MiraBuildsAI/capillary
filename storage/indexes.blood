@@ -41,10 +41,14 @@ priv struct Indexes {
     /// The leaf that was found last, and of which index. Most questions look for the same one again at once.
     priv near: LeafAt = LeafAt {}
     priv near_index: u64 = std.u64.MAX
-    /// The keys of all entries that wait, and whether each is added or taken out.
-    priv waiting: std.BTreeMap<Vec<u8>, bool> = std.BTreeMap.new()
-    /// About how many bytes those take.
+    /// All entries that wait, and whether each is added or taken out. And the indexes that some wait or waited for: an
+    /// index has its place there as its number.
+    priv waiting: std.BTreeMap<WaitingKey, bool> = std.BTreeMap.new()
+    priv numbers: Map<Vec<u8>, bool> = Map.new()
+    /// About how many bytes those entries take.
     priv waiting_bytes: u64 = 0
+    /// For some leaves how many of them wait for that one, or more than do. The keys are those of `held`.
+    priv counts: Map<u64, u32> = Map.new()
     /// Whether some node has a property that is called `id`, once somebody asked.
     priv has_id: Option<bool> = .None
     /// Which properties have no index, and which pairs of them have one together.
@@ -131,29 +135,65 @@ priv fn forget_indexes(mut n: Nodes, s: Sizes) {
     if n.memory.rows[0].of is .Index { .. } { n.memory.rows[0].of = .Nothing }
     n.indexes.all.clear()
     n.indexes.places.clear()
+    n.indexes.counts.clear()
     n.indexes.near_index = std.u64.MAX
 }
 
-/// The key of an entry that waits, or the start of all such keys.
-priv fn waiting_key(index: [u8], entry: [u8]) -> Vec<u8> {
-    let key = Vec.with_capacity<u8>(index.len + entry.len)
-    key.append_copy(index.to_vec())
-    key[0] = waiting_tag(key[0])
-    key.append_copy(entry.to_vec())
-    key
+/// An entry that waits. They are in the order of the numbers of their indexes, and then in the order that those have.
+priv struct WaitingKey {
+    /// The number of the index and the first four bytes, and then the next eight. That's enough to tell most of them apart.
+    priv first: u64
+    priv second: u64
+    priv entry: Vec<u8>
+}
+
+impl std.Ord for WaitingKey {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering { if a.first != b.first { a.first.cmp(b.first) } else if a.second != b.second { a.second.cmp(b.second) } else { std.bytes.cmp(a.entry, b.entry) } }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn waiting_key(number: u64, entry: [u8]) -> WaitingKey { WaitingKey { first: number << 32 | eight_bytes(entry, 0) >> 32, second: eight_bytes(entry, 4), entry: entry.to_vec() } }
+
+/// The key of the index that an entry waits for.
+priv fn waited_index(x: Indexes, key: WaitingKey) -> [u8] from { x } { x.numbers.keys_view()[key.first >> 32].view_of() }
+
+/// The number that an index has among those that some entries wait for. It gets one when it has none.
+priv fn waited_number(mut x: Indexes, index: [u8]) -> u64 {
+    if x.numbers.index_of_slice_opt(index) is .Some(i) { return i }
+    x.numbers.insert(index.to_vec(), true)
+    x.numbers.len() - 1
+}
+
+/// The key of the row that says that this entry waits.
+priv fn set_waiting_key(mut key: std.bytes.Bytes, index: [u8], entry: [u8]) {
+    key.clear()
+    key.push_byte(waiting_tag(index[0]))
+    key.push_bytes(index[1..])
+    key.push_bytes(entry)
 }
 
 /// The entries of an index that wait, from one key up to another, or up to the end.
 priv fn waiting_in(g: Graph, x: Index, from: [u8], to: Option<[u8]>) -> Vec<(Vec<u8>, bool)> {
     let out: Vec<(Vec<u8>, bool)> = []
-    if g.nodes.indexes.waiting.is_empty() { return out }
-    let end = waiting_key(x.key, to ?? b"")
-    // The last byte of what the keys start with is a zero.
-    if to is .None { end[end.len() - 1] = 1 }
-    let start = x.key.len()
-    g.nodes.indexes.waiting.for_each_range(.Included { value: waiting_key(x.key, from) }, .Excluded { value: move end }) { key, put => out.push((key.view_of()[start..].to_vec(), put)) }
+    let .Some(number) = g.nodes.indexes.numbers.index_of_slice_opt(x.key) else { return out }
+    g.nodes.indexes.waiting.for_each_range(.Included { value: waiting_key(number, from) }, .Excluded { value: waiting_end(number, to) }) { key, put => out.push((key.entry.clone(), put)) }
     out
 }
+
+/// How many those are.
+priv fn count_waiting(g: Graph, x: Index, from: [u8], to: Option<[u8]>) -> u64 {
+    let n: u64 = 0
+    let .Some(number) = g.nodes.indexes.numbers.index_of_slice_opt(x.key) else { return 0 }
+    g.nodes.indexes.waiting.for_each_range(.Included { value: waiting_key(number, from) }, .Excluded { value: waiting_end(number, to) }) { _, _ => n += 1 }
+    n
+}
+
+/// The key that comes after all entries of an index up to but not including `to`.
+priv fn waiting_end(number: u64, to: Option<[u8]>) -> WaitingKey { if to is .Some(end) { waiting_key(number, end) } else { waiting_key(number + 1, []) } }
+
+/// How much of the memory an entry that waits for this index counts for.
+priv fn waiting_size(index: [u8], entry: [u8]) -> u64 { index.len + entry.len + WAITING_ROOM }
 
 /// A leaf, and from where up to where it has all entries of the index.
 priv struct LeafAt {

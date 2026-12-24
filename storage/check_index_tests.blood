@@ -101,7 +101,10 @@ priv fn check_indexes(g: Graph, all: [kv.Entry], wanted: Set<Vec<u8>>, mut wrong
         let body = unsealed(r.key, r.value, "index")?
         if body.len != 1 || body[0] > 1 { wrong.push("${shown_key(r.key)} doesn't say what happened\n") }
         waiting.insert(r.key.clone(), body[0] == 1)
-        if g.nodes.indexes.waiting.get_cloned(r.key) != .Some(body[0] == 1) { wrong.push("${shown_key(r.key)} waits, but not in memory\n") }
+        let index = r.key.view_of()[..index_key_len(r.key)].to_vec()
+        index[0] += 32
+        let number = g.nodes.indexes.numbers.index_of_slice_opt(index) ?? std.u32.MAX.to_u64()
+        if g.nodes.indexes.waiting.get_cloned(waiting_key(number, r.key.view_of()[index.len()..])) != .Some(body[0] == 1) { wrong.push("${shown_key(r.key)} waits, but not in memory\n") }
     }
     if waiting.len() != g.nodes.indexes.waiting.len() { wrong.push("${g.nodes.indexes.waiting.len()} entries wait in memory and ${waiting.len()} in the store\n") }
     let bytes: u64 = 0
@@ -111,8 +114,7 @@ priv fn check_indexes(g: Graph, all: [kv.Entry], wanted: Set<Vec<u8>>, mut wrong
     let waited: u64 = 0
     for at in 0..rows.len() {
         let key = rows.keys_view()[at]
-        let start = index_key_len(waiting_key(key, b""))
-        if key.len() != start { continue }
+        if key.len() != index_key_len(waiting_row(key, b"")) { continue }
         let x = read_index(key, rows.values_view()[at])?
         let t = FoundTree { x: x.clone() }
         walk_tree(rows, mut t, x.level, x.root, [], .None, mut wrong)?
@@ -120,11 +122,11 @@ priv fn check_indexes(g: Graph, all: [kv.Entry], wanted: Set<Vec<u8>>, mut wrong
         if x.root == 0 && x.next != 1 { wrong.push("${shown_key(key)} gave out numbers that nobody uses\n") }
         if t.entries.len() != x.stored { wrong.push("${shown_key(key)} has ${t.entries.len()} entries, not ${x.stored}\n") }
         let now: Set<Vec<u8>> = Set.new()
-        for entry in t.entries { let _ = now.insert(waiting_key(key, entry)) }
+        for entry in t.entries { let _ = now.insert(waiting_row(key, entry)) }
         let mine: u64 = 0
         for i in 0..waiting.len() {
             let entry = waiting.keys_view()[i]
-            if !std.bytes.starts_with(entry, waiting_key(key, b"")) { continue }
+            if !std.bytes.starts_with(entry, waiting_row(key, b"")) { continue }
             mine += 1
             if waiting.values_view()[i] { if !now.insert(entry.clone()) { wrong.push("${shown_key(entry)} waits, but is there\n") } } else if !now.remove(entry) { wrong.push("${shown_key(entry)} is taken out, but isn't there\n") }
         }
@@ -150,6 +152,13 @@ priv fn check_indexes(g: Graph, all: [kv.Entry], wanted: Set<Vec<u8>>, mut wrong
     }
 }
 
+/// The key of the row of an entry that waits.
+priv fn waiting_row(index: [u8], entry: [u8]) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    set_waiting_key(mut key, index, entry)
+    key.view_of().to_vec()
+}
+
 /// What is in memory of one index is what the store has, together with what waits.
 priv fn check_held_index(g: Graph, t: FoundTree, x: Index, now: Set<Vec<u8>>, mut wrong: str) fails { Error } {
     let name = shown_key(x.key)
@@ -159,7 +168,10 @@ priv fn check_held_index(g: Graph, t: FoundTree, x: Index, now: Set<Vec<u8>>, mu
             n += 1
             if entry.len() < 4 { wrong.push("a short entry waits for $name\n") }
         }
-        if n >= std.num.max(g.sizes.index_waits, 1) { wrong.push("$n entries wait for one leaf of $name\n") }
+        let place = g.nodes.indexes.places.lookup(x.key) ?? NO_INDEX
+        let counted = g.nodes.indexes.counts.lookup(place.to_u64() << 32 | leaf.row.to_u64())
+        if counted is .Some(c) && c.to_u64() < n { wrong.push("$n entries wait for one leaf of $name, and only $c are known\n") }
+        if n >= std.num.max(g.sizes.index_waits, 1) * WAITS_MORE { wrong.push("$n entries wait for one leaf of $name\n") }
     }
     let place = g.nodes.indexes.places.lookup(x.key) ?? NO_INDEX
     if place == NO_INDEX { return }

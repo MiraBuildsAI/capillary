@@ -106,8 +106,19 @@ priv fn count_words(mut g: Graph) {
 priv fn is_labelled(g: Graph, known: Known, node: NodeRef) -> bool { known is .Everyone || known is .At(i) && has_bit(g.labels.by_name.values_view()[i], node) }
 
 /// Brings the labels in memory up to date after a write.
-priv fn change_labels(mut g: Graph, indexes: [NewIndex]) {
+priv fn change_labels(mut g: Graph, indexes: [NewIndex], waiters: [NewWaiter]) {
     if g.labels.by_name.len() == 0 { return }
+    for i in 0..waiters.len {
+        let w: view NewWaiter = waiters[i]
+        let index = waited_index(g.nodes.indexes, w.key)
+        if index[0] != LABEL { continue }
+        let .Some(at) = g.labels.by_name.index_of_slice_opt(index[1..index.len - 1]) else { continue }
+        g.labels.by_name.with_value_mut(at) { mut l =>
+            if w.put { l.nodes += 1 } else { l.nodes -= 1 }
+            if w.node.number < l.next { if w.put { set_label(mut l, w.node) } else { clear_label(mut l, w.node) } }
+        }
+        forget_label(mut g, at)
+    }
     for i in 0..indexes.len {
         let key: view Vec<u8> = indexes[i].x.key
         if key[0] != LABEL { continue }
@@ -121,10 +132,14 @@ priv fn change_labels(mut g: Graph, indexes: [NewIndex]) {
             if e.acts[j] == ADDED { set_label(mut l, node) } else if e.acts[j] == TAKEN { clear_label(mut l, node) }
         } }
         g.labels.by_name.with_value_mut(at) { mut l => l.nodes = indexes[i].x.nodes }
-        count_words(mut g)
-        if g.labels.words > g.sizes.label_words || indexes[i].x.nodes == 0 {
-            let _ = g.labels.by_name.remove(name.to_vec())
-            count_words(mut g)
-        }
+        forget_label(mut g, at)
     }
+}
+
+/// Forgets the label at this place when it has no nodes anymore, or when all of them take too much memory now.
+priv fn forget_label(mut g: Graph, at: u64) {
+    count_words(mut g)
+    if g.labels.words <= g.sizes.label_words && g.labels.by_name.values_view()[at].nodes > 0 { return }
+    let _ = g.labels.by_name.remove(g.labels.by_name.keys_view()[at].clone())
+    count_words(mut g)
 }

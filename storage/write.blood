@@ -33,10 +33,11 @@ priv struct Builder {
     priv counts: Map<u32, (u64, u64)> = Map.new()
     /// Every kind that will have more or fewer links than before.
     priv new_kinds: Vec<(str, LinkKind)> = []
-    /// What happens to the indexes, and then those in which something changes as they will be. And how many entries will
-    /// wait to go into one.
-    priv entries: NodeEdits = NodeEdits {}
+    /// What happens to the indexes, and then those in which something changes as they will be. Others only get an entry
+    /// that waits, or lose one. And how many entries will wait altogether.
+    priv entries: NodeEdits
     priv indexes: Vec<NewIndex> = []
+    priv waiters: Vec<NewWaiter> = []
     priv waiting: u64
     /// How many properties and pairs of them there are in the options for indexes.
     priv options: u64
@@ -57,6 +58,7 @@ priv fn builder_for(mut g: Graph, p: Pending) -> Builder {
         cut_records: g.nodes.links.records
         waiting: g.nodes.indexes.waiting.len()
         options: option_count(g.nodes.indexes.options, g.nodes.indexes.unfinished)
+        entries: std.mem.replace(mut g.nodes.edits, NodeEdits {})
         work: std.mem.replace(mut g.nodes.work, ListWork {})
     }
 }
@@ -72,6 +74,9 @@ priv fn write(mut g: Graph, p: Pending) needs { std.sys.Fs } fails { Error } {
 
 /// After a write of not more bytes than this, the room that it needed is kept for the next one.
 priv const SMALL_WRITE: u64 = 65_536
+
+/// Nor is there room for more indexes than this.
+priv const MOST_KEPT: u64 = 64
 
 /// Writes what waits in several parts that take not much more than `most` bytes each: first the nodes, and then the links
 /// in the order of the nodes that they lead to. Nothing that waits may remove a node. `saved` counts what is on disk for
@@ -317,7 +322,7 @@ priv fn commit(mut g: Graph, move b: Builder) needs { std.sys.Fs } fails { Error
     if b.batch.len() == 0 { return }
     try { g.db.write_batch(b.batch)? } catch { e => fail .Storage { cause: e } }
     for (name, kind) in b.new_kinds { set_kind(mut g.kinds, name, kind) }
-    change_labels(mut g, b.indexes)
+    change_labels(mut g, b.indexes, b.waiters)
     change_among(mut g, b.entries.among)
     g.next_node = b.next_node
     g.next_kind = b.next_kind
@@ -330,7 +335,7 @@ priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     // The row that doesn't stay can be any.
     n.memory.rows[0].of = .Nothing
     change_links(mut n, s, b.lists, b.cut_records, b.changed_lists)
-    change_indexes(mut n, s, b.indexes)
+    change_indexes(mut n, s, std.mem.take(mut b.indexes), std.mem.take(mut b.waiters))
     for list in b.new_lists { drop_ids(mut n, s, list) }
     n.held_ids.truncate(b.id_lists)
     for _ in n.held_ids.len()..b.id_lists { n.held_ids.push(0) }
@@ -342,7 +347,11 @@ priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     }
     n.count = b.count
     n.changed = b.changed
-    if b.batch.byte_len() <= SMALL_WRITE { n.work = move b.work }
+    if b.batch.byte_len() > SMALL_WRITE { return }
+    n.work = move b.work
+    if b.entries.all.len() > MOST_KEPT { return }
+    b.entries.among.clear()
+    n.edits = move b.entries
 }
 
 /// Puts nodes and lists that changed back into the rows of their pages, and leaves out nodes that were removed. It

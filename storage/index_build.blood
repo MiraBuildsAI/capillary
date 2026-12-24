@@ -10,11 +10,24 @@ priv struct NewIndex {
     priv x: Index
     /// What changes, when this is the index of a label.
     priv edits: Edits = Edits {}
-    /// Rows in memory that say something else from then on.
+    /// Rows in memory that say something else from then on, and how many entries wait for some leaves then.
     priv changed: Vec<u32> = []
+    priv counts: Vec<(u32, u64)> = []
     /// The keys of entries that wait from then on, and of those that don't anymore.
-    priv waits: Vec<(Vec<u8>, bool)> = []
-    priv done: Vec<Vec<u8>> = []
+    priv waits: Vec<(WaitingKey, bool)> = []
+    priv done: Vec<WaitingKey> = []
+}
+
+/// An entry that starts to wait, or that stops because this takes it back, while its index stays as it is otherwise.
+priv struct NewWaiter {
+    /// The leaf that this is about.
+    priv row: u32
+    /// How many wait for that leaf then, or 0 when nobody counted.
+    priv many: u64
+    priv node: NodeRef
+    priv put: bool
+    priv stops: bool
+    priv key: WaitingKey
 }
 
 /// What a write knows while it goes down a tree.
@@ -24,16 +37,16 @@ priv struct IndexWork {
     priv edits: Edits
     /// The edits that are put into the leaves now, one part for each leaf.
     priv parts: Vec<EditPart> = []
-    /// The edits that will wait, and the leaf that each part of them is about.
-    priv later: Vec<(EditPart, u32)> = []
+    /// The edits that will wait, the leaf that each part of them is about, and how many wait for that then.
+    priv later: Vec<(EditPart, u32, u64)> = []
     priv new: NewIndex
     priv cuts: Vec<LeafCut> = []
     priv row: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// What will be in a row: the entries of a leaf, or where a branch leads. When all that is new comes `at_end` of the
-/// index, more of that will follow.
-priv struct RowContent { priv entries: Entries = Entries {}, priv rows: BranchRows = BranchRows {}, priv at_end: bool = false }
+/// index, more of that will follow. A branch is `same` when it leads where it did before.
+priv struct RowContent { priv entries: Entries = Entries {}, priv rows: BranchRows = BranchRows {}, priv at_end: bool = false, priv same: bool = false }
 
 /// How much of the memory the entries that wait may take, as a part of all of it.
 priv const WAITING_PART: u64 = 8
@@ -41,9 +54,60 @@ priv const WAITING_PART: u64 = 8
 /// About how much memory an entry that waits takes besides its key.
 priv const WAITING_ROOM: u64 = 64
 
+/// How many times more of them may wait for a leaf with many entries, because making that again takes longer. There it's
+/// one for so many entries.
+priv const WAITS_MORE: u64 = 16
+priv const ENTRIES_FOR_ONE: u64 = 8
+
 /// Changes all indexes in which a write changes something.
 priv fn add_index_edits(mut g: Graph, mut b: Builder) needs { std.sys.Fs } fails { Error } {
-    for e in move std.mem.take(mut b.entries.all) { change_index(mut g, mut b, e.key.clone(), sort_index_edits(mut e), false)? }
+    for i in 0..b.entries.all.len() {
+        if b.entries.all[i].added.is_empty() && b.entries.all[i].taken.is_empty() { continue }
+        let e = std.mem.replace(mut b.entries.all[i], IndexEdits { key: [] })
+        if !let_few_wait(mut g, mut b, e)? { change_index(mut g, mut b, e.key, sort_index_edits(mut e), false)? }
+        clear_index_edits(mut e)
+        b.entries.all[i] = move e
+    }
+}
+
+/// Lets the changes of an index wait when it's only an entry or two, which is so in most small writes. Returns false when
+/// that isn't enough.
+priv fn let_few_wait(mut g: Graph, mut b: Builder, e: IndexEdits) -> bool needs { std.sys.Fs } fails { Error } {
+    let edits = e.added.len() + e.taken.len()
+    if e.added.len() > 1 || e.taken.len() > 1 { return false }
+    if edits == 2 && e.added[0] == e.taken[0] { return true }
+    let .Some(i) = find_index(mut g, e.key)? else { return false }
+    let enough = enough_changes(g.sizes, g.nodes.indexes.all[i])
+    if is_never_waiting(g, g.nodes.indexes.all[i]) || g.nodes.indexes.all[i].nodes <= 1 { return false }
+    let first = b.waiters.len()
+    for put in [false, true] {
+        let some: view Vec<u64> = if put { e.added } else { e.taken }
+        if some.is_empty() { continue }
+        let span = e.values.spans[some[0] >> 32]
+        let node = NodeRef { number: (some[0] & 0xffff_ffff).to_u32() }
+        set_entry(mut b.entries.key, e.bytes.view_range(span.from, span.to), node)
+        find_leaf(mut g, i, .Some(b.entries.key.view_of()), false, mut b.entries.leaf)?
+        let many = waiting_then(g, g.nodes.indexes.all[i], i, b.entries.leaf, edits, enough)
+        if many >= enough {
+            b.waiters.truncate(first)
+            return false
+        }
+        let key = waiting_key(waited_number(mut g.nodes.indexes, e.key), b.entries.key.view_of())
+        let before = waits_already(g, node, key)
+        if before == .Some(put) { fail damaged("index") }
+        b.waiters.push(NewWaiter { row: b.entries.leaf.row, many, node, put, stops: before.is_some(), key: move key })
+    }
+    for i in first..b.waiters.len() {
+        set_waiting_key(mut b.key, e.key, b.waiters[i].key.entry)
+        if b.waiters[i].stops {
+            b.batch.delete(b.key.view_of())
+            b.waiting -= 1
+        } else {
+            put_sealed(mut b, [if b.waiters[i].put { 1 } else { 0 }])
+            b.waiting += 1
+        }
+    }
+    true
 }
 
 /// Changes one index. With `all` nothing waits anymore for a leaf that one of these edits is about.
@@ -73,7 +137,10 @@ priv fn change_index(mut g: Graph, mut b: Builder, key: [u8], move edits: Edits,
             put_root(mut b, g.sizes, mut w, move content)
         }
         // Only now it's sure which leaves stay as they are.
-        for (part, row) in std.mem.take(mut w.later) { let_wait(g, mut b, mut w, part, row)? }
+        for (part, row, many) in std.mem.take(mut w.later) {
+            let_wait(mut g, mut b, mut w, part, row)?
+            if many > 0 { w.new.counts.push((row, many)) }
+        }
     }
     if w.new.x.waiting == 0 && w.new.x.stored != w.new.x.nodes { fail damaged("index") }
     if key[0] == LABEL { std.mem.swap(mut w.new.edits, mut w.edits) }
@@ -82,40 +149,55 @@ priv fn change_index(mut g: Graph, mut b: Builder, key: [u8], move edits: Edits,
     b.indexes.push(std.mem.replace(mut w.new, NewIndex { x: Index { key: [] } }))
 }
 
+/// How many changes make it worth to make a leaf again.
+priv fn enough_changes(s: Sizes, x: Index) -> u64 { std.num.clamp(x.stored / x.next.to_u64() / ENTRIES_FOR_ONE, s.index_waits, s.index_waits * WAITS_MORE) }
+
+/// Whether this entry of a node waits, and if so whether it's added.
+priv fn waits_already(g: Graph, node: NodeRef, key: WaitingKey) -> Option<bool> {
+    // Nothing does for a node that wasn't there before.
+    if node.number >= g.next_node { .None } else { g.nodes.indexes.waiting.get_cloned(key) }
+}
+
+/// Whether nothing should wait for this index, because it's small or because too much does already.
+priv fn is_never_waiting(g: Graph, x: Index) -> bool { x.root == 0 && x.bytes <= g.sizes.small_index || g.nodes.indexes.waiting_bytes > g.nodes.limit / WAITING_PART }
+
+/// How many entries wait for a leaf when `many` more of them do, or a few more than that. It's 0 when they can't be
+/// `enough`, and then nobody counted. The index is at place `i`.
+priv fn waiting_then(g: Graph, x: Index, i: u64, leaf: LeafAt, many: u64, enough: u64) -> u64 {
+    if g.nodes.indexes.counts.lookup(i << 32 | leaf.row.to_u64()) is .Some(n) { if n.to_u64() + many < enough { return n.to_u64() + many } } else if many + x.waiting < enough { return 0 }
+    many + count_waiting(g, x, leaf.from.view_of(), if leaf.is_last { .None } else { .Some(leaf.to.view_of()) })
+}
+
 /// Finds the leaf of each edit. Those for a leaf that isn't made again now will wait.
 priv fn sort_out_leaves(mut g: Graph, mut w: IndexWork, all: bool) needs { std.sys.Fs } fails { Error } {
     let rest = all_edits(w.edits)
     let key = std.bytes.Bytes.new()
     let leaf = LeafAt {}
-    let is_full = g.nodes.indexes.waiting_bytes > g.nodes.limit / WAITING_PART
-    let is_small = w.new.x.root == 0 && w.new.x.bytes <= g.sizes.small_index
+    let never = all || is_never_waiting(g, w.new.x)
+    let enough = enough_changes(g.sizes, w.new.x)
     while rest.from < rest.to {
         set_entry(mut key, record(w.edits.entries.values, rest.value), w.edits.entries.nodes[rest.from])
         find_leaf(mut g, w.index, .Some(key.view_of()), false, mut leaf)?
         let (mine, others) = if leaf.is_last { (rest, EditPart {}) } else { split_edits(w.edits, rest, leaf.to.view_of()) }
         if mine.from == mine.to { fail damaged("index") }
         rest = others
-        let many = mine.to - mine.from
-        // Most of the time so few of them wait that nobody has to count those for this leaf.
-        if !all && !is_full && !is_small && many + w.new.x.waiting >= g.sizes.index_waits {
-            many += waiting_in(g, w.new.x, leaf.from.view_of(), if leaf.is_last { .None } else { .Some(leaf.to.view_of()) }).len()
-        }
-        if all || is_full || is_small || many >= g.sizes.index_waits { w.parts.push(mine) } else { w.later.push((mine, leaf.row)) }
+        let many = if never { enough } else { waiting_then(g, w.new.x, w.index, leaf, mine.to - mine.from, enough) }
+        if many >= enough { w.parts.push(mine) } else { w.later.push((mine, leaf.row, many)) }
     }
 }
 
 /// Lets these edits wait. One that takes back what waits already takes that out instead.
-priv fn let_wait(g: Graph, mut b: Builder, mut w: IndexWork, part: EditPart, row: u32) fails { Error } {
+priv fn let_wait(mut g: Graph, mut b: Builder, mut w: IndexWork, part: EditPart, row: u32) fails { Error } {
     w.new.changed.push(row)
+    let number = waited_number(mut g.nodes.indexes, w.new.x.key)
     let value = part.value
     for at in part.from..part.to {
         while w.edits.entries.ends[value] <= at { value += 1 }
         set_entry(mut w.row, record(w.edits.entries.values, value), w.edits.entries.nodes[at])
-        let key = waiting_key(w.new.x.key, w.row.view_of())
+        let key = waiting_key(number, w.row.view_of())
         let put = w.edits.acts[at] == ADDED
-        b.key.clear()
-        b.key.push_bytes(key)
-        match g.nodes.indexes.waiting.get_cloned(key) {
+        set_waiting_key(mut b.key, w.new.x.key, key.entry)
+        match waits_already(g, w.edits.entries.nodes[at], key) {
             .None => {
                 put_sealed(mut b, [if put { 1 } else { 0 }])
                 w.new.waits.push((move key, put))
@@ -134,11 +216,10 @@ priv fn let_wait(g: Graph, mut b: Builder, mut w: IndexWork, part: EditPart, row
 /// What will be in a row after the parts from `from` up to `to`, which are about leaves under it. Whoever asked writes
 /// it.
 priv fn change_row(mut g: Graph, mut b: Builder, mut w: IndexWork, level: u64, at: LeafAt, from: u64, to: u64) -> RowContent needs { std.sys.Fs } fails { Error } {
-    w.new.changed.push(at.row)
     if level == 0 { return change_leaf(mut g, mut b, mut w, at, if from < to { w.parts[from] } else { EditPart {} })? }
     let place = hold_index_row(mut g, w.index, at.row, false)?
     let old = read_branch_rows(g.nodes.memory.rows[place].bytes.view_of())?
-    let out = RowContent {}
+    let out = RowContent { same: true }
     let next = from
     let i: u64 = 0
     while i < old.rows.len() {
@@ -157,12 +238,14 @@ priv fn change_row(mut g: Graph, mut b: Builder, mut w: IndexWork, level: u64, a
             end = parts_below(w, old, i + 1, next, to)
             let more = change_row(mut g, mut b, mut w, level - 1, child_at(old, at, i), next, end)?
             join_content(mut content, more, record(old.keys, i))
-            drop_index_row(mut b, w, old.rows[i])
+            drop_index_row(mut b, mut w, old.rows[i])
             next = end
             i += 1
         }
         out.at_end = content.at_end
+        let rows = out.rows.rows.len()
         put_content(mut b, g.sizes, mut w, content, level - 1, old.rows[first], record(old.keys, first), mut out.rows)
+        if i > first + 1 || out.rows.rows.len() != rows + 1 { out.same = false }
     }
     if next != to { fail damaged("index") }
     out
@@ -193,11 +276,12 @@ priv fn child_at(rows: BranchRows, at: LeafAt, i: u64) -> LeafAt {
 }
 
 /// Takes out the edits for a leaf that would have waited.
-priv fn take_later(mut later: Vec<(EditPart, u32)>, row: u32) -> EditPart {
+priv fn take_later(mut later: Vec<(EditPart, u32, u64)>, row: u32) -> EditPart {
     for i in 0..later.len() {
-        let (part, leaf) = later[i]
+        let (part, leaf, _) = later[i]
         if leaf != row { continue }
         later[i].0.to = part.from
+        later[i].2 = 0
         return part
     }
     EditPart {}
@@ -212,10 +296,11 @@ priv fn change_leaf(mut g: Graph, mut b: Builder, mut w: IndexWork, at: LeafAt, 
     read_whole_leaf(g.nodes.memory.rows[place].bytes.view_of(), mut old)?
     let stored = old.nodes.len()
     if w.new.x.waiting > 0 {
+        let number = waited_number(mut g.nodes.indexes, w.new.x.key)
         for (entry, put) in waiting_in(g, g.nodes.indexes.all[w.index], at.from.view_of(), if at.is_last { .None } else { .Some(at.to.view_of()) }) {
-            let key = waiting_key(w.new.x.key, entry)
-            b.batch.delete(key)
-            w.new.done.push(move key)
+            set_waiting_key(mut b.key, w.new.x.key, entry)
+            b.batch.delete(b.key.view_of())
+            w.new.done.push(waiting_key(number, entry))
             w.new.x.waiting -= 1
             if put { stored -= 1 } else { stored += 1 }
         }
@@ -265,14 +350,17 @@ priv fn join_content(mut into: RowContent, more: RowContent, key: [u8]) {
         into.entries.ends.push(end)
     }
     into.at_end = more.at_end
+    into.same = false
 }
 
-priv fn drop_index_row(mut b: Builder, w: IndexWork, row: u32) {
+priv fn drop_index_row(mut b: Builder, mut w: IndexWork, row: u32) {
+    w.new.changed.push(row)
     set_index_key(mut b.key, w.new.x.key, row)
     b.batch.delete(b.key.view_of())
 }
 
-priv fn put_index_row(mut b: Builder, w: IndexWork, row: u32) {
+priv fn put_index_row(mut b: Builder, mut w: IndexWork, row: u32) {
+    w.new.changed.push(row)
     set_index_key(mut b.key, w.new.x.key, row)
     put_sealed(mut b, w.row.view_of())
 }
@@ -287,7 +375,7 @@ priv fn new_index_row(mut w: IndexWork) -> u32 {
 priv fn put_content(mut b: Builder, s: Sizes, mut w: IndexWork, content: RowContent, level: u64, row: u32, key: [u8], mut into: BranchRows) {
     if level > 0 { return put_branches(mut b, s, mut w, content, row, key, mut into) }
     cut_leaves(s, mut w, content)
-    if w.cuts.is_empty() && row > 0 { drop_index_row(mut b, w, row) }
+    if w.cuts.is_empty() && row > 0 { drop_index_row(mut b, mut w, row) }
     let (below, above) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let last: u64 = 0
     for i in 0..w.cuts.len() {
@@ -295,7 +383,7 @@ priv fn put_content(mut b: Builder, s: Sizes, mut w: IndexWork, content: RowCont
         let number = if i == 0 && row > 0 { row } else { new_index_row(mut w) }
         w.row.clear()
         push_leaf(mut w.row, content.entries, cut)
-        put_index_row(mut b, w, number)
+        put_index_row(mut b, mut w, number)
         into.rows.push(number)
         if i == 0 { add_record(mut into.keys, key) } else {
             set_entry(mut below, record(content.entries.values, last), content.entries.nodes[cut.from - 1])
@@ -322,7 +410,11 @@ priv fn cut_leaves(s: Sizes, mut w: IndexWork, content: RowContent) {
 /// The same as [[put_content]] for a branch.
 priv fn put_branches(mut b: Builder, s: Sizes, mut w: IndexWork, content: RowContent, row: u32, key: [u8], mut into: BranchRows) {
     let rows: view BranchRows = content.rows
-    if rows.rows.is_empty() && row > 0 { drop_index_row(mut b, w, row) }
+    if content.same {
+        into.rows.push(row)
+        return add_record(mut into.keys, key)
+    }
+    if rows.rows.is_empty() && row > 0 { drop_index_row(mut b, mut w, row) }
     let bytes = rows.keys.bytes.len() + rows.rows.len() * 6
     let room = if content.at_end || bytes <= s.index_bytes { s.index_bytes } else { bytes / (bytes / s.index_bytes + 1) + s.index_bytes / 8 }
     let from: u64 = 0
@@ -331,7 +423,7 @@ priv fn put_branches(mut b: Builder, s: Sizes, mut w: IndexWork, content: RowCon
         let number = if from == 0 && row > 0 { row } else { new_index_row(mut w) }
         w.row.clear()
         push_branch(mut w.row, rows, from, to)
-        put_index_row(mut b, w, number)
+        put_index_row(mut b, mut w, number)
         into.rows.push(number)
         add_record(mut into.keys, if from == 0 { key } else { record(rows.keys, from) })
         from = to
@@ -348,24 +440,25 @@ priv fn put_root(mut b: Builder, s: Sizes, mut w: IndexWork, move content: RowCo
         if level == 0 {
             cut_leaves(s, mut w, content)
             if w.cuts.len() < 2 {
-                if row > 0 { drop_index_row(mut b, w, row) }
+                if row > 0 { drop_index_row(mut b, mut w, row) }
                 w.new.x.level = 0
                 w.new.x.root = 0
                 w.new.x.next = 1
                 break
             }
         } else if content.rows.rows.len() < 2 {
-            if row > 0 { drop_index_row(mut b, w, row) }
+            if row > 0 { drop_index_row(mut b, mut w, row) }
             w.new.x.level = if content.rows.rows.is_empty() { 0 } else { level - 1 }
             w.new.x.root = if content.rows.rows.is_empty() { 0 } else { content.rows.rows[0] }
             break
-        }
+        } else if content.same { break }
         let above = RowContent { at_end: content.at_end }
         put_content(mut b, s, mut w, content, level, row, b"", mut above.rows)
         content = move above
         level += 1
         row = 0
     }
+    w.new.changed.push(0)
     set_index_key(mut b.key, w.new.x.key, 0)
     if w.new.x.root == 0 && content.entries.nodes.is_empty() { return b.batch.delete(b.key.view_of()) }
     w.row.clear()
@@ -379,28 +472,48 @@ priv fn put_root(mut b: Builder, s: Sizes, mut w: IndexWork, move content: RowCo
 }
 
 /// Brings what is known about indexes up to date after a write.
-priv fn change_indexes(mut n: Nodes, s: Sizes, indexes: [NewIndex]) {
+priv fn change_indexes(mut n: Nodes, s: Sizes, move indexes: Vec<NewIndex>, move waiters: Vec<NewWaiter>) {
     n.indexes.has_id = .None
-    n.indexes.near_index = std.u64.MAX
-    for i in 0..indexes.len {
-        let new: view NewIndex = indexes[i]
-        for key in new.done {
-            let _ = n.indexes.waiting.remove(key)
-            n.indexes.waiting_bytes -= key.len() + WAITING_ROOM
+    for w in move waiters {
+        // Looking for the other indexes may have made room, so this one can be forgotten, or somewhere else.
+        if n.indexes.places.index_of_slice_opt(waited_index(n.indexes, w.key)) is .Some(at) {
+            let i = n.indexes.places.values_view()[at].to_u64()
+            let row = i << 32 | w.row.to_u64()
+            if n.indexes.held.lookup(row) is .Some(held) { drop_row(mut n, s, held.to_u64()) }
+            if w.many > 0 { n.indexes.counts.insert(row, w.many.to_u32()) }
+            if w.put { n.indexes.all[i].nodes += 1 } else { n.indexes.all[i].nodes -= 1 }
+            if w.stops { n.indexes.all[i].waiting -= 1 } else { n.indexes.all[i].waiting += 1 }
         }
-        for (key, put) in new.waits {
-            n.indexes.waiting_bytes += key.len() + WAITING_ROOM
-            n.indexes.waiting.insert(key.clone(), put)
-        }
+        if w.stops { stop_waiting(mut n, w.key) } else { start_waiting(mut n, move w.key, w.put) }
+    }
+    if !indexes.is_empty() { n.indexes.near_index = std.u64.MAX }
+    for new in move indexes {
+        for key in new.done { stop_waiting(mut n, key) }
+        for (key, put) in move std.mem.take(mut new.waits) { start_waiting(mut n, move key, put) }
         let is_empty = new.x.stored == 0 && new.x.waiting == 0
         let place = n.indexes.places.lookup(new.x.key) ?? NO_INDEX
         if place == NO_INDEX {
             if !is_empty { let _ = add_index(mut n, s, new.x.clone()) }
             continue
         }
-        for row in new.changed { if n.indexes.held.lookup(place.to_u64() << 32 | row.to_u64()) is .Some(held) { drop_row(mut n, s, held.to_u64()) } }
+        for row in new.changed {
+            let row = place.to_u64() << 32 | row.to_u64()
+            if n.indexes.held.lookup(row) is .Some(held) { drop_row(mut n, s, held.to_u64()) }
+            let _ = n.indexes.counts.remove(row)
+        }
+        for (row, many) in new.counts { n.indexes.counts.insert(place.to_u64() << 32 | row.to_u64(), many.to_u32()) }
         if is_empty { let _ = n.indexes.places.remove(new.x.key) } else { n.indexes.all[place.to_u64()] = new.x.clone() }
     }
+}
+
+priv fn start_waiting(mut n: Nodes, move key: WaitingKey, put: bool) {
+    n.indexes.waiting_bytes += waiting_size(waited_index(n.indexes, key), key.entry)
+    n.indexes.waiting.insert(move key, put)
+}
+
+priv fn stop_waiting(mut n: Nodes, key: WaitingKey) {
+    n.indexes.waiting_bytes -= waiting_size(waited_index(n.indexes, key), key.entry)
+    let _ = n.indexes.waiting.remove(key)
 }
 
 /// How many entries that wait are put back together at most.
@@ -408,30 +521,29 @@ priv const ENTRIES_AT_ONCE: u64 = 1024
 
 /// Puts the next entries that wait into their leaves, and returns whether there will be more of them.
 priv fn put_entries_back(mut g: Graph, mut b: Builder) -> bool needs { std.sys.Fs } fails { Error } {
-    let keys: Vec<Vec<u8>> = []
+    let keys: Vec<(u64, Vec<u8>)> = []
     let has_more = (try first_waiting(g, mut keys)).is_err()
     let from: u64 = 0
     while from < keys.len() {
-        let len = index_key_len(keys[from])
-        let index = keys[from].view_of()[..len].to_vec()
+        let number = keys[from].0
+        let index = g.nodes.indexes.numbers.keys_view()[number].clone()
         let edits = Edits {}
-        while from < keys.len() && std.bytes.starts_with(keys[from], index) {
-            add_edit(mut edits, keys[from].view_of()[len..], TOUCHED)
+        while from < keys.len() && keys[from].0 == number {
+            add_edit(mut edits, keys[from].1, TOUCHED)
             from += 1
         }
-        index[0] += 32
         change_index(mut g, mut b, index, move edits, true)?
         if b.batch.byte_len() > g.sizes.back_bytes { break }
     }
     has_more || b.waiting > 0
 }
 
-/// Adds the keys of the first entries that wait. Going through them only ends early when something fails, so this does
+/// Adds the first entries that wait, each with the number of its index. Going through them only ends early when something fails, so this does
 /// when there are more.
-priv fn first_waiting(g: Graph, mut keys: Vec<Vec<u8>>) fails { NotFound } {
+priv fn first_waiting(g: Graph, mut keys: Vec<(u64, Vec<u8>)>) fails { NotFound } {
     g.nodes.indexes.waiting.for_each { key, _ =>
         if keys.len() == ENTRIES_AT_ONCE { fail NotFound {} }
-        keys.push(key.clone())
+        keys.push((key.first >> 32, key.entry.clone()))
     }
 }
 
