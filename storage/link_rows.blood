@@ -192,56 +192,106 @@ priv fn links_in(row: [u8], h: ListHead, slot: u64) -> u64 fails { Error } {
 /// of the nodes have a slot in this row, and `first` is the number of its first one.
 @overflow(wrap)
 priv fn add_counts(row: [u8], h: ListHead, first: u32, nodes: [NodeRef], mut links: [u64]) -> u64 fails { Error } {
-    if nodes.len > 1 && h.slots > 1 && is_stretch(nodes) { return add_all_counts(row, h, (nodes[0].number - first).to_u64(), mut links)? }
     let lists: u64 = 0
-    for i in 0..nodes.len {
-        let n = links_in(row, h, (nodes[i].number - first).to_u64())?
+    let i: u64 = 0
+    while i < nodes.len {
+        let slot = (nodes[i].number - first).to_u64()
+        let end = if h.slots == 1 { i + 1 } else { stretch_end(nodes, i) }
+        if end - i >= SHORT_STRETCH {
+            lists += add_all_counts(row, h, slot, mut links[i..end])?
+            i = end
+            continue
+        }
+        let n = links_in(row, h, slot)?
         lists += if n > 0 { 1 } else { 0 }
-        links[i] = links[i].saturating_add(n)
+        links[i] = add_ways(links[i], n)
+        i += 1
     }
     lists
 }
 
-/// Whether the numbers of these nodes follow each other without a gap.
+/// Nodes with this many numbers in a row are worth a loop of their own.
+priv const SHORT_STRETCH: u64 = 6
+
+/// The end of the nodes from `from` on whose numbers follow each other without a gap.
 @overflow(wrap)
-priv fn is_stretch(nodes: [NodeRef]) -> bool {
-    let start = nodes[0].number
-    let others: u32 = 0
-    for i in 0..nodes.len { others |= nodes[i].number - i.to_u32() ^ start }
-    others == 0
+priv fn stretch_end(nodes: [NodeRef], from: u64) -> u64 {
+    let i = from + 1
+    let next = nodes[from].number + 1
+    while i + 16 <= nodes.len {
+        // Many at once, as long as there's no gap.
+        let gaps: u32 = 0
+        let number = next
+        for node in nodes[i..i + 16] {
+            gaps |= node.number ^ number
+            number += 1
+        }
+        if gaps != 0 { break }
+        next = number
+        i += 16
+    }
+    while i < nodes.len && nodes[i].number == next {
+        next += 1
+        i += 1
+    }
+    i
 }
 
 /// The same as [[add_counts]] for all slots from `start` on.
 @overflow(wrap)
 priv fn add_all_counts(row: [u8], h: ListHead, start: u64, mut links: [u64]) -> u64 fails { Error } {
-    // Nearly all rows are like the first or the second one, so they get a loop of their own.
-    let lists = if h.end_bytes == 2 { if h.few == 0 { add_ends(row, h, start, mut links, false, 2)? } else { add_ends(row, h, start, mut links, true, 2)? } } else { add_ends(row, h, start, mut links, h.few > 0, h.end_bytes)? }
+    let from = if h.few > 0 { few_before(row, h, start) } else { start }
+    // Where the list before the first one ends.
+    let end = if from == 0 || from > h.lists { 0 } else { packed_number(row, h.ends, h.end_bytes, from - 1) }
+    let lists: u64 = 0
+    if h.few > 0 { lists = add_few_ends(row, h, start, from, end, mut links)? } else if start < h.lists {
+        let n = std.num.min(h.lists - start, links.len)
+        // Nearly all rows are like the first one, so it gets a loop of its own.
+        lists = if h.end_bytes == 2 { add_ends(row, h, start, end, mut links[0..n], 2)? } else { add_ends(row, h, start, end, mut links[0..n], h.end_bytes)? }
+    }
     for long in h.long {
         if long.slot - start >= links.len { continue }
         lists += 1
-        links[long.slot - start] = links[long.slot - start].saturating_add(long.links)
+        links[long.slot - start] = add_ways(links[long.slot - start], long.links)
     }
     lists
 }
 
+/// Adds the lengths of the lists from place `from` on, in a row where every slot has one. The one before them ends at `end`.
 @inline(always)
 @overflow(wrap)
-priv fn add_ends(row: [u8], h: ListHead, start: u64, mut links: [u64], is_few: bool, width: u64) -> u64 fails { Error } {
-    let i = if is_few { few_before(row, h, start) } else { start }
-    let from = if i == 0 || i > h.lists { 0 } else { packed_number(row, h.ends, width, i - 1) }
-    let to = if is_few { h.lists } else { std.num.min(h.lists, start + links.len) }
+priv fn add_ends(row: [u8], h: ListHead, from: u64, end: u64, mut links: [u64], width: u64) -> u64 fails { Error } {
+    let at = h.ends + from * width
+    let last = end
     let most = h.links
     let lists: u64 = 0
-    while i < to {
-        let at = (if is_few { slot_at(row, h, i) } else { i }) - start
-        if at >= links.len { break }
-        let end = packed_number(row, h.ends, width, i)
-        let n = end - from
-        if n > most { fail damaged("links") }
+    let wrong: u64 = 0
+    for i in 0..links.len {
+        let next = packed_number(row, at, width, i)
+        let n = next - last
+        last = next
+        wrong |= if n > most { 1 } else { 0 }
         lists += if n > 0 { 1 } else { 0 }
-        links[at] = links[at].saturating_add(n)
-        from = end
-        i += 1
+        links[i] = add_ways(links[i], n)
+    }
+    if wrong > 0 { fail damaged("links") }
+    lists
+}
+
+/// The same with FEW_LISTS, where `links` starts with slot `start`.
+@overflow(wrap)
+priv fn add_few_ends(row: [u8], h: ListHead, start: u64, from: u64, end: u64, mut links: [u64]) -> u64 fails { Error } {
+    let last = end
+    let lists: u64 = 0
+    for i in from..h.lists {
+        let at = slot_at(row, h, i) - start
+        if at >= links.len { break }
+        let next = packed_number(row, h.ends, h.end_bytes, i)
+        let n = next - last
+        last = next
+        if n > h.links { fail damaged("links") }
+        lists += if n > 0 { 1 } else { 0 }
+        links[at] = add_ways(links[at], n)
     }
     lists
 }
