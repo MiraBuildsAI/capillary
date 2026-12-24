@@ -85,3 +85,60 @@ test "the index finds what reading every node finds" {
     }
     proof.assert_ok()
 }
+
+/// A few conditions on different properties. Some values belong to many nodes in a row, and others to nodes everywhere.
+priv fn some_conditions(mut t: std.Tape) -> Vec<Filter> {
+    let out: Vec<Filter> = []
+    for name in ["a", "b", "c"] {
+        if t.pick(3) == 0 { continue }
+        let low = t.pick(900).to_i64()
+        out.push(Filter.between(name, .Int(low), .Int(low + 30 + t.pick(400).to_i64())))
+    }
+    if t.bool() { out.push(.Is("row", .Int(t.pick(3).to_i64()))) }
+    if t.bool() { out.push(.Is("spread", .Int(t.pick(3).to_i64()))) }
+    out
+}
+
+/// Returns a question whose answers differ, if there is one. `helped` counts the questions by how many other indexes
+/// they used.
+priv fn helper_mistake(mut t: std.Tape, mut helped: Vec<u64>) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", Sizes { index_bytes: choose(mut t, [60u64, 200, 4_096]), node_entries: choose(mut t, [32u64, 32, 200]), index_waits: choose(mut t, [0u64, 64]) })?
+    defer g.close_quiet()
+    if t.pick(4) == 0 { g.set_indexes(IndexOptions { pairs: [("row", "a"), ("spread", "b")] })? }
+    let nodes = 600 + t.pick(900)
+    let changes: Vec<Change> = []
+    for i in 0..nodes {
+        let n = Node { id: "n$i", labels: if t.pick(3) > 0 { ["T"] } else { [] } }
+        for name in ["a", "b", "c"] { if t.pick(20) > 0 { n.props.push(prop(name, .Int(t.pick(1000).to_i64()))) } }
+        n.props.push(prop("row", .Int((i * 3 / nodes).to_i64())))
+        n.props.push(prop("spread", .Int(t.pick(3).to_i64())))
+        changes.push(.Put(move n))
+    }
+    g.apply_all(changes)?
+    for _ in 0..25 {
+        let all: Filter = .All(some_conditions(mut t))
+        let start = if t.pick(3) == 0 { Query.all("T") } else { Query.everything() }
+        let read = g.ask(start.clone().keep(.Not(.Not(all.clone()))))?
+        let quick = start.keep(move all)
+        if g.ask(quick)? != read { return .Some(std.text.show(quick)) }
+        let lines = g.explain(quick)?.filter { line => line.starts_with("Leaves out those that the index") }
+        helped[std.num.min(lines.len(), 2)] += 1
+    }
+    .None
+}
+
+test "several indexes together find what reading every node finds" {
+    let helped: Vec<u64> = [0, 0, 0]
+    let proof = verify.check(name: "helpers", seed: 20261224, trials: 25, shrink_replays: 60) { mut t =>
+        provide { std.sys.MemFs } {
+            match (try helper_mistake(mut t, mut helped)) {
+                .Ok(.None) => true
+                .Ok(.Some(question)) => { dbg(question); false }
+                .Err(e) => { dbg(std.text.show(e)); false }
+            }
+        }
+    }
+    proof.assert_ok()
+    // One helped often, and so did two.
+    assert helped.all { n => n > 40 }
+}
