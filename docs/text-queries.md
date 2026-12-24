@@ -470,6 +470,8 @@ A question starts at the end that looks like less work, which isn't always the e
 
 A question that sorts by a property and has a `LIMIT` can go through the index of that property in order. Then the first line says so, like `Goes through the index of "age" in order, until there are enough answers.`
 
+When a question has several conditions, a second index can say which of the nodes aren't answers before anything reads them. That's a line like `Leaves out those that the index of "city" doesn't have.` A program can also ask for an index over two properties, with `Graph.set_indexes`. Then one line names both, like `Finds 14 nodes with the index of "city" and "age".`
+
 ## Asking again
 
 A text that is used often can be read once:

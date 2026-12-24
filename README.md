@@ -62,6 +62,15 @@ g.rows(page)?
 g.rows(page.after([.Some(.Int(41))], "ali"))?
 ```
 
+Every property has an index of its own. You can turn that off for one that nobody searches by, like a long text, and give two properties an index together. The graph remembers this:
+
+```blood
+g.set_indexes(capillary.IndexOptions { without: ["about"], pairs: [("city", "age")] })?
+
+// The ten oldest people in Leeds. With that index, it looks at nobody else.
+g.rows(people.clone().keep(.Is("city", .Text("Leeds"))).keep(.Has("age")).sort_down("age").limit(10))?
+```
+
 [query.blood](query.blood) lists every filter and column, and says how values of different types compare.
 
 Load a whole graph from a file, or save it to one:
@@ -84,7 +93,8 @@ g.save_json("copy.jsonl")?
 - A property is a text, a whole number, a decimal number, yes or no, a date, or a list of those.
 - Links have a kind and properties, and can be followed forwards, backwards or both at once. Several links of one kind can go from one thing to another.
 - Questions can filter, sort, skip, limit, count, add up, average and group. Filters work on things and on links.
-- Comparing, like `age > 80`, uses an index, so it doesn't look at everything.
+- Comparing, like `age > 80`, uses an index, so it doesn't look at everything. With several conditions, it uses several indexes when that's less work.
+- Every question gives the same answer whichever indexes there are. Only the time it takes is different.
 - Sorting by a property and asking for the first few uses that index too, and stops once it has enough. Things without the property come first when sorting down, so ask for those that have it, with `.Has("age")` or `p.age IS NOT NULL`, unless all have it.
 - A question with a limit and no order stops as soon as it has enough.
 - A question can be given a limit on how much it may look at, on memory, or on time. It then fails with an error that says which limit it was. Without one, sorting or grouping a big graph keeps the whole answer in memory.
@@ -96,7 +106,7 @@ g.save_json("copy.jsonl")?
 - You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
-- Things that a question looked at stay in memory while a graph is open, up to 128 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB. For each property that a question sorts by, it also keeps up to 4,096 places in its index, and at most 64 MB for all of them.
+- Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 
