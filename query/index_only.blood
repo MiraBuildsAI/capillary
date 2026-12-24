@@ -1,0 +1,247 @@
+/// Answers a question from an index alone, when it only wants to know how many nodes have each value of a property, or
+/// which value is the smallest or the largest.
+namespace capillary
+
+/// Where the answers are.
+priv struct Counted {
+    /// How many nodes the question is about.
+    priv nodes: u64
+    /// Those of them that have the property, in the order of its values. All entries start with the same `head` bytes when
+    /// it's an index over two properties.
+    priv name: str = ""
+    priv range: IndexRange = IndexRange { key: std.bytes.Bytes.new(), is_over: true }
+    priv head: u64 = 0
+    /// How many visits it takes, when that's not only one for each value.
+    priv visits: Option<u64> = .None
+}
+
+/// An index has the values, but a node has to be read to find out how one was written. With fewer nodes for each value than
+/// this, reading all of them from their blocks takes less time.
+priv const NODES_FOR_VALUE: u64 = 64
+/// Finding out whether all nodes in an index have a label takes about as long as looking at one in so many of them.
+priv const NODES_LOOKED: u64 = 4
+/// So few values are always worth it.
+priv const FEW_GROUPS: u64 = 16
+/// The blocks of these nodes only stay in memory while there are few of them. They come from all over the graph, and each
+/// block is about as long as so many nodes.
+priv const NODES_IN_BLOCK: u64 = 64
+
+/// Finds the answers in an index and adds them. Returns false when that isn't possible, and then nothing has happened.
+priv fn add_from_index(mut g: Graph, plan: Plan, mut work: Work, mut groups: Groups) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let .Some(name) = counted_prop(plan, g.sizes) else { return false }
+    let .Some(c) = where_counted(mut g, plan, name)? else { return false }
+    let (left, bytes_left) = (work.left, work.bytes_left)
+    spend(mut work, c.visits ?? if plan.output.keyed == 0 && c.nodes > 0 { 1 } else { 0 })?
+    if if plan.output.keyed == 0 { add_whole_range(mut g, plan.output, mut work, mut groups, c)? } else { add_values(mut g, plan.output, mut work, mut groups, c)? } { return true }
+    groups = Groups {}
+    work.left = left
+    work.bytes_left = bytes_left
+    false
+}
+
+/// The property that all columns of a question are about, when the index of that could have the answers. It's empty when
+/// they only count rows.
+priv fn counted_prop(plan: Plan, s: Sizes) -> Option<str> {
+    let out: view Output = plan.output
+    let has_one = plan.stages.len() == 1 && plan.after is .None && plan.ahead is .None && plan.entry.named_by is .None
+    if !has_one || !(out.shape is .Groups) || out.keyed > 1 || plan.early || !s.in_blocks || s.by_index == .Some(false) { return .None }
+    let name = ""
+    for p in out.parts {
+        if is_row_count(p) { continue }
+        let .Prop(this) = p.field else { return .None }
+        if !name.is_empty() && name != this { return .None }
+        let can = match p.tally {
+            .None => true
+            .Some(.Count) => !p.distinct
+            .Some(.Smallest | .Largest) => out.keyed == 0
+            _ => false
+        }
+        if !can { return .None }
+        name = this.clone()
+    }
+    .Some(move name)
+}
+
+/// The part of an index that has all nodes for which the tests are true and no others.
+priv fn where_counted(mut g: Graph, plan: Plan, name: str) -> Option<Counted> needs { std.sys.Fs, Patience } fails { Error } {
+    let label = ""
+    let others: Vec<u64> = []
+    let tests: [Test] = plan.stages[0].tests
+    for t in 0..tests.len {
+        if tests[t] is .Labelled { label: this, .. } {
+            if !label.is_empty() { return .None }
+            label = this.clone()
+        } else { others.push(t) }
+    }
+    if others.is_empty() {
+        let nodes = if label.is_empty() { g.nodes.count } else { count_labelled(mut g, label)? }
+        if name.is_empty() { return .Some(Counted { nodes }) }
+        if is_off(g, name) { return .None }
+        let range = whole_index(PROPERTY, name)
+        if count_range(mut g, range, nodes)? > nodes || !label.is_empty() && !all_have(mut g, name, label)? { return .None }
+        return .Some(Counted { nodes, name: name.clone(), range })
+    }
+    let .Some(f) = finder_with(g, plan, others, name) else { return .None }
+    let nodes = count_range(mut g, f.range, std.u64.MAX)?
+    let visits: Option<u64> = .None
+    if !label.is_empty() {
+        if is_off(g, f.name) { return .None }
+        let all = count_range(mut g, whole_index(PROPERTY, f.name), std.u64.MAX)?
+        if all > count_labelled(mut g, label)? { return .None }
+        // Finding out about the label takes the whole index. That's a lot for a question about few nodes, unless it comes again
+        // and again.
+        let is_small = nodes < all / NODES_LOOKED
+        if is_small && (!f.is_sure || !is_counted_soon(mut g, f.name, label, nodes, all / NODES_LOOKED)) || !all_have(mut g, f.name, label)? { return .None }
+        // The visits must not say which way it went.
+        if is_small { visits = .Some(visits_without(mut g, plan, !name.is_empty())?) }
+    }
+    let having = f.range.clone()
+    if f.head > 0 {
+        // Nodes without the second property come last.
+        let there = IndexRange { key: f.range.key.clone() }
+        there.to.push_bytes(f.range.from.view_range(0, f.head))
+        there.to.push_byte(MISSING)
+        there.has_end = true
+        narrow(mut having, there)
+    }
+    .Some(Counted { nodes, name: name.clone(), range: move having, head: f.head, visits })
+}
+
+/// How many visits a question takes that goes through the entries of an index, when all of those are answers. `reads` says
+/// that it has to look at each node, too. See [[start_sorted]].
+priv fn visits_without(mut g: Graph, plan: Plan, reads: bool) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let finders: [Finder] = plan.entry.finders
+    let (best, nodes) = best_finder(mut g, finders, false)?
+    let answered = finders[best].answers.clone()
+    let visits = nodes
+    for h in helpers_for(mut g, plan, best, nodes)? {
+        visits += h.reads / g.sizes.node_entries + 1
+        if finders[h.finder].is_sure { answered.append_copy(finders[h.finder].answers) }
+    }
+    let looks = reads
+    for t in 0..plan.stages[0].tests.len() { looks = looks || !answered.contains(t) && needs_look(plan.stages[0].tests[t]) }
+    if looks { visits + nodes } else { visits }
+}
+
+/// A finder that answers these tests for sure, and has its nodes in the order of a property.
+priv fn finder_with(g: Graph, plan: Plan, wanted: [u64], name: str) -> Option<Finder> {
+    let tests: [Test] = plan.stages[0].tests
+    for f in plan.entry.finders { if f.second.is_empty() && (name.is_empty() || name == f.name) && has_answers(f, tests, wanted) { return .Some(f.clone()) } }
+    for (first, second) in g.nodes.indexes.options.pairs {
+        if !name.is_empty() && name != second { continue }
+        if pair_finder(tests, first, second) is .Some(f) && has_answers(f, tests, wanted) { return .Some(move f) }
+    }
+    .None
+}
+
+/// Whether the entries in a finder say all about these tests. One value of the first of two properties is never cut off, and
+/// the others don't matter to a question for any value.
+priv fn has_answers(f: Finder, tests: [Test], wanted: [u64]) -> bool {
+    for t in wanted { if !f.answers.contains(t) || !f.is_sure && !(tests[t] is .Has(_)) && !(f.head > 0 && t == f.answers[0]) { return false } }
+    true
+}
+
+/// Adds the only group.
+priv fn add_whole_range(mut g: Graph, out: Output, mut work: Work, mut groups: Groups, c: Counted) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let having = count_having(mut g, c)?
+    add_group(mut work, mut groups, out)?
+    for i in 0..out.parts.len() {
+        if out.parts[i].tally is .Some(.Count) {
+            groups.totals[i].count = if is_row_count(out.parts[i]) { c.nodes } else { having }
+            continue
+        }
+        let largest = out.parts[i].tally is .Some(.Largest)
+        let .Some(value) = outer_value(mut g, c.range, largest)? else { continue }
+        // Its nodes can be in more than one leaf.
+        let range = IndexRange { key: c.range.key.clone(), from: value.clone(), to: after_all(value.view_of()), has_end: true }
+        let runs = Runs {}
+        while !range.is_over { let _ = read_values(mut g, mut range, false, 1, mut runs)? }
+        if runs.counts.len() != 1 { fail damaged("index") }
+        let records = Records {}
+        let _ = read_nodes(mut g, runs.nodes, Parts { names: [c.name.clone()] }, 1, false, mut records)?
+        let .Some(stored) = shown_form(records, runs, 0, 0, c)? else { return false }
+        keep_best(mut work, mut groups.totals[i], largest, stored)?
+    }
+    true
+}
+
+/// Adds a group for each value, and one for the nodes without any.
+priv fn add_values(mut g: Graph, out: Output, mut work: Work, mut groups: Groups, c: Counted) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let having = count_having(mut g, c)?
+    let most = std.num.max(having / NODES_FOR_VALUE, FEW_GROUPS)
+    let is_sweep = is_most(g, having)
+    let range = c.range.clone()
+    let runs = Runs {}
+    let counted: u64 = 0
+    while !range.is_over {
+        Patience.check()?
+        if !read_values(mut g, mut range, is_sweep, most.saturating_sub(groups.len), mut runs)? { return false }
+        // The last one can go on in the next leaf.
+        let n = if range.is_over { runs.counts.len() } else { runs.counts.len().saturating_sub(1) }
+        for i in 0..n { counted += runs.counts[i] }
+        if !add_some_values(mut g, out, mut work, mut groups, c, runs, n)? { return false }
+        runs = runs_from(runs, n)
+    }
+    if counted != having { fail damaged("index") }
+    if c.nodes > having { add_counted(mut work, mut groups, out, b"", c.nodes - having)? }
+    true
+}
+
+priv fn count_having(mut g: Graph, c: Counted) -> u64 needs { std.sys.Fs } fails { Error } {
+    let having = count_range(mut g, c.range, std.u64.MAX)?
+    if having > c.nodes { fail damaged("index") }
+    having
+}
+
+/// Adds a group for each of the first `n` values.
+priv fn add_some_values(mut g: Graph, out: Output, mut work: Work, mut groups: Groups, c: Counted, runs: Runs, n: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if c.visits is .None { spend(mut work, n)? }
+    let records = Records {}
+    let is_sweep = is_most(g, (groups.len + n) * NODES_IN_BLOCK)
+    let done: u64 = 0
+    while done < n {
+        clear_records(mut records)
+        let read = read_nodes(mut g, runs.nodes.view_of()[done..n], Parts { names: [c.name.clone()] }, read_ahead(work), is_sweep, mut records)?
+        for i in 0..read {
+            let .Some(stored) = shown_form(records, runs, done, i, c)? else { return false }
+            add_counted(mut work, mut groups, out, stored, runs.counts[done + i])?
+        }
+        done += read
+    }
+    true
+}
+
+/// How a question shows the value at place `done + i`, or nothing when it takes more than its first node to know that. The
+/// record of that one is at place `i`. All that an index says about 1 and 1.0 is that they are equal. A question shows 1
+/// when there is one, see [[keep_form]].
+priv fn shown_form(records: Records, runs: Runs, done: u64, i: u64, c: Counted) -> Option<[u8]> from { records } fails { Error } {
+    let piece = record(runs.values, done + i)[c.head..]
+    if piece.len >= MAX_INDEXED { return .None }
+    let read: u64 = 0
+    let .Some(stored) = find_prop(node_props(record(records, i))?, c.name, mut read)? else { fail damaged("index") }
+    let (sorted, at) = (std.bytes.Bytes.new(), 0u64)
+    push_sorted(mut sorted, stored, mut at)?
+    if !std.bytes.eq(sorted, piece) { fail damaged("index") }
+    if runs.counts[done + i] == 1 || !has_same(stored) { return .Some(stored) }
+    let (key, from) = (std.bytes.Bytes.new(), 0u64)
+    push_same(mut key, stored, mut from)?
+    if std.bytes.eq(key, stored) { .Some(stored) } else { .None }
+}
+
+/// Adds the group of so many nodes with the same value.
+priv fn add_counted(mut work: Work, mut groups: Groups, out: Output, stored: [u8], nodes: u64) needs { Patience } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    push_key_value(mut key, stored)?
+    let at = key_number(mut work, mut groups.keys, key.view_of())?
+    if at != groups.len { fail damaged("index") }
+    add_group(mut work, mut groups, out)?
+    let t = groups.totals.len() - (out.parts.len() - 1)
+    for i in 0..out.parts.len() {
+        if out.parts[i].tally is .None {
+            keep_form(mut work, mut groups, at * out.parts.len() + i, stored, true)?
+            continue
+        }
+        if is_row_count(out.parts[i]) || stored.len > 0 { groups.totals[t].count = nodes }
+        t += 1
+    }
+}

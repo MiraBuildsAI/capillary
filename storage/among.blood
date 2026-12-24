@@ -11,6 +11,8 @@ priv struct Among {
     /// nothing once all of it was read.
     priv nodes: u64 = 0
     priv next: Option<Vec<u8>> = .Some([])
+    /// How many nodes questions looked at because nobody knew this.
+    priv looked: u64 = 0
 }
 
 /// How many of these are kept. After that the oldest one goes.
@@ -24,20 +26,43 @@ priv fn is_on_all(mut g: Graph, name: str, label: str) -> bool needs { std.sys.F
     let having = count_range(mut g, whole_index(PROPERTY, name), std.u64.MAX)?
     if having == g.nodes.count { return true }
     if having < nodes { return false }
-    let at = g.among.find_index({ a => std.bytes.eq(a.name, name) && std.bytes.eq(a.label, label) }) ?? g.among.len()
-    if at == g.among.len() {
-        if at == MOST_AMONG {
-            let rest = std.mem.take(mut g.among)
-            rest.reverse()
-            let _ = rest.try_pop()
-            rest.reverse()
-            g.among = move rest
-            at -= 1
-        }
-        g.among.push(Among { name: std.bytes.of_str(name), label: std.bytes.of_str(label) })
-    }
+    count_both(mut g, name, label)? == nodes
+}
+
+/// Whether every node with the property has this label.
+priv fn all_have(mut g: Graph, name: str, label: str) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    count_labelled(mut g, label)? == g.nodes.count || count_both(mut g, name, label)? == count_range(mut g, whole_index(PROPERTY, name), std.u64.MAX)?
+}
+
+/// How many nodes have both.
+priv fn count_both(mut g: Graph, name: str, label: str) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let at = among_at(mut g, name, label)
     if g.among[at].next is .Some(_) { count_among(mut g, at, name, label)? }
-    g.among[at].nodes == nodes
+    g.among[at].nodes
+}
+
+/// Whether that number is there already, or worth it now because questions looked at more than `enough` nodes without it. This
+/// one would look at `nodes`.
+priv fn is_counted_soon(mut g: Graph, name: str, label: str, nodes: u64, enough: u64) -> bool {
+    let at = among_at(mut g, name, label)
+    if g.among[at].next is .None { return true }
+    let before = g.among[at].looked
+    g.among[at].looked = before.saturating_add(nodes)
+    before > enough
+}
+
+/// Where the number of nodes with both is.
+priv fn among_at(mut g: Graph, name: str, label: str) -> u64 {
+    if g.among.find_index({ a => std.bytes.eq(a.name, name) && std.bytes.eq(a.label, label) }) is .Some(at) { return at }
+    if g.among.len() == MOST_AMONG {
+        let rest = std.mem.take(mut g.among)
+        rest.reverse()
+        let _ = rest.try_pop()
+        rest.reverse()
+        g.among = move rest
+    }
+    g.among.push(Among { name: std.bytes.of_str(name), label: std.bytes.of_str(label) })
+    g.among.len() - 1
 }
 
 priv fn count_among(mut g: Graph, at: u64, name: str, label: str) needs { std.sys.Fs, Patience } fails { Error } {
@@ -59,8 +84,7 @@ priv fn count_among(mut g: Graph, at: u64, name: str, label: str) needs { std.sy
         Patience.check()?
         clear_entries(mut found)
         let _ = read_range(mut g, mut range, false, true, false, std.u64.MAX, mut found)?
-        let n: u64 = 0
-        for node in found.nodes { if is_labelled(g, known, node) || has_node(these, node) { n += 1 } }
+        let n = if known is .Nothing { found.nodes.count({ node => has_node(these, node) }) } else { count_with_label(g, known, found.nodes) }
         g.among[at].nodes += n
         g.among[at].next = if range.is_over { .None } else { .Some(range.from.view_of().to_vec()) }
     }

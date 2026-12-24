@@ -1,0 +1,352 @@
+/// Asks for counts, smallest and largest values, once from an index alone and once through the nodes.
+namespace capillary
+
+priv const COUNTED_NODES: u64 = 900
+
+/// All kinds of values that few nodes, or many, have in common.
+priv fn counted_node(i: u64, seed: u64) -> Node {
+    let r = std.hash.wyhash(b"count", seed ^ i) >> 3
+    let n = r.to_i64()
+    let node = Node { id: "n$i", labels: if i % 5 == 0 { ["Other"] } else if i % 3 == 0 { ["Thing", "Third"] } else { ["Thing"] } }
+    node.props.push(prop("all", .Int(n % 6)))
+    if i % 5 == 0 { return node }
+    if i % 7 > 0 { node.props.push(prop("kind", .Text(["red", "green", "", "blue\0", "blue"][r % 5].clone()))) }
+    if i % 4 > 0 { node.props.push(prop("size", .Int(n % 16 - 8))) }
+    node.props.push(prop("half", .Float((n % 12).to_f64() + 0.5)))
+    // Only the first is a decimal number, or only one in the middle.
+    node.props.push(prop("mix", if i == 1 || i == 402 || i % 100 == 3 { .Float((n % 3).to_f64()) } else { .Int(n % 3) }))
+    node.props.push(prop("whole", .Float((n % 3).to_f64())))
+    node.props.push(prop("zero", .Float(if i % 2 == 0 { 0.0 } else { -0.0 })))
+    node.props.push(prop("day", .Date(Date { year: 2020 + (r % 3).to_u16(), month: 1 + (r / 3 % 2).to_u8(), day: 1 })))
+    node.props.push(prop("flag", .Bool(r % 3 == 0)))
+    node.props.push(prop("own", .Text("text $i")))
+    node.props.push(prop("long", .Text("${"x".repeat(253 + r % 3)}${r / 3 % 2}")))
+    node.props.push(prop("list", .List([if r % 9 == 0 { .Float(1.0) } else { .Int(1) }, .Int(n % 2)])))
+    node.props.push(prop("any", if r % 4 == 0 { .Text("any") } else if r % 4 == 1 { .Bool(true) } else { .Int(n % 5) }))
+    if i % 300 == 1 { node.props.push(prop("rare", .Int(n % 9007199254740993))) }
+    // Two nodes share the smallest one, and the first of them has it as a decimal number.
+    if i < 4 { node.props.push(prop("few", if i == 2 { .Int(7) } else { .Float(6.0 + i.to_f64()) })) }
+    if i > 800 && i < 804 { node.props.push(prop("single", .Float(i.to_f64()))) }
+    node
+}
+
+priv fn counted_graph(sizes: Sizes = Sizes {}) -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", sizes)?
+    errdefer g.close_quiet()
+    g.apply_all([.Put(counted_node(i, 1)) for i in 1..COUNTED_NODES])?
+    g.apply_all([link("n${i * 3}", "next", "n${i * 5}", []) for i in 1..100])?
+    g.set_indexes(IndexOptions { pairs: [("kind", "size"), ("flag", "mix"), ("all", "kind"), ("half", "long")] })?
+    g.tidy()?
+    g
+}
+
+priv const COUNTED: [str; 15] = ["all", "kind", "size", "half", "mix", "whole", "zero", "day", "flag", "own", "long", "list", "any", "rare", "none"]
+
+/// A random question that an index could answer, or nearly.
+priv fn counted_question(mut seed: u64) -> Query {
+    let name = COUNTED[strip_pick(mut seed, 15)]
+    let q = match strip_pick(mut seed, 5) {
+        0 => Query.everything()
+        1 => Query.all("Third")
+        _ => Query.all("Thing")
+    }
+    let about = if strip_pick(mut seed, 4) == 0 { COUNTED[strip_pick(mut seed, 15)] } else { name }
+    let middle = counted_node(strip_pick(mut seed, COUNTED_NODES), 1)
+    let value: Value = if middle.props.find({ p => p.name == about }) is .Some(p) { p.value.clone() } else { .Int(3) }
+    match strip_pick(mut seed, 10) {
+        0 => q = q.with(about, move value)
+        1 => q = q.keep(.More(about.clone(), move value))
+        2 => q = q.keep(.AtLeast(about.clone(), move value))
+        3 => q = q.keep(.Less(about.clone(), move value))
+        4 => q = q.keep(.Has(about.clone()))
+        5 => q = q.keep(.StartsWith(about.clone(), "x".repeat(strip_pick(mut seed, 2) * 255)))
+        _ => {}
+    }
+    // The first of two properties with an index over both.
+    match strip_pick(mut seed, 8) {
+        0 => q = q.with("kind", .Text("red"))
+        1 => q = q.with("flag", .Bool(true))
+        2 => q = q.with("all", .Int(2))
+        _ => {}
+    }
+    let columns: Vec<Column> = []
+    if strip_pick(mut seed, 3) > 0 { columns.push(.prop(name)) }
+    if strip_pick(mut seed, 9) == 0 { columns.push(.prop(name)) }
+    for _ in 0..strip_pick(mut seed, 4) {
+        columns.push(match strip_pick(mut seed, 6) {
+            0 | 1 => .count()
+            2 | 3 => Column { field: .Prop(name.clone()), tally: .Some(.Count), distinct: strip_pick(mut seed, 5) == 0 }
+            4 => .smallest(name)
+            _ => .largest(name)
+        })
+    }
+    q = q.show(columns)
+    if strip_pick(mut seed, 3) == 0 { q = q.once() }
+    if strip_pick(mut seed, 4) == 0 { q = q.skip(strip_pick(mut seed, 4)).limit(strip_pick(mut seed, 6)).sort_down_by(.count()) }
+    q
+}
+
+priv fn is_index_only(mut g: Graph, q: Query) -> bool needs { std.sys.Fs } fails { Error } {
+    let said = g.explain(q)?
+    said[0].starts_with("Takes the values of ") || said[0].starts_with("Counts with an index")
+}
+
+/// Asks many questions, and returns those with two answers and how many didn't need the nodes.
+priv fn ask_counted(mut g: Graph, first: u64) -> (str, u64) needs { std.sys.Fs } fails { Error } {
+    let seed = first
+    let wrong: Vec<str> = []
+    let alone: u64 = 0
+    for _ in 0..600 {
+        let q = counted_question(mut seed)
+        if !same_both_ways(mut g, q) { wrong.push(std.json.encode(q)) }
+        if is_index_only(mut g, q)? { alone += 1 }
+    }
+    (std.text.join(wrong, "\n"), alone)
+}
+
+test "an index alone gives the same answers" {
+    provide { std.sys.MemFs } {
+        let g = counted_graph()?
+        defer g.close_quiet()
+        let (wrong, alone) = ask_counted(mut g, 11)?
+        assert wrong == ""
+        assert alone > 60
+        // The same with changes, some of which don't fit into the leaves in memory.
+        g.apply_all([.Put(counted_node(i * 13 + 1, 2)) for i in 0..60])?
+        g.apply_all([.Remove { id: "n${i * 29 + 2}" } for i in 0..20])?
+        g.apply(.Put(counted_node(1001, 3)))?
+        let (later, still) = ask_counted(mut g, 12)?
+        assert later == ""
+        assert still > 60
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "values go on from one leaf to the next" {
+    provide { std.sys.MemFs } {
+        let g = counted_graph(Sizes { index_bytes: 60, small_index: 0, index_waits: 3, bytes: 100 })?
+        defer g.close_quiet()
+        let (wrong, alone) = ask_counted(mut g, 13)?
+        // Conditions that end between any two values.
+        for i in 0..20u64 {
+            let (size, half): (Value, Value) = (.Int(i.to_i64() - 9), .Float(i.to_f64() + 0.5))
+            for (name, value) in [("size", size.clone()), ("half", half.clone())] {
+                for keep in [Filter.More(name.clone(), value.clone()), .AtLeast(name.clone(), value.clone()), .Less(name.clone(), value.clone())] {
+                    let q = Query.all("Thing").keep(keep.clone()).show([.smallest(name), .largest(name), .count()])
+                    if !same_both_ways(mut g, q) { wrong.push(std.json.encode(q)) }
+                }
+            }
+        }
+        assert wrong == ""
+        assert alone > 60
+        g.apply_all([.Put(counted_node(i * 13 + 1, 2)) for i in 0..60])?
+        let (later, _) = ask_counted(mut g, 14)?
+        assert later == ""
+        assert faults_in(mut g)? == ""
+    }
+}
+
+/// Asks this both ways, and says whether the nodes were left out.
+priv fn is_alone(mut g: Graph, q: Query) -> bool needs { std.sys.Fs } fails { Error } {
+    assert same_both_ways(mut g, q)
+    is_index_only(mut g, q)?
+}
+
+test "what an index alone can answer" {
+    provide { std.sys.MemFs } {
+        let g = counted_graph()?
+        defer g.close_quiet()
+        let things = Query.all("Thing")
+        for name in ["kind", "size", "half", "day", "flag", "none"] { assert is_alone(mut g, things.clone().show([.prop(name), .count()]))? }
+        // Others have it too, it has too many values, 1.0 could be there as 1, or it's too long for an index.
+        for name in ["all", "own", "mix", "whole", "zero", "long"] { assert !is_alone(mut g, things.clone().show([.prop(name), .count()]))? }
+        assert is_alone(mut g, Query.everything().show([.prop("all"), .count()]))?
+        assert is_alone(mut g, things.clone().show([.count()]))?
+        assert is_alone(mut g, things.clone().show([.smallest("size"), .largest("size"), .count()]))?
+        assert is_alone(mut g, things.clone().show([.largest("own")]))?
+        assert !is_alone(mut g, things.clone().show([.smallest("size"), .largest("half")]))?
+        assert !is_alone(mut g, things.clone().show([.sum("size")]))?
+        // Conditions about the same property, or about the first of two.
+        assert is_alone(mut g, things.clone().keep(.More("size", .Int(3))).show([.count()]))?
+        assert is_alone(mut g, things.clone().with("kind", .Text("red")).show([.count()]))?
+        assert is_alone(mut g, things.clone().with("kind", .Text("red")).show([.prop("size"), .count()]))?
+        assert is_alone(mut g, things.clone().with("kind", .Text("red")).show([.largest("size"), .count(), Column { field: .Prop("size"), tally: .Some(.Count) }]))?
+        assert is_alone(mut g, things.clone().with("kind", .Text("red")).keep(.Less("size", .Int(3))).show([.count()]))?
+        assert !is_alone(mut g, things.clone().with("size", .Int(3)).show([.prop("kind"), .count()]))?
+        assert !is_alone(mut g, things.clone().with("day", .Date(Date { year: 2021, month: 1, day: 1 })).with("flag", .Bool(true)).show([.count()]))?
+        assert !is_alone(mut g, things.clone().keep(.StartsWith("own", "text 1")).show([.count()]))?
+        assert is_alone(mut g, things.clone().keep(.Has("kind")).show([.count()]))?
+        assert !is_alone(mut g, things.clone().with("kind", .Text("red")).keep(.Less("size", .Int(3))).show([.prop("kind"), .count()]))?
+        // Few nodes are read in no time, but the first look at a label takes the whole index. So that waits for enough of them.
+        let own = things.clone().with("size", .Int(2)).show([.count()])
+        g.among = []
+        assert !is_index_only(mut g, own)?
+        for _ in 0..3 { let _ = g.rows(own)? }
+        assert !is_index_only(mut g, own)?
+        for _ in 0..3 { let _ = g.rows(own)? }
+        assert is_alone(mut g, own)?
+        assert is_alone(mut g, Query.everything().with("own", .Text("text 1")).show([.count()]))?
+        // The index only has the start of these, and some of them only differ in the last letter.
+        for name in ["0", "1"] { for n in 253..256u64 { let _ = is_alone(mut g, Query.everything().with("long", .Text("${"x".repeat(n)}$name")).show([.count()]))? } }
+        // Two nodes have 7 and 7.0, and each of the others has a decimal number of its own.
+        assert !is_alone(mut g, things.clone().show([.smallest("few")]))?
+        assert is_alone(mut g, things.clone().show([.largest("few")]))?
+        assert is_alone(mut g, things.clone().show([.prop("single"), .count()]))?
+        // It reads the first nodes of a few values at a time.
+        g.sizes.bytes = 50
+        assert is_alone(mut g, things.clone().show([.prop("kind"), .count()]))?
+        assert is_alone(mut g, things.clone().show([.prop("size"), .count()]))?
+        // A label that would take too much memory is read each time.
+        g.sizes.label_words = 0
+        g.labels = Labels {}
+        g.among = []
+        assert is_alone(mut g, things.clone().show([.prop("kind"), .count()]))?
+        // The links count too, and a question that wants any two of them stops at those.
+        assert !is_alone(mut g, things.clone().out("next").show([.count()]))?
+        assert !is_alone(mut g, things.clone().named("a").out("next").show([Column.prop("kind").of("a"), .count()]))?
+        assert !is_alone(mut g, Query.everything().out("next").labelled("Thing").show([.prop("kind"), .count()]))?
+        assert !is_alone(mut g, things.clone().show([.prop("kind")]).once().limit(2))?
+        // Only some of them have another label.
+        assert !is_alone(mut g, things.clone().labelled("Third").show([.count()]))?
+        // Without an index there's nothing to look at.
+        g.set_indexes(IndexOptions { without: ["kind"], pairs: [("kind", "size")] })?
+        assert !is_alone(mut g, things.clone().show([.prop("kind"), .count()]))?
+        assert !is_alone(mut g, things.clone().with("kind", .Text("red")).show([.prop("size"), .count()]))?
+        assert is_alone(mut g, Query.everything().with("kind", .Text("red")).show([.prop("size"), .count()]))?
+    }
+}
+
+test "an index alone never takes more visits, and as many the first time" {
+    provide { std.sys.MemFs } {
+        let g = counted_graph()?
+        defer g.close_quiet()
+        let things = Query.all("Thing")
+        let questions: Vec<Query> = [
+            things.clone().with("half", .Float(2.5)).show([.count()])
+            things.clone().with("half", .Float(2.5)).show([.count(), .largest("half")])
+            things.clone().with("kind", .Text("red")).with("size", .Int(2)).show([.count()])
+            things.clone().with("kind", .Text("red")).with("size", .Int(2)).show([.prop("size"), .count()])
+            things.clone().with("size", .Int(2)).show([.count()])
+            things.with("half", .Float(2.5)).keep(.Has("long")).show([.count()])
+        ]
+        let seed: u64 = 15
+        for _ in 0..400 { questions.push(counted_question(mut seed)) }
+        let wrong: Vec<str> = []
+        let (fewer, same): (u64, u64) = (0, 0)
+        for q in questions {
+            // Some of these answers only come from an index once enough questions asked for them.
+            for _ in 0..25 { let _ = g.rows(q)? }
+            if !is_index_only(mut g, q)? { continue }
+            let few = most_too_few(mut g, q)? ?? 0
+            g.sizes.by_index = .Some(false)
+            let slow = most_too_few(mut g, q)? ?? 0
+            g.sizes.by_index = .None
+            if few < slow { fewer += 1 } else { same += 1 }
+            if few > slow { wrong.push("$few and not $slow: ${std.json.encode(q)}") }
+            // Nobody asks whether none at all are enough.
+            for visits in std.num.max(few, 1)..few + 2 {
+                g.among = []
+                g.labels = Labels {}
+                if (try g.rows(q, Options { max_visits: visits })).is_ok() != (visits > few) { wrong.push("$visits the first time: ${std.json.encode(q)}") }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert fewer > 20 && same > 5
+    }
+}
+
+test "an index alone takes few visits" {
+    provide { std.sys.MemFs } {
+        let g = counted_graph()?
+        defer g.close_quiet()
+        let kinds = Query.all("Thing").show([.prop("kind"), .count()])
+        // One for each of the five kinds.
+        assert most_too_few(mut g, kinds)? == .Some(4)
+        assert g.explain(kinds)? == ["Takes the values of \"kind\" from an index.", "Puts rows with the same values together."]
+        assert g.explain(Query.all("Thing").show([.count()]))? == ["Counts with an index, without a look at any node.", "Adds everything up into one row."]
+        assert (try g.rows(Query.all("Thing").show([.count()]), Options { max_visits: 0 })).is_err()
+        assert g.rows(Query.all("Thing").show([.count()]), Options { max_visits: 1 })?.len() == 1
+        assert g.rows(Query.all("Nothing").show([.count()]), Options { max_visits: 0 })? == [[.Some(.Int(0))]]
+        // As many for a question that has to start again without the index, and as much memory.
+        let mixed = Query.all("Thing").show([.prop("mix"), .count()])
+        let few = most_too_few(mut g, mixed)?
+        let bytes: u64 = 1
+        while (try g.rows(mixed, Options { max_bytes: bytes })).is_err() { bytes += 1 }
+        g.sizes.by_index = .Some(false)
+        assert most_too_few(mut g, mixed)? == few
+        assert (try g.rows(mixed, Options { max_bytes: bytes - 1 })).is_err()
+    }
+}
+
+test "a long index is read with a look at the clock at each leaf" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = counted_graph(Sizes { index_bytes: 60, small_index: 0, index_waits: 3 })?
+        defer g.close_quiet()
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let q = Query.everything().show([.prop("all"), .count()])
+        assert is_index_only(mut g, q)?
+        assert looks(mut g, q)? > 20
+        // The first time it also has to find out whether all of them have the label.
+        let kinds = Query.all("Thing").show([.prop("kind"), .count()])
+        let first = looks(mut g, kinds)?
+        assert first > looks(mut g, kinds)? + 10
+    }
+}
+
+/// Puts other entries into the only leaf of the index of `kind` for once, and counts them. With `none` the leaf says that the
+/// first value has no nodes.
+priv fn count_with_leaf(mut g: Graph, e: Entries, none: bool) -> Result<Vec<Vec<Option<Value>>>, Error> needs { std.sys.Fs } fails { Error } {
+    let index = find_index(mut g, whole_index(PROPERTY, "kind").key.view_of())? ?? 0
+    let leaf = LeafAt {}
+    find_leaf(mut g, index, .Some(b""), false, mut leaf)?
+    let place = hold_leaf(mut g, index, leaf, false)?
+    let bytes = std.bytes.Bytes.new()
+    push_leaf(mut bytes, e, LeafCut { value: 0, from: 0, to: e.nodes.len(), size: 0 })
+    if none {
+        let at = read_leaf(bytes)?.at
+        for i in at..at + 2 { bytes.set(i, 0) }
+    }
+    let was = std.mem.replace(mut g.nodes.memory.rows[place].bytes, move bytes)
+    let got = try g.rows(Query.everything().show([.prop("kind"), .count()]))
+    g.nodes.memory.rows[place].bytes = move was
+    got
+}
+
+test "an index that can't be right is noticed without most of its nodes" {
+    provide { std.sys.MemFs } {
+        let g = counted_graph()?
+        defer g.close_quiet()
+        for how in 0..5u64 {
+            let e = Entries {}
+            let range = whole_index(PROPERTY, "kind")
+            while read_range(mut g, mut range, false, false, true, std.u64.MAX, mut e)? {}
+            let (first, last) = (e.ends[0], e.nodes.len() - 1)
+            match how {
+                1 => {
+                    // One is missing.
+                    e.nodes.truncate(last)
+                    e.ends[4] = last
+                }
+                2 => {
+                    // The nodes have another value.
+                    let at = e.values.ends[4] - 3
+                    e.values.bytes.set(at, b"e"[0])
+                }
+                3 => {
+                    // A value comes twice, with some of its nodes each time.
+                    let value = record(e.values, 0).to_vec()
+                    let nodes = e.nodes.slice(0, first - 3)
+                    nodes.append_copy(e.nodes.slice(first, last + 1))
+                    nodes.append_copy(e.nodes.slice(first - 3, first))
+                    e.nodes = move nodes
+                    for i in 0..5 { e.ends[i] -= 3 }
+                    add_record(mut e.values, value)
+                    e.ends.push(e.nodes.len())
+                }
+                _ => {}
+            }
+            let got = count_with_leaf(mut g, e, how == 4)?
+            assert if how == 0 { got.is_ok() } else { got.err() is .Some(.Damaged { .. }) }
+        }
+    }
+}

@@ -175,6 +175,67 @@ priv fn read_range(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool, wit
     true
 }
 
+/// Different values of an index in order, with how many nodes each has and the first of those.
+priv struct Runs {
+    priv values: Records = Records {}
+    priv counts: Vec<u64> = []
+    priv nodes: Vec<NodeRef> = []
+}
+
+/// Adds the values of the next leaf in the range. One that goes on from the leaf before still comes only once. Returns
+/// false, and adds nothing, when the leaf has more than `most` of them.
+priv fn read_values(mut g: Graph, mut r: IndexRange, sweep: bool, most: u64, mut into: Runs) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(part) = next_leaf(mut g, mut r, false, sweep)? else { return true }
+    let row = g.nodes.memory.rows[part.place].bytes.view_of()
+    if row.len == 0 { return true }
+    if part.to.value.saturating_sub(part.from.value) > most { return false }
+    let l = read_leaf(row)?
+    let value = std.bytes.Bytes.new()
+    let at = part.from
+    while at.value < part.to.value || at.value == part.to.value && at.node < part.to.node {
+        let next = if at.value < part.to.value { EntryAt { value: at.value + 1 } } else { part.to }
+        let n = entries_between(row, l, at, next)?
+        if n == 0 { fail damaged("index") }
+        value.clear()
+        push_key(mut value, row, l.values, at.value)?
+        let last = into.counts.len()
+        if last > 0 && std.bytes.eq(record(into.values, last - 1), value) { into.counts[last - 1] += n } else {
+            let _ = read_run_start(row, l, at, g.next_node - 1, std.u64.MAX, 1, mut into.nodes)?
+            if into.nodes.len() == last { fail damaged("index") }
+            add_record(mut into.values, value.view_of())
+            into.counts.push(n)
+        }
+        at = next
+    }
+    true
+}
+
+/// The same values without the first `n`.
+priv fn runs_from(r: Runs, n: u64) -> Runs {
+    let out = Runs {}
+    for i in n..r.counts.len() {
+        add_record(mut out.values, record(r.values, i))
+        out.counts.push(r.counts[i])
+        out.nodes.push(r.nodes[i])
+    }
+    out
+}
+
+/// The first value in the range, or the last one. With an index over two properties that has both.
+priv fn outer_value(mut g: Graph, r: IndexRange, last: bool) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    let left = r.clone()
+    while !left.is_over {
+        let .Some(part) = next_leaf(mut g, mut left, last, false)? else { break }
+        let row = g.nodes.memory.rows[part.place].bytes.view_of()
+        let to = part.to.value + (if part.to.node > 0 { 1 } else { 0 })
+        if row.len == 0 || part.from.value >= to { continue }
+        let out = std.bytes.Bytes.new()
+        push_key(mut out, row, read_leaf(row)?.values, if last { to - 1 } else { part.from.value })?
+        return .Some(move out)
+    }
+    .None
+}
+
 /// Adds the nodes of all entries in the range.
 priv fn read_all(mut g: Graph, move range: IndexRange, mut into: Entries) needs { std.sys.Fs } fails { Error } {
     let sweep = is_most(g, count_range(mut g, range, g.nodes.count / 8)?)
