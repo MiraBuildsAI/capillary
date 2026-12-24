@@ -35,20 +35,23 @@ priv fn add_answers(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed:
     add_records(mut g, plan, mut w, batch, passed, batch.has_records, true)?
 }
 
-/// The same for places that need a record. Those of the nodes are in the batch when `has_records` says so. With `counts`,
-/// reading the others counts as visits.
+/// The same for places that need a record. Those of the nodes are in the batch when `has_records` says so. Reading the
+/// others takes visits and memory, but only with `counts`. For what counts without it, see [[passing_room]].
 priv fn add_records(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64], has_records: bool, counts: bool) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let out: view Output = plan.output
     // Every place comes once, so without marks every node does.
     let is_once = batch.width == 0 && !plan.early
-    let row = OpenRow {}
-    defer free(mut w.work, row.held)
+    // Keys only count when they are longer than this, as if so much had been counted before.
+    let room = if counts { 0 } else { passing_room(g.sizes) }
+    let row = OpenRow { held: room }
+    let held: u64 = 0
+    defer free(mut w.work, row.held - room + held)
     let done: u64 = 0
     let want = passed.len
     while done < passed.len {
-        let (sources, n) = read_sources(mut g, plan, mut w.work, batch, passed[done..std.num.min(done.saturating_add(want), passed.len)], has_records)?
-        defer free(mut w.work, bytes_of(sources))
-        if counts { spend(mut w.work, visits_for(plan, batch) * n)? }
+        let (sources, n) = read_sources(mut g, plan, mut w.work, batch, passed[done..std.num.min(done.saturating_add(want), passed.len)], has_records, counts)?
+        defer free(mut w.work, if counts { bytes_of(sources) } else { 0 })
+        if counts { spend(mut w.work, visits_for(plan, batch) * n)? } else { for records in sources { for at in 0..records.ends.len() { hold_passing(mut w.work, mut held, record(records, at))? } } }
         for at in 0..n {
             let j = passed[done + at]
             let marks: [Mark] = batch.marks.view_of()[j * batch.width..(j + 1) * batch.width]
@@ -89,15 +92,16 @@ priv fn bytes_of(sources: Vec<Records>) -> u64 { sources.fold(0u64) { n, records
 priv fn needs_source(out: Output, source: u64) -> bool { out.parts.any({ p => p.source == source && (p.field is .Prop(_) | .Labels) }) }
 
 /// The records that the columns need, for each source and then for the first places in `passed`, and how
-/// many places those are. That's all of them, unless the records take a lot of memory. They are counted.
-priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, passed: [u64], has_records: bool) -> (Vec<Records>, u64) needs { std.sys.Fs } fails { Error } {
+/// many places those are. That's all of them, unless the records take a lot of memory. That memory is only counted with `counts`.
+priv fn read_sources(mut g: Graph, plan: Plan, mut work: Work, batch: Batch, passed: [u64], has_records: bool, counts: bool) -> (Vec<Records>, u64) needs { std.sys.Fs } fails { Error } {
     let out: Vec<Records> = []
     let n = passed.len
     for source in 0..plan.output.needs.len() {
         let records = Records {}
         let needs: view Parts = plan.output.needs[source]
-        if !needs_nothing(needs) && !(source == 0 && has_records) { n = read_source(mut g, batch, passed[..n], source, needs, read_ahead(work), mut records)? }
-        hold(mut work, records.bytes.len())?
+        let most = if counts { read_ahead(work) } else { std.num.min(read_ahead(work), passing_room(work.sizes)) }
+        if !needs_nothing(needs) && !(source == 0 && has_records) { n = read_source(mut g, batch, passed[..n], source, needs, most, mut records)? }
+        if counts { hold(mut work, records.bytes.len())? }
         out.push(move records)
     }
     (move out, n)

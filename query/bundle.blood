@@ -25,6 +25,10 @@ priv enum From {
 priv struct Shortcut {
     /// Where each column gets its values.
     priv from: Vec<From> = []
+    /// The rows of the last links have everything, so nobody goes on to the nodes behind them. `link` is the source of those
+    /// links, or 0 when they have no name.
+    priv at_links: bool = false
+    priv link: u64 = 0
 }
 
 /// Neighbouring slots, from `from` up to `to`, that belong to the same place of a walk or to places with as many ways. When
@@ -58,7 +62,9 @@ priv struct Bundle {
 /// Whether the columns can be added up without records, and where each gets its values.
 priv fn shortcut_for(plan: Plan, s: Sizes) -> Option<Shortcut> {
     if !(plan.output.shape is .Groups) || plan.early || !s.in_blocks { return .None }
-    let out = Shortcut {}
+    let last = plan.stages.len() - 1
+    let out = Shortcut { at_links: ends_at_links(plan) }
+    if out.at_links && plan.stages[last - 1].hop is .Some(hop) && hop.named { out.link = width_at(plan, last) }
     for p in plan.output.parts {
         if is_row_count(p) {
             out.from.push(.Rows)
@@ -66,7 +72,7 @@ priv fn shortcut_for(plan: Plan, s: Sizes) -> Option<Shortcut> {
         }
         if p.distinct { return .None }
         out.from.push(match p.field {
-            .Prop(_) if p.source == 0 => .Strip
+            .Prop(_) if p.source == out.link => .Strip
             .Id if p.tally is .None => if p.source == 0 { .Node } else { .Mark(p.source) }
             _ => return .None
         })
@@ -296,7 +302,9 @@ priv fn group_at(mut work: Work, mut a: Groups, out: Output, s: Shortcut, batch:
         match s.from[i] {
             .Node => b.key.push_u32_le(b.first + slot.to_u32())
             .Mark(source) => {
-                let .Node(node) = batch.marks[place * batch.width + source - 1] else { fail damaged("node") }
+                // The place that a link was followed from is about to get marks for its names.
+                let mark = if source > batch.width { Mark.Node(batch.nodes[place]) } else { batch.marks[place * batch.width + source - 1] }
+                let .Node(node) = mark else { fail damaged("node") }
                 b.key.push_u32_le(node.number)
             }
             _ => {

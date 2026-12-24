@@ -1,0 +1,153 @@
+/// Asks for sums and groups of links with all kinds of values, once from whole strips and once through records.
+namespace capillary
+
+/// The links of [[strip_graph]]: several between the same nodes, some from a node to itself, and very many at one node.
+priv fn strip_links(seed: u64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..3000u64 {
+        let r = std.hash.wyhash(b"link", seed ^ i) >> 3
+        let from = if i % 7 == 0 { 3 } else { i % 611 }
+        let to = if i % 50 == 1 { from } else if i % 11 == 0 { from + 1 } else { r % STRIP_NODES }
+        let props = strip_props(i, seed)
+        if i % 900 == 13 { for j in 0..200 { props.push(prop("p$j", .Text("something that takes some room $j"))) } }
+        out.push(.Connect(Link { from: strip_name(from), kind: if i % 3 == 0 { "by" } else { "to" }, to: strip_name(to), props, number: i % 4 / 3 * (i % 5) }))
+        if i % 4 == 0 { out.push(.Connect(Link { from: strip_name(i % 611), kind: "plain", to: strip_name(r % 700) })) }
+    }
+    out
+}
+
+priv fn linked_graph() -> Graph needs { std.sys.Fs } fails { Error } {
+    let g = Graph.open("/g")?
+    errdefer g.close_quiet()
+    let changes: Vec<Change> = []
+    for i in 0..STRIP_NODES { changes.push(.Put(Node { id: strip_name(i), labels: if i % 4 == 0 { ["Any", "Fourth"] } else { ["Any"] }, props: strip_props(i, 1) })) }
+    changes.append_move(strip_links(1))
+    g.apply_all(changes)?
+    g.tidy()?
+    // Some links are gone since then, and some changed or are new.
+    changes.clear()
+    for i in 0..20 { changes.push(.Remove { id: strip_name(i * 71 + 9) }) }
+    g.apply_all(changes)?
+    changes.clear()
+    for change in strip_links(2) { if change is .Connect(l) && changes.len() < 60 && g.node(l.from)? is .Some(_) && g.node(l.to)? is .Some(_) { if changes.len() % 5 == 4 { changes.push(.Disconnect { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), number: l.number }) } else { changes.push(.Connect(l.clone())) } } }
+    g.apply_all(changes)?
+    g
+}
+
+/// Links to follow, and a filter for them now and then.
+priv fn strip_follow(mut seed: u64, name: Option<str>) -> Follow {
+    let kinds: Vec<Vec<str>> = [["to"], ["by"], [], ["by", "to"], ["plain"]]
+    let ways = [Way.Out, .Back, .Both]
+    let n = strip_pick(mut seed, 50).to_i64() - 20
+    let keep: Filter = match strip_pick(mut seed, 12) {
+        0 => .AtLeast("n", .Int(n))
+        1 => .Less("later", .Int(2))
+        2 => .Is("day", .Date(Date { year: 2021, month: 3, day: 4 }))
+        3 => .More("wide", .Int(n))
+        4 => .Contains("note", "short")
+        5 => .Not(.Has("later"))
+        6 => .Is("mix", .Int(1))
+        _ => .All([])
+    }
+    Follow { kinds: kinds[strip_pick(mut seed, 5)].clone(), way: ways[strip_pick(mut seed, 3)], keep, name: name.clone() }
+}
+
+/// The same column, but about something with a name.
+priv fn named_column(move c: Column, name: str) -> Column { if c.field is .Prop(_) { Column { of: name.clone(), ..c } } else { c } }
+
+/// A random question about links, that mostly ends at them.
+priv fn strip_walk(mut seed: u64) -> Query {
+    let q = match strip_pick(mut seed, 5) {
+        0 => Query.all("Fourth")
+        1 => Query.at(strip_name(3))
+        2 => Query.everything().keep(.More("n", .Int(strip_pick(mut seed, 40).to_i64() - 20)))
+        _ => Query.everything()
+    }
+    if strip_pick(mut seed, 4) == 0 { q = q.follow(strip_follow(mut seed, .None)) }
+    q = q.named("a").follow(strip_follow(mut seed, .Some("r")))
+    match strip_pick(mut seed, 10) {
+        0 => q = q.keep(.Labelled("Fourth"))
+        1 => q = q.keep(.Not(.Labelled("Fourth")))
+        2 => q = q.keep(.Any([.Id(strip_name(4)), .Id(strip_name(3))]))
+        3 => q = q.keep(.More("n", .Int(0)))
+        _ => {}
+    }
+    let columns: Vec<Column> = []
+    for _ in 0..strip_pick(mut seed, 3) { columns.push(match strip_pick(mut seed, 8) {
+        0 => Column.id()
+        1 => Column { of: "a" }
+        2 => Column { of: "r", field: .Kind }
+        3 => named_column(strip_column(mut seed, false), "a")
+        _ => named_column(strip_column(mut seed, false), "r")
+    }) }
+    for _ in 0..1 + strip_pick(mut seed, 3) { columns.push(match strip_pick(mut seed, 10) {
+        0 => strip_column(mut seed, true)
+        1 => named_column(strip_column(mut seed, true), "a")
+        _ => named_column(strip_column(mut seed, true), "r")
+    }) }
+    q.show(columns)
+}
+
+test "whole strips of links add up to the same as records" {
+    provide { std.sys.MemFs } {
+        let g = linked_graph()?
+        defer g.close_quiet()
+        let seed: u64 = 7
+        let wrong: Vec<str> = []
+        for i in 0..1500u64 { if !same_both_ways(mut g, strip_walk(mut seed)) { wrong.push("$i") } }
+        assert std.text.join(wrong, " ") == ""
+    }
+}
+
+test "adding up whole strips never takes more visits" {
+    provide { std.sys.MemFs } {
+        let g = linked_graph()?
+        defer g.close_quiet()
+        let seed: u64 = 8
+        let wrong: Vec<str> = []
+        for i in 0..60u64 {
+            let q = strip_walk(mut seed)
+            if (try g.rows(q)).is_err() { continue }
+            g.sizes.in_blocks = false
+            let before = visits(mut g, q)
+            g.sizes.in_blocks = true
+            let after = visits(mut g, q)
+            if after > before { wrong.push("$i: $before $after") }
+        }
+        assert std.text.join(wrong, ", ") == ""
+    }
+}
+
+/// The lowest limit on memory with which this question is still answered.
+priv fn room_for(mut g: Graph, q: Query) -> u64 needs { std.sys.Fs } {
+    let low: u64 = 0
+    let high: u64 = 1 << 30
+    while low < high {
+        let n = (low + high) / 2
+        if (try g.rows(q, Options { max_bytes: n })).err() is .Some(.TooManyBytes { .. }) { low = n + 1 } else { high = n }
+    }
+    low
+}
+
+test "how the graph is stored doesn't change the limits of a question" {
+    provide { std.sys.MemFs } {
+        let g = linked_graph()?
+        defer g.close_quiet()
+        let seed: u64 = 9
+        let asked: Vec<(Query, u64, u64)> = []
+        for i in 0..80u64 {
+            let q = if i % 2 == 0 { strip_walk(mut seed) } else { strip_question(mut seed) }
+            if (try g.rows(q)).is_err() { continue }
+            let (looks, bytes) = (visits(mut g, q), room_for(mut g, q))
+            asked.push((move q, looks, bytes))
+        }
+        g.tidy()?
+        let wrong: Vec<str> = []
+        for i in 0..asked.len() {
+            let (q, looks, bytes) = asked[i]
+            let (now, room) = (visits(mut g, q), room_for(mut g, q))
+            if now != looks || room != bytes { wrong.push("$i: $looks $now, $bytes $room") }
+        }
+        assert std.text.join(wrong, "; ") == ""
+    }
+}

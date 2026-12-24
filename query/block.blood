@@ -7,7 +7,8 @@ namespace capillary
 
 /// Links of several nodes.
 priv struct Block {
-    /// Where they lead, one part after the other, and their numbers when somebody needs those.
+    /// Where they lead, one part after the other, and their numbers when somebody needs those. When only one row is read,
+    /// it's their places in there instead.
     priv others: Vec<NodeRef> = []
     priv numbers: Vec<u64> = []
     priv parts: Vec<BlockPart> = []
@@ -36,6 +37,13 @@ priv struct BlockPart { priv at: u64, priv kind: KindRef, priv from: u64, priv t
 /// Replaces the links in `b` with the next ones of these nodes, without those that the hop doesn't want.
 /// Returns false when nothing was left to read.
 priv fn next_block(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef], mut lists: ListScan, mut b: Block) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let .Some(f) = next_list(mut g, mut lists, nodes)? else { return false }
+    read_found(mut g, mut work, hop, nodes, mut lists, f, false, mut b)?
+    true
+}
+
+/// The same from this list on. With `in_row` it stops at the end of the row that the list is in.
+priv fn read_found(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef], mut lists: ListScan, first: FoundList, in_row: bool, mut b: Block) needs { std.sys.Fs, Patience } fails { Error } {
     b.others.clear()
     b.numbers.clear()
     b.parts.clear()
@@ -43,21 +51,26 @@ priv fn next_block(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef], mut
     let skip_self = lists.back && hop.way is .Both
     let most = allowed(work, work.sizes.links)
     let read: u64 = 0
-    while read < most {
-        let .Some(f) = next_list(mut g, mut lists, nodes)? else { break }
+    let next: Option<FoundList> = .Some(first)
+    while next is .Some(f) {
         let from = b.others.len()
         add_others(g, lists, f, mut b.others)?
         read += b.others.len() - from
-        if hop.named { add_link_numbers(row_at(g, lists, f.place), f.span, mut b.numbers) }
+        if in_row { for slot in f.span.from..f.span.to { b.numbers.push(slot) } } else if hop.named { add_link_numbers(row_at(g, lists, f.place), f.span, mut b.numbers) }
         if skip_self { leave_out(mut b, from, f.node) }
         if hop.keep is .Some(t) { test_links(mut g, mut work, t, lists, f, mut b, from)? }
         b.parts.push(BlockPart { at: f.at, kind: f.kind, from, to: b.others.len() })
+        if in_row {
+            if is_piece_of(lists, f) { break }
+            next = next_here(g, mut lists, nodes)?
+        } else {
+            if read >= most { break }
+            next = next_list(mut g, mut lists, nodes)?
+        }
     }
-    if read == 0 { return false }
-    hold_most(mut work, mut b.held, read * (if hop.named { 12 } else { 4 }) + b.parts.len() * PART_ROOM)?
+    if !in_row { hold_most(mut work, mut b.held, read * (if hop.named { 12 } else { 4 }) + b.parts.len() * PART_ROOM)? }
     spend(mut work, read)?
     if b.has_gaps { close_gaps(mut b) }
-    true
 }
 
 /// Leaves out the links to this node, if there are any among those from `from` on.

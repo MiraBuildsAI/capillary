@@ -1,0 +1,290 @@
+/// Adds up links straight from the rows that they are in, when a question ends at them.
+///
+/// Most links in a row can go into their groups together, as a [[Bundle]]. What nobody asks for isn't read: without a test
+/// for the nodes at the other ends, nothing looks where the links lead.
+namespace capillary
+
+/// Whether a question ends at its last links. Then nobody wants to know which nodes they lead to, only whether
+/// those pass a few tests that can be answered from memory.
+///
+/// Several links to one node are one visit to it when nobody needs their names. Here nothing would notice that they lead
+/// to the same one, so a question like that goes on to the nodes.
+priv fn ends_at_links(plan: Plan) -> bool {
+    let last = plan.stages.len() - 1
+    if last == 0 || plan.after is .Some(_) || plan.output.parts.any({ p => p.source == 0 && !is_row_count(p) }) { return false }
+    let .Some(hop) = plan.stages[last - 1].hop else { return false }
+    let tests: view Vec<Test> = plan.stages[last].tests
+    hop.hops is .None && (tests.is_empty() || hop.named && !tests.any({ t => needs_record(t) || needs_links(t) }))
+}
+
+/// Whether a test looks for a link.
+priv fn needs_links(t: Test) -> bool {
+    match t {
+        .Linked { .. } => true
+        .All(ts) | .Any(ts) => ts.any({ inner => needs_links(inner) })
+        .Not(inner) => needs_links(inner)
+        _ => false
+    }
+}
+
+/// The places that a hop starts from. Several of them can be at the same node, and come one after the other then, so
+/// that its lists are only read once.
+priv struct Near {
+    priv nodes: Vec<NodeRef>
+    /// Where the places of each node start in the next two lists, and then where the last ones end.
+    priv first: Vec<u64>
+    /// The number of each place in its batch, and how many ways lead there.
+    priv places: Vec<u64>
+    priv ways: Vec<u64>
+}
+
+priv fn near_places(plan: Plan, batch: Batch, passed: [u64]) -> Near {
+    let n = Near { nodes: Vec.with_capacity(passed.len), first: Vec.with_capacity(passed.len + 1), places: passed.to_vec(), ways: Vec.with_capacity(passed.len) }
+    for p in 0..passed.len {
+        let j = passed[p]
+        n.ways.push(if plan.counts { batch.ways[j] } else { 1 })
+        if p > 0 && n.nodes[n.nodes.len() - 1] == batch.nodes[j] { continue }
+        n.nodes.push(batch.nodes[j])
+        n.first.push(p)
+    }
+    n.first.push(passed.len)
+    n
+}
+
+/// Follows the last links of the places that passed stage `i`, and adds them up.
+priv fn bundle_links(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, i: u64, hop: Hop, batch: Batch, passed: [u64]) needs { std.sys.Fs, Patience } fails { Error } {
+    let near = near_places(plan, batch, passed)
+    let l = LastLinks {
+        costs: visits_for(plan, batch)
+        has_marks: s.from.any({ f => f is .Mark(_) })
+        only_counts: only_rows(plan.output)
+    }
+    // Then the lists of nodes with neighbouring numbers are like a single one.
+    l.is_plain = !l.has_marks && near.nodes.len() == passed.len && near.ways.all({ ways => ways == near.ways[0] })
+    for back in [false, true] {
+        if hop.way is .Out && back || hop.way is .Back && !back { continue }
+        let lists = scan_lists(g, hop.kinds, back, batch.is_sweep)
+        l.row = 0
+        l.block.row = 0
+        while next_list(mut g, mut lists, near.nodes)? is .Some(f) {
+            clear_bundle(mut l.b)
+            if l.row != lists.rows { look_at_row(row_at(g, lists, f.place), plan, s, i, hop, lists, mut l)? }
+            if l.is_quick { gather(g, mut w.work, mut lists, near, f, mut l)? } else { gather_wanted(mut g, plan, s, mut w, i, hop, batch, mut lists, near, f, mut l)? }
+            if l.b.len == 0 { continue }
+            let row: view HeldRow = row_at(g, lists, f.place)
+            add_bundle(mut w.work, mut w.answer.groups, plan.output, s, batch, row.bytes.view_of(), row.block, mut l.b)?
+        }
+    }
+    if l.rows > 0 { add_rows(mut w.work, mut w.answer.groups, plan.output, l.rows)? }
+    free(mut w.work, l.block.copied)
+}
+
+/// What [[bundle_links]] knows about the question and about the row that it's at, and the memory that it uses again for each
+/// row.
+priv struct LastLinks {
+    /// How many visits it takes to look at everything that the columns need of a link.
+    priv costs: u64
+    /// Some column needs to know from which place a link was followed.
+    priv has_marks: bool
+    priv is_plain: bool = false
+    /// How many rows the answer counts, when that's all that anyone asks for.
+    priv only_counts: bool
+    priv rows: u64 = 0
+    /// Which row this is about, as in [[ListScan.rows]].
+    priv row: u64 = 0
+    /// The columns can get their values from the strips.
+    priv is_direct: bool = false
+    /// Nothing has to look where the links lead, and `codes` says which of them the question wants.
+    priv is_quick: bool = false
+    priv codes: Option<CodeRange> = .None
+    priv b: Bundle = Bundle {}
+    priv block: Block = Block {}
+    /// For links that need a record.
+    priv picks: Vec<bool> = []
+    priv sources: Vec<Records> = []
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Finds out how the links in a row can be read.
+priv fn look_at_row(row: HeldRow, plan: Plan, s: Shortcut, i: u64, hop: Hop, lists: ListScan, mut l: LastLinks) fails { Error } {
+    l.row = lists.rows
+    // A big link has its properties somewhere else.
+    let is_whole = s.link == 0 || !row.list.has_props || row.block.strips[SHAPE_STRIP].low >= SHAPES
+    l.is_direct = find_strips(row.bytes.view_of(), row.block, plan.output, s, mut l.b)? && is_whole
+    l.codes = if hop.keep is .Some(t) { codes_for(row, t)? } else { .None }
+    l.is_quick = l.is_direct && plan.stages[i + 1].tests.is_empty() && !(lists.back && hop.way is .Both) && (hop.keep is .None || l.codes is .Some(_))
+    l.b.is_picked = !l.is_quick || l.codes is .Some(_)
+    if !l.is_direct { pick_strips(row.bytes.view_of(), row.block, plan.output.needs[s.link], mut l.picks)? }
+}
+
+/// Puts the links of a row into a bundle, or only counts them. The first list was found already.
+priv fn gather(g: Graph, mut work: Work, mut lists: ListScan, near: Near, found: FoundList, mut l: LastLinks) needs { Patience } fails { Error } {
+    let visits: u64 = 0
+    if l.is_plain && found.place != OWN && row_at(g, lists, found.place).list.long.is_empty() {
+        // The scan is already behind the first list.
+        lists.next = found.at
+        while lists.next < lists.run_to {
+            let at = lists.next
+            let (from, to) = next_stretch(g, mut lists, near.nodes)?
+            visits += take_links(row_at(g, lists, found.place), near, at, from, to, mut l)
+        }
+    } else {
+        let next: Option<FoundList> = .Some(found)
+        while next is .Some(f) {
+            visits += take_links(row_at(g, lists, f.place), near, f.at, f.span.from, f.span.to, mut l)
+            next = if is_piece_of(lists, f) { .None } else { next_here(g, mut lists, near.nodes)? }
+        }
+    }
+    spend(mut work, visits)?
+}
+
+/// Adds the links at `from` up to `to` in a row for every place at a node. Returns how many visits that takes.
+priv fn take_links(row: HeldRow, near: Near, at: u64, from: u64, to: u64, mut l: LastLinks) -> u64 {
+    let run = Run { from, to, place: 0, ways: 0 }
+    let wanted = to - from
+    if l.codes is .Some(range) {
+        if l.only_counts { wanted = count_codes(row, range, from, to) } else {
+            run.from = l.b.slots.len()
+            pick_codes(row, range, from, to, mut l.b.slots)
+            run.to = l.b.slots.len()
+            wanted = run.to - run.from
+        }
+    }
+    let places = add_for_places(near, at, run, wanted, mut l)
+    // Following a link from several places is as much work as following several links.
+    to - from + wanted * (places - 1 + places * l.costs)
+}
+
+/// Adds a run of `wanted` links for every place at a node, and returns how many places those are.
+priv fn add_for_places(near: Near, at: u64, run: Run, wanted: u64, mut l: LastLinks) -> u64 {
+    for p in near.first[at]..near.first[at + 1] {
+        if l.only_counts { l.rows = add_ways(l.rows, times_ways(wanted, near.ways[p])) } else if wanted > 0 { add_slots(mut l.b, Run { place: near.places[p], ways: near.ways[p], ..run }, l.has_marks) }
+    }
+    near.first[at + 1] - near.first[at]
+}
+
+/// The same as [[gather]] when each link has to be looked at.
+priv fn gather_wanted(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, i: u64, hop: Hop, batch: Batch, mut lists: ListScan, near: Near, found: FoundList, mut l: LastLinks) needs { std.sys.Fs, Patience } fails { Error } {
+    read_found(mut g, mut w.work, hop, near.nodes, mut lists, found, true, mut l.block)?
+    let last: view Stage = plan.stages[i + 1]
+    let visits: u64 = 0
+    for part in l.block.parts {
+        let places = near.first[part.at + 1] - near.first[part.at]
+        visits += (part.to - part.from) * (places - 1 + if last.looks { places } else { 0 })
+    }
+    if !last.tests.is_empty() { test_others(g, mut w.work, last.tests, mut l.block)? }
+    if l.is_direct { for slot in l.block.numbers { l.b.slots.push(slot.to_u32()) } }
+    for n in 0..l.block.parts.len() {
+        let part = l.block.parts[n]
+        let places = near.first[part.at + 1] - near.first[part.at]
+        visits += (part.to - part.from) * places * l.costs
+        if l.is_direct { let _ = add_for_places(near, part.at, Run { from: part.from, to: part.to, place: 0, ways: 0 }, part.to - part.from, mut l) }
+    }
+    spend(mut w.work, visits)?
+    if !l.is_direct { add_link_records(mut g, plan, s, mut w, i, batch, lists, near, found.place, mut l)? }
+}
+
+/// Adds the links in `l.block` to their groups one by one, with a record for each of them.
+priv fn add_link_records(mut g: Graph, plan: Plan, s: Shortcut, mut w: Walk, i: u64, batch: Batch, lists: ListScan, near: Near, place: u64, mut l: LastLinks) needs { std.sys.Fs, Patience } fails { Error } {
+    let marks: Vec<Mark> = []
+    // As in [[add_records]].
+    let room = passing_room(g.sizes)
+    let cells = OpenRow { held: room }
+    let held: u64 = 0
+    defer free(mut w.work, cells.held - room + held)
+    for _ in l.sources.len()..=s.link { l.sources.push(Records {}) }
+    for n in 0..l.block.parts.len() {
+        let part = l.block.parts[n]
+        for k in part.from..part.to {
+            let slot = l.block.numbers[k]
+            let row: view HeldRow = row_at(g, lists, place)
+            l.raw.clear()
+            let rest = push_link(mut l.raw, row.bytes.view_of(), row.list, row.block, l.picks, slot)?
+            // It looks like the record of a node without an id and without labels.
+            let record = std.mem.replace(mut l.sources[s.link], Records {})
+            clear_records(mut record)
+            record.bytes.push_u16_le(0)
+            if rest is .Here { record.bytes.push_bytes(l.raw.view_of()) } else {
+                if rest is .OwnRecord { l.raw.push_byte(ALL_LONG) }
+                let number = link_number(row.bytes.view_of(), row.list, row.block, slot)
+                let (from, to) = if lists.back { (l.block.others[k], near.nodes[part.at]) } else { (near.nodes[part.at], l.block.others[k]) }
+                fill_link(mut g, LinkRef { from, kind: part.kind, to, number }, l.raw.view_of(), mut l.key, mut record.bytes)?
+            }
+            record.ends.push(record.bytes.len())
+            hold_passing(mut w.work, mut held, record.bytes.view_of())?
+            l.sources[s.link] = move record
+            for p in near.first[part.at]..near.first[part.at + 1] {
+                marks_after(plan, i, batch, near.places[p], mut marks)
+                let end = Place { node: l.block.others[k], marks, here: b"", props: b"", sources: l.sources, at: 0, ways: near.ways[p] }
+                add_to_group(g, plan.output, mut w.work, mut w.answer.groups, end, false, mut cells)?
+            }
+        }
+    }
+}
+
+/// Leaves out the links to nodes that don't pass all of these tests.
+priv fn test_others(g: Graph, mut work: Work, tests: [Test], mut b: Block) needs { Patience } fails { Error } {
+    for t in tests {
+        for k in 0..b.others.len() {
+            let node = b.others[k]
+            if node.number == 0 { continue }
+            let passes = if t is .Labelled { known, .. } { is_labelled(g, known, node) } else { look(g, mut work, t, node, only_props(b""))? == .Some(true) }
+            if !passes { omit(mut b, k) }
+        }
+        busy(mut work, b.others.len() * 8)?
+    }
+    if b.has_gaps { close_gaps(mut b) }
+}
+
+/// How many of the numbers at `from` up to `to` in a strip are in a range.
+priv fn count_codes(row: HeldRow, range: CodeRange, from: u64, to: u64) -> u64 {
+    if range.is_empty { return 0 }
+    let s: view Strip = row.block.strips[range.strip]
+    let bytes = row.bytes.view_of()
+    let at = s.at + from * s.width
+    if s.width != 1 { return count_between(bytes, at, s.width, range, to - from) }
+    // Nearly all of them take one byte, and very many of those can be counted at once.
+    let n: u64 = 0
+    let end = at + to - from
+    let (first, more) = (range.first.to_u8(), range.more.to_u8())
+    while at < end {
+        let next = std.num.min(at + 255, end)
+        n += count_bytes(bytes[at..next], first, more).to_u64()
+        at = next
+    }
+    n
+}
+
+/// Counts at most 255 bytes from `first` on, and `more` after that.
+@inline
+@overflow(wrap)
+priv fn count_bytes(bytes: [u8], first: u8, more: u8) -> u8 {
+    let n: u8 = 0
+    for b in bytes { n += if b - first <= more { 1 } else { 0 } }
+    n
+}
+
+@overflow(wrap)
+priv fn count_between(bytes: [u8], at: u64, width: u64, range: CodeRange, len: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..len { n += if packed_number(bytes, at, width, k) - range.first <= range.more { 1 } else { 0 } }
+    n
+}
+
+/// Adds the slots from `from` up to `to` whose number in a strip is in a range.
+@overflow(wrap)
+priv fn pick_codes(row: HeldRow, range: CodeRange, from: u64, to: u64, mut slots: Vec<u32>) {
+    if range.is_empty { return }
+    let s: view Strip = row.block.strips[range.strip]
+    let bytes = row.bytes.view_of()
+    let len = slots.len()
+    for _ in from..to { slots.push(0) }
+    let into = slots.items.slice_mut(len, len + to - from)
+    let n: u64 = 0
+    for k in from..to {
+        into[n] = k.to_u32()
+        n += if packed_number(bytes, s.at, s.width, k) - range.first <= range.more { 1 } else { 0 }
+    }
+    slots.truncate(len + n)
+}
