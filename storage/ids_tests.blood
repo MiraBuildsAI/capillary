@@ -111,3 +111,24 @@ test "ids that start the same are sorted by the rest" {
         assert g.labelled("T")? == sorted
     }
 }
+
+test "an id in a list that it doesn't belong to stops a change instead of getting lost" {
+    provide { std.sys.MemFs } {
+        let g = open_sized("/g", Sizes { list_ids: 1 })?
+        defer g.close_quiet()
+        for i in 0..12 { g.put("n$i", "T")? }
+        g.sizes.list_ids = 100
+        for i in 12..100 { g.put("n$i", "T")? }
+        // Every list says what the one before it said, and has the right sum for that.
+        let lists: Vec<kv.Entry> = []
+        for r in every_record(g)? { if r.key[0] == 'h' { lists.push(r.clone()) } }
+        assert lists.len() == 12
+        for i in 0..12 {
+            let row = lists[(i + 11) % 12].value.clone()
+            g.db.put(lists[i].key, sealed_as(lists[i].key, row[..row.len() - SEAL]))?
+        }
+        let before = [r.value.clone() for r in every_record(g)?]
+        for i in 0..12 { assert error_of(try g.put("new$i", "T")) is .Some(.Damaged { what: "id" }) }
+        assert [r.value.clone() for r in every_record(g)?] == before
+    }
+}
