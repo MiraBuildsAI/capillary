@@ -35,11 +35,15 @@ priv fn draw_new_id(mut t: std.Tape, mut cast: Cast) -> str {
     id
 }
 
-/// What each name stands for in one row.
-priv struct Bindings { priv nodes: Map<str, str>, priv links: Map<str, (str, str, str)> }
+/// One link, and how many with the same ends, kind and number the text had deleted when it was found or made.
+@derive(Eq)
+priv struct Tie { priv from: str, priv kind: str, priv to: str, priv number: u64, priv deleted: u64 }
 
-/// The model while a text changes it.
-priv struct Slate { priv m: Model, priv gone: Vec<str> }
+/// What each name stands for in one row.
+priv struct Bindings { priv nodes: Map<str, str>, priv links: Map<str, Tie> }
+
+/// The model while a text changes it, with the nodes and links that it deleted.
+priv struct Slate { priv m: Model, priv gone: Vec<str>, priv cut: Vec<Link> }
 
 priv fn draw_few_props(mut t: std.Tape, p: Palette) -> Vec<Prop> {
     let out: Vec<Prop> = []
@@ -195,27 +199,36 @@ priv fn deed_text(mut t: std.Tape, mut pen: Pen, deed: Deed) -> str {
 
 priv fn known_id(b: Bindings, name: str) -> str { b.nodes.lookup(name) ?? "" }
 
-/// Notes what the new names in a chain stand for.
-priv fn bind(mut b: Bindings, chain: Chain) {
-    for dot in chain.dots { if !dot.id.is_empty() { b.nodes.insert(dot.name.clone(), dot.id.clone()) } }
-    for i in 0..chain.bonds.len() {
-        let (a, z) = (known_id(b, chain.dots[i].name), known_id(b, chain.dots[i + 1].name))
-        b.links.insert(chain.bonds[i].name.clone(), if chain.bonds[i].back { (z, chain.bonds[i].kind.clone(), a) } else { (a, chain.bonds[i].kind.clone(), z) })
-    }
+/// Notes what the new names of nodes in a chain stand for.
+priv fn bind(mut b: Bindings, chain: Chain) { for dot in chain.dots { if !dot.id.is_empty() { b.nodes.insert(dot.name.clone(), dot.id.clone()) } } }
+
+/// The link that a bond in a chain draws, without its number.
+priv fn drawn_link(b: Bindings, chain: Chain, i: u64) -> Link {
+    let bond = chain.bonds[i].clone()
+    let (a, z) = (known_id(b, chain.dots[i].name), known_id(b, chain.dots[i + 1].name))
+    if bond.back { std.mem.swap(mut a, mut z) }
+    Link { from: a, kind: bond.kind, to: z, props: bond.props }
 }
 
-priv fn link_in(m: Model, key: (str, str, str)) -> Option<Link> {
-    for l in m.links { if l.from == key.0 && l.kind == key.1 && l.to == key.2 { return .Some(l.clone()) } }
-    .None
+priv fn same_ends(a: Link, b: Link) -> bool { a.from == b.from && a.kind == b.kind && a.to == b.to }
+
+priv fn tie_to(s: Slate, l: Link) -> Tie {
+    let deleted: u64 = 0
+    for other in s.cut { if same_ends(other, l) && other.number == l.number { deleted += 1 } }
+    Tie { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), number: l.number, deleted }
 }
 
-priv fn cut_link(mut m: Model, key: (str, str, str)) {
+/// Where the model has this link, if it's still there.
+priv fn place_in_model(s: Slate, tie: Tie) -> Option<u64> { s.m.links.find_index({ l => tie_to(s, l) == tie }) }
+
+priv fn cut_links(mut s: Slate, goes: |Link| -> bool) {
     let kept: Vec<Link> = []
-    for l in m.links { if !(l.from == key.0 && l.kind == key.1 && l.to == key.2) { kept.push(l.clone()) } }
-    m.links = kept
+    for l in s.m.links { if goes(l) { s.cut.push(l.clone()) } else { kept.push(l.clone()) } }
+    s.m.links = kept
 }
 
-priv fn make_chain(mut s: Slate, b: Bindings, chain: Chain) -> bool {
+/// Makes everything in a chain that has an id or is a link.
+priv fn make_chain(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, chain: Chain, is_merge: bool) -> bool {
     for dot in chain.dots {
         let id = known_id(b, dot.name)
         if dot.id.is_empty() {
@@ -225,12 +238,30 @@ priv fn make_chain(mut s: Slate, b: Bindings, chain: Chain) -> bool {
             s.m.nodes.insert(id.clone(), Node { id: id.clone(), labels: dot.labels.clone(), props: dot.props.clone() })
         }
     }
-    for bond in chain.bonds {
-        let key = b.links.lookup(bond.name) ?? ("", "", "")
-        if link_in(s.m, key) is .Some(_) { return false }
-        s.m.links.push(Link { from: key.0.clone(), kind: key.1.clone(), to: key.2.clone(), props: bond.props.clone() })
+    // `MERGE` never makes something for the second time that is in the graph already.
+    if is_merge { for i in 0..chain.bonds.len() { if fitting(steps, s, drawn_link(b, chain, i)) is .Some(_) { return false } } }
+    for i in 0..chain.bonds.len() {
+        let l = drawn_link(b, chain, i)
+        for other in s.m.links {
+            if !same_ends(other, l) || other.number < l.number { continue }
+            if other.number == MAX_NUMBER { return false }
+            l.number = other.number + 1
+        }
+        b.links.insert(chain.bonds[i].name.clone(), tie_to(s, l))
+        s.m.links.push(move l)
     }
     true
+}
+
+/// The link with the lowest number that has the same ends, the same kind, and all of these properties.
+priv fn fitting(steps: [Vec<Value>], s: Slate, want: Link) -> Option<Link> {
+    let best: Option<Link> = .None
+    for l in s.m.links {
+        if !same_ends(l, want) || !has_all(steps, l.props, want.props) { continue }
+        if best is .Some(other) && other.number < l.number { continue }
+        best = .Some(l.clone())
+    }
+    best
 }
 
 priv fn has_all(steps: [Vec<Value>], have: [Prop], want: [Prop]) -> bool {
@@ -241,15 +272,16 @@ priv fn has_all(steps: [Vec<Value>], have: [Prop], want: [Prop]) -> bool {
     true
 }
 
-priv fn is_chain_there(steps: [Vec<Value>], s: Slate, b: Bindings, chain: Chain) -> bool {
+/// Whether all of a chain is there. If so, it notes which links those are.
+priv fn is_chain_there(steps: [Vec<Value>], s: Slate, mut b: Bindings, chain: Chain) -> bool {
     for dot in chain.dots {
         let .Some(n) = s.m.nodes.lookup(known_id(b, dot.name)) else { return false }
         for label in dot.labels { if !n.labels.contains(label) { return false } }
         if !has_all(steps, n.props, dot.props) { return false }
     }
-    for bond in chain.bonds {
-        let .Some(l) = link_in(s.m, b.links.lookup(bond.name) ?? ("", "", "")) else { return false }
-        if !has_all(steps, l.props, bond.props) { return false }
+    for i in 0..chain.bonds.len() {
+        let .Some(l) = fitting(steps, s, drawn_link(b, chain, i)) else { return false }
+        b.links.insert(chain.bonds[i].name.clone(), tie_to(s, l))
     }
     true
 }
@@ -282,12 +314,12 @@ priv fn tweak_thing(mut props: Vec<Prop>, mut all: Vec<str>, tweak: Tweak) {
 
 priv fn do_tweak(mut s: Slate, b: Bindings, tweak: Tweak) -> bool {
     let name = match tweak { .Prop { name, .. } | .Props { name, .. } | .Labels { name, .. } => name.clone() }
-    if b.links.lookup(name) is .Some(key) {
-        let .Some(l) = link_in(s.m, key) else { return false }
+    if b.links.lookup(name) is .Some(tie) {
+        let .Some(at) = place_in_model(s, tie) else { return false }
+        let l = s.m.links[at].clone()
         let none: Vec<str> = []
         tweak_thing(mut l.props, mut none, tweak)
-        cut_link(mut s.m, key)
-        s.m.links.push(l)
+        s.m.links[at] = l
         return true
     }
     let .Some(n) = s.m.nodes.lookup(known_id(b, name)) else { return false }
@@ -300,23 +332,27 @@ priv fn do_deed(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, deed: Deed) 
     match deed {
         .Create(chains) => for chain in chains {
             bind(mut b, chain)
-            if !make_chain(mut s, b, chain) { return false }
+            if !make_chain(steps, mut s, mut b, chain, false) { return false }
         }
         .Merge { chain, made, found } => {
             bind(mut b, chain)
-            let is_there = is_chain_there(steps, s, b, chain)
-            if !is_there && !make_chain(mut s, b, chain) { return false }
+            let is_there = is_chain_there(steps, s, mut b, chain)
+            if !is_there && !make_chain(steps, mut s, mut b, chain, true) { return false }
             for tweak in (if is_there { found } else { made }) { if !do_tweak(mut s, b, tweak) { return false } }
         }
         .Set { tweaks, .. } => for tweak in tweaks { if !do_tweak(mut s, b, tweak) { return false } }
         .Delete { names, detach } => for name in names {
-            if b.links.lookup(name) is .Some(key) { cut_link(mut s.m, key); continue }
+            if b.links.lookup(name) is .Some(tie) {
+                if place_in_model(s, tie) is .Some(at) {
+                    let gone = s.m.links[at].clone()
+                    cut_links(mut s, { l => l == gone })
+                }
+                continue
+            }
             let id = known_id(b, name)
             if s.m.nodes.remove(id) is .Some(_) { s.gone.push(id.clone()) }
             if !detach { continue }
-            let kept: Vec<Link> = []
-            for l in s.m.links { if l.from != id && l.to != id { kept.push(l.clone()) } }
-            s.m.links = kept
+            cut_links(mut s, { l => l.from == id || l.to == id })
         }
     }
     true
@@ -324,7 +360,7 @@ priv fn do_deed(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, deed: Deed) 
 
 /// The model after the whole text, or `.None` when it has to fail.
 priv fn do_all(steps: [Vec<Value>], m: Model, rows: [Bindings], deeds: [Deed]) -> Option<Model> {
-    let s = Slate { m: m.clone(), gone: [] }
+    let s = Slate { m: m.clone(), gone: [], cut: [] }
     let all: Vec<Bindings> = rows.to_vec()
     for deed in deeds {
         for i in 0..all.len() {
@@ -381,6 +417,8 @@ priv fn needs_order(deeds: [Deed]) -> bool {
     deeds.any { deed =>
         match deed {
             .Merge { .. } => true
+            // The numbers can depend on which one is made first.
+            .Create(chains) => chains.fold(0u64) { n, chain => n + chain.bonds.len() } > 1
             .Set { tweaks, .. } => tweaks.len() > 1
             _ => false
         }
@@ -426,9 +464,9 @@ priv fn draw_writing(mut t: std.Tape, p: Palette, o: Oracle, mut pen: Pen) -> (s
     (text, Wanted { outcomes: [do_all(o.steps, o.m, order, deeds) for order in orders_of(rows)], is_all: rows.len() < 5 })
 }
 
-priv fn links_of(trail: Trail) -> Map<str, (str, str, str)> {
-    let out: Map<str, (str, str, str)> = Map.new()
-    trail.links.for_each { name, l => out.insert(name.clone(), (l.from.clone(), l.kind.clone(), l.to.clone())) }
+priv fn links_of(trail: Trail) -> Map<str, Tie> {
+    let out: Map<str, Tie> = Map.new()
+    trail.links.for_each { name, l => out.insert(name.clone(), Tie { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), number: l.number, deleted: 0 }) }
     out
 }
 

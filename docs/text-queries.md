@@ -241,7 +241,7 @@ Names with other characters need backticks, like `` p.`first name` ``. Comments 
 
 ## Answers
 
-Each part after `RETURN` is a column. `AS` gives it a name. `id`, `labels` and `type` give the id and the labels of a node, and the kind of a link.
+Each part after `RETURN` is a column. `AS` gives it a name. `id`, `labels` and `type` give the id and the labels of a node, and the kind of a link. `number` tells links of one kind apart that go from one node to the same other one.
 
 ```cypher
 MATCH (a:Admin)-[r]-(b) RETURN id(a) AS admin, labels(a), type(r), id(b), id(startNode(r)), id(endNode(r))
@@ -370,6 +370,29 @@ MATCH (a {id: 'omar'}) MERGE (b:Company {id: 'acme'}) MERGE (a)-[:works_at]->(b)
 ```text
 connect (omar)-[:works_at]->(acme)
 ```
+
+`CREATE` always makes a new link, also when there's one of this kind already. So the graph can hold what happens again and again, like calls:
+
+```cypher
+MATCH (a {id: 'sara'})-[:knows]->(b {id: 'ali'}) CREATE (a)-[:called {on: date('2024-05-01')}]->(b), (a)-[:called {on: date('2024-05-03')}]->(b)
+```
+
+```text
+connect (sara)-[:called {on: 2024-05-01}]->(ali)
+connect (sara)-[:called number 1 {on: 2024-05-03}]->(ali)
+```
+
+`MERGE` makes a link only when none of this kind has these properties. When several do, it takes the one with the lowest number.
+
+```cypher
+MATCH (a {id: 'sara'})-[:knows]->(b {id: 'ali'}) MERGE (a)-[r:knows {since: 2019}]->(b) SET r.close = true
+```
+
+```text
+connect (sara)-[:knows {since: 2019, close: true}]->(ali)
+```
+
+After a `MATCH`, `CREATE` makes a link for each way that was found, and there can be many ways between the same two nodes. `MERGE` makes one for all of them.
 
 `SET` changes properties and adds labels. `= null` takes a property away. `=` with curly brackets replaces every property, and `+=` keeps the ones that it doesn't name.
 
@@ -505,12 +528,12 @@ Every node has a text as its id. `n.id`, `id(n)` and `{id: '...'}` all mean that
 
 A graph can also hold a property that is called `id`, from a file or from Blood code. While some node has one, a question with `n.id` could mean either. It's refused then, with the advice to write `id(n)`. A text can't read or change that property. `SET n = {...}` would take it away, so it's refused for a node that has one, and `SET n += {...}` works.
 
-Links have no id. There can be one link of each kind from one node to another. If a link has a property that is called `id`, then `r.id` is that one, like any other property.
+Links have no id. Several links of one kind can go from one node to the same other one, and then they have different numbers. The first one has 0, and each new one has one more than the highest that is there. `number(r)` gives the number of a link after `RETURN`. If a link has a property that is called `id`, then `r.id` is that one, like any other property.
 
 ## What is different from Neo4j
 
 - Every new node needs an id, in the text or as a parameter.
-- There can be only one link of a kind from one node to another. A second `CREATE` of it fails.
+- `MERGE` fails when only a part of its pattern is there. Neo4j makes all of it then, also what is there already.
 - A question can go over the same link twice. In `(a)-[:knows]-(b)-[:knows]-(c)`, `c` can be `a` again.
 - `*1..3` gives each node that it reaches once, and not once for every way.
 - `id(n)` is a text, and not a number.

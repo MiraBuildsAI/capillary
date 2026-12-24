@@ -6,7 +6,14 @@ priv struct Draft {
     priv nodes: Vec<DraftNode> = []
     priv node_at: Map<str, u64> = Map.new()
     priv links: Vec<DraftLink> = []
+    /// Where the links are that the graph has.
     priv link_at: Map<str, u64> = Map.new()
+    /// For links that the text deleted, the last one that it made with the same number.
+    priv again: Map<u64, u64> = Map.new()
+    priv pairs: Vec<Pair> = []
+    priv pair_at: Map<str, u64> = Map.new()
+    /// The links that `CREATE` and `MERGE` led to, one after the other, for each row and thing that needs them later.
+    priv made: Map<(u64, u64), Vec<u64>> = Map.new()
     /// The nodes that `DELETE` took away without `DETACH`, and where the text says so.
     priv doomed: Vec<(u64, u64)> = []
     /// What is counted before it's done.
@@ -30,7 +37,23 @@ priv struct DraftNode {
     priv links: Vec<u64> = []
 }
 
-priv struct DraftLink { priv was: Option<Link>, priv now: Option<Link>, priv at: u64 = 0 }
+priv struct DraftLink { priv number: u64, priv was: Option<Link>, priv now: Option<Link>, priv at: u64 = 0 }
+
+/// All links of one kind from one node to another.
+priv struct Pair {
+    /// Any of them, when the graph has both nodes and the kind.
+    priv stored: Option<LinkRef>
+    /// Those that the text made. The numbers of all that are still there go up.
+    priv made: Vec<u64> = []
+    /// The highest number in the graph that the text didn't delete, once somebody asked for it.
+    priv last: Option<u64> = .None
+    priv has_last: bool = false
+}
+
+/// Names can't have a zero byte in them.
+priv fn pair_key(from: str, kind: str, to: str) -> str { "$from\0$kind\0$to" }
+
+priv fn link_key(from: str, kind: str, to: str, number: u64) -> str { "$from\0$kind\0$to\0$number" }
 
 /// Finds the node in the draft, or reads it from the graph.
 priv fn draft_node(mut g: Graph, mut d: Draft, id: str) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -43,22 +66,118 @@ priv fn draft_node(mut g: Graph, mut d: Draft, id: str) -> u64 needs { std.sys.F
     d.nodes.len() - 1
 }
 
-/// The same for a link. A link that was there is gone when one of its ends was detached.
-priv fn draft_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str) -> u64 needs { std.sys.Fs } fails { Error } {
-    // Names can't have a zero byte in them.
-    let key = "$from\0$kind\0$to"
-    if d.link_at.lookup_str(key) is .Some(i) { return i }
-    let (a, b) = (draft_node(mut g, mut d, from)?, draft_node(mut g, mut d, to)?)
-    let was = g.link(from, kind, to)?
+/// The same for a link that `MATCH` found.
+priv fn draft_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str, number: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if d.link_at.lookup_str(link_key(from, kind, to, number)) is .Some(i) { return i }
+    let was = g.link(from, kind, to, number)? ?? fail damaged("link")
+    add_stored(mut g, mut d, move was)?
+}
+
+/// Adds a link that the graph has. It's gone when one of its ends was detached.
+priv fn add_stored(mut g: Graph, mut d: Draft, move was: Link) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (a, b) = (draft_node(mut g, mut d, was.from)?, draft_node(mut g, mut d, was.to)?)
     let i = d.links.len()
-    let held: u64 = if was is .Some(l) { link_room(l) } else { 0 }
-    hold(mut d.work, DRAFT_ROOM + key.len() + 2 * held)?
-    d.links.push(DraftLink { was: was.clone(), now: move was })
+    let key = link_key(was.from, was.kind, was.to, was.number)
+    hold(mut d.work, DRAFT_ROOM + key.len() + 2 * link_room(was))?
+    d.links.push(DraftLink { number: was.number, was: .Some(was.clone()), now: .Some(move was) })
     if d.nodes[a].detached || d.nodes[b].detached { drop_link(mut d, i) }
     d.link_at.insert(key, i)
     d.nodes[a].links.push(i)
     if a != b { d.nodes[b].links.push(i) }
     i
+}
+
+/// Finds out what is known about these links.
+priv fn draft_pair(mut g: Graph, mut d: Draft, from: str, kind: str, to: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let key = pair_key(from, kind, to)
+    if d.pair_at.lookup_str(key) is .Some(i) { return i }
+    hold(mut d.work, PAIR_ROOM + key.len())?
+    let stored: Option<LinkRef> = .None
+    if find_kind(g, kind) is .Some(k) && find_node(mut g, from)? is .Some(a) && find_node(mut g, to)? is .Some(b) { stored = .Some(LinkRef { from: a, kind: k, to: b, number: 0 }) }
+    d.pair_at.insert(key, d.pairs.len())
+    d.pairs.push(Pair { stored })
+    d.pairs.len() - 1
+}
+
+/// Makes one more link, with the first number after all others of its kind between these two. Returns `.None` when there's
+/// no such number.
+priv fn add_made(mut g: Graph, mut d: Draft, move link: Link, at: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let pair = draft_pair(mut g, mut d, link.from, link.kind, link.to)?
+    if last_of(mut g, mut d, pair, link)? is .Some(last) {
+        if last >= MAX_NUMBER { return .None }
+        link.number = last + 1
+    }
+    let (a, b) = (draft_node(mut g, mut d, link.from)?, draft_node(mut g, mut d, link.to)?)
+    hold(mut d.work, DRAFT_ROOM + link_room(link))?
+    let i = d.links.len()
+    let was: Option<Link> = .None
+    if d.link_at.lookup_str(link_key(link.from, link.kind, link.to, link.number)) is .Some(old) {
+        // The graph has one with this number, so this is only a change of that one.
+        std.mem.swap(mut was, mut d.links[d.again.lookup(old) ?? old].was)
+        d.again.insert(old, i)
+    }
+    d.links.push(DraftLink { number: link.number, was, now: .Some(move link), at })
+    d.pairs[pair].made.push(i)
+    d.nodes[a].links.push(i)
+    if a != b { d.nodes[b].links.push(i) }
+    .Some(i)
+}
+
+/// The highest number of all links that are there now and have the same ends and the same kind as this one.
+priv fn last_of(mut g: Graph, mut d: Draft, pair: u64, like: Link) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    loop {
+        let i = d.pairs[pair].made.pop() ?? break
+        if d.links[i].now is .None { continue }
+        d.pairs[pair].made.push(i)
+        return .Some(d.links[i].number)
+    }
+    let .Some(l) = d.pairs[pair].stored else { return .None }
+    let below = MAX_NUMBER + 1
+    loop {
+        if !d.pairs[pair].has_last {
+            d.pairs[pair].last = last_number(mut g, l.from, l.kind, l.to, below)?
+            d.pairs[pair].has_last = true
+        }
+        let .Some(last) = d.pairs[pair].last else { return .None }
+        let is_gone = d.link_at.lookup_str(link_key(like.from, like.kind, like.to, last)) is .Some(i) && d.links[i].now is .None
+        if !is_gone { return .Some(last) }
+        count_work(mut d.work, 1)?
+        below = last
+        d.pairs[pair].has_last = false
+    }
+}
+
+/// The link with the lowest number that has all of these properties.
+priv fn fitting_link(mut g: Graph, mut d: Draft, from: str, kind: str, to: str, props: [Prop]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let pair = draft_pair(mut g, mut d, from, kind, to)?
+    if d.pairs[pair].stored is .Some(l) {
+        let some = Between {}
+        let next: u64 = 0
+        loop {
+            read_between(mut g, l.from, l.kind, l.to, next, mut some)?
+            if some.numbers.is_empty() { break }
+            for i in 0..some.numbers.len() {
+                let number = some.numbers[i]
+                if d.link_at.lookup_str(link_key(from, kind, to, number)) is .Some(at) {
+                    if fits(mut d.work, d.links[at].now, props)? { return .Some(at) }
+                    continue
+                }
+                let link = Option<Link>.Some(Link { from: from.clone(), kind: kind.clone(), to: to.clone(), props: link_props(record(some.props, i))?, number })
+                if fits(mut d.work, link, props)? && link is .Some(found) { return .Some(add_stored(mut g, mut d, found.clone())?) }
+            }
+            next = some.numbers[some.numbers.len() - 1] + 1
+        }
+    }
+    // These have higher numbers.
+    for i in d.pairs[pair].made { if fits(mut d.work, d.links[i].now, props)? { return .Some(i) } }
+    .None
+}
+
+/// Whether the link is there and has all of these properties.
+priv fn fits(mut w: Work, link: Option<Link>, props: [Prop]) -> bool fails { Error } {
+    let .Some(l) = link else { return false }
+    count_work(mut w, (1 + props.len) * work_for_each(l.props.len()))?
+    has_props(l.props, props)?
 }
 
 /// Deletes a node, and with `detach` its links too. Deleting it again does nothing.
@@ -125,7 +244,7 @@ priv fn has_more_links(mut g: Graph, d: Draft, node: DraftNode) -> bool needs { 
                 let other = id_of(mut g, links.others[i])?
                 if d.node_at.lookup_str(other) is .Some(at) && d.nodes[at].detached { continue }
                 let kind = kind_name(g, links.kinds[i])?
-                let key = if back { "$other\0$kind\0${was.id}" } else { "${was.id}\0$kind\0$other" }
+                let key = if back { link_key(other, kind, was.id, links.numbers[i]) } else { link_key(was.id, kind, other, links.numbers[i]) }
                 if d.link_at.lookup_str(key) is .Some(at) && d.links[at].now is .None { continue }
                 return true
             }
@@ -149,7 +268,7 @@ priv fn changes_in(move d: Draft, text: str) -> Vec<Change> fails { Error, TextE
         // A link goes together with the nodes at its ends.
         if link.was is .Some(was) && link.now is .None && is_kept(d, was.from) && is_kept(d, was.to) {
             hold(mut d.work, CHANGE_ROOM + was.from.len() + was.kind.len() + was.to.len())?
-            cut.push(.Disconnect { from: was.from.clone(), kind: was.kind.clone(), to: was.to.clone() })
+            cut.push(.Disconnect { from: was.from.clone(), kind: was.kind.clone(), to: was.to.clone(), number: was.number })
         }
     }
     // What is new moves out of the draft, so that nothing long is there once more.

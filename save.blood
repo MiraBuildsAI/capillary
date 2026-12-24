@@ -59,14 +59,20 @@ pub fn Graph.save_nodes(mut g: Graph, path: str) needs { std.sys.Fs } fails { Er
     finish_file(move file, path, out)?
 }
 
-/// Saves the links to a CSV file, with one column for each property.
+/// Saves the links to a CSV file, with one column for each property. There's a column `number` when some link has one that
+/// isn't 0.
 pub fn Graph.save_links(mut g: Graph, path: str) needs { std.sys.Fs } fails { Error } {
     let names: Set<str> = Set.new()
-    each_link(mut g, { l => note_columns(mut names, l.props); .Ok(()) })?
+    let has_numbers: bool = false
+    each_link(mut g, { l =>
+        note_columns(mut names, l.props)
+        has_numbers = has_numbers || l.number > 0
+        .Ok(())
+    })?
     let columns = Columns.new(names)
     let file = create(path)?
     let out = std.bytes.Bytes.new()
-    out.push_str("from,kind,to")
+    out.push_str(if has_numbers { "from,kind,to,number" } else { "from,kind,to" })
     columns.write_names(mut out)
     try {
         each_link(mut g, { l => try {
@@ -75,6 +81,8 @@ pub fn Graph.save_links(mut g: Graph, path: str) needs { std.sys.Fs } fails { Er
             csv_cell(mut out, l.kind)
             out.push_byte(',')
             csv_cell(mut out, l.to)
+            if has_numbers { out.push_byte(',') }
+            if l.number > 0 { out.push_u64(l.number) }
             columns.write_row(mut out, l.props)
             write_ready(file, path, mut out)?
         } })?
@@ -151,7 +159,7 @@ priv fn visit_links(mut g: Graph, mut found: SavedLinks, visit: Link -> Result<(
         let l = found.links[i]
         props.clear()
         if found.is_far[i] { fill_link(mut g, l, record(found.raw, i), mut key, mut props)? } else { props.push_bytes(record(found.raw, i)) }
-        visit(Link { from: text_of(name_at(from, i)?)?, kind: kind_name(g, l.kind)?, to: text_of(name_at(to, i)?)?, props: link_props(props.view_of())? })?
+        visit(Link { from: text_of(name_at(from, i)?)?, kind: kind_name(g, l.kind)?, to: text_of(name_at(to, i)?)?, props: link_props(props.view_of())?, number: l.number })?
     }
     found.links.clear()
     clear_records(mut found.raw)
@@ -211,6 +219,10 @@ priv fn json_link(mut out: std.bytes.Bytes, l: Link) {
     std.json.push_str(mut out, l.kind)
     out.push_str(",\"to\":")
     std.json.push_str(mut out, l.to)
+    if l.number > 0 {
+        out.push_str(",\"number\":")
+        out.push_u64(l.number)
+    }
     json_props(mut out, l.props)
     out.push_str("}\n")
 }
@@ -276,6 +288,7 @@ priv fn column_name(c: CsvColumn) -> str {
         .From => "from"
         .Kind => "kind"
         .To => "to"
+        .Number => "number"
         .Prop { name, kind } => prop_column_name(name, kind)
     }
 }
@@ -289,7 +302,7 @@ priv fn prop_column_name(name: str, kind: Kind) -> str {
         .List => "$name:list"
         .Text => {
             let taken = match name {
-                "id" | "labels" | "from" | "kind" | "to" => true
+                "id" | "labels" | "from" | "kind" | "to" | "number" => true
                 _ => false
             }
             if taken || name.contains(":") { "$name:text" } else { name.clone() }

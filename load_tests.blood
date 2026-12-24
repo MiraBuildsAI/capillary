@@ -77,6 +77,30 @@ test "loads nodes and links from CSV" {
     }
 }
 
+test "loads several links of one kind, and saves their numbers" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "a" }), .Put(Node { id: "b" })])?
+        put_file("/l", "from,kind,to,number,number:text\na,k,b,2,two\na,k,b,,\na,k,b,2,\na,k,b,$MAX_NUMBER,\n")?
+        assert g.load_links("/l")? == Loaded { nodes: 0, links: 4 }
+        assert g.targets("a", "k")? == ["b", "b", "b"] && g.sources("b", "k")? == ["a", "a", "a"]
+        g.save_links("/out")?
+        assert std.sys.Fs.read_text("/out")? == "from,kind,to,number\na,k,b,\na,k,b,2\na,k,b,$MAX_NUMBER\n"
+        g.save_json("/j")?
+        assert std.sys.Fs.read_text("/j")? == "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"from\":\"a\",\"kind\":\"k\",\"to\":\"b\"}\n{\"from\":\"a\",\"kind\":\"k\",\"to\":\"b\",\"number\":2}\n{\"from\":\"a\",\"kind\":\"k\",\"to\":\"b\",\"number\":$MAX_NUMBER}\n"
+        // The number says which link gets these properties.
+        put_file("/more", "{\"from\":\"a\",\"kind\":\"k\",\"to\":\"b\",\"number\":2,\"props\":{\"number\":7}}\n{\"number\" : 0 , \"from\":\"a\",\"kind\":\"k\",\"to\":\"b\"}")?
+        assert g.load_json("/more")? == Loaded { nodes: 0, links: 2 }
+        assert g.targets("a", "k")?.len() == 3
+        assert g.link("a", "k", "b", 2)? == .Some(Link { from: "a", kind: "k", to: "b", props: [Prop { name: "number", value: .Int(7) }], number: 2 })
+        // Without any number but 0 there's no column for it.
+        g.apply_all([.Disconnect { from: "a", kind: "k", to: "b", number: 2 }, .Disconnect { from: "a", kind: "k", to: "b", number: MAX_NUMBER }])?
+        g.save_links("/out")?
+        assert std.sys.Fs.read_text("/out")? == "from,kind,to\na,k,b\n"
+    }
+}
+
 @derive(Copy)
 priv enum Format { Json, Nodes, Links }
 
@@ -151,6 +175,16 @@ test "says which line is wrong, and why" {
             (.Nodes, "", 1, "no line with column names")
             (.Links, "from,to\na,b", 1, "\"from\", \"kind\"")
             (.Links, "from,kind,to\nq,k,q", 2, "NoSuchNode")
+            (.Links, "from,kind,to,number\nq,k,q,-1", 2, "\"number\" has to be a whole number from 0 to 9223372036854775807")
+            (.Links, "from,kind,to,number\nq,k,q,9223372036854775808", 2, "\"number\" has to be")
+            (.Links, "from,kind,to,number,number\nq,k,q,1,1", 1, "Repeated")
+            (.Nodes, "id,number\na,1\nb", 3, "1 cells")
+            (.Json, "{\"id\":\"b\",\"number\":1}", 1, "a node has")
+            (.Json, "{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\",\"number\":1.5}", 1, "\"number\" has to be a whole number")
+            (.Json, "{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\",\"number\":-1}", 1, "\"number\" has to be a whole number")
+            (.Json, "{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\",\"number\":\"1\"}", 1, "\"number\" has to be a whole number")
+            (.Json, "{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\",\"number\":9223372036854775808}", 1, "\"number\" has to be a whole number")
+            (.Json, "{\"from\":\"q\",\"kind\":\"k\",\"to\":\"q\",\"number\":1,\"number\":1}", 1, "Repeated")
         ]
         let wrong: Vec<str> = []
         for (way, text, line, why) in bad {
@@ -345,8 +379,8 @@ priv fn holds(mut g: Graph, nodes: [Node], links: [Link], csv: bool) -> bool nee
         for kind in odd() { ends += g.targets(n.id, kind)?.len() + g.sources(n.id, kind)?.len() }
     }
     for l in links {
-        let want = Link { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), props: if csv { as_columns(l.props) } else { l.props.clone() } }
-        if g.link(l.from, l.kind, l.to)? != .Some(want) { return false }
+        let want = Link { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), props: if csv { as_columns(l.props) } else { l.props.clone() }, number: l.number }
+        if g.link(l.from, l.kind, l.to, l.number)? != .Some(want) { return false }
     }
     ends == links.len * 2
 }
@@ -362,9 +396,12 @@ priv fn there_and_back(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Err
         nodes.push(move n)
     }
     let links: Vec<Link> = []
+    let has_numbers = t.bool()
     for _ in 0..t.pick(10) {
-        let l = Link { from: choose(mut t, odd()), kind: choose(mut t, odd()), to: choose(mut t, odd()), props: odd_props(mut t) }
-        if links.any({ m => m.from == l.from && m.kind == l.kind && m.to == l.to }) { continue }
+        let l = Link { from: choose(mut t, odd()), kind: choose(mut t, odd()), to: choose(mut t, odd()), props: odd_props(mut t), number: if has_numbers { draw_which(mut t) } else { 0 } }
+        // Often another one of a kind between the same two.
+        if has_numbers && !links.is_empty() && t.bool() { l = Link { from: links[0].from.clone(), kind: links[0].kind.clone(), to: links[0].to.clone(), props: move l.props, number: l.number } }
+        if links.any({ m => m.from == l.from && m.kind == l.kind && m.to == l.to && m.number == l.number }) { continue }
         changes.push(.Connect(l.clone()))
         links.push(move l)
     }
@@ -408,6 +445,11 @@ priv fn loose_line(mut t: std.Tape, l: Link) -> std.bytes.Bytes {
     }
     let props = std.bytes.Bytes.new()
     json_props(mut props, l.props)
+    if l.number > 0 || t.pick(8) == 0 {
+        let part = std.bytes.Bytes.new()
+        part.push_str("\"number\"${choose(mut t, ["", " "])}:${choose(mut t, ["", " "])}${l.number}${choose(mut t, ["", "", " "])}")
+        parts.push(move part)
+    }
     // It starts with a comma.
     if !props.is_empty() {
         props.consume(1)
@@ -445,7 +487,7 @@ priv fn simple_name(mut t: std.Tape) -> str { if t.pick(12) == 0 { choose(mut t,
 
 /// Whether [[read_link_row]] says the same as [[json_row]], which is slower and careful.
 priv fn reads_the_same(mut t: std.Tape, mut short: u64) -> bool {
-    let l = Link { from: simple_name(mut t), kind: simple_name(mut t), to: simple_name(mut t) }
+    let l = Link { from: simple_name(mut t), kind: simple_name(mut t), to: simple_name(mut t), number: draw_which(mut t) }
     if t.pick(4) == 0 { l.props = odd_props(mut t) }
     for _ in 0..t.pick(4) {
         let p = Prop { name: simple_name(mut t), value: if t.pick(3) == 0 { .Text(simple_name(mut t)) } else { odd_value(mut t) } }
@@ -456,13 +498,16 @@ priv fn reads_the_same(mut t: std.Tape, mut short: u64) -> bool {
     if !is_whole { for _ in 0..=t.pick(3) { if !line.is_empty() { line = spoil(mut t, line.view_of()) } } }
     let row = LinkRow {}
     let text = line.view_of()
-    if !read_link_row(text, mut row) { return !is_whole || std.bytes.find_byte(text, 0, text.len, '\\') < text.len }
+    if !read_link_row(text, mut row) {
+        // Numbers with more than 18 digits are for the careful one too.
+        return !is_whole || l.number == MAX_NUMBER || std.bytes.find_byte(text, 0, text.len, '\\') < text.len
+    }
     short += 1
     let .Ok(.Some(.Connect(same))) = try json_row(text) else { return false }
-    if is_whole && same != l || (try check_link(same.from, same.kind, same.to)).is_err() || (try check_props(same.props)).is_err() { return false }
+    if is_whole && same != l || (try check_link(same.from, same.kind, same.to, same.number)).is_err() || (try check_props(same.props)).is_err() { return false }
     let props = std.bytes.Bytes.new()
     push_props(mut props, same.props)
-    std.bytes.eq(props, row.props) && std.bytes.eq(text[row.from.from..row.from.to], same.from) && std.bytes.eq(text[row.kind.from..row.kind.to], same.kind) && std.bytes.eq(text[row.to.from..row.to.to], same.to)
+    row.number == same.number && std.bytes.eq(props, row.props) && std.bytes.eq(text[row.from.from..row.from.to], same.from) && std.bytes.eq(text[row.kind.from..row.kind.to], same.kind) && std.bytes.eq(text[row.to.from..row.to.to], same.to)
 }
 
 test "the short way to read a link says the same as the careful one" {

@@ -82,7 +82,7 @@ g.save_json("copy.jsonl")?
 
 - Things have any number of labels and properties. You can find them by either, with nothing to set up.
 - A property is a text, a whole number, a decimal number, yes or no, a date, or a list of those.
-- Links have a kind and properties, and can be followed forwards, backwards or both at once.
+- Links have a kind and properties, and can be followed forwards, backwards or both at once. Several links of one kind can go from one thing to another.
 - Questions can filter, sort, skip, limit, count, add up, average and group. Filters work on things and on links.
 - Comparing, like `age > 80`, uses an index, so it doesn't look at everything.
 - Sorting by a property and asking for the first few uses that index too, and stops once it has enough. Things without the property come first when sorting down, so ask for those that have it, with `.Has("age")` or `p.age IS NOT NULL`, unless all have it.

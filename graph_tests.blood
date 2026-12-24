@@ -58,6 +58,34 @@ test "removing a node removes its links on both sides" {
     }
 }
 
+priv fn call(number: u64) -> Link { Link { from: "ali", kind: "called", to: "sara", props: [Prop { name: "at", value: .Int(number.to_i64() * 10) }], number } }
+
+test "several links of one kind can go from one node to another" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        people(mut g)?
+        g.apply_all([.Connect(call(3)), .Connect(call(0)), .Connect(call(1))])?
+        assert g.targets("ali", "called")? == ["sara", "sara", "sara"] && g.sources("sara", "called")? == ["ali", "ali", "ali"]
+        assert g.link("ali", "called", "sara")? == .Some(call(0)) && g.link("ali", "called", "sara", 3)? == .Some(call(3)) && g.link("ali", "called", "sara", 2)? is .None
+        // Each is an answer of its own when it's followed, but a walk visits a node only once.
+        assert g.rows(Query.at("ali").out("called"))? == [[.Some(.Text("sara"))], [.Some(.Text("sara"))], [.Some(.Text("sara"))]]
+        assert g.ask(Query.at("ali").out("called"))? == ["sara"]
+        assert g.ask(Query.at("ali").reach("called", 3))? == ["sara"]
+        assert g.path("ali", "called", "sara", 3)? == .Some(["ali", "sara"])
+        assert g.rows(Query.at("sara").back("called").show([.count()]))? == [[.Some(.Int(3))]]
+        assert g.rows(Query.all("Person").linked("called", "sara").show([.id()]))? == [[.Some(.Text("ali"))]]
+        g.connect("ali", "called", "sara")?
+        g.apply(.Disconnect { from: "ali", kind: "called", to: "sara", number: 1 })?
+        assert g.targets("ali", "called")? == ["sara", "sara"]
+        assert g.link("ali", "called", "sara")? == .Some(Link { from: "ali", kind: "called", to: "sara" }) && g.link("ali", "called", "sara", 3)? == .Some(call(3))
+        assert (try g.apply(.Connect(Link { from: "ali", kind: "called", to: "sara", number: MAX_NUMBER + 1 }))).err() is .Some(.BadValue { .. })
+        assert (try g.apply(.Disconnect { from: "ali", kind: "called", to: "sara", number: std.u64.MAX })).err() is .Some(.BadValue { .. })
+        g.apply(.Remove { id: "sara" })?
+        assert g.targets("ali", "called")?.is_empty()
+    }
+}
+
 test "of several changes to one link or node, the last one counts" {
     provide { std.sys.MemFs } {
         let g = Graph.open("/g")?

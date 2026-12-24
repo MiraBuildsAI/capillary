@@ -1,0 +1,83 @@
+/// Checks what is read about several links of one kind between the same two nodes.
+namespace capillary
+
+/// Links from `a` to `c` with many numbers, some to its neighbours, and everything that is asked about them.
+priv fn between_trouble(mut t: std.Tape) -> str needs { std.sys.Fs } fails { Error } {
+    let g = open_sized("/g", tiny_sizes(mut t))?
+    defer g.close_quiet()
+    let ids: Vec<str> = ["a", "b", "c", "d"]
+    let changes: Vec<Change> = [.Put(Node { id: id.clone() }) for id in ids]
+    let step = choose(mut t, [1u64, 1, 5, 1 << 40, 1 << 57])
+    let number = choose(mut t, [0u64, 0, 7, 1 << 62])
+    let many = choose(mut t, [t.pick(4), t.pick(40)])
+    let there: Map<u64, Vec<Prop>> = Map.new()
+    for i in 0..many {
+        let props = draw_props(mut t)
+        there.insert(number, props.clone())
+        changes.push(.Connect(Link { from: "a", kind: "k", to: "c", props, number }))
+        if t.pick(4) == 0 { changes.push(.Connect(Link { from: "a", kind: choose(mut t, ["k", "kk"]), to: choose(mut t, ["b", "d"]), number: i })) }
+        number += 1 + t.pick(step)
+        if number > MAX_NUMBER { break }
+    }
+    g.apply_all(changes)?
+    let less: Vec<Change> = []
+    for number in there.keys() {
+        if t.pick(5) > 0 { continue }
+        let _ = there.remove(number)
+        less.push(.Disconnect { from: "a", kind: "k", to: "c", number })
+    }
+    g.apply_all(less)?
+    if t.bool() { while put_back(mut g, 1)? {} }
+    let .Some(a) = find_node(mut g, "a")? else { return "no a" }
+    let .Some(c) = find_node(mut g, "c")? else { return "no c" }
+    let numbers = there.keys()
+    numbers.sort()
+    if numbers.is_empty() { return "" }
+    let .Some(k) = find_kind(g, "k") else { return "no k" }
+    for _ in 0..5 {
+        let bound = if t.pick(3) == 0 { MAX_NUMBER + 1 } else { choose(mut t, numbers) + t.pick(3) }
+        let below = [n for n in numbers if n < bound]
+        let last: Option<u64> = if below.is_empty() { .None } else { .Some(below[below.len() - 1]) }
+        let got = last_number(mut g, a, k, c, bound)?
+        if got != last { return "the last below $bound is ${std.text.show(got)}, in ${std.text.show(numbers)}" }
+        let some = Between {}
+        let next = bound
+        let seen: Vec<u64> = []
+        loop {
+            read_between(mut g, a, k, c, next, mut some)?
+            if some.numbers.is_empty() { break }
+            for i in 0..some.numbers.len() {
+                if there.lookup(some.numbers[i]) != .Some(link_props(record(some.props, i))?) { return "other properties for ${some.numbers[i]}" }
+                seen.push(some.numbers[i])
+            }
+            next = seen[seen.len() - 1] + 1
+        }
+        if seen != [n for n in numbers if n >= bound] { return "from $bound on there are ${std.text.show(seen)}, in ${std.text.show(numbers)}" }
+    }
+    faults_in(mut g)?
+}
+
+test "links of one kind between two nodes are found by their numbers" {
+    let proof = verify.check(name: "between", seed: 20261224, trials: 400, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs } { is_fine(try between_trouble(mut t)) }
+    }
+    proof.assert_ok()
+}
+
+test "the highest of many numbers is found without reading all of them" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let n: u64 = 100_000
+        let changes: Vec<Change> = [.Put(Node { id: "a" }), .Put(Node { id: "b" })]
+        for number in 0..n { changes.push(.Connect(Link { from: "a", kind: "k", to: "b", number })) }
+        g.apply_all(changes)?
+        // Making one more in a text takes about as long for these as for a few, so a thousand are no problem.
+        for i in 0..1000 { assert g.write("MATCH (a {id: 'a'}) MERGE (b {id: 'b'}) CREATE (a)-[:k]->(b)")? == [.Connect(Link { from: "a", kind: "k", to: "b", number: n + i })] }
+        assert g.rows(Query.at("a").out("k").show([.count()]))? == [[.Some(.Int((n + 1000).to_i64()))]]
+        // Whoever wants all of them gets all, and a node that goes takes them with it.
+        assert g.targets("a", "k")?.len() == n + 1000
+        g.apply(.Remove { id: "b" })?
+        assert g.targets("a", "k")?.is_empty() && faults_in(mut g)? == ""
+    }
+}

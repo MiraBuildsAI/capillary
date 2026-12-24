@@ -24,6 +24,9 @@
 /// sara,knows,ali,2019
 /// ```
 ///
+/// A link can also have a `number`, which tells several links of one kind between the same two nodes apart. Without it
+/// that's 0. In JSON it's next to `kind`, and in CSV it's a column. So a property with this name needs `number:text` there.
+///
 /// Put nodes before the links that need them. Loading the same file twice changes nothing.
 ///
 /// Whatever `save_json` writes can be loaded again exactly. CSV has one order of columns for the whole
@@ -81,6 +84,7 @@ priv struct LinkRow {
     priv from: Span = Span {}
     priv kind: Span = Span {}
     priv to: Span = Span {}
+    priv number: u64 = 0
     priv props: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -103,7 +107,7 @@ priv fn add_row(mut l: Loader, mut g: Graph, change: Change, line: u64) needs { 
 priv fn add_link_row(mut l: Loader, mut g: Graph, text: [u8], line: u64) needs { std.sys.Fs } fails { LoadError } {
     l.before_link(mut g)?
     let row: view LinkRow = l.row
-    try { stage_link(mut g, mut l.p, text[row.from.from..row.from.to], text[row.kind.from..row.kind.to], text[row.to.from..row.to.to], row.props.view_of())? } catch { e => fail l.refuse(mut g, line, e)? }
+    try { stage_link(mut g, mut l.p, text[row.from.from..row.from.to], text[row.kind.from..row.kind.to], text[row.to.from..row.to.to], row.number, row.props.view_of())? } catch { e => fail l.refuse(mut g, line, e)? }
     if waiting_bytes(l.p) >= l.most { l.write(mut g)? }
 }
 
@@ -183,6 +187,8 @@ priv const FROM: u64 = 4
 priv const KIND: u64 = 8
 priv const TO: u64 = 16
 priv const PROPS: u64 = 32
+/// The number of a link.
+priv const WHICH: u64 = 64
 
 /// Only lines up to this length are read by [[read_link_row]], so nothing on them can be too big.
 priv const SHORT_LINE: u64 = 65_536
@@ -194,6 +200,7 @@ priv fn read_link_row(line: [u8], mut into: LinkRow) -> bool {
     let text = if line.len > 0 && line[line.len - 1] == '\r' { line[..line.len - 1] } else { line }
     if text.len > SHORT_LINE || !is_plain_line(text) { return false }
     into.props.clear()
+    into.number = 0
     let at = after_spaces(text, 0)
     if !takes(text, mut at, '{') { return false }
     let seen: u64 = 0
@@ -201,9 +208,12 @@ priv fn read_link_row(line: [u8], mut into: LinkRow) -> bool {
         let key = quoted_span(text, mut at)
         if key.to == 0 || !takes(text, mut at, ':') { return false }
         let field = json_field(text[key.from..key.to])
-        if field & (FROM | KIND | TO | PROPS) == 0 || seen & field != 0 { return false }
+        if field & (FROM | KIND | TO | PROPS | WHICH) == 0 || seen & field != 0 { return false }
         seen |= field
-        if field == PROPS { if !read_link_props(text, mut at, mut into.props) { return false } } else {
+        if field == PROPS { if !read_link_props(text, mut at, mut into.props) { return false } } else if field == WHICH {
+            let .Some(n) = plain_number(text, mut at) else { return false }
+            into.number = n.to_u64()
+        } else {
             let name = quoted_span(text, mut at)
             if name.from == name.to || name.to - name.from > MAX_NAME { return false }
             match field {
@@ -212,7 +222,7 @@ priv fn read_link_row(line: [u8], mut into: LinkRow) -> bool {
                 _ => into.to = name
             }
         }
-        if !takes(text, mut at, ',') { return takes(text, mut at, '}') && at == text.len && seen & ~PROPS == FROM | KIND | TO }
+        if !takes(text, mut at, ',') { return takes(text, mut at, '}') && at == text.len && seen & ~(PROPS | WHICH) == FROM | KIND | TO }
     }
 }
 
@@ -293,23 +303,39 @@ priv fn read_link_value(text: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bo
         if span.to > 0 { push_text(mut out, text[span.from..span.to]) }
         return span.to > 0
     }
-    let from = at
-    let n: i64 = 0
-    // This many digits always fit.
-    while at < text.len && at < from + 18 && text[at] >= '0' && text[at] <= '9' {
-        n = n * 10 + (text[at] - '0').to_i64()
-        at += 1
-    }
-    if at > from && at < text.len && (text[at] == ',' || text[at] == '}') && (text[from] != '0' || at == from + 1) {
+    if plain_number(text, mut at) is .Some(n) {
         push_value(mut out, .Int(n))
         return true
     }
+    let from = at
     at = value_end(text, from)
     let .Some(value) = (try read_alone(text[from..at])).ok() else { return false }
     push_value(mut out, value)
     at = after_spaces(text, at)
     true
 }
+
+/// The number that comes next, when it's a whole one without a sign and the field ends after it. If so, it moves `at` there.
+@inline
+priv fn plain_number(text: [u8], mut at: u64) -> Option<i64> {
+    let n: i64 = 0
+    let i = at
+    // This many digits always fit.
+    while i < text.len && i < at + 18 && text[i] >= '0' && text[i] <= '9' {
+        n = n * 10 + (text[i] - '0').to_i64()
+        i += 1
+    }
+    if i == at || text[at] == '0' && i > at + 1 { return .None }
+    if !ends_field(text, i) {
+        i = after_spaces(text, i)
+        if !ends_field(text, i) { return .None }
+    }
+    at = i
+    .Some(n)
+}
+
+@inline
+priv fn ends_field(text: [u8], at: u64) -> bool { at < text.len && (text[at] == ',' || text[at] == '}') }
 
 /// Reads a value that has nothing after it.
 priv fn read_alone(text: [u8]) -> Value fails { Error } {
@@ -377,6 +403,7 @@ priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } 
             FROM => link.from = json_text(mut row, "from")?
             KIND => link.kind = json_text(mut row, "kind")?
             TO => link.to = json_text(mut row, "to")?
+            WHICH => link.number = json_number(mut row)?
             LABELS => {
                 if !(row.peek_kind()? is .Array) { fail Error.BadRow { why: "\"labels\" has to be a list of texts" } }
                 row.enter_array()?
@@ -394,7 +421,7 @@ priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } 
         node.props = move props
         return .Some(.Put(move node))
     }
-    if seen & ~PROPS == FROM | KIND | TO {
+    if seen & ~(PROPS | WHICH) == FROM | KIND | TO {
         link.props = move props
         return .Some(.Connect(move link))
     }
@@ -403,13 +430,21 @@ priv fn json_change(text: [u8]) -> Option<Change> fails { Error, std.json.Bad } 
 
 /// The bit of the field with this name, or 0 when a row can't have it.
 priv fn json_field(key: [u8]) -> u64 {
-    if std.json.key_eq(key, "from") { FROM } else if std.json.key_eq(key, "to") { TO } else if std.json.key_eq(key, "kind") { KIND } else if std.json.key_eq(key, "props") { PROPS } else if std.json.key_eq(key, "id") { ID } else if std.json.key_eq(key, "labels") { LABELS } else { 0 }
+    if std.json.key_eq(key, "from") { FROM } else if std.json.key_eq(key, "to") { TO } else if std.json.key_eq(key, "kind") { KIND } else if std.json.key_eq(key, "props") { PROPS } else if std.json.key_eq(key, "id") { ID } else if std.json.key_eq(key, "labels") { LABELS } else if std.json.key_eq(key, "number") { WHICH } else { 0 }
 }
 
 priv fn json_text(mut row: std.json.Pull, field: str) -> str fails { Error, std.json.Bad } {
     if !(row.peek_kind()? is .Str) { fail Error.BadRow { why: "\"$field\" has to be text" } }
     row.read_str()?
 }
+
+/// Reads the number of a link.
+priv fn json_number(mut row: std.json.Pull) -> u64 fails { Error, std.json.Bad } {
+    if row.peek_kind()? is .Number && (try row.read_i64()) is .Ok(n) && n >= 0 { return n.to_u64() }
+    fail Error.BadRow { why: wrong_number() }
+}
+
+priv fn wrong_number() -> str { "\"number\" has to be a whole number from 0 to $MAX_NUMBER" }
 
 /// Reads the value that comes next.
 priv fn read_json(mut row: std.json.Pull) -> Value fails { Error, std.json.Bad } {
@@ -456,7 +491,7 @@ priv fn row_date(text: str) -> Date fails { Error } {
 priv enum Kind { Text, Int, Float, Bool, Date, List }
 
 @derive(Eq, Show)
-priv enum CsvColumn { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind } }
+priv enum CsvColumn { Id, Labels, From, Kind, To, Number, Prop { name: str, kind: Kind } }
 
 /// Loads nodes from a CSV file with an `id` column, and optionally `labels`, separated by `;`.
 ///
@@ -464,8 +499,8 @@ priv enum CsvColumn { Id, Labels, From, Kind, To, Prop { name: str, kind: Kind }
 /// it's as with `Graph.load_json`.
 pub fn Graph.load_nodes(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true, options, PIECE)? }
 
-/// Loads links from a CSV file with the columns `from`, `kind` and `to`. When it fails, it's as with
-/// `Graph.load_json`.
+/// Loads links from a CSV file with the columns `from`, `kind` and `to`. A column `number` is about [[Link.number]],
+/// and an empty cell there means 0. When it fails, it's as with `Graph.load_json`.
 pub fn Graph.load_links(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false, options, PIECE)? }
 
 priv fn load_csv(mut g: Graph, path: str, nodes: bool, options: LoadOptions, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
@@ -541,6 +576,7 @@ priv fn read_header(data: [u8], spans: [csv.FieldSpan], nodes: bool) -> Vec<CsvC
             "from" if !nodes => .From
             "kind" if !nodes => .Kind
             "to" if !nodes => .To
+            "number" if !nodes => .Number
             _ => prop_column(name)
         }
         if !seen.insert(column_name(column)) { fail .Repeated { name } }
@@ -574,6 +610,7 @@ priv fn csv_change(data: [u8], spans: [csv.FieldSpan], columns: [CsvColumn], nod
             .From => l.from = text
             .Kind => l.kind = text
             .To => l.to = text
+            .Number => if !text.is_empty() { l.number = csv_number(text)? }
             .Prop { name, kind } => {
                 if text.is_empty() && spans[i].quoting is .Plain { continue }
                 props.push(Prop { name: name.clone(), value: csv_value(text, name, kind)? })
@@ -587,6 +624,12 @@ priv fn csv_change(data: [u8], spans: [csv.FieldSpan], columns: [CsvColumn], nod
         l.props = move props
         .Connect(move l)
     }
+}
+
+priv fn csv_number(text: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(text) ?? std.u64.MAX
+    if n > MAX_NUMBER { fail .BadRow { why: wrong_number() } }
+    n
 }
 
 priv fn csv_value(text: str, name: str, kind: Kind) -> Value fails { Error } {

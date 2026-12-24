@@ -125,12 +125,53 @@ test "changes in one text that touch each other" {
         ] { assert changes_text(WriteText.parse(text)?.to_changes(mut g)?) == said }
         for text in ["MATCH (a {id: 'ali'})-[r:knows]->(b) DETACH DELETE b SET r.x = 1", "MATCH (a {id: 'ali'})-[r:knows]->(b) DETACH DELETE a REMOVE r.since"] { assert complaint(mut g, text).contains("\"r\" is deleted before this") }
         // Two ways lead from Mina to her neighbours, and three from Ali to his. The first time makes the
-        // link, the second changes it, and the third doesn't find it any more.
+        // link, the second changes it, and the third doesn't find it any more, so it makes another one.
         assert changes_text(WriteText.parse("MATCH (a {id: 'mina'})--() MERGE (a)-[r:likes {x: 1}]->(a) ON MATCH SET r.x = 2")?.to_changes(mut g)?) == "connect (mina)-[:likes {x: 2}]->(mina)\n"
-        assert complaint(mut g, "MATCH (a {id: 'ali'})--() MERGE (a)-[r:likes {x: 1}]->(a) ON MATCH SET r.x = 2").contains("already has a \"likes\" link")
+        assert changes_text(WriteText.parse("MATCH (a {id: 'ali'})--() MERGE (a)-[r:likes {x: 1}]->(a) ON MATCH SET r.x = 2")?.to_changes(mut g)?) == "connect (ali)-[:likes {x: 2}]->(ali)\nconnect (ali)-[:likes number 1 {x: 1}]->(ali)\n"
         // A question for the graph knows about a property called id, and so does one that is turned into data.
         g.apply_all([.Put(Node { id: "robot", props: [prop("id", .Int(1))] })])?
         assert (try { let _ = ReadText.parse("MATCH (p) RETURN p.id")?.to_query(mut g)?; "" } catch { TextError { why, .. } => why.clone(), e => fail e }).contains("a property that is called \"id\" too")
+    }
+}
+
+test "one link of a kind after another" {
+    provide { std.sys.MemFs } {
+        let g = office()?
+        defer g.close_quiet()
+        for (text, said) in [
+            // Ali knows Omar already, and there's room after that link.
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) CREATE (a)-[:knows]->(b)", "connect (ali)-[:knows number 1]->(omar)\n")
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) CREATE (a)-[:knows]->(b), (b)<-[:knows {x: 1}]-(a)", "connect (ali)-[:knows number 1]->(omar)\nconnect (ali)-[:knows number 2 {x: 1}]->(omar)\n")
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) CREATE (a)-[:knows]->(b) CREATE (a)-[r:knows]->(b) SET r.x = 1", "connect (ali)-[:knows number 1]->(omar)\nconnect (ali)-[:knows number 2 {x: 1}]->(omar)\n")
+            // Three ways lead from Ali to his neighbours, so that's three new links, and each is changed.
+            ("MATCH (a {id: 'ali'})--() CREATE (a)-[r:likes]->(a) SET r.x = 1", "connect (ali)-[:likes {x: 1}]->(ali)\nconnect (ali)-[:likes number 1 {x: 1}]->(ali)\nconnect (ali)-[:likes number 2 {x: 1}]->(ali)\n")
+            ("MATCH (a {id: 'ali'})--() CREATE (a)-[r:likes]->(a) DELETE r", "nothing\n")
+            ("MATCH (a {id: 'ali'})--() MERGE (a)-[r:likes]->(a) SET r.x = 1", "connect (ali)-[:likes {x: 1}]->(ali)\n")
+            // One that was deleted makes room for a new one, and it's compared with what was there.
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r CREATE (a)-[:knows]->(b)", "connect (ali)-[:knows]->(omar)\n")
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r CREATE (a)-[:knows {since: 2021}]->(b)", "nothing\n")
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r CREATE (a)-[s:knows]->(b) DELETE s", "disconnect (ali)-[:knows]->(omar)\n")
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r CREATE (a)-[s:knows]->(b) DELETE s CREATE (a)-[:knows {since: 2021}]->(b)", "nothing\n")
+            ("MATCH (a {id: 'ali'})-[r:knows]->(b) CREATE (a)-[s:knows]->(b) DELETE r MERGE (a)-[t:knows]->(b) SET t.x = 1", "disconnect (ali)-[:knows]->(omar)\nconnect (ali)-[:knows number 1 {x: 1}]->(omar)\n")
+            // MERGE takes the first one that fits, and makes one when none does.
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) MERGE (a)-[r:knows {since: 2021}]->(b) SET r.x = 1", "connect (ali)-[:knows {since: 2021, x: 1}]->(omar)\n")
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) MERGE (a)-[r:knows {since: 1}]->(b) SET r.x = 1", "connect (ali)-[:knows number 1 {since: 1, x: 1}]->(omar)\n")
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) MERGE (a)-[:knows {since: 1}]->(b) MERGE (a)-[:knows {since: 1}]->(b)", "connect (ali)-[:knows number 1 {since: 1}]->(omar)\n")
+        ] {
+            let got = changes_text(WriteText.parse(text)?.to_changes(mut g)?)
+            if got != said { dbg("$text\n$got") }
+            assert got == said
+        }
+        // What was deleted stays deleted, even when a new one took its place.
+        assert complaint(mut g, "MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r CREATE (a)-[:knows]->(b) SET r.x = 1").contains("\"r\" is deleted before this")
+        for _ in 0..3 { g.write("MATCH (a {id: 'ali'}) MERGE (b {id: 'omar'}) CREATE (a)-[:called {at: 1}]->(b)")? }
+        assert table_text(g.read("MATCH (a {id: 'ali'})-[r:called]->(b) RETURN number(r), b.id ORDER BY number(r) DESC")?) == "| number(r) | b.id |\n|---|---|\n| 2 | omar |\n| 1 | omar |\n| 0 | omar |\n"
+        assert g.write("MATCH (a {id: 'ali'})-[r:called]->(b) DELETE r CREATE (a)-[:called {at: 2}]->(b)")?.len() == 3
+        assert table_text(g.read("MATCH (a {id: 'ali'})-[r:called]->(b) RETURN count(*), sum(r.at), max(number(r))")?) == "| count(*) | sum(r.at) | max(number(r)) |\n|---|---|---|\n| 3 | 6 | 2 |\n"
+        // The highest number is the last one.
+        g.apply(.Connect(Link { from: "ali", kind: "last", to: "omar", number: MAX_NUMBER }))?
+        assert complaint(mut g, "MATCH (a {id: 'ali'})-[:last]->(b) CREATE (a)-[:last]->(b)").contains("a \"last\" link from \"ali\" to \"omar\" has the highest number there is, so there can't be one after it")
+        assert g.write("MATCH (a {id: 'ali'})-[r:last]->(b) DELETE r CREATE (a)-[:last]->(b)")?.len() == 2
     }
 }
 

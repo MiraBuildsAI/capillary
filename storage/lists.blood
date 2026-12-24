@@ -376,6 +376,71 @@ priv fn numbers_between(mut g: Graph, mut s: ListScan, from: NodeRef, kind: Kind
     }
 }
 
+/// The highest number below `below` that a link of this kind from one node to another has. Reads only a few rows, however
+/// many links there are.
+priv fn last_number(mut g: Graph, from: NodeRef, kind: KindRef, to: NodeRef, below: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let s = ListScan {}
+    let last: Option<u64> = .None
+    // It's at least `at` and less than `end`, or else it's `last`.
+    let at: u64 = 0
+    let end = below
+    let is_bound: bool = false
+    let least: Option<u64> = .None
+    while at < end {
+        // First it looks further and further away, and once it was too far, always in the middle.
+        let ahead = if is_bound { (end - at) / 2 } else if least is .Some(n) { at - 1 - n } else { 0 }
+        let probe = at + std.num.min(ahead, end - at - 1)
+        if find_link(mut g, mut s, from, kind, to, probe)? is .Some((f, place, n)) && n < end {
+            let row: view HeldRow = row_at(g, s, f.place)
+            let bytes = row.bytes.view_of()
+            let (_, stop) = links_to(bytes, row.list, f.span, to)?
+            let i = stop - 1
+            while i > place && link_number(bytes, row.list, row.block, i) >= end { i -= 1 }
+            let high = link_number(bytes, row.list, row.block, i)
+            last = .Some(high)
+            // The next one is right after it, or else at the start of the next piece.
+            if i + 1 < stop || stop < f.span.to || !is_piece_of(s, f) { return last }
+            // So it looks there first, and only then further away.
+            if at > 0 && least is .None { least = .Some(n) }
+            at = high + 1
+        } else {
+            end = probe
+            is_bound = true
+        }
+    }
+    last
+}
+
+/// Links of one kind from one node to another, in the order of their numbers.
+priv struct Between { priv numbers: Vec<u64> = [], priv props: Records = Records {} }
+
+/// Reads the next of them, from this number on. There's nothing in `into` when that was all.
+priv fn read_between(mut g: Graph, from: NodeRef, kind: KindRef, to: NodeRef, number: u64, mut into: Between) needs { std.sys.Fs } fails { Error } {
+    into.numbers.clear()
+    clear_records(mut into.props)
+    let s = ListScan {}
+    let .Some((f, place, _)) = find_link(mut g, mut s, from, kind, to, number)? else { return }
+    let raw = Records {}
+    let is_far: Vec<bool> = []
+    let picks: Vec<bool> = []
+    let numbers: Vec<u64> = []
+    let row: view HeldRow = row_at(g, s, f.place)
+    let bytes = row.bytes.view_of()
+    let (_, end) = links_to(bytes, row.list, f.span, to)?
+    for i in place..end {
+        numbers.push(link_number(bytes, row.list, row.block, i))
+        is_far.push(push_raw(mut raw.bytes, row, mut picks, i)?)
+        raw.ends.push(raw.bytes.len())
+    }
+    for i in 0..numbers.len() {
+        if is_far[i] { fill_link(mut g, LinkRef { from, kind, to, number: numbers[i] }, record(raw, i), mut s.key, mut into.props.bytes)? } else { into.props.bytes.push_bytes(record(raw, i)) }
+        into.props.ends.push(into.props.bytes.len())
+        into.numbers.push(numbers[i])
+        // Long ones could take a lot of memory together.
+        if into.props.bytes.len() >= g.sizes.bytes { return }
+    }
+}
+
 /// Adds the properties of the link at this place in a row, as they are there. Returns whether some of them are in records
 /// of their own. `picks` is room for which strips to read, and has to be empty for another row.
 @inline
