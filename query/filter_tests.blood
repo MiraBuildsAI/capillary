@@ -122,3 +122,25 @@ test "links are compared by the numbers in their strip like one at a time" {
         }
     }
 }
+
+test "a filter on links sees every list, also right after a long one" {
+    provide { std.sys.MemFs } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        for id in ["a", "b", "c"] { g.put(id, "T")? }
+        // The first list has a few pieces, and the others are in a row together. There the properties have other places.
+        let changes: Vec<Change> = []
+        for i in 0..900 { changes.push(.Connect(Link { from: "a", kind: "k", to: "c", props: [Prop { name: "n", value: .Int(i.to_i64() % 9) }], number: i })) }
+        for i in 0..9 {
+            let props: Vec<Prop> = [Prop { name: "l", value: .Bool(true) }, Prop { name: "m", value: .Text("x") }, Prop { name: "n", value: .Int(i.to_i64()) }]
+            changes.push(.Connect(Link { from: "b", kind: "k", to: "c", props, number: i }))
+        }
+        g.apply_all(changes)?
+        assert g.rows(Query.everything().follow(Follow { kinds: ["k"], name: .Some("r") }).show([Column { field: .From }.of("r"), .count()]))? == [[.Some(.Text("a")), .Some(.Int(900))], [.Some(.Text("b")), .Some(.Int(9))]]
+        // One filter only looks at numbers, and the other one reads the properties.
+        for keep in [Filter.Is("n", .Int(4)), Filter.Not(.Not(.Is("n", .Int(4))))] {
+            let q = Query.everything().follow(Follow { kinds: ["k"], keep: keep.clone(), name: .Some("r") })
+            assert g.rows(q.show([Column { field: .From }.of("r"), .count()]))? == [[.Some(.Text("a")), .Some(.Int(100))], [.Some(.Text("b")), .Some(.Int(1))]]
+        }
+    }
+}
