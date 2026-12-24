@@ -1,0 +1,234 @@
+/// Checks every rule about how links are stored, and that memory holds what the store does.
+namespace capillary
+
+/// What the store says about links, put together again.
+priv struct StoredLinks {
+    /// Every link one way, by its two ends, its kind and its number, with its properties.
+    priv links: Map<str, Vec<u8>> = Map.new()
+    /// The keys of the pieces and of the long values that there should be, and how long each of those is.
+    priv pieces: Set<Vec<u8>> = Set.new()
+    priv values: Map<Vec<u8>, u64> = Map.new()
+}
+
+/// Goes through everything that is stored about links, and returns how many there are of each kind.
+priv fn check_links(g: Graph, nodes: StoredNodes, all: [kv.Entry], mut wrong: str) -> Map<u32, u64> needs {} fails { Error } {
+    let rows: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for r in all { if b"goiOIjy".any({ tag => tag == r.key[0] }) { rows.insert(r.key.clone(), body_of(r, mut wrong)) } }
+    // Every other row of these has to be needed for something.
+    let needed: Set<Vec<u8>> = Set.new()
+    let (out, back) = (StoredLinks {}, StoredLinks {})
+    let l: view LinkPages = g.nodes.links
+    let (records, changed): (u64, u64) = (0, 0)
+    let key = std.bytes.Bytes.new()
+    for t in 0..l.places.len() {
+        let table = l.places.keys_view()[t]
+        let chunks: view Vec<LinkChunk> = l.tables[l.places.values_view()[t].to_u64()].chunks
+        // Otherwise it would have been forgotten.
+        if chunks.all({ c => c.cuts.is_empty() }) { wrong.push("table $table has no lists, but is in memory\n") }
+        for chunk in 0..chunks.len() {
+            let c: view LinkChunk = chunks[chunk]
+            if c.cuts.is_empty() {
+                if !c.places.is_empty() { wrong.push("a chunk without lists in memory\n") }
+                continue
+            }
+            if c.cuts[c.cuts.len() - 1] == 0 || c.cuts.len() > chunk_size(g.sizes) || c.places.len() > chunk_size(g.sizes) { wrong.push("too much about chunk $chunk of table $table\n") }
+            let record = c.cuts
+            set_cuts_key(mut key, table, chunk)
+            records += 1
+            let _ = needed.insert(key.view_of().to_vec())
+            if rows.get_view(key.view_of().to_vec()) is .Some(stored) && std.bytes.eq(stored.view_of(), record) {} else { wrong.push("pages with links that are cut in another way in the store\n") }
+            for i in 0..std.num.max(c.cuts.len(), c.places.len()) {
+                let page = (chunk << g.sizes.chunk_bits) + i
+                let place = if i < c.places.len() { c.places[i].to_u64() } else { 0 }
+                if place > 0 && (l.pages[place].table != table || l.pages[place].page != page) { wrong.push("page $page of table $table is lost in memory\n") }
+                if i >= c.cuts.len() || c.cuts[i] == 0 {
+                    if place > 0 { wrong.push("page $page has no lists, but a place in memory\n") }
+                    continue
+                }
+                changed += if table % 2 == 0 { check_list_page(g, nodes, rows, table, page, mut needed, mut out, mut wrong)? } else { check_list_page(g, nodes, rows, table, page, mut needed, mut back, mut wrong)? }
+            }
+        }
+    }
+    if records != l.records || changed != l.changed { wrong.push("$records records and $changed changed lists, not ${l.records} and ${l.changed}\n") }
+    if l.places.len() + l.free_tables.len() != l.tables.len() { wrong.push("${l.places.len()} tables in use and ${l.free_tables.len()} free, of ${l.tables.len()}\n") }
+    let used: u64 = 0
+    for table in l.tables { for chunk in table.chunks { for place in chunk.places { if place > 0 { used += 1 } } } }
+    if used + l.free.len() + 1 != l.pages.len() || l.pages[0].changes > 0 || !l.pages[0].held.is_empty() { wrong.push("$used pages of lists in use and ${l.free.len()} free, of ${l.pages.len()}\n") }
+    for key in rows.keys_view() { if !needed.contains(key) && !out.pieces.contains(key) && !back.pieces.contains(key) && !out.values.contains(key) { wrong.push("a record about links that nothing belongs to: ${shown_key(key)}\n") } }
+    if out.values.len() != back.values.len() || !out.values.keys_view().all({ key => back.values.contains(key) }) { wrong.push("long values that only one end knows of\n") }
+    let counts: Map<u32, u64> = Map.new()
+    if out.links.len() != back.links.len() { wrong.push("${out.links.len()} links, but ${back.links.len()} backwards\n") }
+    for i in 0..out.links.len() {
+        let name = out.links.keys_view()[i]
+        if back.links.get_view(name) is .Some(props) && props == out.links.values_view()[i] {} else { wrong.push("$name isn't the same backwards\n") }
+        let kind = (std.num.parse_u64(name.split(" ")[1]) ?? 0).to_u32()
+        counts.insert(kind, (counts.lookup(kind) ?? 0) + 1)
+    }
+    counts
+}
+
+/// Checks the lists of one page, and returns how many of them have a row of their own.
+priv fn check_list_page(g: Graph, nodes: StoredNodes, rows: Map<Vec<u8>, Vec<u8>>, table: u64, page: u64, mut needed: Set<Vec<u8>>, mut links: StoredLinks, mut wrong: str) -> u64 needs {} fails { Error } {
+    let s: view Sizes = g.sizes
+    let (cut, place) = find_lists(g.nodes.links, s, table, page)
+    let p: view LinkPage = g.nodes.links.pages[place]
+    let size = page_size(s) / cut
+    let key = std.bytes.Bytes.new()
+    let row = HeldRow {}
+    let own = HeldRow {}
+    let given = given_out(s, page, g.next_node)
+    let (changes, lists): (u64, u64) = (0, 0)
+    for part in 0..cut {
+        set_links_key(mut key, table, part_first(s, page, cut, part))
+        let _ = needed.insert(key.view_of().to_vec())
+        let .Some(stored) = rows.get_view(key.view_of().to_vec()) else {
+            wrong.push("a row with links is missing: ${shown_key(key.view_of())}\n")
+            continue
+        }
+        row.bytes.clear()
+        row.bytes.push_bytes(stored.view_of())
+        read_list_row(row.bytes.view_of(), mut row.list, mut row.block)?
+        let last = row.list.slots - 1
+        if row.list.slots > size || last > 0 && links_in(row.bytes.view_of(), row.list, last)? == 0 { wrong.push("a row with ${row.list.slots} slots for $size nodes\n") }
+        for slot in 0..size {
+            let at = part * size + slot
+            let node = NodeRef { number: ((page << s.page_bits) + at + 1).to_u32() }
+            if bit_in(p.changed, at) {
+                changes += 1
+                if at >= given { wrong.push("a list changed whose node never was\n") }
+                set_own_key(mut key, table, node)
+                let _ = needed.insert(key.view_of().to_vec())
+                let .Some(alone) = rows.get_view(key.view_of().to_vec()) else {
+                    wrong.push("a list that changed has no row\n")
+                    continue
+                }
+                own.bytes.clear()
+                own.bytes.push_bytes(alone.view_of())
+                read_list_row(own.bytes.view_of(), mut own.list, mut own.block)?
+                if own.list.slots != 1 { wrong.push("a list alone with ${own.list.slots} slots\n") }
+                lists += check_list(g, nodes, rows, table, node, own, 0, mut links, mut wrong)?
+                continue
+            }
+            if slot < row.list.slots { lists += check_list(g, nodes, rows, table, node, row, slot, mut links, mut wrong)? }
+        }
+    }
+    if changes != p.changes { wrong.push("$changes lists of page $page changed, not ${p.changes}\n") }
+    if lists == 0 && changes == 0 { wrong.push("page $page has rows without lists\n") }
+    changes
+}
+
+/// Checks the list of one node, and returns 1 when it has links.
+priv fn check_list(g: Graph, nodes: StoredNodes, rows: Map<Vec<u8>, Vec<u8>>, table: u64, node: NodeRef, row: HeldRow, slot: u64, mut links: StoredLinks, mut wrong: str) -> u64 needs {} fails { Error } {
+    let bytes = row.bytes.view_of()
+    let count = links_in(bytes, row.list, slot)?
+    if count == 0 { return 0 }
+    if !nodes.records.contains(node.number) { wrong.push("node ${node.number} has links, but it's gone\n") }
+    let span = list_span(bytes, row.list, slot)?
+    let before = LinkAt { other: 0, number: 0 }
+    if span.to > span.from {
+        if span.to - span.from != count || long_at(row.list, slot) is .Some(_) { wrong.push("a list in two places\n") }
+        let taken = check_items(g, nodes, rows, table, node, row, span, mut before, mut links, mut wrong)?
+        if taken > g.sizes.long_list { wrong.push("a list of $taken bytes that isn't cut\n") }
+        return 1
+    }
+    let .Some(long) = long_at(row.list, slot) else {
+        wrong.push("a list that is nowhere\n")
+        return 0
+    }
+    let start = std.bytes.Bytes.new()
+    start_pieces_key(mut start, table, node)
+    let keys: Vec<Vec<u8>> = []
+    for key in rows.keys_view() { if key.view_of().starts_with(start) { keys.push(key.clone()) } }
+    keys.sort_by { x, y => std.bytes.cmp(x, y) }
+    if keys.len() != long.pieces { wrong.push("${keys.len()} pieces, and not ${long.pieces}\n") }
+    let seen: u64 = 0
+    let all: u64 = 0
+    let piece = HeldRow {}
+    for i in 0..keys.len() {
+        let _ = links.pieces.insert(keys[i].clone())
+        let highest = piece_end(keys[i].view_of())?
+        piece.bytes.clear()
+        piece.bytes.push_bytes(rows.lookup(keys[i]) ?? [])
+        read_list_row(piece.bytes.view_of(), mut piece.list, mut piece.block)?
+        let n = piece.list.links
+        if (highest == LAST_LINK) != (i + 1 == keys.len()) || piece.list.slots != 1 || !piece.list.long.is_empty() || n == 0 && (highest != LAST_LINK || i == 0) || n > g.sizes.piece { wrong.push("a piece with $n links that doesn't fit its list\n") }
+        let taken = check_items(g, nodes, rows, table, node, piece, list_span(piece.bytes.view_of(), piece.list, 0)?, mut before, mut links, mut wrong)?
+        if before > highest { wrong.push("a link after the end of its piece\n") }
+        before = highest
+        // The last link can be longer than all others.
+        if n > 1 && taken > g.sizes.piece_bytes + g.sizes.big_link + 20 { wrong.push("a piece of $taken bytes\n") }
+        // When only the number of links decides where a list is cut, no piece but the last one is small.
+        if g.sizes.piece_bytes >= MANY_BYTES && highest != LAST_LINK && n < g.sizes.piece / 4 { wrong.push("a small piece with $n links that wasn't joined\n") }
+        seen += n
+        all += taken
+    }
+    if seen != count { wrong.push("$seen links in pieces, and not $count\n") }
+    if keys.len() == 1 && all <= g.sizes.long_list / 2 { wrong.push("a list of $all bytes that needs no pieces\n") }
+    1
+}
+
+/// Checks the links in a row that belong to one node. Returns how many bytes they take.
+priv fn check_items(g: Graph, nodes: StoredNodes, rows: Map<Vec<u8>, Vec<u8>>, table: u64, node: NodeRef, row: HeldRow, span: ListSpan, mut before: LinkAt, mut links: StoredLinks, mut wrong: str) -> u64 needs {} fails { Error } {
+    let others: Vec<NodeRef> = []
+    read_others(row.bytes.view_of(), row.list, span, g.next_node - 1, mut others)?
+    let picks: Vec<bool> = []
+    let taken = span.stop - span.start
+    for i in 0..others.len() {
+        let number = link_number(row.bytes.view_of(), row.list, row.block, span.from + i)
+        let at = LinkAt { other: others[i].number, number }
+        if at <= before { wrong.push("a link out of order\n") }
+        before = at
+        if !nodes.records.contains(others[i].number) { wrong.push("a link to node ${others[i].number}, which is gone\n") }
+        let raw = std.bytes.Bytes.new()
+        let _ = push_raw(mut raw, row, mut picks, span.from + i)?
+        taken += raw.len() + (if number > 0 { 8 } else { 0 })
+        let l = link_of(table, node, others[i].number, number)
+        let props = whole_link(g, rows, l, raw.view_of(), mut links, mut wrong)?
+        links.links.insert("${l.from.number} ${l.kind.number} ${l.to.number} ${l.number}", move props)
+    }
+    taken
+}
+
+/// Puts the properties of a link together, and notes which records it needs for that.
+priv fn whole_link(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, l: LinkRef, raw: [u8], mut links: StoredLinks, mut wrong: str) -> Vec<u8> needs {} fails { Error } {
+    let whole = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
+    let is_big = raw.len == 1 && raw[0] == ALL_LONG
+    if is_big {
+        set_link_value_key(mut key, l, b"")
+        whole.push_bytes(rows.lookup(key.view_of().to_vec()) ?? [])
+        links.values.insert(key.view_of().to_vec(), whole.len())
+    }
+    let at: u64 = 0
+    while !is_big && at < raw.len {
+        let from = at
+        let name = read_sized(raw, mut at)?
+        let value = at
+        step_over_raw(raw, mut at)?
+        if raw[value] != LONG {
+            if at - value > g.sizes.long_prop { wrong.push("a long property in a row\n") }
+            whole.push_bytes(raw[from..at])
+            continue
+        }
+        value += 1
+        let len = read_count(raw, mut value)?
+        set_link_value_key(mut key, l, name)
+        let stored = rows.lookup(key.view_of().to_vec()) ?? []
+        if len <= g.sizes.long_prop || stored.len() != len { wrong.push("a property of ${stored.len()} bytes that should have $len\n") }
+        links.values.insert(key.view_of().to_vec(), len)
+        push_sized(mut whole, name)
+        whole.push_bytes(stored)
+    }
+    // Without its long properties, a link is big or it isn't.
+    let left: u64 = 0
+    at = 0
+    while at < whole.len() {
+        let from = at
+        let _ = read_sized(whole.view_of(), mut at)?
+        let value = at
+        skip_value(whole.view_of(), mut at)?
+        left += if at - value > g.sizes.long_prop { value - from + 1 + count_len(at - value) } else { at - from }
+    }
+    if (left > g.sizes.big_link) != is_big { wrong.push("a link with $left bytes in the wrong place\n") }
+    std.bytes.Bytes.into_vec(move whole)
+}

@@ -1,60 +1,64 @@
 /// Reads the links of many nodes together, for a question that follows all of them anyway.
 ///
-/// The lists come in the order in which they are stored, and so do the properties, from another part of the
-/// store. Both are read where they are, and a filter looks at the properties without a copy of them.
+/// The lists come in the order in which they are stored. A filter reads only the strips of the properties that it's
+/// about, and none of them when it compares one property with a whole number or a date: then it's one look at the strip for
+/// each link.
 namespace capillary
 
 /// Links of several nodes.
 priv struct Block {
-    /// Where they lead, one part after the other.
+    /// Where they lead, one part after the other, and their numbers when somebody needs those.
     priv others: Vec<NodeRef> = []
+    priv numbers: Vec<u64> = []
     priv parts: Vec<BlockPart> = []
     /// Some of the links were left out, so they have number 0 until [[close_gaps]].
     priv has_gaps: bool = false
-    /// Links whose properties are only kept at their other end: the part, and the place in `others`.
-    priv far: Vec<(u64, u64)> = []
-    /// Where the names are in the record that is read now.
-    priv names: Vec<(u64, u64)> = []
-    /// Room for a key and a record, so that they aren't allocated again for every node.
-    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What a filter needs to know about the row that it reads now, which is this one of all rows of the scan.
+    priv row: u64 = 0
+    priv picks: Vec<bool> = []
+    priv codes: Option<CodeRange> = .None
+    /// Which properties the filter looks at.
+    priv needs: Option<Parts> = .None
+    /// The properties of a link that a filter looks at, and room for some of those and for a key.
     priv record: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
     /// How much memory was counted for the links, and for the record.
     priv held: u64 = 0
     priv copied: u64 = 0
 }
 
-/// The links in one piece of a list. `at` is the place of its node among those that were asked for, and they are
-/// at `from` up to `to` among all that were read.
+/// The links in one list, or in a piece of a long one. `at` is the place of its node among those that were asked for, and
+/// they are at `from` up to `to` among all that were read.
 @derive(Copy)
-priv struct BlockPart { priv at: u64, priv key: PieceKey, priv has_props: bool, priv from: u64, priv to: u64 }
+priv struct BlockPart { priv at: u64, priv kind: KindRef, priv from: u64, priv to: u64 }
 
 /// Replaces the links in `b` with the next ones of these nodes, without those that the hop doesn't want.
 /// Returns false when nothing was left to read.
 priv fn next_block(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef], mut lists: ListScan, mut b: Block) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     b.others.clear()
+    b.numbers.clear()
     b.parts.clear()
-    if lists.at >= nodes.len { return false }
     // Both ways, a link from a node to itself was already there going forwards.
-    let skip_self = lists.tag == 'i' && hop.way is .Both
+    let skip_self = lists.back && hop.way is .Both
     let most = allowed(work, work.sizes.links)
-    while lists.at < nodes.len && b.others.len() < most {
-        let first = b.parts.len()
-        next_pieces(mut g, mut lists, nodes, { at, p, piece => try {
-            let from = b.others.len()
-            unpack(piece, p.at, p.low, p.high, mut b.others)?
-            if skip_self { leave_out(mut b, from, nodes[at]) }
-            b.parts.push(BlockPart { at, key: p.key, has_props: p.has_props, from, to: b.others.len() })
-            b.others.len() < most
-        } })?
-        hold_most(mut work, mut b.held, b.others.len() * 4 + b.parts.len() * PART_ROOM)?
-        if hop.keep is .Some(t) { test_links(mut g, mut work, t, lists.tag, nodes, mut b, first)? }
+    while b.others.len() < most {
+        let .Some(f) = next_list(mut g, mut lists, nodes)? else { break }
+        let from = b.others.len()
+        add_others(g, lists, f, mut b.others)?
+        if hop.named { add_link_numbers(row_at(g, lists, f.place), f.span, mut b.numbers) }
+        if skip_self { leave_out(mut b, from, f.node) }
+        b.parts.push(BlockPart { at: f.at, kind: f.kind, from, to: b.others.len() })
+        if hop.keep is .Some(t) { test_links(mut g, mut work, t, lists, f, mut b, from)? }
     }
+    if b.parts.is_empty() { return false }
+    hold_most(mut work, mut b.held, b.others.len() * 4 + b.numbers.len() * 8 + b.parts.len() * PART_ROOM)?
     spend(mut work, b.others.len())?
     if b.has_gaps { close_gaps(mut b) }
     true
 }
 
-/// Leaves out the link to this node, if it's among those from `from` on.
+/// Leaves out the links to this node, if there are any among those from `from` on.
 priv fn leave_out(mut b: Block, from: u64, node: NodeRef) {
     let low = from
     let high = b.others.len()
@@ -62,7 +66,10 @@ priv fn leave_out(mut b: Block, from: u64, node: NodeRef) {
         let middle = (low + high) / 2
         if b.others[middle].number < node.number { low = middle + 1 } else { high = middle }
     }
-    if low < b.others.len() && b.others[low] == node { omit(mut b, low) }
+    while low < b.others.len() && b.others[low] == node {
+        omit(mut b, low)
+        low += 1
+    }
 }
 
 /// No node has number 0, so this stands for a link that isn't wanted.
@@ -73,135 +80,117 @@ priv fn omit(mut b: Block, k: u64) {
 
 priv fn close_gaps(mut b: Block) {
     let n: u64 = 0
+    let with_numbers = !b.numbers.is_empty()
     for i in 0..b.parts.len() {
         let part = b.parts[i]
         let from = n
         for k in part.from..part.to {
             b.others.items.set(n, b.others[k])
+            if with_numbers { b.numbers.items.set(n, b.numbers[k]) }
             if b.others[k].number > 0 { n += 1 }
         }
         b.parts.items.set(i, BlockPart { from, to: n, ..part })
     }
     b.others.truncate(n)
+    if with_numbers { b.numbers.truncate(n) }
     b.has_gaps = false
 }
 
-/// Drops the links that don't pass a test, in the parts from `first` on.
-priv fn test_links(mut g: Graph, mut work: Work, t: Test, tag: u8, nodes: [NodeRef], mut b: Block, first: u64) needs { std.sys.Fs, Patience } fails { Error } {
-    b.far.clear()
-    // The first and the last part whose links have properties, and how many there are.
-    let on = b.parts.len()
-    let last: u64 = 0
-    let n: u64 = 0
-    for i in first..b.parts.len() {
-        let part = b.parts[i]
-        if part.has_props {
-            on = std.num.min(on, i)
-            last = i
-            n += 1
-            continue
-        }
+/// The link at place `k` in a block.
+@inline
+priv fn block_link(b: Block, part: BlockPart, nodes: [NodeRef], back: bool, k: u64) -> LinkRef {
+    let (from, to) = if back { (b.others[k], nodes[part.at]) } else { (nodes[part.at], b.others[k]) }
+    LinkRef { from, kind: part.kind, to, number: b.numbers[k] }
+}
+
+/// Which numbers of a strip pass a test: those from `first` on, and `more` after that.
+@derive(Copy)
+priv struct CodeRange { priv strip: u64, priv first: u64, priv more: u64, priv is_empty: bool }
+
+/// Drops the links of a list that don't pass a test. They start at `from` in `b.others`.
+priv fn test_links(mut g: Graph, mut work: Work, t: Test, lists: ListScan, f: FoundList, mut b: Block, from: u64) needs { std.sys.Fs, Patience } fails { Error } {
+    let row: view HeldRow = row_at(g, lists, f.place)
+    if !row.list.has_props {
         // Without properties, all of them get the same answer.
         work.read = 0
-        if part.from < part.to && look(g, mut work, t, nodes[part.at], only_props(b""))? != .Some(true) { for k in part.from..part.to { omit(mut b, k) } }
+        if look(g, mut work, t, f.node, only_props(b""))? != .Some(true) { for k in from..b.others.len() { omit(mut b, k) } }
+        return
     }
-    if n == 0 { return }
-    set_props_key(mut b.key, tag, b.parts[on].key)
-    if n == 1 {
-        let record = std.mem.take(mut b.record)
-        if !fetch(mut g, b.key, mut record)? { fail damaged("links") }
-        hold_most(mut work, mut b.copied, record.len())?
-        test_part(g, mut work, t, mut b, on, record.view_of())?
-        b.record = move record
-    } else {
-        let range = Range { from: b.key.clone(), to: std.bytes.Bytes.new() }
-        set_props_key(mut range.to, tag, b.parts[last].key)
-        range.to.push_byte(0)
-        let cut = range.to.clone()
-        // What is in between belongs to lists that nobody asked for.
-        let _ = sweep(g, mut range, cut.view_of(), std.u64.MAX, { k, v => try {
-            if on <= last && piece_key(k)? == b.parts[on].key {
-                test_part(g, mut work, t, mut b, on, v)?
-                on += 1
-                while on <= last && !b.parts[on].has_props { on += 1 }
-            }
-            true
-        } })?
-        if on <= last { fail damaged("links") }
+    if b.row != lists.rows {
+        b.row = lists.rows
+        if b.needs is .None {
+            let needs = Parts {}
+            add_needs(mut needs, t)
+            b.needs = .Some(move needs)
+        }
+        if b.needs is .Some(needs) { pick_strips(row.bytes.view_of(), row.block, needs, mut b.picks)? }
+        b.codes = codes_for(row, t)?
     }
-    for i in 0..b.far.len() {
-        let (p, k) = b.far[i]
-        let part = b.parts[p]
-        let record = std.mem.take(mut b.record)
-        if tag == 'o' || !read_link(mut g, b.others[k], part.key.kind, part.key.node, mut record)? { fail damaged("link") }
-        hold_most(mut work, mut b.copied, record.len())?
-        spend(mut work, 1)?
+    if b.codes is .Some(range) { return compare_links(mut work, row, range, f, mut b, from)? }
+    for i in f.span.from..f.span.to {
+        let k = from + i - f.span.from
+        if b.others[k].number == 0 { continue }
+        b.record.clear()
+        let here: view HeldRow = row_at(g, lists, f.place)
+        let rest = push_link(mut b.record, here.bytes.view_of(), here.list, here.block, b.picks, i)?
+        if !(rest is .Here) {
+            if rest is .OwnRecord { b.record.push_byte(ALL_LONG) }
+            let number = link_number(here.bytes.view_of(), here.list, here.block, i)
+            let (start, end) = if lists.back { (b.others[k], f.node) } else { (f.node, b.others[k]) }
+            std.mem.swap(mut b.raw, mut b.record)
+            b.record.clear()
+            fill_link(mut g, LinkRef { from: start, kind: f.kind, to: end, number }, b.raw.view_of(), mut b.key, mut b.record)?
+            hold_most(mut work, mut b.copied, b.record.len())?
+            spend(mut work, 1)?
+        }
         work.read = 0
-        if look(g, mut work, t, b.others[k], only_props(record.view_of()))? != .Some(true) { omit(mut b, k) }
-        b.record = move record
+        if look(g, mut work, t, b.others[k], only_props(b.record.view_of()))? != .Some(true) { omit(mut b, k) }
     }
 }
 
-/// The key of the properties that belong to a piece.
-priv fn set_props_key(mut key: std.bytes.Bytes, tag: u8, k: PieceKey) { set_list_key(mut key, props_tag(tag), k.node, k.kind, k.highest) }
-
-/// Drops the links of one part that don't pass a test, where `piece` has the properties of all of them.
-priv fn test_part(g: Graph, mut work: Work, t: Test, mut b: Block, i: u64, piece: [u8]) needs { Patience } fails { Error } {
-    let part = b.parts[i]
-    b.names.clear()
-    let at = read_names(piece, mut b.names)?
-    if t is .Compare { name, op, value } { return compare_part(mut work, name, op, value, mut b, i, piece, at)? }
-    for k in part.from..part.to {
-        let len = props_len(piece, mut at)?
-        let is_gone = b.others[k].number == 0
-        if len == FAR {
-            if !is_gone { b.far.push((i, k)) }
-            continue
-        }
-        let from = at
-        at += len
-        if is_gone { continue }
-        work.read = 0
-        if look(g, mut work, t, b.others[k], Subject { record: piece, props: piece[from..at], names: .Some(b.names) })? != .Some(true) { omit(mut b, k) }
+/// How a test that compares one property can be answered from the numbers in its strip, if that's possible.
+priv fn codes_for(row: HeldRow, t: Test) -> Option<CodeRange> fails { Error } {
+    let .Compare { name, op, value } = t else { return .None }
+    let bytes = row.bytes.view_of()
+    // A big link doesn't say anything here about what it has.
+    if row.block.strips[SHAPE_STRIP].low <= BIG_NODE { return .None }
+    let nothing = CodeRange { strip: 0, first: 0, more: 0, is_empty: true }
+    for i in NAMED..row.block.strips.len() {
+        let s: view Strip = row.block.strips[i]
+        let at = s.name.from
+        if !std.bytes.eq(read_sized(bytes, mut at)?, name) { continue }
+        let stored = value.stored.view_of()
+        if s.form != NUMBERS || s.tag != stored[0] || s.tag != INT && s.tag != DATE { return .None }
+        // The numbers that would do, and then only those that the strip can have.
+        let asked = rank_of(stored)?
+        if op is .Less && asked == 0 || op is .More && asked == std.u64.MAX { return .Some(nothing) }
+        let low = if op is .Is | .AtLeast { asked } else if op is .More { asked + 1 } else { 0 }
+        let high = if op is .Is | .AtMost { asked } else if op is .Less { asked - 1 } else { std.u64.MAX }
+        low = std.num.max(low, s.low)
+        high = std.num.min(high, s.high)
+        if low > high { return .Some(nothing) }
+        // With gaps 0 stands for no value, and all others are one higher.
+        return .Some(CodeRange { strip: i, first: low - s.low + (if s.gaps { 1 } else { 0 }), more: high - low, is_empty: false })
     }
+    .Some(nothing)
 }
 
-/// The same for a test that only compares one property. The place of its name is the same for all of these links,
-/// and most values are whole numbers, which are compared right here.
-priv fn compare_part(mut work: Work, name: str, op: Op, value: AskedValue, mut b: Block, i: u64, piece: [u8], start: u64) needs { Patience } fails { Error } {
-    let part = b.parts[i]
-    let number = place_of_name(piece, b.names, name)
-    let bytes = count_len(name.len()) + name.len()
-    let (low, high) = if value.whole is .Some(n) { whole_range(op, n) } else { (1i64, 0i64) }
-    let is_quick = number > 0 && value.whole is .Some(_) && bytes < VISIT_BYTES / 2
-    let quick: u64 = 0
-    let at = start
-    let links = b.others.items.slice_mut(part.from, part.to)
-    for k in 0..links.len {
-        let len = props_len(piece, mut at)?
-        if len == FAR {
-            if links[k].number > 0 { b.far.push((i, part.from + k)) }
-            continue
-        }
-        let from = at
-        at += len
-        if is_quick && len > 2 && piece[from].to_u64() == number && piece[from + 1] == INT {
-            let inside = from + 2
-            let n = stored_int(piece, mut inside)?
-            if inside > at { fail damaged("links") }
-            // Nobody can guess the answer for the next link, so this doesn't make the processor guess either.
-            links[k].number *= (if n >= low { 1 } else { 0 }) & (if n <= high { 1 } else { 0 })
-            quick += 1
-            continue
-        }
-        if links[k].number == 0 { continue }
-        work.read = 0
-        let read: u64 = 0
-        let found = find_packed(piece, b.names, piece[from..at], name, number, mut read)?
-        count_read(mut work, read + len_of(found))?
-        let is_wanted = found is .Some(stored) && compare(mut work.scratch, stored, op, value)? == .Some(true)
-        if !is_wanted { links[k].number = 0 }
-    }
-    busy(mut work, quick * (bytes + VALUE_BYTES))?
+/// The same as [[test_links]] when it's enough to look at the numbers in one strip.
+@overflow(wrap)
+priv fn compare_links(mut work: Work, row: HeldRow, range: CodeRange, f: FoundList, mut b: Block, from: u64) needs { Patience } fails { Error } {
+    let to = b.others.len()
     b.has_gaps = true
+    if range.is_empty {
+        for k in from..to { b.others.items.set(k, NodeRef { number: 0 }) }
+        return
+    }
+    let bytes = row.bytes.view_of()
+    let s: view Strip = row.block.strips[range.strip]
+    let (at, width) = (s.at, s.width)
+    let links = b.others.items.slice_mut(from, to)
+    for k in 0..links.len {
+        // Nobody can guess the answer for the next link, so this doesn't make the processor guess either.
+        links[k].number *= if packed_number(bytes, at, width, f.span.from + k) - range.first <= range.more { 1 } else { 0 }
+    }
+    busy(mut work, links.len * 8)?
 }

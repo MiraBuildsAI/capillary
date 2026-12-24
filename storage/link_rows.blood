@@ -1,0 +1,314 @@
+/// A row holds the links of some neighbouring nodes, for one kind of link and one way:
+///
+/// ```text
+/// slots           how many nodes it has room for, up to the last one with a list
+/// links, bytes    how many links are in it, and how many bytes the numbers at their other ends take
+/// marks           what else is in it: HAS_PROPS, HAS_NUMBERS and FEW_LISTS
+/// long            the lists that are too long for this row: how many, and for each how far its slot is from the one
+///                 before, how many pieces it has, and how many links
+/// few             with FEW_LISTS, how many lists there are, and the slot of each in two bytes
+/// ends, stops     for each list, where its links end, and where their numbers end
+/// numbers         as in `storage/packed.blood`. Every list starts again from 0
+/// shapes, names   with HAS_PROPS, as in `storage/node_blocks.blood`
+/// lines           what each strip looks like: the numbers of the links, the shapes, and then each property
+/// data            the strips themselves, with a value for each link
+/// ```
+///
+/// So how many links a node has is known without reading any of them, and following them never reads a property.
+///
+/// A list that changed and a piece of a long one are rows like this with a single slot. Those have no ends and stops.
+namespace capillary
+
+priv const HAS_PROPS: u64 = 1
+/// Some link has a number other than 0, so there's a strip with all of those.
+priv const HAS_NUMBERS: u64 = 2
+/// Only some slots have a list, and the others aren't mentioned.
+priv const FEW_LISTS: u64 = 4
+
+/// How many bytes a slot takes with FEW_LISTS.
+priv const SLOT_WIDTH: u64 = 2
+
+/// A list that has records of its own, because it's long.
+@derive(Copy, Eq)
+priv struct LongList { priv slot: u64 = 0, priv pieces: u64 = 0, priv links: u64 = 0 }
+
+/// What a row says before its strips.
+priv struct ListHead {
+    priv slots: u64 = 0
+    priv links: u64 = 0
+    priv bytes: u64 = 0
+    priv has_props: bool = false
+    priv has_numbers: bool = false
+    priv long: Vec<LongList> = []
+    /// Where the slots are with FEW_LISTS, or 0. How many lists there are, or else one for each slot.
+    priv few: u64 = 0
+    priv lists: u64 = 0
+    /// Where the ends, the stops and the numbers start, and how many bytes one end and one stop take.
+    priv ends: u64 = 0
+    priv end_bytes: u64 = 0
+    priv stops: u64 = 0
+    priv stop_bytes: u64 = 0
+    priv numbers: u64 = 0
+}
+
+/// Where the links of one node are in a row, and where their numbers are.
+@derive(Copy, Eq)
+priv struct ListSpan { priv from: u64 = 0, priv to: u64 = 0, priv start: u64 = 0, priv stop: u64 = 0 }
+
+/// Reads the head of a row into `h`, and what it says about its strips into `b`, where every link counts as a slot.
+/// Checks that all of it is inside the row.
+priv fn read_list_row(row: [u8], mut h: ListHead, mut b: NodeBlock) fails { Error } {
+    clear_block(mut b)
+    h.long.clear()
+    let at: u64 = 0
+    h.slots = read_count(row, mut at)?
+    h.links = read_count(row, mut at)?
+    h.bytes = read_count(row, mut at)?
+    let marks = read_count(row, mut at)?
+    // Every link takes at least one byte.
+    if h.slots == 0 || h.slots > 1 << (8 * SLOT_WIDTH) || h.links > h.bytes || h.bytes > row.len || marks > (HAS_PROPS | HAS_NUMBERS | FEW_LISTS) { fail damaged("links") }
+    h.has_props = marks & HAS_PROPS != 0
+    h.has_numbers = marks & HAS_NUMBERS != 0
+    let slot: u64 = 0
+    for _ in 0..read_count(row, mut at)? {
+        let step = read_count(row, mut at)?
+        if step == 0 || step > h.slots - slot { fail damaged("links") }
+        slot += step
+        let pieces = read_count(row, mut at)?
+        let links = read_count(row, mut at)?
+        // Only the last piece can be empty.
+        if pieces == 0 || links == 0 || links < pieces - 1 { fail damaged("links") }
+        h.long.push(LongList { slot: slot - 1, pieces, links })
+    }
+    h.few = 0
+    h.lists = h.slots
+    if marks & FEW_LISTS != 0 {
+        h.lists = read_count(row, mut at)?
+        h.few = at
+        if h.lists > h.slots { fail damaged("links") }
+        at += h.lists * SLOT_WIDTH
+    }
+    h.end_bytes = if h.slots == 1 { 0 } else { packed_width(h.links) }
+    h.stop_bytes = if h.slots == 1 { 0 } else { packed_width(h.bytes) }
+    h.ends = at
+    h.stops = at + h.lists * h.end_bytes
+    h.numbers = h.stops + h.lists * h.stop_bytes
+    at = h.numbers + h.bytes
+    if at > row.len || h.links == 0 && marks & (HAS_PROPS | HAS_NUMBERS) != 0 { fail damaged("links") }
+    b.slots = h.links
+    let names: u64 = if h.has_props { read_shapes(row, mut at, mut b)? } else { 0 }
+    b.strips.push(if h.has_numbers { read_strip(row, mut at, b.slots, false, mut b.listed)? } else { Strip {} })
+    b.strips.push(if h.has_props { read_strip(row, mut at, b.slots, false, mut b.listed)? } else { Strip {} })
+    // Links have no ids, so this one is always empty.
+    b.strips.push(Strip {})
+    for _ in 0..names { b.strips.push(read_strip(row, mut at, b.slots, true, mut b.listed)?) }
+    if b.strips[LINK_STRIP].form != NUMBERS || b.strips[SHAPE_STRIP].form != NUMBERS { fail damaged("links") }
+    for s in mut b.strips { place_strip(mut s, row, b.slots, mut at)? }
+    if at != row.len { fail damaged("links") }
+}
+
+/// The strip with the numbers of the links has the place that the labels have in a block of nodes.
+priv const LINK_STRIP: u64 = SET_STRIP
+
+/// Where the links of a slot are, which is nowhere when it has none or when its list is long.
+@inline
+@overflow(wrap)
+priv fn list_span(row: [u8], h: ListHead, slot: u64) -> ListSpan fails { Error } {
+    if h.slots == 1 { return if slot == 0 { ListSpan { from: 0, to: h.links, start: h.numbers, stop: h.numbers + h.bytes } } else { ListSpan {} } }
+    let i = slot
+    if h.few > 0 {
+        i = place_of_slot(row, h, slot)
+        if i == h.lists { return ListSpan {} }
+    }
+    if i >= h.lists { return ListSpan {} }
+    let from: u64 = 0
+    let start: u64 = 0
+    if i > 0 {
+        from = packed_number(row, h.ends, h.end_bytes, i - 1)
+        start = packed_number(row, h.stops, h.stop_bytes, i - 1)
+    }
+    let to = packed_number(row, h.ends, h.end_bytes, i)
+    let stop = packed_number(row, h.stops, h.stop_bytes, i)
+    if from > to || to > h.links || start > stop || stop > h.bytes { fail damaged("links") }
+    ListSpan { from, to, start: h.numbers + start, stop: h.numbers + stop }
+}
+
+/// How many links a slot has, wherever they are. This is what [[list_span]] and [[long_at]] say together.
+@inline
+@overflow(wrap)
+priv fn links_in(row: [u8], h: ListHead, slot: u64) -> u64 fails { Error } {
+    let i = slot
+    let count: u64 = 0
+    if h.slots == 1 { if slot == 0 { count = h.links } } else {
+        if h.few > 0 { i = place_of_slot(row, h, slot) }
+        if i < h.lists {
+            let from = if i == 0 { 0 } else { packed_number(row, h.ends, h.end_bytes, i - 1) }
+            let to = packed_number(row, h.ends, h.end_bytes, i)
+            if from > to || to > h.links { fail damaged("links") }
+            count = to - from
+        }
+    }
+    if count > 0 || h.long.is_empty() { return count }
+    if long_at(h, slot) is .Some(long) { long.links } else { 0 }
+}
+
+/// The place of a slot with FEW_LISTS, or `h.lists` when it isn't there.
+priv fn place_of_slot(row: [u8], h: ListHead, slot: u64) -> u64 {
+    let low: u64 = 0
+    let high = h.lists
+    while low < high {
+        let middle = (low + high) / 2
+        if packed_number(row, h.few, SLOT_WIDTH, middle) < slot { low = middle + 1 } else { high = middle }
+    }
+    if low < h.lists && packed_number(row, h.few, SLOT_WIDTH, low) == slot { low } else { h.lists }
+}
+
+/// The list of a slot, when it's long.
+priv fn long_at(h: ListHead, slot: u64) -> Option<LongList> {
+    let low: u64 = 0
+    let high = h.long.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if h.long[middle].slot < slot { low = middle + 1 } else { high = middle }
+    }
+    if low < h.long.len() && h.long[low].slot == slot { .Some(h.long[low]) } else { .None }
+}
+
+/// Adds where the links of a list lead. They have to be from 1 up to `highest`.
+@inline
+priv fn read_others(row: [u8], h: ListHead, s: ListSpan, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
+    let first = into.len()
+    unpack(row[..s.stop], s.start, highest, h.has_numbers, mut into)?
+    if into.len() - first != s.to - s.from { fail damaged("links") }
+}
+
+/// The number of the link at place `i` in a row.
+@inline
+priv fn link_number(row: [u8], h: ListHead, b: NodeBlock, i: u64) -> u64 {
+    if !h.has_numbers { return 0 }
+    let s: view Strip = b.strips[LINK_STRIP]
+    s.low.wrapping_add(packed_number(row, s.at, s.width, i))
+}
+
+/// Stands alone for all the properties of a big link, which are in a record of their own. No name is empty, so nothing
+/// else starts like this.
+priv const ALL_LONG: u8 = 0
+
+/// Adds the properties of the link at place `i` in a row, only those that are picked. Long ones are only marked there.
+priv fn push_link(mut out: std.bytes.Bytes, row: [u8], h: ListHead, b: NodeBlock, picks: [bool], i: u64) -> Rest fails { Error } {
+    if !h.has_props { return .Here }
+    let shape = shape_at(row, b, i)
+    if shape == NO_NODE { fail damaged("links") }
+    if shape == BIG_NODE { return .OwnRecord }
+    push_by_shape(mut out, row, b, picks, shape - SHAPES, i)?
+}
+
+/// A link on its way into a row. Its properties are at `from` up to `to` in other bytes, in the form that they have in
+/// a row: a long value is only marked there, and so is a big link.
+@derive(Copy)
+priv struct LinkItem { priv number: u64, priv other: u32, priv from: u32, priv to: u32 }
+
+/// A list on its way into a row: the next `links` of the items there, or a long one that has `pieces`.
+@derive(Copy)
+priv struct ListItems { priv slot: u64, priv pieces: u64, priv links: u64 }
+
+/// How many bytes the numbers of these links take.
+@overflow(wrap)
+priv fn packed_len(items: [LinkItem]) -> u64 {
+    let bytes: u64 = 0
+    let before: u32 = 0
+    for item in items {
+        bytes += count_len((item.other - before).to_u64())
+        before = item.other
+    }
+    bytes
+}
+
+/// Puts a row together from lists in the order of their slots, and adds it to `out`. The links of all of them follow each
+/// other in `items`.
+priv fn push_list_row(mut w: BlockWriter, src: [u8], items: [LinkItem], lists: [ListItems], slots: u64, mut out: std.bytes.Bytes) fails { Error } {
+    clear_writer(mut w)
+    w.numbers.clear()
+    w.ends.clear()
+    w.stops.clear()
+    let i: u64 = 0
+    let long: u64 = 0
+    for list in lists {
+        if list.pieces > 0 {
+            long += 1
+            continue
+        }
+        let before: u32 = 0
+        for _ in 0..list.links {
+            push_count(mut w.numbers, (items[i].other - before).to_u64())
+            before = items[i].other
+            i += 1
+        }
+        w.ends.push(i)
+        w.stops.push(w.numbers.len())
+    }
+    let end_bytes = packed_width(items.len)
+    let stop_bytes = packed_width(w.numbers.len())
+    let here = lists.len - long
+    let is_few = slots > 1 && here * (SLOT_WIDTH + end_bytes + stop_bytes) < slots * (end_bytes + stop_bytes)
+    let has_numbers = items.any({ item => item.number != 0 })
+    let has_props = items.any({ item => item.to > item.from })
+    push_count(mut out, slots)
+    push_count(mut out, items.len)
+    push_count(mut out, w.numbers.len())
+    push_count(mut out, (if has_props { HAS_PROPS } else { 0 }) | (if has_numbers { HAS_NUMBERS } else { 0 }) | (if is_few { FEW_LISTS } else { 0 }))
+    push_count(mut out, long)
+    let next: u64 = 0
+    for list in lists {
+        if list.pieces == 0 { continue }
+        push_count(mut out, list.slot + 1 - next)
+        push_count(mut out, list.pieces)
+        push_count(mut out, list.links)
+        next = list.slot + 1
+    }
+    if is_few {
+        push_count(mut out, here)
+        for list in lists { if list.pieces == 0 { push_packed(mut out, SLOT_WIDTH, list.slot) } }
+    }
+    if slots > 1 {
+        push_places(mut out, lists, w.ends, is_few, slots, end_bytes)
+        push_places(mut out, lists, w.stops, is_few, slots, stop_bytes)
+    }
+    out.push_bytes(w.numbers.view_of())
+    if has_numbers {
+        w.set_codes.clear()
+        for item in items { w.set_codes.push(item.number) }
+        add_numbers(mut w.strips, w.set_codes)
+    }
+    if has_props {
+        for k in 0..items.len {
+            let (from, to) = (items[k].from.to_u64(), items[k].to.to_u64())
+            if to == from + 1 && src[from] == ALL_LONG { w.shape_codes.push(BIG_NODE) } else { add_shape(mut w, src, from, to, k.to_u32())? }
+        }
+        add_numbers(mut w.strips, w.shape_codes)
+        add_props(mut w, src, items.len)?
+        push_shapes(mut out, w)
+    }
+    out.push_bytes(w.strips.lines.view_of())
+    out.push_bytes(w.strips.data.view_of())
+}
+
+/// Adds where each list ends. A slot without one ends where the one before it does.
+priv fn push_places(mut out: std.bytes.Bytes, lists: [ListItems], places: [u64], is_few: bool, slots: u64, width: u64) {
+    if is_few {
+        for place in places { push_packed(mut out, width, place) }
+        return
+    }
+    let end: u64 = 0
+    let next: u64 = 0
+    let i: u64 = 0
+    for list in lists {
+        if list.pieces > 0 { continue }
+        for _ in next..list.slot { push_packed(mut out, width, end) }
+        end = places[i]
+        push_packed(mut out, width, end)
+        next = list.slot + 1
+        i += 1
+    }
+    for _ in next..slots { push_packed(mut out, width, end) }
+}

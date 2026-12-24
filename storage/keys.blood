@@ -2,7 +2,8 @@
 /// like, and the rest of the library holds on to nodes as a [[NodeRef]].
 ///
 /// Every node has a number, and so has every kind of link. A thousand numbers in a row are a page, and the
-/// nodes of a page are together in a block, or in a few. The first byte of a key says what it is:
+/// nodes of a page are together in a block, or in a few. So are their links, for each kind and each way. The first byte
+/// of a key says what it is:
 ///
 /// ```text
 /// v                         the version of this layout
@@ -16,10 +17,13 @@
 /// l label 0 node            finds nodes by label
 /// p name 0 value 0 node     finds nodes by property, with the value in its sorted form
 /// k name                    a kind of link: its number, and how many links there are
-/// o node kind highest       the nodes it links to, as in `storage/lists.blood`
-/// O node kind highest       the properties of those links
-/// i node kind highest       the nodes that link to it
-/// I node kind highest       the properties of those links again
+/// g way kind chunk          which pages have links, as in `storage/link_pages.blood`
+/// o kind first              the links from some nodes, as in `storage/link_rows.blood`
+/// i kind first              the links to them
+/// O kind node               the links from one node, when they changed since that row was made or are too many for it
+/// I kind node               the links to it
+/// j way kind node highest   a piece of a long list, as in `storage/lists.blood`
+/// y kind link name          a property of a link that is too long for a row, or all of them without a name
 /// ```
 ///
 /// Nodes and other numbers take four bytes, the highest one first, so keys are in the order of the numbers. The
@@ -34,13 +38,27 @@ priv const MAX_INDEXED: u64 = 256
 priv const AFTER_VALUE: u64 = 5
 
 /// A node, by its number. A number belongs to one node for good, also after that's removed. No node
-/// has number 0 or [[LAST_PIECE]].
+/// has number 0 or [[LAST_NUMBER]].
 @derive(Copy, Eq, Hash)
 priv struct NodeRef { priv number: u32 }
 
 /// A kind of link, by its number.
 @derive(Copy, Eq, Hash)
 priv struct KindRef { priv number: u32 }
+
+/// A link. Its number tells it from the others of the same kind between the same two nodes.
+@derive(Copy, Eq, Hash)
+priv struct LinkRef { priv from: NodeRef, priv kind: KindRef, priv to: NodeRef, priv number: u64 }
+
+/// The place of a link in a list: they're sorted by the node at their other end, and then by their number.
+@derive(Copy, Eq, Ord)
+priv struct LinkAt { priv other: u32, priv number: u64 }
+
+/// Every link can be before this one, so it ends the key of the last piece of a list.
+priv const LAST_LINK: LinkAt = LinkAt { other: LAST_NUMBER, number: 0xffff_ffff_ffff_ffff }
+
+/// No node and no kind of link gets this number.
+priv const LAST_NUMBER: u32 = 0xffff_ffff
 
 /// A stretch of the store, from `from` up to but not including `to`. Scanning takes what it visited
 /// out of the range, so the next scan goes on from there.
@@ -97,6 +115,77 @@ priv fn set_prop_key(mut key: std.bytes.Bytes, name: [u8], props: [u8], mut at: 
 priv fn set_kind_key(mut key: std.bytes.Bytes, name: str) {
     start_key(mut key, 'k')
     key.push_str(name)
+}
+
+/// Starts a key about one kind of link.
+priv fn start_kind_key(mut key: std.bytes.Bytes, tag: u8, kind: KindRef) {
+    start_key(mut key, tag)
+    key.push_u32_be(kind.number)
+}
+
+/// The key of the links of some nodes. `first` is the lowest number that may be there.
+priv fn set_links_key(mut key: std.bytes.Bytes, table: u64, first: u32) {
+    start_kind_key(mut key, if table % 2 == 1 { 'i' } else { 'o' }, kind_of_table(table))
+    key.push_u32_be(first)
+}
+
+/// The tag of the lists that have a row of their own because they changed.
+priv fn own_tag(back: bool) -> u8 { if back { 'I' } else { 'O' } }
+
+priv fn set_own_key(mut key: std.bytes.Bytes, table: u64, node: NodeRef) {
+    start_kind_key(mut key, own_tag(table % 2 == 1), kind_of_table(table))
+    key.push_u32_be(node.number)
+}
+
+/// Whose list a key from [[set_own_key]] is about. A key from [[set_links_key]] looks the same.
+priv fn own_key(key: [u8]) -> (KindRef, NodeRef) fails { Error } {
+    if key.len != 9 { fail damaged("links") }
+    (KindRef { number: std.bytes.load_u32_be(key, 1) }, NodeRef { number: std.bytes.load_u32_be(key, 5) })
+}
+
+priv fn set_cuts_key(mut key: std.bytes.Bytes, table: u64, chunk: u64) {
+    start_key(mut key, 'g')
+    key.push_byte((table % 2).to_u8())
+    key.push_u32_be(kind_of_table(table).number)
+    key.push_u32_be(chunk.to_u32())
+}
+
+/// The table and the chunk of a key from [[set_cuts_key]].
+priv fn cuts_key(key: [u8]) -> (u64, u64) fails { Error } {
+    if key.len != 10 || key[1] > 1 { fail damaged("links") }
+    let kind = KindRef { number: std.bytes.load_u32_be(key, 2) }
+    if kind.number == 0 { fail damaged("links") }
+    (table_of(kind, key[1] == 1), std.bytes.load_u32_be(key, 6).to_u64())
+}
+
+/// Starts the key of every piece of one list.
+priv fn start_pieces_key(mut key: std.bytes.Bytes, table: u64, node: NodeRef) {
+    start_key(mut key, 'j')
+    key.push_byte((table % 2).to_u8())
+    key.push_u32_be(kind_of_table(table).number)
+    key.push_u32_be(node.number)
+}
+
+/// The key of the piece with links up to `highest`.
+priv fn set_piece_key(mut key: std.bytes.Bytes, table: u64, node: NodeRef, highest: LinkAt) {
+    start_pieces_key(mut key, table, node)
+    key.push_u32_be(highest.other)
+    key.push_u64_be(highest.number)
+}
+
+/// The highest link that may be in the piece with this key.
+priv fn piece_end(key: [u8]) -> LinkAt fails { Error } {
+    if key.len != 22 { fail damaged("links") }
+    LinkAt { other: std.bytes.load_u32_be(key, 10), number: std.bytes.load_u64_be(key, 14) }
+}
+
+/// The key of a long property of a link, or of all of them when `name` is empty.
+priv fn set_link_value_key(mut key: std.bytes.Bytes, l: LinkRef, name: [u8]) {
+    start_kind_key(mut key, 'y', l.kind)
+    key.push_u32_be(l.from.number)
+    key.push_u32_be(l.to.number)
+    key.push_u64_be(l.number)
+    key.push_bytes(name)
 }
 
 /// The number that a key from [[set_number_key]] is about.

@@ -61,14 +61,14 @@ priv fn read_strip(block: [u8], mut at: u64, slots: u64, named: bool, mut listed
         let _ = read_sized(block, mut at)?
         s.name = Span { from, to: at }
     }
-    let head = cut(block, at, at + 2) catch { _ => fail damaged("node") }
+    let head = cut(block, at, at + 2) catch { _ => fail damaged("property") }
     s.form = head[0] & 7
     s.gaps = head[0] & GAPS != 0
     s.width = head[1].to_u64()
     at += 2
-    if head[0] > FEW | GAPS || s.width > 8 || s.width.popcount() > 1 { fail damaged("node") }
+    if head[0] > FEW | GAPS || s.width > 8 || s.width.popcount() > 1 { fail damaged("property") }
     if s.form == NUMBERS {
-        let numbers = cut(block, at, at + 17) catch { _ => fail damaged("node") }
+        let numbers = cut(block, at, at + 17) catch { _ => fail damaged("property") }
         s.tag = numbers[0]
         s.low = std.bytes.load_u64_le(numbers, 1)
         s.high = std.bytes.load_u64_le(numbers, 9)
@@ -78,19 +78,19 @@ priv fn read_strip(block: [u8], mut at: u64, slots: u64, named: bool, mut listed
     if s.form == CODES {
         s.count = read_count(block, mut at)?
         s.first = listed.len()
-        if s.count == 0 || s.count > block.len { fail damaged("node") }
+        if s.count == 0 || s.count > block.len { fail damaged("property") }
         for _ in 0..s.count {
             let len = read_sized(block, mut at)?.len
-            if len == 0 { fail damaged("node") }
+            if len == 0 { fail damaged("property") }
             listed.push(Span { from: at - len, to: at })
         }
         return s
     }
-    if s.width != 2 && s.width != 4 { fail damaged("node") }
+    if s.width != 2 && s.width != 4 { fail damaged("property") }
     if s.form == FEW { s.count = read_count(block, mut at)? }
     // Until [[place_strip]] this is how many bytes the values take.
     s.end = read_count(block, mut at)?
-    if s.count > slots || s.end > block.len { fail damaged("node") }
+    if s.count > slots || s.end > block.len { fail damaged("property") }
     s
 }
 
@@ -105,7 +105,7 @@ priv fn place_strip(mut s: Strip, block: [u8], slots: u64, mut at: u64) fails { 
     s.at = at
     s.values = at + (if s.form == FEW { s.count * (slot_width(slots) + s.width) } else { slots * s.width })
     s.end = s.values + (if s.form > CODES { values } else { 0 })
-    if s.end > block.len { fail damaged("node") }
+    if s.end > block.len { fail damaged("property") }
     at = s.end
 }
 
@@ -123,7 +123,7 @@ priv fn packed_number(block: [u8], at: u64, width: u64, i: u64) -> u64 {
 priv fn value_at(block: [u8], ends: u64, s: Strip, i: u64) -> [u8] from { block } fails { Error } {
     let from = if i == 0 { 0 } else { packed_number(block, ends, s.width, i - 1) }
     let to = packed_number(block, ends, s.width, i)
-    if from > to || to > s.end - s.values { fail damaged("node") }
+    if from > to || to > s.end - s.values { fail damaged("property") }
     block[s.values + from..s.values + to]
 }
 
@@ -132,11 +132,11 @@ priv fn push_from_strip(mut out: std.bytes.Bytes, block: [u8], s: Strip, listed:
     if s.form <= CODES {
         let n = packed_number(block, s.at, s.width, slot)
         if s.gaps {
-            if n == 0 { fail damaged("node") }
+            if n == 0 { fail damaged("property") }
             n -= 1
         }
         if s.form == NUMBERS { return push_ranked(mut out, s.tag, s.low.wrapping_add(n))? }
-        if n >= s.count { fail damaged("node") }
+        if n >= s.count { fail damaged("property") }
         let code = listed[s.first + n]
         return out.push_bytes(block[code.from..code.to])
     }
@@ -145,7 +145,7 @@ priv fn push_from_strip(mut out: std.bytes.Bytes, block: [u8], s: Strip, listed:
         let i = place_in_few(block, s, slots, slot)?
         value_at(block, s.at + s.count * slot_width(slots), s, i)?
     }
-    if value.len == 0 { fail damaged("node") }
+    if value.len == 0 { fail damaged("property") }
     out.push_bytes(value)
 }
 
@@ -158,7 +158,7 @@ priv fn place_in_few(block: [u8], s: Strip, slots: u64, slot: u64) -> u64 fails 
         let middle = (low + high) / 2
         if packed_number(block, s.at, width, middle) < slot { low = middle + 1 } else { high = middle }
     }
-    if low == s.count || packed_number(block, s.at, width, low) != slot { fail damaged("node") }
+    if low == s.count || packed_number(block, s.at, width, low) != slot { fail damaged("property") }
     low
 }
 
@@ -186,7 +186,7 @@ priv fn push_ranked(mut out: std.bytes.Bytes, tag: u8, rank: u64) fails { Error 
     } else if tag == DATE {
         if rank > std.u32.MAX.to_u64() { fail damaged("date") }
         out.push_u32_be(rank.to_u32())
-    } else if tag == FLOAT { out.push_u64_le(if rank >> 63 == 1 { rank & ~(1u64 << 63) } else { ~rank }) } else { fail damaged("node") }
+    } else if tag == FLOAT { out.push_u64_le(if rank >> 63 == 1 { rank & ~(1u64 << 63) } else { ~rank }) } else { fail damaged("property") }
 }
 
 /// A value that goes into a strip: the slot of its node, and where it is among the records.
@@ -229,6 +229,10 @@ priv fn place_of_piece(mut p: Pieces, bytes: [u8], from: u64, to: u64) -> u64 {
     p.slots.items.set(at, p.spans.len().to_u32())
     p.spans.len() - 1
 }
+
+/// Whether the piece at this place is this one.
+@inline
+priv fn is_piece(p: Pieces, bytes: [u8], place: u64, piece: [u8]) -> bool { std.bytes.eq(bytes[p.spans[place].from..p.spans[place].to], piece) }
 
 priv fn free_slot(slots: [u32], hash: u32) -> u64 {
     let at = hash.to_u64() & (slots.len - 1)

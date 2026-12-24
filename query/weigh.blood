@@ -5,7 +5,7 @@ namespace capillary
 priv fn is_row_count(p: Part) -> bool { p.tally is .Some(.Count) && !p.distinct && p.field is .Id }
 
 /// Takes the first or the last stage out of a plan when nobody wants to know which nodes are there. Then it's
-/// enough to know how many links lead there, which each list says without being unpacked.
+/// enough to know how many links lead there, which is written down beside each list.
 ///
 /// This is for questions that follow every link anyway. One that stops early may never get to most of them.
 priv fn weigh_ends(mut plan: Plan) {
@@ -36,30 +36,48 @@ priv fn is_anything(s: Stage) -> bool { s.tests.is_empty() && s.names == 0 }
 
 priv fn is_plain(hop: Option<Hop>) -> bool { hop is .Some(h) && h.keep is .None && !h.named && h.hops is .None }
 
-/// How many of these links each node has. Every piece of a list is one visit, unless it only has the link that
-/// was already there.
-priv fn weigh(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef]) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+/// How many of these links each node has. Every list is one visit, however long it is, because it's never read.
+priv fn weigh(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef], sweep: bool) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
     let links = Vec.filled(nodes.len, 0u64)
+    let lists = ListScan {}
+    let again = ListScan { sweep }
     for back in [false, true] {
         if hop.way is .Out && back || hop.way is .Back && !back { continue }
-        // Both ways, a link from a node to itself was already there going forwards.
-        let skip_self = back && hop.way is .Both
-        let lists = scan_lists(g, hop.kinds, back)
-        while lists.at < nodes.len {
+        start_scan(mut lists, g, hop.kinds, back, sweep)
+        let is_over: bool = false
+        while !is_over {
             let most = allowed(work, work.sizes.pieces)
-            let seen: u64 = 0
             let visits: u64 = 0
-            next_pieces(mut g, mut lists, nodes, { at, p, piece => try {
-                let n = count_packed(piece, p.at, p.low, p.high)?
-                if skip_self && p.low <= nodes[at].number && nodes[at].number <= p.high && place_in(piece, p.at, nodes[at])? is .Some(_) { n -= 1 }
-                links.items.set(at, links[at] + n)
-                seen += 1
-                if n > 0 { visits += 1 }
-                seen < most
-            } })?
+            while visits < most {
+                let .Some(n) = next_counts(mut g, mut lists, nodes, mut links)? else {
+                    is_over = true
+                    break
+                }
+                visits += n
+                if back && hop.way is .Both { leave_out_loops(mut g, mut work, nodes, mut lists, mut again, mut links)? }
+            }
             spend(mut work, visits)?
             work.weighed += visits
         }
     }
     links
 }
+
+/// Both ways, a link from a node to itself is in two lists, but it's only one. So it doesn't count in those that were
+/// counted last. Looking for it isn't a visit, because following these links would take none for it either.
+priv fn leave_out_loops(mut g: Graph, mut work: Work, nodes: [NodeRef], mut lists: ListScan, mut again: ListScan, mut links: Vec<u64>) needs { std.sys.Fs, Patience } fails { Error } {
+    let numbers: Vec<u64> = []
+    for i in lists.run_from..lists.run_to {
+        keep_row(mut g, mut lists)?
+        let row: view HeldRow = row_at(g, lists, lists.place)
+        if links_in(row.bytes.view_of(), row.list, (nodes[i].number - lists.first).to_u64())? == 0 { continue }
+        numbers.clear()
+        numbers_between(mut g, mut again, nodes[i], lists.kinds[lists.kind_at], nodes[i], mut numbers)?
+        if numbers.len() > links[i] { fail damaged("links") }
+        links.items.set(i, links[i] - numbers.len())
+        busy(mut work, LIST_BYTES)?
+    }
+}
+
+/// About how many bytes are read to find a link in a list.
+priv const LIST_BYTES: u64 = 1_000

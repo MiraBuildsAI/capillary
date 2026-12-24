@@ -1,0 +1,184 @@
+/// Where the lists of links are.
+///
+/// The nodes of a page have their lists together too, for each kind of link and each way. They're in one row, unless
+/// that would get too long. Then the page is cut into two, four or more parts with a row for each.
+///
+/// A list that changes gets a row of its own, and the one with its neighbours means nothing for it from then on. Now and
+/// then such lists are put back. [[put_back]] does that. A list that is long always has records of its own, and the row
+/// only says how many links and how many pieces it has.
+///
+/// Which pages have such rows is kept in memory, and under the keys `g way kind chunk` with a byte for each of a thousand
+/// pages: 0 when no node has a list there, or else one more than how often the page is cut in two. The zeros at the end
+/// are left out. So a row that got lost can't look like nodes without links.
+namespace capillary
+
+priv struct LinkPages {
+    /// The place in `tables` of the lists of a kind, one way. A kind without links has none, so its number may be as
+    /// high as it likes.
+    priv places: Map<u64, u32> = Map.new()
+    priv tables: Vec<LinkTable> = []
+    /// Pages of which something is in memory, or in which a list changed. Place 0 means that there's nothing like that.
+    priv pages: Vec<LinkPage> = [LinkPage {}]
+    /// Places in `tables` and `pages` that aren't in use.
+    priv free_tables: Vec<u32> = []
+    priv free: Vec<u32> = []
+    /// How many records say how pages are cut, and how many lists have a row of their own because they changed.
+    priv records: u64 = 0
+    priv changed: u64 = 0
+}
+
+priv struct LinkTable { priv chunks: Vec<LinkChunk> = [] }
+
+/// What is known about so many pages in a row: how each is cut, as in the record about them, and its place in
+/// `LinkPages.pages`. What is missing at the end of each is 0.
+priv struct LinkChunk { priv cuts: Vec<u8> = [], priv places: Vec<u32> = [] }
+
+priv struct LinkPage {
+    priv table: u64 = 0
+    priv page: u64 = 0
+    /// Where its rows are in memory. It's empty when none of them is.
+    priv held: Vec<u32> = []
+    /// Whose list has a row of its own because it changed, and how many those are.
+    priv changed: Vec<u64> = []
+    priv changes: u64 = 0
+}
+
+/// Which table is about links of this kind.
+@inline
+priv fn table_of(kind: KindRef, back: bool) -> u64 { kind.number.to_u64() * 2 + (if back { 1 } else { 0 }) }
+
+priv fn kind_of_table(table: u64) -> KindRef { KindRef { number: (table / 2).to_u32() } }
+
+/// How many pages one record is about.
+@inline
+priv fn chunk_size(s: Sizes) -> u64 { 1u64 << s.chunk_bits }
+
+/// Into how many parts the lists of a page are cut, or 0 when it has none, and its place in `l.pages`.
+priv fn find_lists(l: LinkPages, s: Sizes, table: u64, page: u64) -> (u64, u64) { find_page(l, s, table_place(l, table), page) }
+
+/// Where a table is in memory, or [[NO_TABLE]]. That stays the same until something is written.
+@inline
+priv fn table_place(l: LinkPages, table: u64) -> u64 { if l.places.lookup(table) is .Some(place) { place.to_u64() } else { NO_TABLE } }
+
+priv const NO_TABLE: u64 = std.u64.MAX
+
+/// The same as [[find_lists]], for the table at this place.
+@inline
+priv fn find_page(l: LinkPages, s: Sizes, table: u64, page: u64) -> (u64, u64) {
+    if table >= l.tables.len() { return (0, 0) }
+    let t: view LinkTable = l.tables[table]
+    let chunk = page >> s.chunk_bits
+    if chunk >= t.chunks.len() { return (0, 0) }
+    let c: view LinkChunk = t.chunks[chunk]
+    let at = page & (chunk_size(s) - 1)
+    let cut = if at < c.cuts.len() { 1u64 << c.cuts[at].to_u32() >> 1 } else { 0 }
+    (cut, if at < c.places.len() { c.places[at].to_u64() } else { 0 })
+}
+
+/// Makes room for what is known about a page, and calls the closure with it.
+priv fn change_chunk(mut l: LinkPages, s: Sizes, table: u64, page: u64, visit: (mut LinkChunk) -> ()) {
+    let place = table_place(l, table)
+    if place == NO_TABLE {
+        if l.free_tables.try_pop() is .Some(free) { place = free.to_u64() } else {
+            place = l.tables.len()
+            l.tables.push(LinkTable {})
+        }
+        l.places.insert(table, place.to_u32())
+    }
+    let t = std.mem.replace(mut l.tables[place], LinkTable {})
+    let chunk = page >> s.chunk_bits
+    for _ in t.chunks.len()..=chunk { t.chunks.push(LinkChunk {}) }
+    let c = std.mem.replace(mut t.chunks[chunk], LinkChunk {})
+    visit(mut c)
+    t.chunks[chunk] = move c
+    l.tables[place] = move t
+}
+
+/// Notes the place of a page in `l.pages`.
+priv fn note_page(mut l: LinkPages, s: Sizes, table: u64, page: u64, place: u32) {
+    let at = page & (chunk_size(s) - 1)
+    change_chunk(mut l, s, table, page) { mut c =>
+        for _ in c.places.len()..=at { c.places.push(0) }
+        c.places[at] = place
+    }
+}
+
+/// Notes how a page is cut, with the byte for it.
+priv fn note_cut(mut cuts: Vec<u8>, at: u64, code: u8) {
+    for _ in cuts.len()..=at { cuts.push(0) }
+    cuts[at] = code
+    while cuts.len() > 0 && cuts[cuts.len() - 1] == 0 { cuts.truncate(cuts.len() - 1) }
+}
+
+/// The byte that says that a page is cut into so many parts.
+priv fn cut_code(cut: u64) -> u8 { if cut == 0 { 0 } else { (cut.trailing_zeros() + 1).to_u8() } }
+
+/// The place of a page in `l.pages`, where it's added when it wasn't there.
+priv fn place_page(mut l: LinkPages, s: Sizes, table: u64, page: u64) -> u64 {
+    let (_, known) = find_lists(l, s, table, page)
+    if known > 0 { return known }
+    let new = LinkPage { table, page }
+    let place = if l.free.try_pop() is .Some(free) { free.to_u64() } else {
+        l.pages.push(LinkPage {})
+        l.pages.len() - 1
+    }
+    l.pages[place] = move new
+    note_page(mut l, s, table, page, place.to_u32())
+    place
+}
+
+/// Forgets a page when nothing of it is in memory and no list in it changed.
+priv fn leave_page(mut l: LinkPages, s: Sizes, place: u64) {
+    if l.pages[place].changes > 0 || l.pages[place].held.any({ held => held > 0 }) { return }
+    let old = std.mem.replace(mut l.pages[place], LinkPage {})
+    note_page(mut l, s, old.table, old.page, 0)
+    l.free.push(place.to_u32())
+}
+
+/// Forgets the pages around this one when none of them has a list, and the whole table when that was all of it.
+priv fn leave_chunk(mut l: LinkPages, s: Sizes, table: u64, page: u64) {
+    let place = table_place(l, table)
+    if place == NO_TABLE { return }
+    change_chunk(mut l, s, table, page) { mut c => if c.cuts.is_empty() { c.places = [] } }
+    if l.tables[place].chunks.any({ c => !c.cuts.is_empty() }) { return }
+    l.tables[place] = LinkTable {}
+    let _ = l.places.remove(table)
+    l.free_tables.push(place.to_u32())
+}
+
+/// Whether the list of a node has a row of its own because it changed. `place` is the one of its page.
+@inline
+priv fn is_own(l: LinkPages, place: u64, slot: u64) -> bool { place > 0 && bit_in(l.pages[place].changed, slot) }
+
+/// The first number of a part.
+priv fn part_first(s: Sizes, page: u64, cut: u64, part: u64) -> u32 { block_first(s, page, cut, part) }
+
+/// Reads which pages have rows, and which lists changed.
+priv fn read_link_pages(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let l = std.mem.replace(mut g.nodes.links, LinkPages {})
+    let pages = g.nodes.pages.len()
+    let records = each_record(g, everything_in('g'), { k, v => try {
+        let (table, chunk) = cuts_key(k)?
+        let cuts = unsealed(k, v, "links")?
+        let first = chunk << g.sizes.chunk_bits
+        if !g.kinds.names.contains(kind_of_table(table).number) || cuts.len == 0 || cuts.len > chunk_size(g.sizes) || first + cuts.len > pages || cuts[cuts.len - 1] == 0 { fail damaged("links") }
+        for i in 0..cuts.len { if cuts[i].to_u64() > g.sizes.page_bits + 1 { fail damaged("links") } }
+        change_chunk(mut l, g.sizes, table, first) { mut c => c.cuts = cuts.to_vec() }
+    } })?
+    if records != l.records { fail damaged("links") }
+    let changed: u64 = 0
+    for back in [false, true] {
+        changed += each_record(g, everything_in(own_tag(back)), { k, _ => try {
+            let (kind, node) = own_key(k)?
+            if node.number == 0 || node.number >= g.next_node { fail damaged("links") }
+            let (page, slot) = page_of(g.sizes, node)
+            // Such a list was in the row of its page before.
+            if find_lists(l, g.sizes, table_of(kind, back), page).0 == 0 { fail damaged("links") }
+            let place = place_page(mut l, g.sizes, table_of(kind, back), page)
+            set_bit(mut l.pages[place].changed, slot)
+            l.pages[place].changes += 1
+        } })?
+    }
+    if changed != l.changed { fail damaged("links") }
+    g.nodes.links = move l
+}

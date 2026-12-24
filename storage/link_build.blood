@@ -1,0 +1,219 @@
+/// Makes the rows with the links of a page from the lists that are in it now.
+namespace capillary
+
+/// Makes all rows of the page at place `i` in `b.lists` again, with these changes made to its lists. Those that have a row of
+/// their own are put into them too.
+priv fn build_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edits: [Edit]) needs { std.sys.Fs } fails { Error } {
+    let (table, page) = (b.lists[i].table, b.lists[i].page)
+    clear_lists(mut b.work)
+    add_lists(mut g, mut b, p, table, page, 0, given_out(g.sizes, page, b.next_node), edits)?
+    let size = page_size(g.sizes)
+    let cut = cut_for(b.work, g.sizes)
+    let (old, _) = find_lists(g.nodes.links, g.sizes, table, page)
+    // A row with the same first number is written over.
+    for part in 0..old {
+        let first = part * (size / old)
+        if cut > 0 && first % (size / cut) == 0 { continue }
+        set_links_key(mut b.key, table, part_first(g.sizes, page, old, part))
+        b.batch.delete(b.key.view_of())
+    }
+    let (list, item): (u64, u64) = (0, 0)
+    for part in 0..cut {
+        let (to, end) = (list, item)
+        while to < b.work.lists.len() && b.work.lists[to].slot < (part + 1) * (size / cut) {
+            if b.work.lists[to].pieces == 0 { end += b.work.lists[to].links }
+            to += 1
+        }
+        put_part(mut b, table, part_first(g.sizes, page, cut, part), part * (size / cut), list, to, item, end)?
+        list = to
+        item = end
+    }
+    drop_own(mut b, g, i, 0, size)
+    b.lists[i].cut = cut
+    b.lists[i].is_built = true
+}
+
+/// Adds the lists of the slots from `from` up to `to`, without the empty ones.
+priv fn add_lists(mut g: Graph, mut b: Builder, p: Pending, table: u64, page: u64, from: u64, to: u64, edits: [Edit]) needs { std.sys.Fs } fails { Error } {
+    let next: u64 = 0
+    let is_new = find_lists(g.nodes.links, g.sizes, table, page).0 == 0
+    for slot in from..to {
+        let node = NodeRef { number: ((page << g.sizes.page_bits) + slot + 1).to_u32() }
+        let end = next
+        while end < edits.len && node_in(edits[end]) == node { end += 1 }
+        if end == next && is_new { continue }
+        add_list(mut g, mut b, p, table, node, slot, edits[next..end], true)?
+        b.work.has_changes = b.work.has_changes || b.work.is_changed
+        if b.work.lists[b.work.lists.len() - 1].links == 0 { let _ = b.work.lists.pop() catch { NotFound {} => return } }
+        next = end
+    }
+}
+
+/// About how many bytes each list takes at least, for where it ends.
+priv const LIST_ROOM: u64 = 4
+
+/// Into how many parts a page has to be cut so that none of its rows gets too long, or 0 when there are no lists.
+priv fn cut_for(w: ListWork, s: Sizes) -> u64 {
+    if w.lists.is_empty() { return 0 }
+    // Where each slot ends when everything is counted in bytes.
+    let bytes = Vec.with_capacity<u64>(w.lists.len())
+    let item: u64 = 0
+    for list in w.lists {
+        let to = if list.pieces > 0 { item } else { item + list.links }
+        bytes.push(LIST_ROOM + bytes_of_links(w.items.view_of()[item..to]))
+        item = to
+    }
+    let cut: u64 = 1
+    let size = page_size(s)
+    while cut < size && longest_part(w.lists, bytes, size / cut) > s.list_bytes { cut *= 2 }
+    cut
+}
+
+priv fn longest_part(lists: [ListItems], bytes: [u64], slots: u64) -> u64 {
+    let longest: u64 = 0
+    let part: u64 = 0
+    let n: u64 = 0
+    for i in 0..lists.len {
+        if lists[i].slot / slots != part {
+            part = lists[i].slot / slots
+            n = 0
+        }
+        n += bytes[i]
+        longest = std.num.max(longest, n)
+    }
+    longest
+}
+
+/// Writes the row of a part, which starts with slot `start` of the page: these lists, with these items.
+priv fn put_part(mut b: Builder, table: u64, first: u32, start: u64, list: u64, to: u64, item: u64, end: u64) fails { Error } {
+    for i in list..to { b.work.lists[i].slot = b.work.lists[i].slot - start }
+    let slots = if to > list { b.work.lists[to - 1].slot + 1 } else { 1 }
+    b.work.out.clear()
+    push_list_row(mut b.work.writer, b.work.src.view_of(), b.work.items.view_of()[item..end], b.work.lists.view_of()[list..to], slots, mut b.work.out)?
+    for i in list..to { b.work.lists[i].slot = b.work.lists[i].slot + start }
+    set_links_key(mut b.key, table, first)
+    seal(b.key.view_of(), mut b.work.out)
+    b.batch.put(b.key.view_of(), b.work.out.view_of())
+}
+
+/// Deletes the rows that lists of these slots have for themselves, also those from the same write.
+priv fn drop_own(mut b: Builder, g: Graph, i: u64, from: u64, to: u64) {
+    let (_, place) = find_lists(g.nodes.links, g.sizes, b.lists[i].table, b.lists[i].page)
+    for slot in from..to {
+        let is_there = bit_in(b.lists[i].changed, slot)
+        if !is_there && !is_own(g.nodes.links, place, slot) { continue }
+        set_own_key(mut b.key, b.lists[i].table, NodeRef { number: ((b.lists[i].page << g.sizes.page_bits) + slot + 1).to_u32() })
+        b.batch.delete(b.key.view_of())
+        if !is_there { continue }
+        clear_bit(mut b.lists[i].changed, slot)
+        b.lists[i].changes -= 1
+        b.changed_lists -= 1
+    }
+}
+
+/// Makes the row of one part of a page again, with these changes made to its lists. Returns false when the whole page has
+/// to be cut in another way.
+priv fn change_part(mut g: Graph, mut b: Builder, p: Pending, i: u64, part: u64, edits: [Edit]) -> bool needs { std.sys.Fs } fails { Error } {
+    let (table, page, cut) = (b.lists[i].table, b.lists[i].page, b.lists[i].cut)
+    let size = page_size(g.sizes) / cut
+    let from = part * size
+    clear_lists(mut b.work)
+    add_lists(mut g, mut b, p, table, page, from, std.num.min(from + size, given_out(g.sizes, page, b.next_node)), edits)?
+    // Links that are there already change nothing.
+    let has_own = for slot in from..from + size { if bit_in(b.lists[i].changed, slot) { break true } } else { false }
+    if !b.work.has_changes && !has_own { return true }
+    if size > 1 && LIST_ROOM * b.work.lists.len() + bytes_of_links(b.work.items) > g.sizes.list_bytes * 2 { return false }
+    if b.work.lists.is_empty() {
+        let (_, place) = find_lists(g.nodes.links, g.sizes, table, page)
+        let held = hold_links(mut g, table, page, place, cut, part, true)?
+        let row: view HeldRow = g.nodes.memory.rows[held]
+        // It's the first time that this one is empty, and maybe all others are too.
+        if row.list.links > 0 || !row.list.long.is_empty() { return false }
+    }
+    put_part(mut b, table, part_first(g.sizes, page, cut, part), from, 0, b.work.lists.len(), 0, b.work.items.len())?
+    drop_own(mut b, g, i, from, from + size)
+    b.lists[i].parts.push(part)
+    true
+}
+
+/// Puts the lists of a page that have a row of their own back into the others.
+priv fn put_lists_back(mut g: Graph, mut b: Builder, p: Pending, i: u64) needs { std.sys.Fs } fails { Error } {
+    let size = page_size(g.sizes) / b.lists[i].cut
+    for part in 0..b.lists[i].cut {
+        let has_changes = for slot in part * size..(part + 1) * size { if bit_in(b.lists[i].changed, slot) { break true } } else { false }
+        if !has_changes { continue }
+        if !change_part(mut g, mut b, p, i, part, [])? { return build_lists(mut g, mut b, p, i, [])? }
+    }
+}
+
+/// Deletes all rows with links of a kind that has none left. Its number never comes back.
+priv fn drop_kind(mut b: Builder, g: Graph, kind: KindRef) {
+    for back in [false, true] {
+        let table = table_of(kind, back)
+        // A page without any rows before this write is only among those that change.
+        let pages: Vec<u64> = [new.page for new in b.lists if new.table == table]
+        let place = table_place(g.nodes.links, table)
+        if place != NO_TABLE {
+            let chunks: view Vec<LinkChunk> = g.nodes.links.tables[place].chunks
+            for i in 0..chunks.len() { for k in 0..chunks[i].cuts.len() { if chunks[i].cuts[k] > 0 { pages.push((i << g.sizes.chunk_bits) + k) } } }
+        }
+        for page in pages {
+            let i = open_lists(mut b, g, table, page)
+            for cut in [b.lists[i].cut, find_lists(g.nodes.links, g.sizes, table, page).0] {
+                for part in 0..cut {
+                    set_links_key(mut b.key, table, part_first(g.sizes, page, cut, part))
+                    b.batch.delete(b.key.view_of())
+                }
+            }
+            drop_own(mut b, g, i, 0, page_size(g.sizes))
+            b.lists[i].cut = 0
+            b.lists[i].is_built = true
+        }
+    }
+}
+
+/// Adds the records that say how pages are cut, where that changed.
+priv fn add_cuts(mut b: Builder, g: Graph) {
+    let chunks: Map<(u64, u64), Vec<u8>> = Map.new()
+    for new in b.lists {
+        let (old, _) = find_lists(g.nodes.links, g.sizes, new.table, new.page)
+        if old == new.cut { continue }
+        let key = (new.table, new.page >> g.sizes.chunk_bits)
+        let i = chunks.ensure(key, cuts_of(g, key.0, key.1))
+        chunks.with_value_mut(i) { mut cuts => note_cut(mut cuts, new.page & (chunk_size(g.sizes) - 1), cut_code(new.cut)) }
+    }
+    for i in 0..chunks.len() {
+        let (table, chunk) = chunks.keys_view()[i]
+        let new: view Vec<u8> = chunks.values_view()[i]
+        set_cuts_key(mut b.key, table, chunk)
+        if new.is_empty() { b.batch.delete(b.key.view_of()) } else { put_sealed(mut b, new.view_of()) }
+        if cuts_of(g, table, chunk).is_empty() { b.cut_records += 1 }
+        if new.is_empty() { b.cut_records -= 1 }
+    }
+}
+
+/// How each page of a chunk is cut now.
+priv fn cuts_of(g: Graph, table: u64, chunk: u64) -> Vec<u8> {
+    let l: view LinkPages = g.nodes.links
+    let place = table_place(l, table)
+    if place == NO_TABLE || chunk >= l.tables[place].chunks.len() { [] } else { l.tables[place].chunks[chunk].cuts.clone() }
+}
+
+/// Brings what is in memory about links up to date, and drops every row that is another one now.
+priv fn change_links(mut n: Nodes, s: Sizes, lists: [NewLists], records: u64, changed: u64) {
+    n.links.records = records
+    n.links.changed = changed
+    for new in lists {
+        if new.is_built { drop_links(mut n, s, new.table, new.page, .None) } else { for part in new.parts { drop_links(mut n, s, new.table, new.page, .Some(part)) } }
+        let (cut, known) = find_lists(n.links, s, new.table, new.page)
+        if cut != new.cut {
+            change_chunk(mut n.links, s, new.table, new.page) { mut c => note_cut(mut c.cuts, new.page & (chunk_size(s) - 1), cut_code(new.cut)) }
+        }
+        if known == 0 && new.changes == 0 { continue }
+        let place = place_page(mut n.links, s, new.table, new.page)
+        n.links.pages[place].changed = if new.changes == 0 { [] } else { new.changed.clone() }
+        n.links.pages[place].changes = new.changes
+        leave_page(mut n.links, s, place)
+    }
+    for new in lists { if new.cut == 0 { leave_chunk(mut n.links, s, new.table, new.page) } }
+}

@@ -1,5 +1,5 @@
-/// Blocks of nodes and lists of ids that are kept in memory, up to a limit. Each is a copy of what is in the
-/// store, so nothing gets lost when it's dropped.
+/// Blocks of nodes, rows with links and lists of ids that are kept in memory, up to a limit. Each is a copy of what is
+/// in the store, so nothing gets lost when it's dropped.
 ///
 /// When there's no room left, one that nobody needed for a while makes room. That doesn't happen for a question
 /// that goes through all nodes: it takes what is there already, and the rest only stays while there's room.
@@ -13,13 +13,17 @@ priv enum RowOf {
     Block { page: u32, at: u32 }
     /// A list of ids.
     Ids(u32)
+    /// The links of one part of a page, as in [[table_of]].
+    Links { table: u64, page: u32, part: u32 }
 }
 
 priv struct HeldRow {
     priv of: RowOf = .Nothing
     priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    /// The head of a block. It's empty for a list of ids.
+    /// The head of a block, or of a row with links. It's empty for a list of ids.
     priv block: NodeBlock = NodeBlock {}
+    /// Only for a row with links.
+    priv list: ListHead = ListHead {}
     /// About how much memory it takes.
     priv size: u64 = 0
     /// Somebody needed it since the last search for something to drop.
@@ -68,25 +72,47 @@ priv fn hold_ids(mut g: Graph, row: u32, sweep: bool) -> u64 needs { std.sys.Fs 
     hold_row(mut g, .Ids(row), key, sweep)?
 }
 
+/// The same for the links of a part of a page. `place` is the one of the page in [[LinkPages]].
+@inline
+priv fn hold_links(mut g: Graph, table: u64, page: u64, place: u64, cut: u64, part: u64, sweep: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    if place > 0 && part < g.nodes.links.pages[place].held.len() && g.nodes.links.pages[place].held[part] > 0 {
+        let held = g.nodes.links.pages[place].held[part].to_u64()
+        if !sweep { g.nodes.memory.rows[held].recent = true }
+        return held
+    }
+    let key = std.bytes.Bytes.new()
+    set_links_key(mut key, table, part_first(g.sizes, page, cut, part))
+    hold_row(mut g, .Links { table, page: page.to_u32(), part: part.to_u32() }, key, sweep)?
+}
+
 priv fn hold_row(mut g: Graph, of: RowOf, key: std.bytes.Bytes, sweep: bool) -> u64 needs { std.sys.Fs } fails { Error } {
     if g.nodes.memory.rows[0].of == of { return 0 }
     // When this fails, the first place is empty.
     let row = std.mem.replace(mut g.nodes.memory.rows[0], HeldRow {})
-    let is_block = of is .Block { .. }
-    let what = if is_block { "node" } else { "id" }
+    let what = match of {
+        .Block { .. } => "node"
+        .Links { .. } => "links"
+        _ => "id"
+    }
     if !fetch_sealed(mut g, key, what, mut row.bytes)? { fail damaged(what) }
-    if is_block { read_block(row.bytes.view_of(), mut row.block)? } else { check_id_list(row.bytes.view_of())? }
+    match of {
+        .Block { .. } => read_block(row.bytes.view_of(), mut row.block)?
+        .Links { .. } => read_list_row(row.bytes.view_of(), mut row.list, mut row.block)?
+        _ => check_id_list(row.bytes.view_of())?
+    }
+    let is_ids = of is .Ids(_)
     row.of = of
-    row.size = row.bytes.len() + (if is_block { head_size(row.block) } else { 0 }) + ROW_ROOM
+    row.size = row.bytes.len() + (if is_ids { 0 } else { head_size(row.block) + row.list.long.len() * 48 }) + ROW_ROOM
     let size = row.size
-    let place = place_for(mut g.nodes, size, sweep)
+    let place = place_for(mut g.nodes, g.sizes, size, sweep)
     // What stays gets as much memory as it needs. The first place keeps its own, for the next row.
     if place > 0 {
         let bytes = std.bytes.Bytes.with_capacity(row.bytes.len())
         bytes.push_bytes(row.bytes.view_of())
-        let block = if is_block { row.block.clone() } else { NodeBlock {} }
-        g.nodes.memory.rows[place] = HeldRow { of, bytes, block, size, recent: true }
-        note_place(mut g.nodes, of, place.to_u32())
+        let block = if is_ids { NodeBlock {} } else { row.block.clone() }
+        let list = if of is .Links { .. } { row.list.clone() } else { ListHead {} }
+        g.nodes.memory.rows[place] = HeldRow { of, bytes, block, list, size, recent: true }
+        note_place(mut g.nodes, g.sizes, of, place.to_u32())
         row.of = .Nothing
     }
     g.nodes.memory.rows[0] = move row
@@ -94,15 +120,15 @@ priv fn hold_row(mut g: Graph, of: RowOf, key: std.bytes.Bytes, sweep: bool) -> 
 }
 
 /// About how much memory a row takes besides its bytes and its head.
-priv const ROW_ROOM: u64 = 320
+priv const ROW_ROOM: u64 = 480
 
 /// About how much memory the head of a block takes. The lists in it can be half empty.
 priv fn head_size(b: NodeBlock) -> u64 { 2 * ((b.sets.len() + b.shapes.len() + b.listed.len()) * 16 + b.order.len() * 4 + b.strips.len() * 88) }
 
 /// Finds a free place for a row, or 0 when it can't stay.
-priv fn place_for(mut n: Nodes, size: u64, sweep: bool) -> u64 {
+priv fn place_for(mut n: Nodes, s: Sizes, size: u64, sweep: bool) -> u64 {
     if size > n.limit / LARGEST_PART || sweep && n.memory.used + size > n.limit { return 0 }
-    while n.memory.used + size > n.limit { drop_oldest(mut n) }
+    while n.memory.used + size > n.limit { drop_oldest(mut n, s) }
     n.memory.used += size
     if n.memory.free.try_pop() is .Some(place) { return place.to_u64() }
     n.memory.rows.push(HeldRow {})
@@ -110,19 +136,19 @@ priv fn place_for(mut n: Nodes, size: u64, sweep: bool) -> u64 {
 }
 
 /// Drops a row that nobody needed since the search came by the last time. There has to be one in memory.
-priv fn drop_oldest(mut n: Nodes) {
+priv fn drop_oldest(mut n: Nodes, s: Sizes) {
     loop {
         if n.memory.hand >= n.memory.rows.len() { n.memory.hand = 1 }
         let place = n.memory.hand
         n.memory.hand += 1
         if n.memory.rows[place].of == .Nothing { continue }
-        if !n.memory.rows[place].recent { return drop_row(mut n, place) }
+        if !n.memory.rows[place].recent { return drop_row(mut n, s, place) }
         n.memory.rows[place].recent = false
     }
 }
 
 /// Writes down where a row is in memory.
-priv fn note_place(mut n: Nodes, of: RowOf, place: u32) {
+priv fn note_place(mut n: Nodes, s: Sizes, of: RowOf, place: u32) {
     match of {
         .Nothing => {}
         .Ids(row) => n.held_ids[row.to_u64()] = place
@@ -132,22 +158,38 @@ priv fn note_place(mut n: Nodes, of: RowOf, place: u32) {
             p.held[at.to_u64()] = place
             n.pages[page.to_u64()] = move p
         }
+        .Links { table, page, part } => {
+            let i = place_page(mut n.links, s, table, page.to_u64())
+            let p = std.mem.replace(mut n.links.pages[i], LinkPage {})
+            for _ in p.held.len()..=part.to_u64() { p.held.push(0) }
+            p.held[part.to_u64()] = place
+            n.links.pages[i] = move p
+            if place == 0 { leave_page(mut n.links, s, i) }
+        }
     }
 }
 
-priv fn drop_row(mut n: Nodes, place: u64) {
+priv fn drop_row(mut n: Nodes, s: Sizes, place: u64) {
     let row = std.mem.replace(mut n.memory.rows[place], HeldRow {})
-    note_place(mut n, row.of, 0)
+    note_place(mut n, s, row.of, 0)
     n.memory.used -= row.size
     n.memory.free.push(place.to_u32())
 }
 
 /// Drops the blocks of a page.
-priv fn drop_blocks(mut n: Nodes, page: u64) {
-    for place in n.pages[page].held.clone() { if place > 0 { drop_row(mut n, place.to_u64()) } }
+priv fn drop_blocks(mut n: Nodes, s: Sizes, page: u64) {
+    for place in n.pages[page].held.clone() { if place > 0 { drop_row(mut n, s, place.to_u64()) } }
     n.pages[page].held = []
 }
 
-priv fn drop_ids(mut n: Nodes, row: u32) {
-    if row.to_u64() < n.held_ids.len() && n.held_ids[row.to_u64()] > 0 { drop_row(mut n, n.held_ids[row.to_u64()].to_u64()) }
+priv fn drop_ids(mut n: Nodes, s: Sizes, row: u32) {
+    if row.to_u64() < n.held_ids.len() && n.held_ids[row.to_u64()] > 0 { drop_row(mut n, s, n.held_ids[row.to_u64()].to_u64()) }
+}
+
+/// Drops the links of one part of a page, or of all when `part` is `.None`.
+priv fn drop_links(mut n: Nodes, s: Sizes, table: u64, page: u64, part: Option<u64>) {
+    let (_, place) = find_lists(n.links, s, table, page)
+    if place == 0 { return }
+    let held = n.links.pages[place].held.clone()
+    for i in 0..held.len() { if held[i] > 0 && (part is .None || part == .Some(i)) { drop_row(mut n, s, held[i].to_u64()) } }
 }

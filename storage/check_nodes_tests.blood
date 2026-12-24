@@ -24,9 +24,9 @@ priv fn body_of(r: kv.Entry, mut wrong: str) -> Vec<u8> {
 priv fn check_nodes(mut g: Graph, all: [kv.Entry], mut wrong: str) -> StoredNodes needs { std.sys.Fs } fails { Error } {
     let s = StoredNodes {}
     let rows: Map<Vec<u8>, Vec<u8>> = Map.new()
-    for r in all { if b"bcehnrx".any({ tag => tag == r.key[0] }) { rows.insert(r.key.clone(), body_of(r, mut wrong)) } }
+    for r in all { if b"bcehnrxgoiOIjy".any({ tag => tag == r.key[0] }) { rows.insert(r.key.clone(), body_of(r, mut wrong)) } }
     let c = std.bytes.Bytes.new()
-    for n in [g.next_node.to_u64(), g.next_kind.to_u64(), g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.seed] { push_count(mut c, n) }
+    for n in [g.next_node.to_u64(), g.next_kind.to_u64(), g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.seed, g.nodes.links.records, g.nodes.links.changed] { push_count(mut c, n) }
     if rows.get_view([99]) is .Some(stored) { if !std.bytes.eq(stored.view_of(), c) { wrong.push("other counters in memory\n") } } else if g.next_node > 1 || g.next_kind > 1 { wrong.push("no counters\n") }
     let size = page_size(g.sizes)
     let numbers = g.next_node.to_u64() - 1
@@ -224,6 +224,14 @@ priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fail
                 if place > 0 && (at.to_u64() >= p.held.len() || p.held[at.to_u64()].to_u64() != place) { wrong.push("block $at of page $page isn't where it should be in memory\n") }
                 row_key('b', block_first(g.sizes, page.to_u64(), p.cut.to_u64(), at.to_u64()))
             }
+            .Links { table, page, part } => {
+                let (cut, known) = find_lists(g.nodes.links, g.sizes, table, page.to_u64())
+                let p: view LinkPage = g.nodes.links.pages[known]
+                if place > 0 && (part.to_u64() >= p.held.len() || p.held[part.to_u64()].to_u64() != place) { wrong.push("part $part of the lists of page $page isn't where it should be in memory\n") }
+                let key = std.bytes.Bytes.new()
+                set_links_key(mut key, table, part_first(g.sizes, page.to_u64(), cut, part.to_u64()))
+                std.bytes.Bytes.into_vec(move key)
+            }
         }
         if place > 0 {
             used += row.size
@@ -235,6 +243,12 @@ priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fail
             read_block(row.bytes.view_of(), mut block)?
             if block.slots != row.block.slots || block.strips.len() != row.block.strips.len() || block.order != row.block.order { wrong.push("another head in memory\n") }
         }
+        if row.of is .Links { .. } {
+            let head = ListHead {}
+            let block = NodeBlock {}
+            read_list_row(row.bytes.view_of(), mut head, mut block)?
+            if head.links != row.list.links || head.long != row.list.long || head.ends != row.list.ends || block.strips.len() != row.block.strips.len() { wrong.push("another head of a row with links in memory\n") }
+        }
     }
     let noted: u64 = 0
     for place in g.nodes.held_ids { if place > 0 { noted += 1 } }
@@ -242,5 +256,6 @@ priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fail
         if p.held.len() > 0 && p.held.len() != p.cut.to_u64() { wrong.push("${p.held.len()} places for ${p.cut} blocks\n") }
         for place in p.held { if place > 0 { noted += 1 } }
     }
+    for p in g.nodes.links.pages { for place in p.held { if place > 0 { noted += 1 } } }
     if noted != held || used != m.used || used > g.nodes.limit || free != m.free.len() { wrong.push("$held rows in memory and $noted noted, ${m.used} bytes and not $used of ${g.nodes.limit}\n") }
 }

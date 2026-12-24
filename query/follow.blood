@@ -19,7 +19,8 @@ priv fn leave_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
     let block = Block {}
     for back in [false, true] {
         if hop.way is .Out && back || hop.way is .Back && !back { continue }
-        let lists = scan_lists(g, hop.kinds, back)
+        let lists = scan_lists(g, hop.kinds, back, batch.is_sweep)
+        block.row = 0
         while next_block(mut g, mut w.work, hop, nodes, mut lists, mut block)? {
             let again: u64 = 0
             for part in block.parts {
@@ -30,10 +31,7 @@ priv fn leave_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
                     let ways = if plan.counts { batch.ways[j] } else { 1 }
                     marks_after(plan, i, batch, j, mut marks)
                     if hop.named {
-                        for other in others {
-                            let link: Mark = if back { .Link { from: other, kind: part.key.kind, to: part.key.node } } else { .Link { from: part.key.node, kind: part.key.kind, to: other } }
-                            await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(link), other, ways, is_new)?
-                        }
+                        for k in part.from..part.to { await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(.Link(block_link(block, part, nodes, back, k))), block.others[k], ways, is_new)? }
                     } else { await_all(mut w.waiting[i + 1], mut w.work, marks, others, ways, is_new, g.next_node)? }
                 }
                 again += others.len * (first[part.at + 1] - first[part.at] - 1)
@@ -85,7 +83,7 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
         while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? is .Some(_) {
             hold_most(mut w.work, mut held, props_read(links))?
             if hop.named {
-                for k in 0..links.others.len() { await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(mark_link(fan, links, k)), links.others[k], ways, is_new)? }
+                for k in 0..links.others.len() { await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(.Link(link_ref(fan.ranges[fan.was], links, k))), links.others[k], ways, is_new)? }
             } else { await_all(mut w.waiting[i + 1], mut w.work, marks, links.others, ways, is_new, g.next_node)? }
             if w.waiting[i + 1].len >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
         }
@@ -94,7 +92,7 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
 }
 
 /// How many bytes of properties `links` has in memory.
-priv fn props_read(links: Links) -> u64 { links.props.bytes.len() + links.opened.bytes.len() }
+priv fn props_read(links: Links) -> u64 { links.props.bytes.len() + links.raw.bytes.len() }
 
 /// Goes on from the nodes that were pooled at stage `i`.
 priv fn search(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
@@ -153,7 +151,8 @@ priv fn spread_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop,
         sort_nodes(mut edge)
         for back in [false, true] {
             if hop.way is .Out && back || hop.way is .Back && !back { continue }
-            let lists = scan_lists(g, hop.kinds, back)
+            let lists = scan_lists(g, hop.kinds, back, is_most(g, edge.len()))
+            block.row = 0
             while next_block(mut g, mut w.work, hop, edge, mut lists, mut block)? {
                 let first = next.len()
                 for other in block.others { if add_node(mut seen, other, g.next_node) { next.push(other) } }
@@ -212,15 +211,12 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
             if look(g, mut work, t, links.others[k], s)? != .Some(true) { continue }
         }
         links.others.items.swap(kept, k)
-        if hop.named { links.kinds.items.swap(kept, k) }
+        if hop.named {
+            links.kinds.items.swap(kept, k)
+            links.numbers.items.swap(kept, k)
+        }
         kept += 1
     }
     links.others.truncate(kept)
     .Some(n)
-}
-
-priv fn mark_link(fan: Fan, links: Links, k: u64) -> Mark {
-    let other = links.others[k]
-    let kind = links.kinds[k]
-    if is_back(fan.ranges[fan.was]) { .Link { from: other, kind, to: fan.node } } else { .Link { from: fan.node, kind, to: other } }
 }

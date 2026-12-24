@@ -72,11 +72,11 @@ test "running out of numbers is an error, and changes nothing" {
         let g = open_sized("/g", big_pages())?
         defer g.close_quiet()
         g.put("a", "T")?
-        skip_numbers(mut g, LAST_PIECE - 2)?
-        g.next_kind = LAST_PIECE - 1
+        skip_numbers(mut g, LAST_NUMBER - 2)?
+        g.next_kind = LAST_NUMBER - 1
         // The highest numbers work like any other.
         g.apply_all([.Put(Node { id: "x" }), .Put(Node { id: "y" }), .Connect(Link { from: "x", kind: "last", to: "y", props: since(1) }), .Connect(Link { from: "a", kind: "last", to: "y" })])?
-        assert number_of(mut g, "y")? == LAST_PIECE - 1
+        assert number_of(mut g, "y")? == LAST_NUMBER - 1
         assert g.sources("y", "last")? == ["a", "x"]
         let before = picture_of(mut g)?
         assert error_of(try g.put("z", "T")) == .Some(.OutOfNumbers { what: "node" })
@@ -94,7 +94,7 @@ test "running out of numbers is an error, and changes nothing" {
         {
             let g = open_sized("/g", big_pages())?
             defer g.close_quiet()
-            skip_numbers(mut g, LAST_PIECE - 1)?
+            skip_numbers(mut g, LAST_NUMBER - 1)?
             g.put("last", "T")?
         }
         let g = open_sized("/g", big_pages())?
@@ -180,10 +180,12 @@ test "a node with 100,000 links can be changed one link at a time, in lists, and
     }
 }
 
-/// The records of this sort that belong to the node with number 1.
-priv fn records_of_first(g: Graph, tag: u8) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+/// The pieces of the first kind of links from the node with number 1.
+priv fn first_pieces(g: Graph) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let out: Vec<Vec<u8>> = []
-    each_record(g, lists_of(tag, NodeRef { number: 1 }), { _, v => out.push(v.to_vec()); .Ok(()) })?
+    let key = std.bytes.Bytes.new()
+    start_pieces_key(mut key, table_of(KindRef { number: 1 }, false), NodeRef { number: 1 })
+    let _ = each_record(g, range_under(move key), { _, v => out.push(v.to_vec()); .Ok(()) })?
     out
 }
 
@@ -191,23 +193,55 @@ test "a list is cut by how many links and how many bytes it has, and joined agai
     provide { std.sys.MemFs } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
-        let changes: Vec<Change> = [.Put(Node { id: "p$i" }) for i in 0..1000]
-        for i in 0..1000 { changes.push(.Connect(Link { from: "p0", kind: "k", to: "p$i" })) }
+        let changes: Vec<Change> = [.Put(Node { id: "p$i" }) for i in 0..2100]
+        for i in 0..2100 { changes.push(.Connect(Link { from: "p0", kind: "k", to: "p$i" })) }
         g.apply_all(changes)?
         // 256 links each, and then the rest.
-        assert records_of_first(g, 'o')?.len() == 4 && records_of_first(g, 'O')?.is_empty()
+        assert first_pieces(g)?.len() == 9
         for i in 0..1000 { changes.push(.Connect(Link { from: "p0", kind: "k", to: "p$i", props: noted("x".repeat(50)) })) }
         g.apply_all(changes)?
         // About 4096 bytes each.
-        let long = records_of_first(g, 'O')?
-        assert records_of_first(g, 'o')?.len() == long.len() && long.len() >= 13 && long.len() <= 20
+        let long = first_pieces(g)?
+        assert long.len() >= 18 && long.len() <= 30
         assert long.all({ record => record.len() < 4200 })
         assert faults_in(mut g)? == ""
         let less: Vec<Change> = []
-        for i in 0..1000 { if i % 100 > 0 { less.push(.Disconnect { from: "p0", kind: "k", to: "p$i" }) } }
+        for i in 0..2100 { if i % 100 > 0 { less.push(.Disconnect { from: "p0", kind: "k", to: "p$i" }) } }
         g.apply_all(less)?
-        assert records_of_first(g, 'o')?.len() == 1 && g.targets("p0", "k")?.len() == 10
+        // The few that are left fit in one row, with those of other nodes.
+        assert first_pieces(g)?.is_empty() && g.targets("p0", "k")?.len() == 21
         assert faults_in(mut g)? == ""
+        g.tidy()?
+        assert tags_in(g)? == "bcghikov" && faults_in(mut g)? == ""
+    }
+}
+
+/// How many bytes the files of a graph have.
+priv fn file_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for entry in std.sys.Fs.list(dir)? { n += std.sys.Fs.read("$dir/${entry.name}")?.len() }
+    n
+}
+
+test "links that are there already are never written again" {
+    provide { std.sys.MemFs } {
+        for sizes in [Sizes {}, Sizes { piece: 4, long_list: 20, list_bytes: 200, page_bits: 3, ..Sizes {} }] {
+            let g = open_sized("/g${sizes.piece}", sizes)?
+            defer g.close_quiet()
+            let changes: Vec<Change> = [.Put(Node { id: "p$i" }) for i in 0..3000]
+            changes.push(.Put(Node { id: "hub" }))
+            for i in 0..3000 { changes.push(.Connect(Link { from: "hub", kind: "k", to: "p$i", props: since(i.to_i64()) })) }
+            for i in 0..3000 { changes.push(.Connect(Link { from: "p$i", kind: "near", to: "p${i * 7 % 3000}", props: if i % 50 == 0 { noted("y".repeat(100)) } else { [] } })) }
+            g.apply_all(changes)?
+            let before = file_bytes("/g${sizes.piece}")?
+            g.apply_all(changes)?
+            g.apply_all(changes[3000..3010])?
+            g.apply(changes[4500])?
+            g.apply(changes[7001])?
+            // Neither are those that aren't there taken out.
+            g.apply_all([.Disconnect { from: "p$i", kind: "k", to: "hub" } for i in 0..100])?
+            assert file_bytes("/g${sizes.piece}")? == before && faults_in(mut g)? == ""
+        }
     }
 }
 
@@ -219,12 +253,14 @@ test "names of properties that no link uses anymore don't stay" {
         let changes: Vec<Change> = [.Put(Node { id: "p$i" }) for i in 0..30]
         for i in 0..30 { changes.push(.Connect(Link { from: "p0", kind: "k", to: "p$i", props: [Prop { name: "$long$i", value: .Bool(true) }] })) }
         g.apply_all(changes)?
-        assert records_of_first(g, 'O')?[0].len() > 3000
+        assert first_pieces(g)?[0].len() > 3000
         for i in 0..30 {
             g.apply(.Connect(Link { from: "p0", kind: "k", to: "p$i", props: since(i.to_i64()) }))?
             assert faults_in(mut g)? == ""
         }
-        assert records_of_first(g, 'O')?[0].len() < 200
+        let row = std.bytes.Bytes.new()
+        set_own_key(mut row, table_of(KindRef { number: 1 }, false), NodeRef { number: 1 })
+        assert first_pieces(g)?.is_empty() && g.db.get(row.view_of())? is .Some(short) && short.len() < 200
     }
 }
 

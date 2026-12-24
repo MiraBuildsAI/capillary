@@ -53,13 +53,17 @@ priv enum Rest {
     OwnRecord
 }
 
-/// Reads the head of a block into `b`, and checks that all of its strips are inside it.
-priv fn read_block(block: [u8], mut b: NodeBlock) fails { Error } {
+priv fn clear_block(mut b: NodeBlock) {
     b.sets.clear()
     b.shapes.clear()
     b.order.clear()
     b.strips.clear()
     b.listed.clear()
+}
+
+/// Reads the head of a block into `b`, and checks that all of its strips are inside it.
+priv fn read_block(block: [u8], mut b: NodeBlock) fails { Error } {
+    clear_block(mut b)
     let at: u64 = 0
     b.slots = read_count(block, mut at)?
     if b.slots == 0 || b.slots > std.u32.MAX.to_u64() { fail damaged("node") }
@@ -67,6 +71,15 @@ priv fn read_block(block: [u8], mut b: NodeBlock) fails { Error } {
         let len = read_sized(block, mut at)?.len
         b.sets.push(Span { from: at - len, to: at })
     }
+    let names = read_shapes(block, mut at, mut b)?
+    for i in 0..names + NAMED { b.strips.push(read_strip(block, mut at, b.slots, i >= NAMED, mut b.listed)?) }
+    if b.strips[SET_STRIP].form != NUMBERS || b.strips[SHAPE_STRIP].form != NUMBERS || b.strips[ID_STRIP].form != TEXTS { fail damaged("node") }
+    for s in mut b.strips { place_strip(mut s, block, b.slots, mut at)? }
+    if at != block.len { fail damaged("node") }
+}
+
+/// Reads the orders of properties, and returns how many different properties there are.
+priv fn read_shapes(block: [u8], mut at: u64, mut b: NodeBlock) -> u64 fails { Error } {
     let highest: u64 = 0
     for _ in 0..read_count(block, mut at)? {
         let from = b.order.len()
@@ -80,10 +93,7 @@ priv fn read_block(block: [u8], mut b: NodeBlock) fails { Error } {
     }
     let names = read_count(block, mut at)?
     if highest > names || names > block.len { fail damaged("node") }
-    for i in 0..names + NAMED { b.strips.push(read_strip(block, mut at, b.slots, i >= NAMED, mut b.listed)?) }
-    if b.strips[SET_STRIP].form != NUMBERS || b.strips[SHAPE_STRIP].form != NUMBERS || b.strips[ID_STRIP].form != TEXTS { fail damaged("node") }
-    for s in mut b.strips { place_strip(mut s, block, b.slots, mut at)? }
-    if at != block.len { fail damaged("node") }
+    names
 }
 
 /// Which strips of properties are needed, one answer for each.
@@ -135,15 +145,20 @@ priv fn push_slot(mut out: std.bytes.Bytes, block: [u8], b: NodeBlock, w: Parts,
         out.push_byte(0)
         return .Here
     }
-    if shape - SHAPES >= b.shapes.len() { fail damaged("node") }
     if w.labels {
         let s: view Strip = b.strips[SET_STRIP]
         let set = s.low.wrapping_add(packed_number(block, s.at, s.width, slot))
         if set >= b.sets.len() { fail damaged("node") }
         push_sized(mut out, block[b.sets[set].from..b.sets[set].to])
     } else { out.push_byte(0) }
+    push_by_shape(mut out, block, b, picks, shape - SHAPES, slot)?
+}
+
+/// Adds the properties that are picked, in the order that this shape says.
+priv fn push_by_shape(mut out: std.bytes.Bytes, block: [u8], b: NodeBlock, picks: [bool], shape: u64, slot: u64) -> Rest fails { Error } {
+    if shape >= b.shapes.len() { fail damaged("node") }
     let rest: Rest = .Here
-    let order = b.shapes[shape - SHAPES]
+    let order = b.shapes[shape]
     for i in order.from..order.to {
         let place = b.order[i].to_u64()
         if !picks[place] { continue }
@@ -170,24 +185,37 @@ priv struct BlockWriter {
     /// The place of each property, and where its values are. Only the first `names.len()` are in use.
     priv names: Pieces = Pieces {}
     priv cells: Vec<Vec<Cell>> = []
+    /// The places of the properties of the last slot, and its shape. And room for those of the next one.
+    priv last: Vec<u64> = []
+    priv last_shape: u64 = 0
+    priv places: Vec<u64> = []
     priv ids: Vec<Cell> = []
     /// The set and the shape for each slot.
     priv set_codes: Vec<u64> = []
     priv shape_codes: Vec<u64> = []
+    // The rest is only for rows with links: the packed numbers, and where those of each list end.
+    priv numbers: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ends: Vec<u64> = []
+    priv stops: Vec<u64> = []
 }
 
-/// Puts a block together from nodes in the order of their slots, and adds it to `out`. There has to be at least one.
-priv fn push_block(mut w: BlockWriter, src: [u8], entries: [InBlock], mut out: std.bytes.Bytes) fails { Error } {
-    let slots = entries[entries.len - 1].slot.to_u64() + 1
+priv fn clear_writer(mut w: BlockWriter) {
     clear_pieces(mut w.sets)
     clear_pieces(mut w.shapes)
     clear_pieces(mut w.names)
     w.orders.clear()
+    w.last.clear()
     w.ids.clear()
     w.set_codes.clear()
     w.shape_codes.clear()
     w.strips.lines.clear()
     w.strips.data.clear()
+}
+
+/// Puts a block together from nodes in the order of their slots, and adds it to `out`. There has to be at least one.
+priv fn push_block(mut w: BlockWriter, src: [u8], entries: [InBlock], mut out: std.bytes.Bytes) fails { Error } {
+    let slots = entries[entries.len - 1].slot.to_u64() + 1
+    clear_writer(mut w)
     for e in entries {
         for _ in w.shape_codes.len()..e.slot.to_u64() {
             w.set_codes.push(0)
@@ -198,19 +226,29 @@ priv fn push_block(mut w: BlockWriter, src: [u8], entries: [InBlock], mut out: s
     add_numbers(mut w.strips, w.set_codes)
     add_numbers(mut w.strips, w.shape_codes)
     add_texts(mut w.strips, src, w.ids, slots)
+    add_props(mut w, src, slots)?
+    push_count(mut out, slots)
+    push_count(mut out, w.sets.spans.len())
+    for s in w.sets.spans { push_sized(mut out, src[s.from..s.to]) }
+    push_shapes(mut out, w)
+    out.push_bytes(w.strips.lines.view_of())
+    out.push_bytes(w.strips.data.view_of())
+}
+
+/// Adds the strips of all properties.
+priv fn add_props(mut w: BlockWriter, src: [u8], slots: u64) fails { Error } {
     for i in 0..w.names.spans.len() {
         let name = w.names.spans[i]
         push_sized(mut w.strips.lines, src[name.from..name.to])
         add_strip(mut w.strips, src, w.cells[i], slots)?
     }
-    push_count(mut out, slots)
-    push_count(mut out, w.sets.spans.len())
-    for s in w.sets.spans { push_sized(mut out, src[s.from..s.to]) }
+}
+
+/// Adds the orders of properties, and how many different ones there are.
+priv fn push_shapes(mut out: std.bytes.Bytes, w: BlockWriter) {
     push_count(mut out, w.shapes.spans.len())
     for s in w.shapes.spans { out.push_bytes(w.orders.view_range(s.from, s.to)) }
     push_count(mut out, w.names.spans.len())
-    out.push_bytes(w.strips.lines.view_of())
-    out.push_bytes(w.strips.data.view_of())
 }
 
 /// Notes where the parts of a node are.
@@ -226,30 +264,41 @@ priv fn add_entry_cells(mut w: BlockWriter, src: [u8], e: InBlock) fails { Error
     }
     let labels = read_sized(record, mut at)?.len
     w.set_codes.push(place_of_piece(mut w.sets, src, at - labels, at))
-    // How many properties it has comes first, but that's only known at the end. So it's counted before.
-    let from = w.orders.len()
-    let count: u64 = 0
-    let ahead = at
-    while ahead < record.len {
-        let _ = read_sized(record, mut ahead)?
-        step_over_raw(record, mut ahead)?
-        count += 1
-    }
-    push_count(mut w.orders, count)
-    for _ in 0..count {
-        let name = read_sized(record, mut at)?.len
-        let place = place_of_piece(mut w.names, src, at - name, at)
-        if place == w.cells.len() { w.cells.push([]) }
-        if w.names.spans[place].from == at - name { w.cells[place].clear() }
-        push_count(mut w.orders, place)
+    add_shape(mut w, src, at, e.to.to_u64(), e.slot)?
+}
+
+/// Notes where the properties of a slot are, which are at `from` up to `to`.
+priv fn add_shape(mut w: BlockWriter, src: [u8], from: u64, to: u64, slot: u32) fails { Error } {
+    let at = from
+    w.places.clear()
+    // Most have the same properties as the one before, so this looks there first.
+    let is_same: bool = true
+    while at < to {
+        let name = read_sized(src, mut at)?
+        let i = w.places.len()
+        let place: u64 = 0
+        if i < w.last.len() && is_piece(w.names, src, w.last[i], name) { place = w.last[i] } else {
+            is_same = false
+            place = place_of_piece(mut w.names, src, at - name.len, at)
+            if place == w.cells.len() { w.cells.push([]) }
+            if w.names.spans[place].from == at - name.len { w.cells[place].clear() }
+        }
+        w.places.push(place)
         let value = at
-        step_over_raw(record, mut at)?
-        w.cells[place].push(Cell { slot: e.slot, from: value.to_u32(), to: at.to_u32() })
+        step_over_raw(src, mut at)?
+        w.cells[place].push(Cell { slot, from: value.to_u32(), to: at.to_u32() })
     }
-    let shape = place_of_piece(mut w.shapes, w.orders.view_of(), from, w.orders.len())
-    // Only the first of the same ones is needed.
-    if w.shapes.spans[shape].from != from { w.orders.truncate(from) }
-    w.shape_codes.push(shape + SHAPES)
+    if at != to { fail damaged("property") }
+    if !is_same || w.places.len() != w.last.len() || w.shapes.spans.is_empty() {
+        let start = w.orders.len()
+        push_count(mut w.orders, w.places.len())
+        for place in w.places { push_count(mut w.orders, place) }
+        w.last_shape = place_of_piece(mut w.shapes, w.orders.view_of(), start, w.orders.len())
+        // Only the first of the same ones is needed.
+        if w.shapes.spans[w.last_shape].from != start { w.orders.truncate(start) }
+        std.mem.swap(mut w.last, mut w.places)
+    }
+    w.shape_codes.push(w.last_shape + SHAPES)
 }
 
 /// Moves `at` past a stored value, which may be only the mark of a long one.

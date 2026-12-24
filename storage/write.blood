@@ -19,8 +19,14 @@ priv struct Builder {
     priv page_writer: PageWriter = PageWriter {}
     /// The lists of ids that are written or deleted.
     priv new_lists: Vec<u32> = []
-    /// Links that go because the node at their other end goes: out of the lists of what a node links to,
-    /// and out of the lists of what links to it.
+    /// The pages in which lists change, as they will be, and the place of each in that list. And how many lists will have
+    /// a row of their own because they changed, and how many records will say how pages are cut.
+    priv lists: Vec<NewLists> = []
+    priv lists_at: Map<(u64, u64), u64> = Map.new()
+    priv changed_lists: u64
+    priv cut_records: u64
+    /// Links that go because a node goes: out of the lists of what a node links to, and out of the lists of what links
+    /// to it.
     priv leaving: Vec<Edit> = []
     priv arriving: Vec<Edit> = []
     /// How many links of each kind are added and removed.
@@ -38,22 +44,30 @@ priv struct Builder {
 priv struct NewPage { priv number: u64, priv page: Page, priv is_built: bool = false }
 
 priv fn builder_for(g: Graph, p: Pending) -> Builder {
-    Builder { next_node: p.next_node, next_kind: p.next_kind, count: g.nodes.count, changed: g.nodes.changed, id_lists: g.nodes.held_ids.len() }
+    Builder {
+        next_node: p.next_node
+        next_kind: p.next_kind
+        count: g.nodes.count
+        changed: g.nodes.changed
+        id_lists: g.nodes.held_ids.len()
+        changed_lists: g.nodes.links.changed
+        cut_records: g.nodes.links.records
+    }
 }
 
 /// Writes everything that waits.
 priv fn write(mut g: Graph, p: Pending) needs { std.sys.Fs } fails { Error } {
     let b = builder_for(g, p)
     add_nodes(mut g, mut b, p)?
-    add_links(mut g, mut b, p, 0, p.links.len(), std.u64.MAX)?
+    add_links(mut g, mut b, p)?
     add_counters(mut b, g, p)?
     commit(mut g, move b)?
 }
 
-/// Writes what waits in several parts that take at most about `most` bytes each: first the nodes, and
-/// then the links in the order they came. Nothing that waits may remove a node. `saved` counts what is
-/// on disk for sure, also when this fails. Returns how many bytes it wrote.
-priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
+/// Writes what waits in several parts that take not much more than `most` bytes each: first the nodes, and then the links
+/// in the order of the nodes that they lead to. Nothing that waits may remove a node. `saved` counts what is on disk for
+/// sure, also when this fails. Returns how many bytes it wrote.
+priv fn write_parts(mut g: Graph, mut p: Pending, most: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
     let written: u64 = 0
     if !p.nodes.is_empty() {
         let b = builder_for(g, p)
@@ -63,17 +77,19 @@ priv fn write_parts(mut g: Graph, p: Pending, most: u64, mut saved: Loaded) -> u
         commit(mut g, move b)?
         saved.nodes += p.puts
     }
+    let links = std.mem.take(mut p.links)
+    links.sort_unstable()
     let from: u64 = 0
-    let size = p.links.len()
-    while from < p.links.len() {
-        let to = std.num.min(from + size, p.links.len())
+    let turned: Vec<Edit> = []
+    while from < links.len() {
         let b = builder_for(g, p)
-        add_links(mut g, mut b, p, from, to, if to - from == 1 { std.u64.MAX } else { most })?
-        // One link more can mean writing two whole pieces again, so it's hard to tell beforehand.
-        if b.batch.byte_len() > most && to - from > 1 {
-            size = (to - from + 1) / 2
-            continue
-        }
+        // Links usually come in the order of where they start. So these are the lists that are spread out most.
+        let to = from + change_lists(mut g, mut b, p, true, links.view_of()[from..], most)?
+        turned.clear()
+        turned.reserve(to - from)
+        for e in links.view_of()[from..to] { turned.push(turned_edit(e)) }
+        turned.sort_unstable()
+        let _ = change_lists(mut g, mut b, p, false, turned, std.u64.MAX)?
         add_counters(mut b, g, p)?
         written += b.batch.byte_len()
         commit(mut g, move b)?
@@ -109,7 +125,7 @@ priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs }
             index_node(mut b, g.sorted, node, record(records, i), false)?
             if g.labels.by_name.len() > 0 { note_labels(mut b.labels, node, record(records, i), false)? }
             drop_records(mut g, mut b, node)?
-            if e.number != e.stored { drop_lists(g, mut b, p, node)? }
+            if e.number != e.stored { drop_lists(mut g, mut b, p, node)? }
         }
         done += n
     }
@@ -232,20 +248,17 @@ priv fn add_pages(mut b: Builder, g: Graph) {
     }
 }
 
-/// Adds the waiting links from `from` up to `to` to the lists at both of their ends, and stops soon
-/// after `most` bytes.
-priv fn add_links(mut g: Graph, mut b: Builder, p: Pending, from: u64, to: u64, most: u64) needs { std.sys.Fs } fails { Error } {
-    let tags: [u8; 2] = b"oi"
-    for tag in tags {
-        let edits = std.mem.take(mut (if tag == 'o' { b.leaving } else { b.arriving }))
-        edits.reserve(to - from)
-        for i in from..to {
-            let l = p.links[i]
-            if !p.removed.is_empty() && (p.removed.contains(l.from.number) || p.removed.contains(l.to.number)) { continue }
-            edits.push(if tag == 'o' { edit_of(l.from, l.kind, l.to, l.at) } else { edit_of(l.to, l.kind, l.from, l.at) })
+/// Adds the waiting links to the lists at both of their ends.
+priv fn add_links(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs } fails { Error } {
+    for back in [false, true] {
+        let edits = if back { std.mem.take(mut b.arriving) } else { std.mem.take(mut b.leaving) }
+        edits.reserve(p.links.len())
+        for e in p.links {
+            if !p.removed.is_empty() && (p.removed.contains(node_in(e).number) || p.removed.contains(other_in(e))) { continue }
+            edits.push(if back { e } else { turned_edit(e) })
         }
         edits.sort_unstable()
-        change_lists(mut g, mut b, p, tag, edits, most)?
+        let _ = change_lists(mut g, mut b, p, back, edits, std.u64.MAX)?
     }
 }
 
@@ -254,13 +267,26 @@ priv fn add_counters(mut b: Builder, g: Graph, p: Pending) fails { Error } {
     b.new_kinds = changed_kinds(b, g, p)?
     for (name, kind) in b.new_kinds {
         set_kind_key(mut b.key, name)
-        if kind.links == 0 { b.batch.delete(b.key.view_of()) } else { b.batch.put(b.key.view_of(), kind_record(kind)) }
+        if kind.links > 0 {
+            b.batch.put(b.key.view_of(), kind_record(kind))
+            continue
+        }
+        b.batch.delete(b.key.view_of())
+        drop_kind(mut b, g, KindRef { number: kind.number })
     }
-    if b.next_node == g.next_node && b.next_kind == g.next_kind && b.count == g.nodes.count && b.changed == g.nodes.changed && b.id_lists == g.nodes.held_ids.len() { return }
+    add_cuts(mut b, g)
+    let old = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.seed, g.nodes.links.records, g.nodes.links.changed)
+    let new = counters_of(b.next_node, b.next_kind, b.count, b.changed, b.id_lists, g.nodes.seed, b.cut_records, b.changed_lists)
+    if new == old { return }
     let c = std.bytes.Bytes.new()
-    for n in [b.next_node.to_u64(), b.next_kind.to_u64(), b.count, b.changed, b.id_lists, g.nodes.seed] { push_count(mut c, n) }
+    for n in new { push_count(mut c, n) }
     start_key(mut b.key, 'c')
     put_sealed(mut b, c.view_of())
+}
+
+/// The numbers in the record of the counters, in their order there.
+priv fn counters_of(next_node: u32, next_kind: u32, count: u64, changed: u64, id_lists: u64, seed: u64, cut_records: u64, changed_lists: u64) -> [u64; 8] {
+    [next_node.to_u64(), next_kind.to_u64(), count, changed, id_lists, seed, cut_records, changed_lists]
 }
 
 priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> fails { Error } {
@@ -289,20 +315,21 @@ priv fn commit(mut g: Graph, move b: Builder) needs { std.sys.Fs } fails { Error
     change_stretches(mut g, b.sorted)
     g.next_node = b.next_node
     g.next_kind = b.next_kind
-    change_pages(mut g.nodes, move b)
+    change_pages(mut g.nodes, g.sizes, move b)
     map_new_tables(mut g)
 }
 
 /// Brings the pages in memory up to date, and drops every row that is another one now.
-priv fn change_pages(mut n: Nodes, move b: Builder) {
+priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     // The row that doesn't stay can be any.
     n.memory.rows[0].of = .Nothing
-    for list in b.new_lists { drop_ids(mut n, list) }
+    change_links(mut n, s, b.lists, b.cut_records, b.changed_lists)
+    for list in b.new_lists { drop_ids(mut n, s, list) }
     n.held_ids.truncate(b.id_lists)
     for _ in n.held_ids.len()..b.id_lists { n.held_ids.push(0) }
     for new in move b.pages {
         for _ in n.pages.len()..=new.number { n.pages.push(Page {}) }
-        if new.is_built { drop_blocks(mut n, new.number) }
+        if new.is_built { drop_blocks(mut n, s, new.number) }
         new.page.held = std.mem.take(mut n.pages[new.number].held)
         n.pages[new.number] = std.mem.replace(mut new.page, Page {})
     }
@@ -310,23 +337,39 @@ priv fn change_pages(mut n: Nodes, move b: Builder) {
     n.changed = b.changed
 }
 
-/// Puts nodes that changed back into the blocks of their pages, and leaves out those that were removed. It writes
-/// the blocks of at most `most` pages, all of them or none, and fewer when that gets too long. Returns whether there
+/// Puts nodes and lists that changed back into the rows of their pages, and leaves out nodes that were removed. It
+/// writes the rows of at most `most` pages, all of them or none, and fewer when that gets too long. Returns whether there
 /// are more. Nothing in the graph changes, only where it is.
 priv fn put_back(mut g: Graph, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let p = nothing_pending(g)
     let b = builder_for(g, p)
-    let has_more = for page in 0..g.nodes.pages.len() {
-        if g.nodes.pages[page].changes == 0 && g.nodes.pages[page].stale == 0 || g.nodes.pages[page].lost.to_u64() == page_size(g.sizes) { continue }
-        if b.pages.len() == most || b.batch.byte_len() > g.sizes.back_bytes { break true }
-        let i = open_page(mut b, g, page)
-        build_page(mut g, mut b, i, p, [])?
-        if b.pages[i].page.changes > 0 { break true }
-    } else { false }
+    let has_more = put_nodes_back(mut g, mut b, p, most)?
+    for place in 0..g.nodes.links.pages.len() {
+        if has_more { break }
+        if g.nodes.links.pages[place].changes == 0 { continue }
+        if b.pages.len() + b.lists.len() == most || b.batch.byte_len() > g.sizes.back_bytes {
+            has_more = true
+            break
+        }
+        let i = open_lists(mut b, g, g.nodes.links.pages[place].table, g.nodes.links.pages[place].page)
+        put_lists_back(mut g, mut b, p, i)?
+    }
     add_pages(mut b, g)
     add_counters(mut b, g, p)?
     commit(mut g, move b)?
     has_more
+}
+
+/// The part of [[put_back]] that is about nodes.
+priv fn put_nodes_back(mut g: Graph, mut b: Builder, p: Pending, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    for page in 0..g.nodes.pages.len() {
+        if g.nodes.pages[page].changes == 0 && g.nodes.pages[page].stale == 0 || g.nodes.pages[page].lost.to_u64() == page_size(g.sizes) { continue }
+        if b.pages.len() == most || b.batch.byte_len() > g.sizes.back_bytes { return true }
+        let i = open_page(mut b, g, page)
+        build_page(mut g, mut b, i, p, [])?
+        if b.pages[i].page.changes > 0 { return true }
+    }
+    false
 }
 
 /// Looking something up in a mapped file is several times faster, but `kv` doesn't map the files it

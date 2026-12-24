@@ -1,8 +1,8 @@
-/// Checks the fast ways to read packed numbers against one that looks at each byte.
+/// Checks the fast way to read packed numbers against one that looks at each byte.
 namespace capillary
 
 /// The numbers, or nothing when they aren't packed right.
-priv fn slow_numbers(piece: [u8], at: u64, low: u32, highest: u32) -> Option<Vec<NodeRef>> {
+priv fn slow_numbers(piece: [u8], at: u64, highest: u32, repeats: bool) -> Option<Vec<NodeRef>> {
     let out: Vec<NodeRef> = []
     let number: u64 = 0
     let i = at
@@ -17,50 +17,50 @@ priv fn slow_numbers(piece: [u8], at: u64, low: u32, highest: u32) -> Option<Vec
             if piece[i - 1] < 128 { break }
         }
         number += step
-        if step == 0 || number > highest.to_u64() || (out.is_empty() && number < low.to_u64()) { return .None }
+        if step == 0 && (out.is_empty() || !repeats) || number > highest.to_u64() { return .None }
         out.push(NodeRef { number: number.to_u32() })
     }
     .Some(out)
 }
 
-/// Whether all ways to read a piece say the same.
-priv fn reads_alike(piece: [u8], at: u64, low: u32, highest: u32) -> bool {
-    let want = slow_numbers(piece, at, low, highest)
-    let got: Vec<NodeRef> = [NodeRef { number: 9 }]
-    let read = try unpack(piece, at, low, highest, mut got)
-    let n = try count_packed(piece, at, low, highest)
-    match want {
-        .None => read is .Err(.Damaged { .. }) && n is .Err(.Damaged { .. })
-        .Some(numbers) => read is .Ok(_) && n == .Ok(numbers.len()) && got[1..].to_vec() == numbers
+/// Whether both ways to read a piece say the same.
+priv fn reads_alike(piece: [u8], at: u64, highest: u32) -> bool {
+    [false, true].all { repeats =>
+        let got: Vec<NodeRef> = [NodeRef { number: 9 }]
+        let read = try unpack(piece, at, highest, repeats, mut got)
+        match slow_numbers(piece, at, highest, repeats) {
+            .None => read is .Err(.Damaged { .. })
+            .Some(numbers) => read is .Ok(_) && got[1..].to_vec() == numbers
+        }
     }
 }
 
-test "packed numbers are read and counted the same way as byte by byte" {
-    let proof = verify.check(name: "packed", seed: 20261223, trials: 3000, shrink_replays: 300) { mut t =>
+test "packed numbers are read the same way as byte by byte" {
+    let proof = verify.check(name: "packed", seed: 20261224, trials: 3000, shrink_replays: 300) { mut t =>
         let piece = std.bytes.Bytes.new()
-        for _ in 0..1 + t.pick(3) { piece.push_byte(t.pick(256).to_u8()) }
+        for _ in 0..t.pick(4) { piece.push_byte(t.pick(256).to_u8()) }
         let at = piece.len()
         let most = choose(mut t, [2u64, 100, 200, 20_000, 3_000_000, 300_000_000])
+        let first: u64 = if t.pick(3) == 0 { 0 } else { 1 }
         let number: u64 = 0
         for _ in 0..choose(mut t, [t.pick(8), t.pick(40), t.pick(300)]) {
-            let step = 1 + t.pick(most)
+            let step = first + t.pick(most)
             if number + step > 0xffff_fff0 { break }
             number += step
             push_count(mut piece, step)
         }
         let highest = number.to_u32()
-        let first: u32 = if slow_numbers(piece, at, 1, highest) is .Some(all) && !all.is_empty() { all[0].number } else { 1 }
         let bytes = piece.view_of().to_vec()
-        let is_right = reads_alike(bytes, at, 1, highest) && reads_alike(bytes, at, first, highest) && reads_alike(bytes, at, first + 1, highest)
-        if highest > 0 { is_right = is_right && reads_alike(bytes, at, 1, highest - 1) }
+        let is_right = reads_alike(bytes, at, highest) && reads_alike(bytes, at, 0xffff_fffe)
+        if highest > 0 { is_right = is_right && reads_alike(bytes, at, highest - 1) }
         // Then with a few wrong bytes, and cut off.
         for _ in 0..4 {
             if bytes.len() == at { break }
             bytes[at + t.pick(bytes.len() - at)] = choose(mut t, [0u8, 1, 127, 128, 255, t.pick(256).to_u8()])
-            is_right = is_right && reads_alike(bytes, at, 1, highest) && reads_alike(bytes, at, first, 0xffff_fffe)
+            is_right = is_right && reads_alike(bytes, at, highest) && reads_alike(bytes, at, 0xffff_fffe)
         }
         bytes.truncate(at + t.pick(bytes.len() - at + 1))
-        is_right && reads_alike(bytes, at, 1, highest)
+        is_right && reads_alike(bytes, at, highest)
     }
     proof.assert_ok()
 }

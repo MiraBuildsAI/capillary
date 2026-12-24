@@ -13,16 +13,6 @@ priv struct NodeEdit {
     priv to: u64
 }
 
-/// A link to add or to remove.
-@derive(Copy)
-priv struct LinkEdit {
-    priv from: NodeRef
-    priv kind: KindRef
-    priv to: NodeRef
-    /// Where `Pending.props` says what becomes of it.
-    priv at: u32
-}
-
 /// The most bytes that the properties of waiting links may take, so that a place among them always fits
 /// in 32 bits, also after one more.
 priv const MAX_WAITING: u64 = 4_000_000_000
@@ -34,10 +24,10 @@ priv struct Pending {
     priv records: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Every number that was removed. Whatever links to one of them goes too.
     priv removed: Set<u32> = Set.new()
-    /// In the order they came.
-    priv links: Vec<LinkEdit> = []
-    /// For each of them a 0 when it's removed, or else one more than the length of its properties, and
-    /// then those.
+    /// Links to put in or to take out, in the order they came. Each is a change to the list of the node it leads to.
+    priv links: Vec<Edit> = []
+    /// For each of them its number, a 0 when it's taken out, or else one more than the length of its properties, and then
+    /// those.
     priv props: std.bytes.Bytes = std.bytes.Bytes.new()
     priv one: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Kinds of link that aren't in the store yet.
@@ -67,9 +57,9 @@ priv fn numbers_of(mut g: Graph, p: Pending, id: str) -> (u32, u32) needs { std.
     (number, number)
 }
 
-/// Gives out the next number. The highest one isn't used, because [[LAST_PIECE]] means something else.
+/// Gives out the next number. The highest one isn't used, because [[LAST_NUMBER]] means something else.
 priv fn take_number(mut next: u32, what: str) -> u32 fails { Error } {
-    if next == LAST_PIECE { fail .OutOfNumbers { what: what.clone() } }
+    if next == LAST_NUMBER { fail .OutOfNumbers { what: what.clone() } }
     next += 1
     next - 1
 }
@@ -103,7 +93,8 @@ priv fn stage(mut g: Graph, mut p: Pending, change: Change) needs { std.sys.Fs }
                 p.kinds.insert(l.kind.clone(), number)
                 KindRef { number }
             }
-            p.links.push(LinkEdit { from, kind, to, at: p.props.len().to_u32() })
+            p.links.push(edit_of(to, kind, from, p.props.len().to_u32()))
+            push_count(mut p.props, 0)
             p.one.clear()
             push_props(mut p.one, l.props)
             push_count(mut p.props, p.one.len() + 1)
@@ -112,7 +103,8 @@ priv fn stage(mut g: Graph, mut p: Pending, change: Change) needs { std.sys.Fs }
         .Disconnect { from, kind, to } => {
             check_link(from, kind, to)?
             if node_after(mut g, p, from)? is .Some(a) && node_after(mut g, p, to)? is .Some(b) && kind_after(g, p, kind) is .Some(k) {
-                p.links.push(LinkEdit { from: a, kind: k, to: b, at: p.props.len().to_u32() })
+                p.links.push(edit_of(b, k, a, p.props.len().to_u32()))
+                push_count(mut p.props, 0)
                 p.props.push_byte(0)
             }
         }

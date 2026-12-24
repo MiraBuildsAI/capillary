@@ -103,27 +103,59 @@ priv fn each_node(mut g: Graph, visit: Node -> Result<(), Error>) needs { std.sy
     }
 }
 
-/// Visits every link, in order of where it starts, until a visit fails.
+/// Links that were read and wait for the ids of the nodes at their ends.
+priv struct SavedLinks { priv links: Vec<LinkRef> = [], priv raw: Records = Records {}, priv is_far: Vec<bool> = [] }
+
+/// Visits every link, until a visit fails. Those from a thousand nodes come together, one kind after the other. It also
+/// fails when there are more or fewer than there should be.
 priv fn each_link(mut g: Graph, visit: Link -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
-    let all = all_links()
-    let props = PropsPiece {}
-    let bytes = std.bytes.Bytes.new()
-    while next_waiting(g, mut all)? {
-        let to = names_of(mut g, all.numbers, true)?
-        let from = names_of(mut g, [p.key.node for p in all.pieces], true)?
-        for i in 0..all.pieces.len() {
-            let p = all.pieces[i]
-            open_waiting(g, mut all, p, mut props)?
-            let l = Link { from: text_of(name_at(from, i)?)?, kind: kind_name(g, p.key.kind)?, to: "" }
-            for k in p.from..p.to {
-                bytes.clear()
-                l.to = text_of(name_at(to, k)?)?
-                if !next_props(mut props, mut bytes)? { fail damaged("link") }
-                l.props = link_props(bytes.view_of())?
-                visit(l)?
+    let next: u64 = 0
+    let hits: Vec<Hit> = []
+    let lists = ListScan {}
+    let found = SavedLinks {}
+    let others: Vec<NodeRef> = []
+    let numbers: Vec<u64> = []
+    let picks: Vec<bool> = []
+    let counts: Map<u32, u64> = Map.new()
+    while next != std.u64.MAX {
+        hits.clear()
+        let _ = next_numbers(g, mut next, g.sizes.batch, mut hits)
+        let nodes: Vec<NodeRef> = [hit.node for hit in hits]
+        start_scan(mut lists, g, [.None], false, true)
+        while next_list(mut g, mut lists, nodes)? is .Some(f) {
+            others.clear()
+            numbers.clear()
+            picks.clear()
+            add_others(g, lists, f, mut others)?
+            let row: view HeldRow = row_at(g, lists, f.place)
+            add_link_numbers(row, f.span, mut numbers)
+            for i in 0..others.len() {
+                found.links.push(LinkRef { from: f.node, kind: f.kind, to: others[i], number: numbers[i] })
+                found.is_far.push(push_raw(mut found.raw.bytes, row, mut picks, f.span.from + i)?)
+                found.raw.ends.push(found.raw.bytes.len())
             }
+            counts.insert(f.kind.number, (counts.lookup(f.kind.number) ?? 0) + others.len())
+            if found.links.len() >= g.sizes.waiting || found.raw.bytes.len() >= g.sizes.bytes { visit_links(mut g, mut found, visit)? }
         }
     }
+    visit_links(mut g, mut found, visit)?
+    for kind in g.kinds.by_name.values_view() { if counts.lookup(kind.number) != .Some(kind.links) { fail damaged("links") } }
+}
+
+priv fn visit_links(mut g: Graph, mut found: SavedLinks, visit: Link -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    let from = names_of(mut g, [l.from for l in found.links], true)?
+    let to = names_of(mut g, [l.to for l in found.links], true)?
+    let key = std.bytes.Bytes.new()
+    let props = std.bytes.Bytes.new()
+    for i in 0..found.links.len() {
+        let l = found.links[i]
+        props.clear()
+        if found.is_far[i] { fill_link(mut g, l, record(found.raw, i), mut key, mut props)? } else { props.push_bytes(record(found.raw, i)) }
+        visit(Link { from: text_of(name_at(from, i)?)?, kind: kind_name(g, l.kind)?, to: text_of(name_at(to, i)?)?, props: link_props(props.view_of())? })?
+    }
+    found.links.clear()
+    clear_records(mut found.raw)
+    found.is_far.clear()
 }
 
 priv fn create(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Error } {
