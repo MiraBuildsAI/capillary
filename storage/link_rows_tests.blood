@@ -51,7 +51,8 @@ priv fn draw_lists(mut t: std.Tape, mut w: BlockWriter) -> RowSample fails { Err
         s.lists.push(ListItems { slot, pieces: 0, links })
         slot += 1
     }
-    s.slots = std.num.max(slot, 1)
+    // The last ones may have no links at all.
+    s.slots = std.num.max(slot, 1) + if is_alone { 0 } else { choose(mut t, [0u64, t.pick(40)]) }
     push_list_row(mut w, s.src.view_of(), s.items, s.lists, s.slots, mut s.row)?
     s
 }
@@ -81,6 +82,8 @@ priv fn row_trouble(mut t: std.Tape, s: RowSample, mut forms: [u64; 6]) -> str f
     let few = [0u64 for _ in some]
     let _ = add_counts(row, h, 50, some, mut few)?
     for i in 0..some.len() { if few[i] + 1 != counts[(some[i].number - 50).to_u64()] { return "node ${some[i].number} has another count among some" } }
+    let there: Vec<NodeRef> = [NodeRef { number: 50 + slot.to_u32() } for slot in 0..s.slots if often == 200 || t.pick(often) > 0]
+    if stretch_trouble(row, h, s, there) is .Some(why) { return why }
     let (next, item): (u64, u64) = (0, 0)
     for slot in 0..s.slots + 2 {
         let list = if next < s.lists.len() && s.lists[next].slot == slot { s.lists[next] } else { ListItems { slot, pieces: 0, links: 0 } }
@@ -116,6 +119,32 @@ priv fn row_trouble(mut t: std.Tape, s: RowSample, mut forms: [u64; 6]) -> str f
     }
     if next != s.lists.len() || item != s.items.len() { return "some lists are missing" }
     ""
+}
+
+/// Goes through the lists of these nodes in stretches of links that follow each other, and says what is wrong. The nodes are in
+/// order.
+priv fn stretch_trouble(row: [u8], h: ListHead, s: RowSample, nodes: [NodeRef]) -> Option<str> {
+    // How many links here each slot has, and how many come before them.
+    let links: Vec<u64> = Vec.filled(s.slots, 0u64)
+    for list in s.lists { if list.pieces == 0 { links.items.set(list.slot, list.links) } }
+    let before: Vec<u64> = [0]
+    for n in links { before.push(before[before.len() - 1] + n) }
+    for slot in 0..=s.slots { if links_before(row, h, slot) != before[slot] { return .Some("$slot slots have ${links_before(row, h, slot)} links together, not ${before[slot]}") } }
+    let i: u64 = 0
+    while i < nodes.len {
+        let (n, from, to) = joined_lists(row, h, nodes[i..], 50)
+        if n == 0 || i + n > nodes.len { return .Some("a stretch has $n nodes") }
+        let at = from
+        for node in nodes[i..i + n] {
+            let slot = (node.number - 50).to_u64()
+            if links[slot] == 0 { continue }
+            if before[slot] != at { return .Some("slot $slot doesn't start at $at") }
+            at += links[slot]
+        }
+        if at != to { return .Some("a stretch ends at $to, not at $at") }
+        i += n
+    }
+    .None
 }
 
 /// Reads whatever a wrong row still says. That has to be an error or no more than the row can hold.
@@ -178,4 +207,11 @@ test "links come out of a row as they went in" {
     proof.assert_ok()
     // Every width of the other ends came up often, and so did steps and rows that only mention some slots.
     assert forms.all { n => n > 50 }
+}
+
+test "only nodes with the next number each are neighbours" {
+    for (numbers, wanted) in [([5u32, 6, 7, 8], true), ([5, 6, 7, 9], false), ([5, 5, 7, 8], false), ([5, 7, 6, 8], false), ([8, 7, 6, 5], false), ([5, 5, 5, 8], false)] {
+        assert are_neighbours([NodeRef { number: n } for n in numbers]) == wanted
+    }
+    assert are_neighbours([NodeRef { number: 9 }])
 }
