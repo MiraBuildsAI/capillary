@@ -84,32 +84,39 @@ priv fn text_trouble(mut g: Graph, mut seed: u64, count: u64) -> str needs { std
     std.text.join(wrong, " ")
 }
 
-test "long texts are found where they are" {
-    let turn: u64 = 0
-    for sizes in [Sizes {}, Sizes { page_bits: 4, block_bytes: 300 }, Sizes { memory: 0 }, Sizes { memory: 40_000 }, Sizes { bytes: 3000 }, Sizes { long_value: 40, few_nodes: 0, few_looks: 0 }] {
-        turn += 1
-        provide { std.sys.MemFs, std.sys.Random.Fixed } {
-            let g = text_graph(sizes, true)?
-            defer g.close_quiet()
-            let seed = 7 + turn
-            assert is_in_place(g)
-            assert text_trouble(mut g, mut seed, 25) == ""
-            if sizes.memory > 40_000 { assert checked_rows(g) > 0 }
-            // Now some nodes changed, and some are gone.
-            for round in 1..4u64 {
-                let changes: Vec<Change> = [.Put(text_node(i * 13 + round, round + 1)) for i in 0..100]
-                for i in 0..10 { changes.push(.Remove { id: "t${i * 101 + round * 7}" }) }
-                g.apply_all(changes)?
+priv fn check_long_texts(sizes: Sizes, move seed: u64) fails { Error } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = text_graph(sizes, true)?
+        defer g.close_quiet()
+        assert is_in_place(g)
+        assert text_trouble(mut g, mut seed, 25) == ""
+        if sizes.memory > 40_000 { assert checked_rows(g) > 0 }
+        // Now some nodes changed, and some are gone.
+        for round in 1..4u64 {
+            let changes: Vec<Change> = [.Put(text_node(i * 13 + round, round + 1)) for i in 0..100]
+            for i in 0..10 { changes.push(.Remove { id: "t${i * 101 + round * 7}" }) }
+            g.apply_all(changes)?
+            assert text_trouble(mut g, mut seed, 12) == ""
+            if round == 2 {
+                settle(mut g)?
+                map_new_tables(mut g)
+                assert is_in_place(g)
                 assert text_trouble(mut g, mut seed, 12) == ""
-                if round == 2 {
-                    settle(mut g)?
-                    map_new_tables(mut g)
-                    assert is_in_place(g)
-                    assert text_trouble(mut g, mut seed, 12) == ""
-                }
             }
         }
     }
+}
+
+test "long texts are found where they are" {
+    check_long_texts(Sizes {}, 8)?
+    check_long_texts(Sizes { page_bits: 4, block_bytes: 300 }, 9)?
+    check_long_texts(Sizes { long_value: 40, few_nodes: 0, few_looks: 0 }, 13)?
+}
+
+test "long texts are found where they are with little memory" {
+    check_long_texts(Sizes { memory: 0 }, 10)?
+    check_long_texts(Sizes { memory: 40_000 }, 11)?
+    check_long_texts(Sizes { bytes: 3000 }, 12)?
 }
 
 test "a damaged long text is always noticed" {
