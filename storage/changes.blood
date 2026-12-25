@@ -124,11 +124,15 @@ priv struct NewLists {
 
 /// The place of the lists of a page in `b.lists`, where they're added when they weren't there.
 priv fn open_lists(mut b: Builder, g: Graph, table: u64, page: u64) -> u64 {
-    if b.lists_at.lookup((table, page)) is .Some(i) { return i }
+    if b.lists.len() <= FEW_OPEN {
+        for i in 0..b.lists.len() { if b.lists[i].table == table && b.lists[i].page == page { return i } }
+    } else if b.lists_at.lookup((table, page)) is .Some(i) { return i }
     let (cut, place) = find_lists(g.nodes.links, g.sizes, table, page)
-    b.lists_at.insert((table, page), b.lists.len())
     b.lists.push(NewLists { table, page, cut, changed: g.nodes.links.pages[place].changed.clone(), changes: g.nodes.links.pages[place].changes })
-    b.lists.len() - 1
+    let i = b.lists.len() - 1
+    if i == FEW_OPEN { for k in 0..i { b.lists_at.insert((b.lists[k].table, b.lists[k].page), k) } }
+    if i >= FEW_OPEN { b.lists_at.insert((table, page), i) }
+    i
 }
 
 /// Makes the first of these changes, which are sorted, until about `most` bytes have to be written. Returns how many those
@@ -153,8 +157,8 @@ priv fn change_lists(mut g: Graph, mut b: Builder, p: Pending, back: bool, edits
 priv fn change_page_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edits: [Edit]) needs { std.sys.Fs } fails { Error } {
     let (table, page, cut) = (b.lists[i].table, b.lists[i].page, b.lists[i].cut)
     if cut == 0 { return build_lists(mut g, mut b, p, i, edits)? }
-    let kind = kind_of_table(table).number
-    let counts = b.counts.lookup(kind) ?? (0, 0)
+    let kind = count_place(mut b, kind_of_table(table))
+    let counts = b.counts[kind]
     let size = page_size(g.sizes) / cut
     let from: u64 = 0
     while from < edits.len {
@@ -173,7 +177,7 @@ priv fn change_page_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edit
         if is_good {
             if !change_part(mut g, mut b, p, i, part, edits[from..to])? {
                 // Everything about this page is done again then, and written over what was there until now.
-                b.counts.insert(kind, counts)
+                b.counts[kind] = counts
                 return build_lists(mut g, mut b, p, i, edits)?
             }
             from = to
@@ -668,9 +672,22 @@ priv fn drop_lists(mut g: Graph, mut b: Builder, p: Pending, node: NodeRef) need
 
 /// Notes that a kind of link has this many more, and this many fewer.
 priv fn count_links(mut b: Builder, kind: KindRef, added: u64, removed: u64) {
-    let i = b.counts.ensure(kind.number, (0, 0))
-    b.counts.with_value_mut(i) { mut n =>
-        n.0 += added
-        n.1 += removed
-    }
+    let i = count_place(mut b, kind)
+    b.counts[i].added += added
+    b.counts[i].removed += removed
 }
+
+/// The place of a kind in `b.counts`, where it's added when it wasn't there. Lists change in the order of their kinds, so
+/// it's nearly always the last one.
+priv fn count_place(mut b: Builder, kind: KindRef) -> u64 {
+    let i = b.counts.len()
+    while i > 0 && b.counts[i - 1].kind > kind.number { i -= 1 }
+    if i > 0 && b.counts[i - 1].kind == kind.number { return i - 1 }
+    // That only fails for a place behind the end.
+    let _ = try b.counts.insert(i, KindCount { kind: kind.number })
+    i
+}
+
+/// How many links of a kind are added and removed.
+@derive(Copy)
+priv struct KindCount { priv kind: u32, priv added: u64 = 0, priv removed: u64 = 0 }

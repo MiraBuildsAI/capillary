@@ -13,7 +13,8 @@ priv struct Builder {
     priv count: u64
     priv changed: u64
     priv id_lists: u64
-    /// The pages in which something changes, as they will be, and the place of each in that list.
+    /// The pages in which something changes, as they will be, and the place of each in that list. The places are only
+    /// written down when there are more than [[FEW_OPEN]].
     priv pages: Vec<NewPage> = []
     priv page_at: Map<u64, u64> = Map.new()
     priv page_writer: PageWriter
@@ -29,8 +30,8 @@ priv struct Builder {
     /// to it.
     priv leaving: Vec<Edit> = []
     priv arriving: Vec<Edit> = []
-    /// How many links of each kind are added and removed.
-    priv counts: Map<u32, (u64, u64)> = Map.new()
+    /// How many links of each kind are added and removed, in the order of the kinds.
+    priv counts: Vec<KindCount> = []
     /// Every kind that will have more or fewer links than before.
     priv new_kinds: Vec<(str, LinkKind)> = []
     /// What happens to the indexes, and then those in which something changes as they will be. Others only get an entry
@@ -213,12 +214,19 @@ priv fn drop_records(mut g: Graph, mut b: Builder, node: NodeRef) needs { std.sy
 
 /// The place of a page in `b.pages`, where it's added when it wasn't there.
 priv fn open_page(mut b: Builder, g: Graph, number: u64) -> u64 {
-    if b.page_at.lookup(number) is .Some(i) { return i }
+    if b.pages.len() <= FEW_OPEN {
+        for i in 0..b.pages.len() { if b.pages[i].number == number { return i } }
+    } else if b.page_at.lookup(number) is .Some(i) { return i }
     let page = if number < g.nodes.pages.len() { Page { held: [], ..g.nodes.pages[number].clone() } } else { Page {} }
-    b.page_at.insert(number, b.pages.len())
     b.pages.push(NewPage { number, page: move page })
-    b.pages.len() - 1
+    let i = b.pages.len() - 1
+    if i == FEW_OPEN { for k in 0..i { b.page_at.insert(b.pages[k].number, k) } }
+    if i >= FEW_OPEN { b.page_at.insert(number, i) }
+    i
 }
+
+/// Most writes change only so many pages or fewer. Looking at all of them is faster than a map then.
+priv const FEW_OPEN: u64 = 8
 
 /// Puts new versions of nodes into their pages. When that's a good part of a page, its blocks are made again. When only
 /// one of the blocks has many changes, also from before, that one is. Otherwise each node gets a record of its own.
@@ -353,8 +361,8 @@ priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> 
     let names: Map<u32, str> = Map.new()
     p.kinds.for_each { name, number => names.insert(number, name.clone()) }
     let out: Vec<(str, LinkKind)> = []
-    for number in b.counts.keys_view() {
-        let (added, removed) = b.counts.lookup(number) ?? (0, 0)
+    for c in b.counts {
+        let (number, added, removed) = (c.kind, c.added, c.removed)
         if added == removed { continue }
         let name = names.lookup(number) ?? kind_name(g, KindRef { number })?
         let before: u64 = if g.kinds.by_name.get_view_str(name) is .Some(kind) { kind.links } else { 0 }
@@ -383,7 +391,7 @@ priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     // The two rows that don't stay can be any.
     n.memory.rows[0].of = .Nothing
     n.memory.plain[0].of = .Nothing
-    change_links(mut n, s, b.lists, b.cut_records, b.changed_lists)
+    change_links(mut n, s, std.mem.take(mut b.lists), b.cut_records, b.changed_lists)
     change_indexes(mut n, s, std.mem.take(mut b.indexes), std.mem.take(mut b.waiters))
     for list in b.new_lists { drop_ids(mut n, list) }
     n.held_ids.truncate(b.id_lists)
