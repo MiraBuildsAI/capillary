@@ -129,7 +129,32 @@ g.save_json("copy.jsonl")?
 
 ## Speed
 
-`speed` makes a graph of people who know each other, loads it, and times that and many questions. Use a real disk, because `/tmp` is often kept in memory:
+100,000 people and 1,000,000 links, from a 76 MB file. Ten of the people are known by about 5,000 others each:
+
+| | |
+|---|---|
+| Load | 0.7 s, using 108 MB of memory |
+| Size on disk | 12 MB |
+| Save | 0.26 s |
+| Open | 0.7 ms |
+| Friends of friends, for 1,000 people | 0.03 s |
+| Shortest way between two people, up to 6 links | 0.08 ms each |
+| Everyone over 80 in one city | 0.02 ms |
+| Someone's friends under 40, sorted, as a `Query` | 0.006 ms |
+| The same as text that was read before | 0.006 ms |
+| Reading that text | 0.002 ms |
+| The 10 oldest people | less than 0.05 ms |
+| People and average age, for each of 1,000 cities | 1.3 ms |
+| Follow every link and count | 2 ms |
+| Follow every link backwards, and count the ones since 2015 | 4 ms |
+| Add one link, and wait until the disk has it | 0.5 ms |
+| Remove a person with 100,000 links | 0.06 s |
+
+The fastest of ten runs on 2026-12-25, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other things. The middle run took up to twice as long. The first look at something can take twice as long as the next ones, because it has to be read from the files.
+
+A bigger graph, with a million people and ten million links, took 9 s to load with 1 GB of memory for that. It has 130 MB on disk and opens in 2 ms.
+
+`speed` makes such a graph, loads it, and times that and these questions. To run it yourself, use a real disk, because `/tmp` is often kept in memory:
 
     blood build speed.main -o speed-data/speed
     speed-data/speed speed-data/people 100000 1000000
