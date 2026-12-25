@@ -68,14 +68,16 @@ pub struct LoadOptions {
     ///
     /// Loading far more than this gets slower as the graph grows, because the lists of links that are there
     /// already are read and written again for every part. More memory means fewer parts.
-    pub memory: u64 = 128_000_000
+    pub memory: u64 = 256_000_000
 }
 
 /// Rows that wait to be written.
 priv struct Loader {
     priv p: Pending
-    /// The rows are written once they take this many bytes.
+    /// The rows are written once they take this many bytes, in parts of about twice as many.
     priv most: u64
+    /// How many bytes a link took in the last part.
+    priv link_bytes: u64
     /// How many bytes were written.
     priv written: u64 = 0
     priv saved: Loaded = Loaded {}
@@ -92,9 +94,9 @@ priv struct LinkRow {
 }
 
 priv fn loader_for(g: Graph, options: LoadOptions) -> Loader {
-    // Measured: writing takes three to four times as much as the rows that wait. They're put in order,
-    // and then `kv` holds them as they were given, for its log, and in its table in memory.
-    Loader { p: nothing_pending(g), most: std.num.clamp(options.memory / 9 * 2, 1, MAX_WAITING) }
+    // Measured: a part takes four times as much as its bytes, because `kv` has it as it was given, for its log, with marks
+    // for the log, and in its table in memory. Smaller parts are far slower. More rows that wait cost nearly nothing.
+    Loader { p: nothing_pending(g), most: std.num.clamp(options.memory / 9, 1, MAX_WAITING), link_bytes: first_link_bytes(g) }
 }
 
 priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { LoadError { line, cause: move cause, saved: l.saved } }
@@ -119,7 +121,7 @@ priv fn add_link_row(mut l: Loader, mut g: Graph, text: [u8], line: u64) needs {
 priv fn Loader.before_link(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } { if l.p.links.is_empty() && waiting_bytes(l.p) >= l.most / 8 { l.write(mut g)? } }
 
 priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
-    try { l.written += write_parts(mut g, mut l.p, l.most, mut l.saved)? } catch { e => fail l.stop(0, e) }
+    try { l.written += write_parts(mut g, mut l.p, l.most * 2, mut l.link_bytes, mut l.saved)? } catch { e => fail l.stop(0, e) }
     l.p = nothing_pending(g)
 }
 

@@ -84,10 +84,14 @@ priv const SMALL_WRITE: u64 = 65_536
 /// Nor is there room for more indexes than this.
 priv const MOST_KEPT: u64 = 64
 
-/// Writes what waits in several parts that take not much more than `most` bytes each: first the nodes, and then the links
-/// in the order of the nodes that they lead to. Nothing that waits may remove a node. `saved` counts what is on disk for
-/// sure, also when this fails. Returns how many bytes it wrote.
-priv fn write_parts(mut g: Graph, mut p: Pending, most: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
+/// How many bytes to expect for a link at first. When lists are there already, they are written again, and they can be
+/// long.
+priv fn first_link_bytes(g: Graph) -> u64 { if g.kinds.by_name.is_empty() { 32 } else { 256 } }
+
+/// Writes what waits in several parts that take about `most` bytes each: first the nodes, and then the links in the order
+/// of the nodes that they lead to. Nothing that waits may remove a node. `saved` counts what is on disk for sure, also when
+/// this fails. Returns how many bytes it wrote.
+priv fn write_parts(mut g: Graph, mut p: Pending, most: u64, mut link_bytes: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
     let written: u64 = 0
     if !p.nodes.is_empty() {
         let b = builder_for(mut g, p)
@@ -100,23 +104,30 @@ priv fn write_parts(mut g: Graph, mut p: Pending, most: u64, mut saved: Loaded) 
     let links = std.mem.take(mut p.links)
     sort_changes(mut links)
     let from: u64 = 0
-    let turned: Vec<Edit> = []
     while from < links.len() {
-        let b = builder_for(mut g, p)
-        // Links usually come in the order of where they start. So these are the lists that are spread out most.
-        let to = from + change_lists(mut g, mut b, p, true, links.view_of()[from..], most)?
-        turned.clear()
-        turned.reserve(to - from)
-        for e in links.view_of()[from..to] { turned.push(turned_edit(e)) }
-        sort_changes(mut turned)
-        let _ = change_lists(mut g, mut b, p, false, turned, std.u64.MAX)?
-        add_counters(mut b, g, p)?
-        written += b.batch.byte_len()
-        commit(mut g, move b)?
-        saved.links += to - from
-        from = to
+        let (n, bytes) = write_links(mut g, p, links.view_of()[from..], most, mut link_bytes)?
+        written += bytes
+        saved.links += n
+        from += n
     }
     written
+}
+
+/// Writes the first of these links, which are sorted, together. Returns how many those were, and how many bytes they took.
+/// `link_bytes` is what one took the last time, and says how many to take.
+priv fn write_links(mut g: Graph, p: Pending, links: [Edit], most: u64, mut link_bytes: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let b = builder_for(mut g, p)
+    // Links usually come in the order of where they start. So these are the lists that are spread out most.
+    let n = change_lists(mut g, mut b, p, true, links[..std.num.min(links.len, most / link_bytes + 1)], most / 2)?
+    let turned: Vec<Edit> = [turned_edit(e) for e in links[..n]]
+    sort_changes(mut turned)
+    let _ = change_lists(mut g, mut b, p, false, turned, std.u64.MAX)?
+    add_counters(mut b, g, p)?
+    let bytes = b.batch.byte_len()
+    commit(mut g, move b)?
+    // Links that are there already take nothing, so there are never more than twice as many the next time.
+    link_bytes = std.num.max(bytes / n, link_bytes / 2 + 1)
+    (n, bytes)
 }
 
 /// Adds the nodes that waited, and changes what finds them.

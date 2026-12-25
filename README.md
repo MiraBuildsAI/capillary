@@ -103,7 +103,7 @@ g.save_json("copy.jsonl")?
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
-- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 128 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
+- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 256 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
 - Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
