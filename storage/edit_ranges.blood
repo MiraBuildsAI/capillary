@@ -23,9 +23,8 @@ priv struct EditRun {
     priv starts: Vec<u32> = []
 }
 
-/// How many changes are in a run, and in a range when there are enough of them.
-priv const RUN: u64 = 65_536
-priv const RANGE: u64 = 16_384
+/// A write that has less room for changes gets about so many ranges.
+priv const RANGES: u64 = 64
 
 /// How many samples there are for each range.
 priv const SAMPLES: u64 = 16
@@ -50,8 +49,9 @@ priv fn cut_edits(move edits: Vec<Edit>, each: u64, s: Sizes) -> EditRanges need
     let samples: Vec<u64> = []
     add_samples(edits, false, each, mut samples)
     let bounds = bounds_from(mut samples, each, s)
-    let runs = [EditRun {} for _ in 0..(edits.len() + RUN - 1) / RUN]
-    std.tasks.par_for_chunks_mut(mut runs, 1) { i, mut one => fill_run(edits.view_of()[i * RUN..std.num.min((i + 1) * RUN, edits.len())], false, bounds, mut one[0]) }
+    let run = s.part * 16
+    let runs = [EditRun {} for _ in 0..(edits.len() + run - 1) / run]
+    std.tasks.par_for_chunks_mut(mut runs, 1) { i, mut one => fill_run(edits.view_of()[i * run..std.num.min((i + 1) * run, edits.len())], false, bounds, mut one[0]) }
     EditRanges { runs: move runs, bounds: move bounds }
 }
 
@@ -124,9 +124,6 @@ priv fn fill_run(edits: [Edit], is_turned: bool, bounds: [u64], mut run: EditRun
     }
 }
 
-/// How many ranges are worked on together. Each needs room of its own.
-priv const RANGES_AT_ONCE: u64 = 64
-
 /// Room for a range, and what comes out of it.
 priv struct RangeWork {
     priv edits: Vec<Edit> = []
@@ -145,7 +142,7 @@ priv fn change_ranges(mut g: Graph, mut b: Builder, p: Pending, back: bool, mut 
     let work: Vec<RangeWork> = []
     let from = r.next
     while r.next < count_ranges(r) {
-        let to = std.num.min(r.next + RANGES_AT_ONCE, count_ranges(r))
+        let to = std.num.min(r.next + parts_at_once(), count_ranges(r))
         while to > r.next + 1 && edits_in(r, from, to) > links { to -= 1 }
         for _ in work.len()..to - r.next { work.push(RangeWork { b: part_builder(b, g) }) }
         make_ranges(g, p, back, r, r.next, mut work.items.slice_mut(0, to - r.next))

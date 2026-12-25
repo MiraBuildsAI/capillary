@@ -116,37 +116,50 @@ priv fn let_few_wait(mut g: Graph, mut b: Builder, e: IndexEdits) -> bool needs 
 /// Changes one index. With `all` nothing waits anymore for a leaf that one of these edits is about.
 priv fn change_index(mut g: Graph, mut b: Builder, key: [u8], move edits: Edits, all: bool) needs { std.sys.Fs } fails { Error } {
     if edits.acts.is_empty() { return }
-    let found = find_index(mut g, key)?
-    let x = if found is .Some(i) { g.nodes.indexes.all[i].clone() } else { Index { key: key.to_vec() } }
-    let w = IndexWork { index: found ?? 0, edits: move edits, new: NewIndex { x: move x } }
+    let .Some(i) = find_index(mut g, key)? else { return make_new_index(mut b, g.sizes, key, move edits)? }
+    let w = index_work(i, g.nodes.indexes.all[i], move edits)?
+    // Nothing waits in an index without entries, so all of its rows go now.
+    let is_over = w.new.x.nodes == 0
+    if is_over && w.new.x.waiting > 0 { w.edits = touch_waiting(w.edits, waiting_in(g, w.new.x, b"", .None)) }
+    sort_out_leaves(mut g, mut w, all || is_over)?
+    if !w.parts.is_empty() {
+        let content = change_row(mut g, mut b, mut w, w.new.x.level, LeafAt { row: w.new.x.root }, 0, w.parts.len())?
+        put_root(mut b, g.sizes, mut w, move content)
+    }
+    // Only now it's sure which leaves stay as they are.
+    for (part, row, many) in std.mem.take(mut w.later) {
+        let_wait(mut g, mut b, mut w, part, row)?
+        if many > 0 { w.new.counts.push((row, many)) }
+    }
+    add_changed_index(mut b, mut w)?
+}
+
+/// Makes an index that isn't there yet.
+priv fn make_new_index(mut b: Builder, s: Sizes, key: [u8], move edits: Edits) fails { Error } {
+    if edits.acts.is_empty() { return }
+    let w = index_work(0, Index { key: key.to_vec() }, move edits)?
+    let content = RowContent { at_end: true }
+    merge_entries(Entries {}, w.edits, all_edits(w.edits), mut content.entries)?
+    w.new.x.stored = content.entries.nodes.len()
+    put_root(mut b, s, mut w, move content)
+    add_changed_index(mut b, mut w)?
+}
+
+/// The start of a change to the index `x`, which is at place `i` when it's there already.
+priv fn index_work(i: u64, x: Index, move edits: Edits) -> IndexWork fails { Error } {
+    let w = IndexWork { index: i, edits: move edits, new: NewIndex { x: x.clone() } }
     for act in w.edits.acts {
         if act == ADDED { w.new.x.nodes += 1 }
         if act != TAKEN { continue }
         if w.new.x.nodes == 0 { fail damaged("index") }
         w.new.x.nodes -= 1
     }
-    if found is .None {
-        let content = RowContent { at_end: true }
-        merge_entries(Entries {}, w.edits, all_edits(w.edits), mut content.entries)?
-        w.new.x.stored = content.entries.nodes.len()
-        put_root(mut b, g.sizes, mut w, move content)
-    } else {
-        // Nothing waits in an index without entries, so all of its rows go now.
-        let is_over = w.new.x.nodes == 0
-        if is_over && w.new.x.waiting > 0 { w.edits = touch_waiting(w.edits, waiting_in(g, w.new.x, b"", .None)) }
-        sort_out_leaves(mut g, mut w, all || is_over)?
-        if !w.parts.is_empty() {
-            let content = change_row(mut g, mut b, mut w, w.new.x.level, LeafAt { row: w.new.x.root }, 0, w.parts.len())?
-            put_root(mut b, g.sizes, mut w, move content)
-        }
-        // Only now it's sure which leaves stay as they are.
-        for (part, row, many) in std.mem.take(mut w.later) {
-            let_wait(mut g, mut b, mut w, part, row)?
-            if many > 0 { w.new.counts.push((row, many)) }
-        }
-    }
+    w
+}
+
+priv fn add_changed_index(mut b: Builder, mut w: IndexWork) fails { Error } {
     if w.new.x.waiting == 0 && w.new.x.stored != w.new.x.nodes { fail damaged("index") }
-    if key[0] == LABEL { std.mem.swap(mut w.new.edits, mut w.edits) }
+    if w.new.x.key[0] == LABEL { std.mem.swap(mut w.new.edits, mut w.edits) }
     b.waiting += w.new.waits.len()
     b.waiting -= w.new.done.len()
     b.indexes.push(std.mem.replace(mut w.new, NewIndex { x: Index { key: [] } }))

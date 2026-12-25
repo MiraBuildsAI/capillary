@@ -114,12 +114,12 @@ priv fn first_link_bytes(g: Graph) -> u64 { if g.kinds.by_name.is_empty() { 16 }
 ///
 /// Everything goes together when it fits. A new graph is one sorted file then, and `kv` never has to merge anything.
 priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let links = cut_edits(move std.mem.take(mut p.links), range_size(most, link_bytes), g.sizes)
+    let links = cut_edits(move std.mem.take(mut p.links), range_size(g.sizes, most, link_bytes), g.sizes)
     let has_nodes = !p.nodes.is_empty() || !p.rows.is_empty()
     let written: u64 = 0
     while has_nodes || !has_no_edits(links) {
         let b = builder_for(mut g, p)
-        if has_nodes { add_nodes(mut g, mut b, p)? }
+        if has_nodes { add_many_nodes(mut g, mut b, p)? }
         let room = most.saturating_sub(b.batch.byte_len())
         // A few links are no reason for another write.
         let has_room = !has_nodes || room >= most / 2 || edits_left(links) * link_bytes <= room
@@ -140,7 +140,7 @@ priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u6
 }
 
 /// How many links to put into a range, so that many ranges fit in `room` bytes.
-priv fn range_size(room: u64, link_bytes: u64) -> u64 { std.num.clamp(room / link_bytes / RANGES_AT_ONCE, 1, RANGE) }
+priv fn range_size(s: Sizes, room: u64, link_bytes: u64) -> u64 { std.num.clamp(room / link_bytes / RANGES, 1, s.part * 4) }
 
 /// Adds the next links that take about `room` bytes together, and returns how many those are. `link_bytes` is what a link
 /// took the last time, and says how many to take.
@@ -159,12 +159,12 @@ priv fn add_some_links(mut g: Graph, mut b: Builder, p: Pending, mut links: Edit
         // There are too many even for a single page.
         let some = links.rest.view_of()[links.rest_at..std.num.min(links.rest_at + most, links.rest.len())]
         let n = change_lists(mut g, mut b, p, true, some, before + room / 2)?
-        turned = cut_edits([turned_edit(e) for e in some[..n]], range_size(room, link_bytes), g.sizes)
+        turned = cut_edits([turned_edit(e) for e in some[..n]], range_size(g.sizes, room, link_bytes), g.sizes)
         links.rest_at += n
     } else {
         let from = links.next
         change_ranges(mut g, mut b, p, true, mut links, most, before + room / 2)?
-        turned = cut_turned(links, from, links.next, range_size(room, link_bytes), g.sizes)
+        turned = cut_turned(links, from, links.next, range_size(g.sizes, room, link_bytes), g.sizes)
     }
     change_ranges(mut g, mut b, p, false, mut turned, std.u64.MAX, std.u64.MAX)?
     let n = left - edits_left(links)
@@ -175,8 +175,19 @@ priv fn add_some_links(mut g: Graph, mut b: Builder, p: Pending, mut links: Edit
 
 /// Adds the nodes that waited, and changes what finds them.
 priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs } fails { Error } {
+    if node_edits(p).len == 0 { return }
+    let news = change_nodes(mut g, mut b, p)?
+    for new in news { index_node(mut b.entries, g, NodeRef { number: new.number }, p.records.view_range(new.from, new.to), true)? }
+    add_index_edits(mut g, mut b)?
+    place_nodes(mut g, mut b, p, news)?
+    change_ids(mut g, mut b, p)?
+    add_pages(mut b, g)
+}
+
+/// Takes out what the older versions of the nodes had that waited. Returns the new versions, in the order of the nodes, without
+/// those that stay as they are.
+priv fn change_nodes(mut g: Graph, mut b: Builder, p: Pending) -> Vec<NewNode> needs { std.sys.Fs } fails { Error } {
     let edits = node_edits(p)
-    if edits.len == 0 { return }
     let same = [false for _ in 0..edits.len]
     let order: Vec<u64> = []
     for i in 0..edits.len { if edits[i].stored != 0 { order.push(edits[i].stored.to_u64() << 32 | i) } }
@@ -214,17 +225,10 @@ priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs }
     let news: Vec<NewNode> = []
     for i in 0..edits.len {
         let e = edits[i]
-        if same[i] || e.number == 0 { continue }
-        let new = p.records.view_range(e.from, e.to)
-        let node = NodeRef { number: e.number }
-        index_node(mut b.entries, g, node, new, true)?
-        news.push(NewNode { number: e.number, from: e.from, to: e.to })
+        if !same[i] && e.number != 0 { news.push(NewNode { number: e.number, from: e.from, to: e.to }) }
     }
     news.sort_by { x, y => x.number.cmp(y.number) }
-    add_index_edits(mut g, mut b)?
-    place_nodes(mut g, mut b, p, news)?
-    change_ids(mut g, mut b, p)?
-    add_pages(mut b, g)
+    news
 }
 
 /// Deletes the records that only this version of a node has, besides its place in a block.
@@ -271,11 +275,15 @@ priv fn open_page(mut b: Builder, g: Graph, number: u64) -> u64 {
     if b.pages.len() <= FEW_OPEN {
         for i in 0..b.pages.len() { if b.pages[i].number == number { return i } }
     } else if b.page_at.lookup(number) is .Some(i) { return i }
-    let page = if number < g.nodes.pages.len() { Page { held: [], ..g.nodes.pages[number].clone() } } else { Page {} }
-    b.pages.push(NewPage { number, page: move page })
-    let i = b.pages.len() - 1
+    add_new_page(mut b, NewPage { number, page: if number < g.nodes.pages.len() { Page { held: [], ..g.nodes.pages[number].clone() } } else { Page {} } })
+}
+
+/// Adds a page that isn't in `b.pages`, and returns its place there.
+priv fn add_new_page(mut b: Builder, move new: NewPage) -> u64 {
+    let i = b.pages.len()
     if i == FEW_OPEN { for k in 0..i { b.page_at.insert(b.pages[k].number, k) } }
-    if i >= FEW_OPEN { b.page_at.insert(number, i) }
+    if i >= FEW_OPEN { b.page_at.insert(new.number, i) }
+    b.pages.push(move new)
     i
 }
 

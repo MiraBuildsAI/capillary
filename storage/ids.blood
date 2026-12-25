@@ -151,48 +151,77 @@ priv fn sorted_ids(mut g: Graph, nodes: [NodeRef]) -> Vec<str> needs { std.sys.F
     [text_of(name_at(names, s.at)?)? for s in starts]
 }
 
-/// An id that will be in one of the lists that are written again.
+/// An id that will be in one of the lists that are written again. Where it is counts from the start of `Pending.records`, and
+/// after their end from the start of `IdChanges.old`.
 @derive(Copy)
 priv struct IdEntry { priv check: u32, priv number: u32, priv from: u64, priv to: u64 }
 
+/// What a write changes in the lists of ids.
+priv struct IdChanges {
+    priv entries: Vec<IdEntry> = []
+    /// Ids that were in the store and stay.
+    priv old: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The numbers that go.
+    priv gone: Vec<u32> = []
+    /// The lists to write. At first each as often as something changes in it.
+    priv lists: Vec<u64> = []
+}
+
 /// Writes every list again in which a write changes something.
 priv fn change_ids(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs } fails { Error } {
-    let before = g.nodes.held_ids.len()
-    b.id_lists = if b.count == 0 { 0 } else { std.num.max(before, (b.count + g.sizes.list_ids - 1) / g.sizes.list_ids) }
-    if b.id_lists == 0 {
-        for list in 0..before {
-            set_number_key(mut b.key, 'h', list.to_u32())
-            b.batch.delete(b.key.view_of())
-            b.new_lists.push(list.to_u32())
-        }
-        return
+    b.id_lists = lists_for(g, b)
+    if b.id_lists == 0 { return drop_all_ids(mut b, g) }
+    let c = IdChanges {}
+    note_id_changes(g, p, 0, node_edits(p).len, mut c)?
+    let order = order_ids(mut g, b, p, mut c)?
+    // Every id has to be in one of these lists.
+    if put_id_lists(mut b, p, c, order, 0, c.lists.len()) != order.len() { fail damaged("id") }
+    for list in c.lists { b.new_lists.push(list.to_u32()) }
+}
+
+/// How many lists there have to be after a write.
+priv fn lists_for(g: Graph, b: Builder) -> u64 { if b.count == 0 { 0 } else { std.num.max(g.nodes.held_ids.len(), (b.count + g.sizes.list_ids - 1) / g.sizes.list_ids) } }
+
+priv fn drop_all_ids(mut b: Builder, g: Graph) {
+    for list in 0..g.nodes.held_ids.len() {
+        set_number_key(mut b.key, 'h', list.to_u32())
+        b.batch.delete(b.key.view_of())
+        b.new_lists.push(list.to_u32())
     }
-    let bytes = std.bytes.Bytes.new()
-    let entries: Vec<IdEntry> = []
-    // The lists to write, each as often as something changes in it.
-    let lists: Vec<u64> = []
-    let gone: Set<u32> = Set.new()
+}
+
+/// Notes what the changes from place `from` up to `to` do to the lists.
+priv fn note_id_changes(g: Graph, p: Pending, from: u64, to: u64, mut c: IdChanges) fails { Error } {
+    let before = g.nodes.held_ids.len()
     let edits = node_edits(p)
-    for i in 0..edits.len {
+    for i in from..to {
         let e = edits[i]
         if e.number == e.stored { continue }
-        let id = edited_id(p, i)?
-        let check = check_of(g.nodes.id_key, id)
-        if before > 0 { lists.push(list_of(check, before).to_u64()) }
-        if e.stored != 0 { let _ = gone.insert(e.stored) }
+        let check = check_of(g.nodes.id_key, edited_id(p, i)?)
+        if before > 0 { c.lists.push(list_of(check, before).to_u64()) }
+        if e.stored != 0 { c.gone.push(e.stored) }
         if e.number != 0 {
-            let from = bytes.len()
-            bytes.push_bytes(id)
-            entries.push(IdEntry { check, number: e.number, from, to: bytes.len() })
+            // A record starts with the id.
+            let at = e.from
+            let len = read_sized(p.records.view_range(0, e.to), mut at)?.len
+            c.entries.push(IdEntry { check, number: e.number, from: at - len, to: at })
         }
     }
+}
+
+/// Finds out which lists to write, and adds what stays in them. Returns the places of all entries in the order of their lists,
+/// with the list in the higher half.
+priv fn order_ids(mut g: Graph, b: Builder, p: Pending, mut c: IdChanges) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    let before = g.nodes.held_ids.len()
     // What will be in a new list is in the list that it's cut from until now.
-    if before > 0 { for list in before..b.id_lists { lists.push(list_of(list.to_u32(), before).to_u64()) } }
-    lists.sort_u64()
-    lists.dedup()
+    if before > 0 { for list in before..b.id_lists { c.lists.push(list_of(list.to_u32(), before).to_u64()) } }
+    c.lists.sort_u64()
+    c.lists.dedup()
+    let gone: Set<u32> = Set.new()
+    for number in c.gone { let _ = gone.insert(number) }
     let taken: u64 = 0
-    for list in lists {
-        let place = hold_ids(mut g, list.to_u32(), lists.len() * 8 > before)?
+    for list in c.lists {
+        let place = hold_ids(mut g, list.to_u32(), c.lists.len() * 8 > before)?
         let row = g.nodes.memory.plain[place].bytes.view_of()
         let l = read_ids(row)?
         for i in 0..l.count {
@@ -201,44 +230,53 @@ priv fn change_ids(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs 
                 taken += 1
                 continue
             }
-            let from = bytes.len()
-            bytes.push_bytes(id_in(row, l, i)?)
-            entries.push(IdEntry { check: std.bytes.load_u32_le(row, l.checks + 4 * i), number, from, to: bytes.len() })
+            let from = p.records.len() + c.old.len()
+            c.old.push_bytes(id_in(row, l, i)?)
+            c.entries.push(IdEntry { check: std.bytes.load_u32_le(row, l.checks + 4 * i), number, from, to: p.records.len() + c.old.len() })
         }
     }
     if taken != gone.len() { fail damaged("id") }
-    for list in before..b.id_lists { lists.push(list) }
-    let order = Vec.with_capacity<u64>(entries.len())
-    for i in 0..entries.len() { order.push(list_of(entries[i].check, b.id_lists).to_u64() << 32 | i) }
+    for list in before..b.id_lists { c.lists.push(list) }
+    let order = Vec.with_capacity<u64>(c.entries.len())
+    for i in 0..c.entries.len() { order.push(list_of(c.entries[i].check, b.id_lists).to_u64() << 32 | i) }
     order.sort_u64()
-    let at: u64 = 0
+    order
+}
+
+/// Writes the lists from place `from` up to `to` in `c.lists`, and returns how many ids are in them.
+priv fn put_id_lists(mut b: Builder, p: Pending, c: IdChanges, order: [u64], from: u64, to: u64) -> u64 {
+    if from == to { return 0 }
+    let first = order.partition_point({ o => o >> 32 < c.lists[from] })
+    let at = first
     let row = std.bytes.Bytes.new()
-    for list in lists {
-        let from = at
-        while at < order.len() && order[at] >> 32 == list { at += 1 }
+    for list in c.lists.view_of()[from..to] {
+        let start = at
+        while at < order.len && order[at] >> 32 == list { at += 1 }
         set_number_key(mut b.key, 'h', list.to_u32())
         row.clear()
-        push_ids(mut row, bytes.view_of(), entries, order.view_of()[from..at])
+        push_ids(mut row, p.records.view_of(), c, order[start..at])
         seal(b.key.view_of(), mut row)
         b.batch.put(b.key.view_of(), row.view_of())
-        b.new_lists.push(list.to_u32())
     }
-    // Every id has to be in one of these lists.
-    if at != order.len() { fail damaged("id") }
+    at - first
 }
 
 /// Adds a list with the entries that the lower halves of `chosen` say.
-priv fn push_ids(mut row: std.bytes.Bytes, bytes: [u8], entries: [IdEntry], chosen: [u64]) {
+priv fn push_ids(mut row: std.bytes.Bytes, records: [u8], c: IdChanges, chosen: [u64]) {
+    let entries = c.entries.view_of()
     let len: u64 = 0
-    for c in chosen { len += entries[c & 0xffff_ffff].to - entries[c & 0xffff_ffff].from }
+    for at in chosen { len += entries[at & 0xffff_ffff].to - entries[at & 0xffff_ffff].from }
     push_count(mut row, chosen.len)
     push_count(mut row, len)
-    for c in chosen { row.push_u32_le(entries[c & 0xffff_ffff].check) }
-    for c in chosen { row.push_u32_le(entries[c & 0xffff_ffff].number) }
+    for at in chosen { row.push_u32_le(entries[at & 0xffff_ffff].check) }
+    for at in chosen { row.push_u32_le(entries[at & 0xffff_ffff].number) }
     let end: u64 = 0
-    for c in chosen {
-        end += entries[c & 0xffff_ffff].to - entries[c & 0xffff_ffff].from
+    for at in chosen {
+        end += entries[at & 0xffff_ffff].to - entries[at & 0xffff_ffff].from
         push_packed(mut row, end_width(len), end)
     }
-    for c in chosen { row.push_bytes(bytes[entries[c & 0xffff_ffff].from..entries[c & 0xffff_ffff].to]) }
+    for at in chosen {
+        let e = entries[at & 0xffff_ffff]
+        row.push_bytes(if e.from < records.len { records[e.from..e.to] } else { c.old.view_range(e.from - records.len, e.to - records.len) })
+    }
 }

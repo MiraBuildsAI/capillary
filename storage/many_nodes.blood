@@ -1,0 +1,238 @@
+/// Adds very many nodes to a write, on several cores.
+///
+/// Every step is the one for a few nodes. But here threads take it for so many nodes, indexes or lists each, and what they
+/// make is put together in the same order as without them. So it makes no difference how many threads there are.
+///
+/// They work on some parts at a time, and each part has room of its own that the next one uses again.
+namespace capillary
+
+/// How many parts are worked on at a time. There are more than threads, because some take longer than others.
+priv fn parts_at_once() -> u64 needs { std.tasks.Tasks } {
+    let threads = std.tasks.Tasks.width()
+    if threads == 1 { 1 } else { std.num.min(threads * 4, 64) }
+}
+
+/// Adds the nodes that waited like [[add_nodes]], also when they are very many.
+priv fn add_many_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if node_edits(p).len <= g.sizes.part { return add_nodes(mut g, mut b, p)? }
+    // Which indexes an earlier write knew would change the order here, and with more threads that's forgotten.
+    b.entries = no_edits(g.key)
+    if std.tasks.Tasks.width() == 1 {
+        add_nodes(mut g, mut b, p)?
+        b.entries = NodeEdits { among: std.mem.take(mut b.entries.among), ..no_edits(g.key) }
+        return
+    }
+    let news = change_nodes(mut g, mut b, p)?
+    index_many(mut g, mut b, p, news)?
+    place_many(mut g, mut b, p, news)?
+    change_many_ids(mut g, mut b, p)?
+    add_pages(mut b, g)
+}
+
+/// What some of the nodes add to indexes.
+priv struct NotedNodes { priv e: NodeEdits, priv wrong: Option<Error> = .None }
+
+/// An index in which something changes.
+priv struct IndexJob {
+    priv key: Vec<u8>
+    /// Where its edits are: among which nodes, and the place there. And how many those are.
+    priv from: Vec<(u64, u64)> = []
+    priv edits: u64 = 0
+    priv is_new: bool = false
+}
+
+/// Room for an index, and what comes out of it: all of it when it's new, and otherwise what changes there.
+priv struct IndexRoom {
+    priv e: IndexEdits
+    priv edits: Edits = Edits {}
+    priv b: Builder
+    priv wrong: Option<Error> = .None
+}
+
+priv fn index_many(mut g: Graph, mut b: Builder, p: Pending, news: [NewNode]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let parts: Vec<NotedNodes> = [NotedNodes { e: no_edits(g.key) } for _ in 0..std.num.max((news.len + g.sizes.part - 1) / g.sizes.part, 1)]
+    // What the older versions of these nodes take out is there already, also when none of the new ones is any different.
+    std.mem.swap(mut parts[0].e, mut b.entries)
+    note_nodes(g, p, news, mut parts)
+    for part in parts {
+        if part.wrong is .Some(e) { fail e.clone() }
+        if part.e.among.is_empty() { continue }
+        if b.entries.among.is_empty() { b.entries.among = Vec.filled(part.e.among.len(), (0u64, 0u64)) }
+        for i in 0..part.e.among.len() { b.entries.among[i] = (b.entries.among[i].0 + part.e.among[i].0, b.entries.among[i].1 + part.e.among[i].1) }
+    }
+    let jobs = index_jobs(g, parts)
+    for job in mut jobs { job.is_new = find_index(mut g, job.key)? is .None }
+    let rooms: Vec<IndexRoom> = []
+    let from: u64 = 0
+    while from < jobs.len() {
+        let to = std.num.min(from + parts_at_once(), jobs.len())
+        // The biggest ones go first, so that no thread is still busy with one when all others are done.
+        let order: Vec<u64> = [i for i in from..to]
+        order.sort_by { x, y => jobs[y].edits.cmp(jobs[x].edits) }
+        let room_of = Vec.filled(to - from, 0u64)
+        for i in 0..order.len() { room_of[order[i] - from] = i }
+        for _ in rooms.len()..to - from { rooms.push(IndexRoom { e: IndexEdits { key: [] }, b: part_builder(b, g) }) }
+        make_indexes(g, parts, jobs, order, mut rooms.items.slice_mut(0, to - from))
+        for at in from..to {
+            let i = room_of[at - from]
+            if rooms[i].wrong is .Some(e) { fail e.clone() }
+            let key = jobs[at].key.view_of()
+            if jobs[at].is_new {
+                b.batch.append_batch(rooms[i].b.batch)
+                for new in move std.mem.take(mut rooms[i].b.indexes) { b.indexes.push(move new) }
+            } else if are_few(rooms[i].e) {
+                if !let_few_wait(mut g, mut b, rooms[i].e)? { change_index(mut g, mut b, key, sort_index_edits(mut rooms[i].e), false)? }
+            } else { change_index(mut g, mut b, key, move std.mem.replace(mut rooms[i].edits, Edits {}), false)? }
+        }
+        from = to
+    }
+}
+
+/// How many lists of ids a thread takes at a time.
+priv fn lists_at_once(s: Sizes) -> u64 { std.num.max(s.part / s.list_ids, 1) }
+
+priv fn note_nodes(g: Graph, p: Pending, news: [NewNode], mut parts: [NotedNodes]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut parts, 1) { i, mut one =>
+        let some = news[i * g.sizes.part..std.num.min((i + 1) * g.sizes.part, news.len)]
+        one[0].wrong = (try { for new in some { index_node(mut one[0].e, g, NodeRef { number: new.number }, p.records.view_range(new.from, new.to), true)? } }).err()
+    }
+}
+
+/// All indexes with edits, in the order that the nodes come to them.
+priv fn index_jobs(g: Graph, parts: [NotedNodes]) -> Vec<IndexJob> {
+    let jobs: Vec<IndexJob> = []
+    let places: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(g.key)
+    for i in 0..parts.len {
+        for k in 0..parts[i].e.all.len() {
+            let x: view IndexEdits = parts[i].e.all[k]
+            if x.added.is_empty() && x.taken.is_empty() { continue }
+            let at = jobs.len()
+            if places.index_of_slice_opt(x.key.view_of()) is .Some(place) { at = places.values_view()[place] } else {
+                places.insert(x.key.clone(), at)
+                jobs.push(IndexJob { key: x.key.clone() })
+            }
+            jobs[at].from.push((i, k))
+            jobs[at].edits += x.added.len() + x.taken.len()
+        }
+    }
+    jobs
+}
+
+/// Whether [[let_few_wait]] should have a look at these edits.
+priv fn are_few(e: IndexEdits) -> bool { e.added.len() + e.taken.len() <= 2 }
+
+priv fn make_indexes(g: Graph, parts: [NotedNodes], jobs: [IndexJob], order: [u64], mut rooms: [IndexRoom]) needs { std.tasks.Tasks } { std.tasks.par_for_chunks_mut(mut rooms, 1) { i, mut one => make_index(g, parts, jobs[order[i]], mut one[0]) } }
+
+priv fn make_index(g: Graph, parts: [NotedNodes], job: IndexJob, mut room: IndexRoom) {
+    clear_index_edits(mut room.e)
+    room.e.key = job.key.clone()
+    room.b.batch.clear()
+    for (i, k) in job.from { join_index_edits(mut room.e, g.key, parts[i].e.all[k]) }
+    if !job.is_new && are_few(room.e) { return }
+    room.edits = sort_index_edits(mut room.e)
+    if job.is_new { room.wrong = (try make_new_index(mut room.b, g.sizes, job.key, move std.mem.replace(mut room.edits, Edits {}))).err() }
+}
+
+/// Room for some of the pages.
+priv struct PageRoom { priv b: Builder, priv wrong: Option<Error> = .None }
+
+/// Puts new nodes into their pages, as [[place_nodes]] does. Nothing may be removed by the same write.
+priv fn place_many(mut g: Graph, mut b: Builder, p: Pending, news: [NewNode]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let old = g.nodes.pages.len()
+    let from = if g.sizes.direct == 0 { news.len } else { first_on_page(news, g.sizes, old) }
+    place_nodes(mut g, mut b, p, news[..from])?
+    let rooms: Vec<PageRoom> = [PageRoom { b: part_builder(b, g) } for _ in 0..parts_at_once()]
+    // A thread takes whole pages.
+    let each = std.num.max(g.sizes.part >> g.sizes.page_bits, 1)
+    while from < news.len {
+        let page = page_of(g.sizes, NodeRef { number: news[from].number }).0
+        let to = first_on_page(news, g.sizes, page + each * rooms.len())
+        make_page_parts(g, p, news[from..to], page, each, mut rooms)
+        for room in mut rooms {
+            if room.wrong is .Some(e) { fail e.clone() }
+            b.batch.append_batch(room.b.batch)
+            for new in move std.mem.take(mut room.b.pages) { let _ = add_new_page(mut b, move new) }
+        }
+        from = to
+    }
+}
+
+/// The place of the first node that's on this page or on one after it.
+priv fn first_on_page(news: [NewNode], s: Sizes, page: u64) -> u64 { news.partition_point({ new => page_of(s, NodeRef { number: new.number }).0 < page }) }
+
+priv fn make_page_parts(g: Graph, p: Pending, news: [NewNode], page: u64, each: u64, mut rooms: [PageRoom]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut rooms, 1) { i, mut one =>
+        let some = news[first_on_page(news, g.sizes, page + i * each)..first_on_page(news, g.sizes, page + (i + 1) * each)]
+        one[0].wrong = (try make_new_pages(g, p, some, mut one[0].b)).err()
+    }
+}
+
+/// Makes pages that have no nodes yet.
+priv fn make_new_pages(g: Graph, p: Pending, news: [NewNode], mut b: Builder) fails { Error } {
+    b.batch.clear()
+    let w = std.mem.replace(mut b.page_writer, page_writer(g.key))
+    let from: u64 = 0
+    while from < news.len {
+        let page = page_of(g.sizes, NodeRef { number: news[from].number }).0
+        w.src.clear()
+        w.entries.clear()
+        let nodes = given_out(g.sizes, page, b.next_node)
+        for at in 0..nodes {
+            // Every number that was given out has a node.
+            if from == news.len || page_of(g.sizes, NodeRef { number: news[from].number }) != (page, at) { fail damaged("node") }
+            add_to_page(mut b, mut w, g.sizes, at, NodeRef { number: news[from].number }, p.records.view_range(news[from].from, news[from].to))?
+            from += 1
+        }
+        b.pages.push(NewPage { number: page, page: Page {}, is_placed: true })
+        write_blocks(g, mut b, mut w, b.pages.len() - 1)?
+    }
+    b.page_writer = move w
+}
+
+/// Room for some of the changes to lists of ids, or for some of the lists.
+priv struct IdRoom { priv changes: IdChanges, priv b: Builder, priv written: u64 = 0, priv wrong: Option<Error> = .None }
+
+/// Writes every list of ids again in which something changes, as [[change_ids]] does.
+priv fn change_many_ids(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    b.id_lists = lists_for(g, b)
+    if b.id_lists == 0 { return drop_all_ids(mut b, g) }
+    let edits = node_edits(p).len
+    let notes: Vec<IdRoom> = [IdRoom { changes: IdChanges {}, b: part_builder(b, g) } for _ in 0..(edits + g.sizes.part - 1) / g.sizes.part]
+    note_many_ids(g, p, edits, mut notes)
+    let c = IdChanges {}
+    for room in notes {
+        if room.wrong is .Some(e) { fail e.clone() }
+        c.entries.append_copy(room.changes.entries)
+        c.lists.append_copy(room.changes.lists)
+        c.gone.append_copy(room.changes.gone)
+    }
+    let order = order_ids(mut g, b, p, mut c)?
+    let rooms: Vec<IdRoom> = [IdRoom { changes: IdChanges {}, b: part_builder(b, g) } for _ in 0..parts_at_once()]
+    let written: u64 = 0
+    let from: u64 = 0
+    while from < c.lists.len() {
+        make_id_lists(p, c, order, from, lists_at_once(g.sizes), mut rooms)
+        from += lists_at_once(g.sizes) * rooms.len()
+        for room in rooms {
+            b.batch.append_batch(room.b.batch)
+            written += room.written
+        }
+    }
+    // Every id has to be in one of these lists.
+    if written != order.len() { fail damaged("id") }
+    for list in c.lists { b.new_lists.push(list.to_u32()) }
+}
+
+priv fn note_many_ids(g: Graph, p: Pending, edits: u64, mut notes: [IdRoom]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut notes, 1) { i, mut one =>
+        one[0].wrong = (try note_id_changes(g, p, i * g.sizes.part, std.num.min((i + 1) * g.sizes.part, edits), mut one[0].changes)).err()
+    }
+}
+
+priv fn make_id_lists(p: Pending, c: IdChanges, order: [u64], from: u64, each: u64, mut rooms: [IdRoom]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut rooms, 1) { i, mut one =>
+        let first = std.num.min(from + i * each, c.lists.len())
+        one[0].b.batch.clear()
+        one[0].written = put_id_lists(mut one[0].b, p, c, order, first, std.num.min(first + each, c.lists.len()))
+    }
+}
