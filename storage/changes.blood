@@ -128,10 +128,15 @@ priv fn open_lists(mut b: Builder, g: Graph, table: u64, page: u64) -> u64 {
         for i in 0..b.lists.len() { if b.lists[i].table == table && b.lists[i].page == page { return i } }
     } else if b.lists_at.lookup((table, page)) is .Some(i) { return i }
     let (cut, place) = find_lists(g.nodes.links, g.sizes, table, page)
-    b.lists.push(NewLists { table, page, cut, changed: g.nodes.links.pages[place].changed.clone(), changes: g.nodes.links.pages[place].changes })
-    let i = b.lists.len() - 1
+    add_new_lists(mut b, NewLists { table, page, cut, changed: g.nodes.links.pages[place].changed.clone(), changes: g.nodes.links.pages[place].changes })
+}
+
+/// Adds the lists of a page that aren't in `b.lists`, and returns their place there.
+priv fn add_new_lists(mut b: Builder, move new: NewLists) -> u64 {
+    let i = b.lists.len()
     if i == FEW_OPEN { for k in 0..i { b.lists_at.insert((b.lists[k].table, b.lists[k].page), k) } }
-    if i >= FEW_OPEN { b.lists_at.insert((table, page), i) }
+    if i >= FEW_OPEN { b.lists_at.insert((new.table, new.page), i) }
+    b.lists.push(move new)
     i
 }
 
@@ -140,17 +145,23 @@ priv fn open_lists(mut b: Builder, g: Graph, table: u64, page: u64) -> u64 {
 priv fn change_lists(mut g: Graph, mut b: Builder, p: Pending, back: bool, edits: [Edit], most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     let from: u64 = 0
     while from < edits.len && (from == 0 || b.batch.byte_len() < most) {
-        let (page, _) = page_of(g.sizes, node_in(edits[from]))
-        let kind = edits[from].list >> 32
-        // The lists of a page are next to each other, and this is the last one there could be.
-        let last = (kind << 32) | ((page + 1) << g.sizes.page_bits)
-        let to = from + 1
-        while to < edits.len && edits[to].list <= last { to += 1 }
-        let i = open_lists(mut b, g, table_of(KindRef { number: kind.to_u32() }, back), page)
+        let (kind, page, to) = page_changes(edits, from, g.sizes)
+        let i = open_lists(mut b, g, table_of(kind, back), page)
         change_page_lists(mut g, mut b, p, i, edits[from..to])?
         from = to
     }
     from
+}
+
+/// The kind and page of the change at `from`, and where the changes to that page end.
+priv fn page_changes(edits: [Edit], from: u64, s: Sizes) -> (KindRef, u64, u64) {
+    let (page, _) = page_of(s, node_in(edits[from]))
+    let kind = edits[from].list >> 32
+    // The lists of a page are next to each other, and this is the last one there could be.
+    let last = (kind << 32) | ((page + 1) << s.page_bits)
+    let to = from + 1
+    while to < edits.len && edits[to].list <= last { to += 1 }
+    (KindRef { number: kind.to_u32() }, page, to)
 }
 
 /// Makes changes to the lists of the page at place `i` in `b.lists`.
@@ -249,6 +260,7 @@ priv fn add_list(mut g: Graph, mut b: Builder, p: Pending, table: u64, node: Nod
         b.work.lists.push(ListItems { slot, pieces: old.pieces, links: old.links })
         return
     }
+    if old.pieces == 0 && other_in(edits[0]) > 0 { return add_short_list(mut b, p, g.sizes, table, node, slot, old.links, edits)? }
     b.work.added = 0
     b.work.removed = 0
     let first = b.work.items.len()
@@ -261,11 +273,7 @@ priv fn add_list(mut g: Graph, mut b: Builder, p: Pending, table: u64, node: Nod
         b.work.lists.push(ListItems { slot, pieces: 0, links: 0 })
     } else {
         sort_edits(mut b.work.edits, p, edits)?
-        let pieces: u64 = 0
-        if old.pieces > 0 { pieces = change_pieces(mut g, mut b, p, table, node, old.pieces)? } else {
-            merge(mut b, p, g.sizes, table, node, 0, b.work.edits.len())?
-            if bytes_of_links(b.work.items.view_of()[first..]) > g.sizes.long_list { pieces = put_items(mut b, g.sizes, table, node, LAST_LINK, first)? }
-        }
+        let pieces = change_pieces(mut g, mut b, p, table, node, old.pieces)?
         let links = b.work.items.len() - first
         if pieces > 0 {
             links = old.links.saturating_add(b.work.added)
@@ -275,9 +283,28 @@ priv fn add_list(mut g: Graph, mut b: Builder, p: Pending, table: u64, node: Nod
             b.work.src.truncate(bytes)
         }
         // Nothing but the pieces changes when there are as many as before.
-        if pieces > 0 || old.pieces > 0 { b.work.is_changed = pieces != old.pieces || links != old.links }
+        b.work.is_changed = pieces != old.pieces || links != old.links
         b.work.lists.push(ListItems { slot, pieces, links })
     }
+    if table % 2 == 0 { count_links(mut b, kind_of_table(table), b.work.added, b.work.removed) }
+}
+
+/// The same for a list that isn't long yet. Its links are in `b.work.before`, and they were `links`.
+priv fn add_short_list(mut b: Builder, p: Pending, s: Sizes, table: u64, node: NodeRef, slot: u64, links: u64, edits: [Edit]) fails { Error } {
+    b.work.added = 0
+    b.work.removed = 0
+    let first = b.work.items.len()
+    let bytes = b.work.src.len()
+    sort_edits(mut b.work.edits, p, edits)?
+    merge(mut b, p, s, table, node, 0, b.work.edits.len())?
+    let list = ListItems { slot, pieces: 0, links: b.work.items.len() - first }
+    if bytes_of_links(b.work.items.view_of()[first..]) > s.long_list {
+        list = ListItems { slot, pieces: put_items(mut b, s, table, node, LAST_LINK, first)?, links: links + b.work.added - b.work.removed }
+        b.work.items.truncate(first)
+        b.work.src.truncate(bytes)
+        b.work.is_changed = true
+    }
+    b.work.lists.push(list)
     if table % 2 == 0 { count_links(mut b, kind_of_table(table), b.work.added, b.work.removed) }
 }
 

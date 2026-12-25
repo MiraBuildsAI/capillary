@@ -8,7 +8,7 @@ priv fn build_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edits: [Ed
     clear_lists(mut b.work)
     add_lists(mut g, mut b, p, table, page, 0, given_out(g.sizes, page, b.next_node), edits)?
     let size = page_size(g.sizes)
-    let cut = cut_for(b.work, g.sizes)
+    let cut = put_parts(mut b, g.sizes, table, page)?
     let (old, _) = find_lists(g.nodes.links, g.sizes, table, page)
     // A row with the same first number is written over.
     for part in 0..old {
@@ -17,6 +17,32 @@ priv fn build_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edits: [Ed
         set_links_key(mut b.key, table, part_first(g.sizes, page, old, part))
         b.batch.delete(b.key.view_of())
     }
+    drop_own(mut b, g, i, 0, size)
+    b.lists[i].cut = cut
+    b.lists[i].is_built = true
+}
+
+/// The same for a page that has no lists yet, and isn't in `b.lists`.
+priv fn build_new_lists(mut b: Builder, p: Pending, s: Sizes, table: u64, page: u64, edits: [Edit]) fails { Error } {
+    clear_lists(mut b.work)
+    b.work.before.clear()
+    let from: u64 = 0
+    while from < edits.len {
+        let node = node_in(edits[from])
+        let to = from + 1
+        while to < edits.len && edits[to].list == edits[from].list { to += 1 }
+        add_short_list(mut b, p, s, table, node, page_of(s, node).1, 0, edits[from..to])?
+        if b.work.lists[b.work.lists.len() - 1].links == 0 { let _ = b.work.lists.pop() catch { NotFound {} => return } }
+        from = to
+    }
+    let cut = put_parts(mut b, s, table, page)?
+    let _ = add_new_lists(mut b, NewLists { table, page, cut, changed: [], changes: 0, is_built: true })
+}
+
+/// Writes the rows of a page with the lists in `b.work`. Returns in how many parts it's cut.
+priv fn put_parts(mut b: Builder, s: Sizes, table: u64, page: u64) -> u64 fails { Error } {
+    let cut = cut_for(b.work, s)
+    let size = page_size(s)
     let (list, item): (u64, u64) = (0, 0)
     for part in 0..cut {
         let (to, end) = (list, item)
@@ -24,13 +50,11 @@ priv fn build_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edits: [Ed
             if b.work.lists[to].pieces == 0 { end += b.work.lists[to].links }
             to += 1
         }
-        put_part(mut b, table, part_first(g.sizes, page, cut, part), part * (size / cut), list, to, item, end)?
+        put_part(mut b, table, part_first(s, page, cut, part), part * (size / cut), list, to, item, end)?
         list = to
         item = end
     }
-    drop_own(mut b, g, i, 0, size)
-    b.lists[i].cut = cut
-    b.lists[i].is_built = true
+    cut
 }
 
 /// Adds the lists of the slots from `from` up to `to`, without the empty ones.
