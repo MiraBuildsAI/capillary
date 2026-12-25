@@ -70,6 +70,25 @@ priv fn builder_for(mut g: Graph, p: Pending) -> Builder {
     }
 }
 
+/// Another builder for a part of the same write, which some thread works on.
+priv fn part_builder(b: Builder, g: Graph) -> Builder {
+    Builder {
+        next_node: b.next_node
+        next_kind: b.next_kind
+        count: b.count
+        changed: b.changed
+        id_lists: b.id_lists
+        changed_lists: b.changed_lists
+        cut_records: b.cut_records
+        waiting: b.waiting
+        options: b.options
+        back: b.back
+        entries: no_edits(g.key)
+        work: list_work(g.key)
+        page_writer: page_writer(g.key)
+    }
+}
+
 /// Writes everything that waits.
 priv fn write(mut g: Graph, p: Pending) needs { std.sys.Fs } fails { Error } {
     let b = builder_for(mut g, p)
@@ -94,28 +113,24 @@ priv fn first_link_bytes(g: Graph) -> u64 { if g.kinds.by_name.is_empty() { 16 }
 /// disk for sure, also when this fails. Returns how many bytes it wrote.
 ///
 /// Everything goes together when it fits. A new graph is one sorted file then, and `kv` never has to merge anything.
-priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
-    let links = std.mem.take(mut p.links)
-    sort_changes(mut links)
-    let from: u64 = 0
+priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let links = cut_edits(move std.mem.take(mut p.links), range_size(most, link_bytes), g.sizes)
     let has_nodes = !p.nodes.is_empty() || !p.rows.is_empty()
     let written: u64 = 0
-    while has_nodes || from < links.len() {
+    while has_nodes || !has_no_edits(links) {
         let b = builder_for(mut g, p)
         if has_nodes { add_nodes(mut g, mut b, p)? }
         let room = most.saturating_sub(b.batch.byte_len())
         // A few links are no reason for another write.
-        let has_room = !has_nodes || room >= most / 2 || (links.len() - from) * link_bytes <= room
-        let n: u64 = if has_room && from < links.len() { add_some_links(mut g, mut b, p, links.view_of()[from..], room, mut link_bytes)? } else { 0 }
-        from += n
+        let has_room = !has_nodes || room >= most / 2 || edits_left(links) * link_bytes <= room
+        let n: u64 = if has_room && !has_no_edits(links) { add_some_links(mut g, mut b, p, mut links, room, mut link_bytes)? } else { 0 }
         add_counters(mut b, g, p)?
         let done = Loaded { nodes: if has_nodes { p.puts } else { 0 }, links: n }
         has_nodes = false
-        if from == links.len() {
+        if has_no_edits(links) {
             // `kv` needs the room now.
             p = nothing_pending(g)
-            links = []
-            from = 0
+            links = EditRanges {}
         }
         written += b.batch.byte_len()
         commit(mut g, move b)?
@@ -124,15 +139,35 @@ priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u6
     written
 }
 
-/// Adds the first of these links, which are sorted and take about `room` bytes together, and returns how many those are.
-/// `link_bytes` is what a link took the last time, and says how many to take.
-priv fn add_some_links(mut g: Graph, mut b: Builder, p: Pending, links: [Edit], room: u64, mut link_bytes: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+/// How many links to put into a range, so that many ranges fit in `room` bytes.
+priv fn range_size(room: u64, link_bytes: u64) -> u64 { std.num.clamp(room / link_bytes / RANGES_AT_ONCE, 1, RANGE) }
+
+/// Adds the next links that take about `room` bytes together, and returns how many those are. `link_bytes` is what a link
+/// took the last time, and says how many to take.
+priv fn add_some_links(mut g: Graph, mut b: Builder, p: Pending, mut links: EditRanges, room: u64, mut link_bytes: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let before = b.batch.byte_len()
-    // Links usually come in the order of where they start. So these are the lists that are spread out most.
-    let n = change_lists(mut g, mut b, p, true, links[..std.num.min(links.len, room / link_bytes + 1)], before + room / 2)?
-    let turned: Vec<Edit> = [turned_edit(e) for e in links[..n]]
-    sort_changes(mut turned)
-    let _ = change_lists(mut g, mut b, p, false, turned, std.u64.MAX)?
+    let left = edits_left(links)
+    let most = room / link_bytes + 1
+    let turned = EditRanges {}
+    // Links usually come in the order of where they start. So the lists that they lead to are the ones that are spread out
+    // most, and those go first.
+    if links.rest_at == links.rest.len() {
+        skip_empty_ranges(mut links)
+        if edits_in(links, links.next, links.next + 1) > most { start_range(mut links) }
+    }
+    if links.rest_at < links.rest.len() {
+        // There are too many even for a single page.
+        let some = links.rest.view_of()[links.rest_at..std.num.min(links.rest_at + most, links.rest.len())]
+        let n = change_lists(mut g, mut b, p, true, some, before + room / 2)?
+        turned = cut_edits([turned_edit(e) for e in some[..n]], range_size(room, link_bytes), g.sizes)
+        links.rest_at += n
+    } else {
+        let from = links.next
+        change_ranges(mut g, mut b, p, true, mut links, most, before + room / 2)?
+        turned = cut_turned(links, from, links.next, range_size(room, link_bytes), g.sizes)
+    }
+    change_ranges(mut g, mut b, p, false, mut turned, std.u64.MAX, std.u64.MAX)?
+    let n = left - edits_left(links)
     // Links that are there already take nothing, so there are never more than twice as many the next time.
     link_bytes = std.num.max((b.batch.byte_len() - before) / n, link_bytes / 2 + 1)
     n

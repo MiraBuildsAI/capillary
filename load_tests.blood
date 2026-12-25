@@ -265,14 +265,11 @@ test "links are written in parts that stay small, however long the lists are" {
             for round in 0..10 {
                 let p = nothing_pending(g)
                 for i in 0..40 { stage(mut g, mut p, .Connect(link_between("a$i", "b${3_999 - round * 40 - i}", back)))? }
-                let links = std.mem.take(mut p.links)
-                sort_changes(mut links)
-                let from: u64 = 0
-                while from < links.len() {
-                    let (n, bytes) = write_some(mut g, p, links.view_of()[from..], mut link_bytes)?
+                let links = cut_edits(move std.mem.take(mut p.links), range_size(8_192, link_bytes), g.sizes)
+                while !has_no_edits(links) {
+                    let (_, bytes) = write_some(mut g, p, mut links, mut link_bytes)?
                     // The lists that the links lead to have a limit of their own, also the first time.
                     if back || parts > 0 { assert bytes < 16_384 }
-                    from += n
                     written += bytes
                     parts += 1
                 }
@@ -281,18 +278,18 @@ test "links are written in parts that stay small, however long the lists are" {
             // Links that are there already take nothing. Then the next part gets twice as many, and not all of them.
             let p = nothing_pending(g)
             stage(mut g, mut p, .Connect(link_between("a0", "b3999", back)))?
-            let links = std.mem.take(mut p.links)
+            let links = cut_edits(move std.mem.take(mut p.links), 1, g.sizes)
             let before = link_bytes
-            assert write_some(mut g, p, links, mut link_bytes)?.0 == 1 && link_bytes == before / 2 + 1
+            assert write_some(mut g, p, mut links, mut link_bytes)?.0 == 1 && link_bytes == before / 2 + 1
             assert faults_in(mut g)? == ""
         }
     }
 }
 
 /// Writes the first of these links in a part of about 8 KB. Returns how many those were, and how many bytes they took.
-priv fn write_some(mut g: Graph, p: Pending, links: [Edit], mut link_bytes: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+priv fn write_some(mut g: Graph, p: Pending, mut links: EditRanges, mut link_bytes: u64) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let b = builder_for(mut g, p)
-    let n = add_some_links(mut g, mut b, p, links, 8_192, mut link_bytes)?
+    let n = add_some_links(mut g, mut b, p, mut links, 8_192, mut link_bytes)?
     add_counters(mut b, g, p)?
     let bytes = b.batch.byte_len()
     commit(mut g, move b)?

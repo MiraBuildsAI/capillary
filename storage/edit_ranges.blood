@@ -1,0 +1,232 @@
+/// Sorts very many changes to lists and makes rows of them, on several cores.
+///
+/// The changes are cut into ranges, so that all changes to one page are in the same range. Each range can then be sorted
+/// and made into rows without the others. How they're cut only depends on the changes, and the rows are put together in the
+/// order of the ranges. So it makes no difference how many threads there are.
+namespace capillary
+
+priv struct EditRanges {
+    priv runs: Vec<EditRun> = []
+    /// The first list that can be in each range, without the first range.
+    priv bounds: Vec<u64> = []
+    /// The ranges before this one are done.
+    priv next: u64 = 0
+    /// Changes in the range before that one that aren't done yet, in order, from place `rest_at` on.
+    priv rest: Vec<Edit> = []
+    priv rest_at: u64 = 0
+}
+
+/// Some of the changes, in the order of their ranges and otherwise in the order they came.
+priv struct EditRun {
+    priv edits: Vec<Edit> = []
+    /// Where each range starts, and where the last one ends.
+    priv starts: Vec<u32> = []
+}
+
+/// How many changes are in a run, and in a range when there are enough of them.
+priv const RUN: u64 = 65_536
+priv const RANGE: u64 = 16_384
+
+/// How many samples there are for each range.
+priv const SAMPLES: u64 = 16
+
+priv fn count_ranges(r: EditRanges) -> u64 { if r.runs.is_empty() { 0 } else { r.bounds.len() + 1 } }
+
+priv fn has_no_edits(r: EditRanges) -> bool { r.next == count_ranges(r) && r.rest_at == r.rest.len() }
+
+/// How many changes aren't done yet.
+priv fn edits_left(r: EditRanges) -> u64 { edits_in(r, r.next, count_ranges(r)) + r.rest.len() - r.rest_at }
+
+/// How many changes there are in the ranges from `from` up to `to`.
+priv fn edits_in(r: EditRanges, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    if from == to { return 0 }
+    for run in r.runs { n += (run.starts[to] - run.starts[from]).to_u64() }
+    n
+}
+
+/// Cuts these changes into ranges of about `each`.
+priv fn cut_edits(move edits: Vec<Edit>, each: u64, s: Sizes) -> EditRanges needs { std.tasks.Tasks } {
+    let samples: Vec<u64> = []
+    add_samples(edits, false, each, mut samples)
+    let bounds = bounds_from(mut samples, each, s)
+    let runs = [EditRun {} for _ in 0..(edits.len() + RUN - 1) / RUN]
+    std.tasks.par_for_chunks_mut(mut runs, 1) { i, mut one => fill_run(edits.view_of()[i * RUN..std.num.min((i + 1) * RUN, edits.len())], false, bounds, mut one[0]) }
+    EditRanges { runs: move runs, bounds: move bounds }
+}
+
+/// The same for the lists at the other ends of the links in these ranges.
+priv fn cut_turned(r: EditRanges, from: u64, to: u64, each: u64, s: Sizes) -> EditRanges needs { std.tasks.Tasks } {
+    let samples: Vec<u64> = []
+    for run in r.runs { add_samples(run.edits.view_of()[run.starts[from].to_u64()..run.starts[to].to_u64()], true, each, mut samples) }
+    let bounds = bounds_from(mut samples, each, s)
+    let runs = [EditRun {} for _ in 0..r.runs.len()]
+    let old: [EditRun] = r.runs
+    std.tasks.par_for_chunks_mut(mut runs, 1) { i, mut one => fill_run(old[i].edits.view_of()[old[i].starts[from].to_u64()..old[i].starts[to].to_u64()], true, bounds, mut one[0]) }
+    EditRanges { runs: move runs, bounds: move bounds }
+}
+
+priv fn add_samples(edits: [Edit], is_turned: bool, each: u64, mut into: Vec<u64>) {
+    let at: u64 = 0
+    while at < edits.len {
+        into.push(if is_turned { turned_edit(edits[at]).list } else { edits[at].list })
+        at += std.num.max(each / SAMPLES, 1)
+    }
+}
+
+/// Where the ranges start, each with a page.
+priv fn bounds_from(mut samples: Vec<u64>, each: u64, s: Sizes) -> Vec<u64> {
+    samples.sort_u64()
+    let bounds: Vec<u64> = []
+    let step = std.num.min(each, SAMPLES)
+    let i = step
+    while i < samples.len() {
+        let (page, _) = page_of(s, NodeRef { number: (samples[i] & 0xffff_ffff).to_u32() })
+        let first = samples[i] >> 32 << 32 | (page << s.page_bits) + 1
+        if bounds.is_empty() || bounds[bounds.len() - 1] < first { bounds.push(first) }
+        i += step
+    }
+    bounds
+}
+
+/// The range that this list is in.
+@inline
+priv fn range_of(bounds: [u64], list: u64) -> u64 {
+    let (from, n) = (0u64, bounds.len)
+    while n > 0 {
+        let half = n / 2
+        if bounds[from + half] <= list {
+            from += half + 1
+            n -= half + 1
+        } else { n = half }
+    }
+    from
+}
+
+priv fn fill_run(edits: [Edit], is_turned: bool, bounds: [u64], mut run: EditRun) {
+    let ranges = Vec.with_capacity<u32>(edits.len)
+    let next = Vec.filled(bounds.len + 2, 0u32)
+    let range: u64 = 0
+    for e in edits {
+        let list = if is_turned { turned_edit(e).list } else { e.list }
+        // The next one is often in the same range.
+        if range > 0 && list < bounds[range - 1] || range < bounds.len && list >= bounds[range] { range = range_of(bounds, list) }
+        ranges.push(range.to_u32())
+        next[range + 1] = next[range + 1] + 1
+    }
+    for i in 1..next.len() { next[i] = next[i] + next[i - 1] }
+    run.starts = next.clone()
+    run.edits = Vec.filled(edits.len, Edit { list: 0, link: 0 })
+    for i in 0..edits.len {
+        let at = next[ranges[i].to_u64()]
+        next[ranges[i].to_u64()] = at + 1
+        run.edits[at.to_u64()] = if is_turned { turned_edit(edits[i]) } else { edits[i] }
+    }
+}
+
+/// How many ranges are worked on together. Each needs room of its own.
+priv const RANGES_AT_ONCE: u64 = 64
+
+/// Room for a range, and what comes out of it.
+priv struct RangeWork {
+    priv edits: Vec<Edit> = []
+    priv sorted: Vec<Edit> = []
+    priv order: Vec<u64> = []
+    /// The rows of pages that had none.
+    priv b: Builder
+    /// Where the changes are to each page that has some.
+    priv old: Vec<(u64, u64)> = []
+    priv wrong: Option<Error> = .None
+}
+
+/// Makes the changes in the next ranges, as long as they are no more than `links` and until about `most` bytes have to be
+/// written. That's one range at least, and it may not be empty.
+priv fn change_ranges(mut g: Graph, mut b: Builder, p: Pending, back: bool, mut r: EditRanges, links: u64, most: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let work: Vec<RangeWork> = []
+    let from = r.next
+    while r.next < count_ranges(r) {
+        let to = std.num.min(r.next + RANGES_AT_ONCE, count_ranges(r))
+        while to > r.next + 1 && edits_in(r, from, to) > links { to -= 1 }
+        for _ in work.len()..to - r.next { work.push(RangeWork { b: part_builder(b, g) }) }
+        make_ranges(g, p, back, r, r.next, mut work.items.slice_mut(0, to - r.next))
+        for i in 0..to - r.next {
+            if r.next > from && (b.batch.byte_len() >= most || edits_in(r, from, r.next + 1) > links) { return }
+            add_range(mut g, mut b, p, back, mut work[i])?
+            r.next += 1
+        }
+    }
+}
+
+priv fn make_ranges(g: Graph, p: Pending, back: bool, r: EditRanges, first: u64, mut work: [RangeWork]) needs { std.tasks.Tasks } { std.tasks.par_for_chunks_mut(mut work, 1) { i, mut one => make_range(g, p, back, r, first + i, mut one[0]) } }
+
+/// Makes the rows of the pages in a range that have none yet.
+priv fn make_range(g: Graph, p: Pending, back: bool, r: EditRanges, range: u64, mut w: RangeWork) {
+    take_range(r, range, mut w.edits)
+    sort_range(mut w.edits, mut w.order, mut w.sorted)
+    w.old.clear()
+    w.b.batch.clear()
+    w.b.lists.clear()
+    w.b.counts.clear()
+    w.wrong = (try make_pages(g, p, back, mut w)).err()
+}
+
+priv fn make_pages(g: Graph, p: Pending, back: bool, mut w: RangeWork) fails { Error } {
+    let from: u64 = 0
+    while from < w.edits.len() {
+        let (kind, page, to) = page_changes(w.edits, from, g.sizes)
+        let table = table_of(kind, back)
+        if find_lists(g.nodes.links, g.sizes, table, page) == (0, 0) { build_new_lists(mut w.b, p, g.sizes, table, page, w.edits.view_of()[from..to])? } else { w.old.push((from, to)) }
+        from = to
+    }
+}
+
+/// Puts what came out of a range into the write, and makes the changes to pages that have rows already.
+priv fn add_range(mut g: Graph, mut b: Builder, p: Pending, back: bool, mut w: RangeWork) needs { std.sys.Fs } fails { Error } {
+    if w.wrong is .Some(e) { fail e.clone() }
+    b.batch.append_batch(w.b.batch)
+    for c in w.b.counts { count_links(mut b, KindRef { number: c.kind }, c.added, c.removed) }
+    for new in move std.mem.take(mut w.b.lists) { let _ = add_new_lists(mut b, move new) }
+    for (from, to) in w.old {
+        let (kind, page, _) = page_changes(w.edits, from, g.sizes)
+        let i = open_lists(mut b, g, table_of(kind, back), page)
+        change_page_lists(mut g, mut b, p, i, w.edits.view_of()[from..to])?
+    }
+}
+
+priv fn take_range(r: EditRanges, range: u64, mut into: Vec<Edit>) {
+    into.clear()
+    for run in r.runs { for e in run.edits.view_of()[run.starts[range].to_u64()..run.starts[range + 1].to_u64()] { into.push(e) } }
+}
+
+priv fn skip_empty_ranges(mut r: EditRanges) { while r.next < count_ranges(r) && edits_in(r, r.next, r.next + 1) == 0 { r.next += 1 } }
+
+/// Takes the next range apart, so that it doesn't have to be done at once.
+priv fn start_range(mut r: EditRanges) {
+    r.rest_at = 0
+    take_range(r, r.next, mut r.rest)
+    sort_changes(mut r.rest)
+    r.next += 1
+}
+
+/// Puts the changes in a range in order, like [[sort_changes]]. There are few enough here for a list, an end and a place
+/// to fit in one number, so that's one pass.
+priv fn sort_range(mut edits: Vec<Edit>, mut order: Vec<u64>, mut sorted: Vec<Edit>) {
+    let n = edits.len()
+    let is_sorted = for i in 1..n { if edits[i].list < edits[i - 1].list || edits[i].list == edits[i - 1].list && other_in(edits[i]) < other_in(edits[i - 1]) { break false } } else { true }
+    if is_sorted { return }
+    let (low, high, most) = (std.u64.MAX, 0u64, 0u64)
+    for e in edits {
+        low = std.num.min(low, e.list)
+        high = std.num.max(high, e.list)
+        most = std.num.max(most, e.link >> 32)
+    }
+    let (places, ends) = (64 - (n - 1).leading_zeros(), 64 - most.leading_zeros())
+    if places + ends + 64 - (high - low).leading_zeros() > 64 { return sort_changes(mut edits) }
+    order.clear()
+    for i in 0..n { order.push((edits[i].list - low) << places + ends | edits[i].link >> 32 << places | i) }
+    order.sort_u64()
+    sorted.clear()
+    let mask = (1u64 << places) - 1
+    for o in order { sorted.push(edits[o & mask]) }
+    std.mem.swap(mut edits, mut sorted)
+}
