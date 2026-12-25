@@ -21,6 +21,8 @@ pub linear struct Graph {
     priv log: u32 = 0
     /// Nothing waits in the memory of `kv`, so it can read records where they are in its files.
     priv settled: bool = false
+    /// The number that the next record got when the graph was opened. When it's still the same, nothing was written.
+    priv first_record: u64 = 0
     /// For questions that sort by a property.
     priv among: Vec<Among> = []
     priv sizes: Sizes = Sizes {}
@@ -62,6 +64,9 @@ priv struct Sizes {
     priv small_index: u64 = 512
     /// How many indexes to know about at once. When there are more, it starts over.
     priv indexes: u64 = 4_096
+    /// A log with more bytes than this goes into a file when the graph is closed. With each file that already waits to be
+    /// merged it's four times more.
+    priv log_bytes: u64 = 65_536
     /// How many nodes go through one step of a question together.
     priv batch: u64 = 1024
     /// The same at the start of a question that may stop early.
@@ -159,8 +164,10 @@ priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { s
     // Mapped files make looking up one record several times faster. They never change once written.
     let db = try { kv.KvDb.open_mapped(dir, config)? } catch { e => fail .Storage { cause: e } }
     let g = Graph { db: move db, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
-    g.log = g.db.stats().wal_id
-    g.settled = g.db.stats().mem_entries == 0
+    let stats = g.db.stats()
+    g.log = stats.wal_id
+    g.settled = stats.mem_entries == 0
+    g.first_record = stats.next_seq
     try {
         check_version(mut g)?
         read_memory(mut g)?
@@ -172,13 +179,19 @@ priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { s
 }
 
 /// Closes the graph and says when that fails.
+///
+/// The last changes are only in a log, and opening a graph reads all of that. When there are many of them, closing writes
+/// them into a file first, so that the next one to open the graph doesn't have to wait. That takes a few milliseconds, and
+/// a few tenths of a second once every few megabytes. Nothing is lost when it doesn't work or never happens.
 pub fn Graph.close(move g: Graph) needs { std.sys.Fs } fails { Error } {
+    empty_log(mut g)
     let Graph { db, .. } = move g
     try { kv.KvDb.close(move db)? } catch { e => fail .Storage { cause: e } }
 }
 
 /// Closes the graph and ignores a failure. For `defer`.
 pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } {
+    empty_log(mut g)
     let Graph { db, .. } = move g
     kv.KvDb.close_quiet(move db)
 }

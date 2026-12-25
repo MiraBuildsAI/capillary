@@ -3,7 +3,7 @@ namespace capillary
 
 /// Pieces of two links, pages of four nodes, and about as little memory for loading as there can be. Some values are
 /// too long for a block, and some nodes too big. How often a page is made again changes with `turn`.
-priv fn few_links(turn: u64 = 0) -> Sizes { Sizes { piece: 2, piece_bytes: 60, long_list: 24, list_bytes: 60, long_prop: 12, big_link: 30, chunk_bits: 1, bytes: 50, run: 2, page_bits: 2, block_bytes: 100, long_value: 10, big_node: 40, list_ids: 3, direct: [1u64, 0, 2, 4][turn % 4], back_bytes: 60 } }
+priv fn few_links(turn: u64 = 0) -> Sizes { Sizes { piece: 2, piece_bytes: 60, long_list: 24, list_bytes: 60, long_prop: 12, big_link: 30, chunk_bits: 1, bytes: 50, run: 2, page_bits: 2, block_bytes: 100, long_value: 10, big_node: 40, list_ids: 3, direct: [1u64, 0, 2, 4][turn % 4], back_bytes: 60, log_bytes: [65_536u64, 0, 300][turn % 3] } }
 
 priv fn since(year: i64) -> Vec<Prop> { [Prop { name: "since", value: .Int(year) }] }
 
@@ -142,6 +142,46 @@ test "power loss at any disk write leaves every kind of edit whole or undone" (s
     // A merge, which changes nothing that anyone can see.
     all.push([])
     for changes in all { assert fault_after_crash(changes, "", seed)? == "" }
+}
+
+/// Stops everything at each step on the disk of closing a graph that has just changed, with so many files that wait to be
+/// merged. That's a cut of the power, or with `is_killed` only the end of the program. Returns what is wrong when any of the
+/// changes are gone after that.
+priv fn fault_after_closing(files: u64, is_killed: bool, seed: u64) -> str fails { Error } {
+    let sizes = few_links(seed)
+    sizes.log_bytes = 0
+    let m = empty_model()
+    let changes = edits()[0].clone()
+    if !edit_model(mut m, star()) || !edit_model(mut m, changes) { return "the model refuses the changes" }
+    let whole = picture(m)
+    let kept: u64 = 0
+    for step in 2..400 {
+        let (at, before) = (step / 2, step % 2 == 0)
+        let is_over: bool = false
+        let wrong = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            for _ in 0..files { seed_star(sizes)? }
+            let g = open_sized("/g", sizes)?
+            let waits = g.db.stats().level_counts[0].to_u64()
+            let written = try g.apply_all(changes)
+            let _ = try std.sim.Disk.run(.Cut { at, before })
+            let closed = try g.close()
+            if (try std.sim.Disk.run(.CutState)) is .Ok(.Cut { hit, .. }) { is_over = !hit }
+            let _ = try std.sim.Disk.run(if is_killed { .Cut { at: 0, before: false } } else { .CutCrash { seed: seed * 1000 + step } })
+            let left = left_behind(sizes)?
+            let again = open_sized("/g", sizes)?
+            if again.db.stats().mem_entries > 0 { kept += 1 }
+            again.close()?
+            // All of it was written before, so closing doesn't have to say that something went wrong.
+            if written is .Err(_) || closed is .Err(_) || waits != files { "$waits files, or an error" } else if left != whole { left } else { "" }
+        }
+        if !wrong.is_empty() { return "step $step: $wrong" }
+        if is_over { return if step > 20 && kept > 10 { "" } else { "only $step steps, and $kept times the log stayed" } }
+    }
+    "closing never ends"
+}
+
+test "closing a graph can stop at any step, and nothing is lost" (seed: u64) {
+    for files in 1..4 { for is_killed in [false, true] { assert fault_after_closing(files, is_killed, seed)? == "" } }
 }
 
 /// Texts that change every kind of record, with several changes in each.

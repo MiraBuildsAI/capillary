@@ -461,3 +461,64 @@ test "the links of each kind are counted, in whatever order the kinds come" {
         assert [(c.kind, c.added, c.removed) for c in b.counts] == [(1, 1, 0), (2, 3, 2), (3, 7, 0), (5, 1, 2), (9, 3, 4)]
     }
 }
+
+/// Opens the graph, puts `many` nodes and closes it again. Returns how much is in the log then, and in how many files the
+/// rest.
+priv fn put_and_close(log_bytes: u64, first: u64, many: u64, is_quiet: bool = false) -> (u64, u64) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let sizes = Sizes { log_bytes }
+    let g = open_sized("/g", sizes)?
+    let done = try g.apply_all([.Put(Node { id: "n${first + i}", labels: ["T"] }) for i in 0..many])
+    if is_quiet { g.close_quiet() } else { g.close()? }
+    if done is .Err(e) { fail e }
+    let again = open_sized("/g", sizes)?
+    defer again.close_quiet()
+    (again.db.stats().mem_bytes, again.db.stats().level_counts[0].to_u64())
+}
+
+/// The name and the length of every file of the graph.
+priv fn files_of_graph() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ["${file.name} ${std.sys.Fs.read(std.path.join("/g", file.name))?.len()}" for file in std.sys.Fs.list("/g")?]
+    out.sort()
+    out
+}
+
+test "closing puts a long log into a file, and a graph that was only read stays as it is" {
+    for is_quiet in [false, true] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            // One change is too little for a file.
+            let (little, none) = put_and_close(2_000, 0, 1, is_quiet)?
+            assert little > 0 && little < 2_000 && none == 0
+            let before = files_of_graph()?
+            let g = open_sized("/g", Sizes { log_bytes: 0 })?
+            let found = try g.labelled("T")
+            if is_quiet { g.close_quiet() } else { g.close()? }
+            assert found == .Ok(["n0"])
+            assert files_of_graph()? == before
+            let after = put_and_close(2_000, 1, 300, is_quiet)?
+            assert after == (0, 1)
+            let g = open_sized("/g", Sizes {})?
+            defer g.close_quiet()
+            assert g.labelled("T")?.len() == 301 && faults_in(mut g)? == ""
+        }
+    }
+}
+
+test "programs that make one change each leave few files, and the log never gets long" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let limit: u64 = 1_000
+        let made: u64 = 0
+        let last: u64 = 0
+        let most: u64 = 0
+        for i in 0..600 {
+            let (log, files) = put_and_close(limit, i, 1)?
+            assert files <= 3 && log <= limit * [1u64, 4, 16, 64][files]
+            if log < last { made += 1 }
+            last = log
+            most = std.num.max(most, log)
+        }
+        assert made >= 4 && made < 20 && most > limit * 40
+        let g = open_sized("/g", Sizes {})?
+        defer g.close_quiet()
+        assert g.labelled("T")?.len() == 600 && faults_in(mut g)? == ""
+    }
+}
