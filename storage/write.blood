@@ -90,45 +90,52 @@ priv const MOST_KEPT: u64 = 64
 priv fn first_link_bytes(g: Graph) -> u64 { if g.kinds.by_name.is_empty() { 16 } else { 256 } }
 
 /// Writes what waits in several parts that take about `most` bytes each: first the nodes, and then the links in the order
-/// of the nodes that they lead to. Nothing that waits may remove a node. `saved` counts what is on disk for sure, also when
-/// this fails. Returns how many bytes it wrote.
-priv fn write_parts(mut g: Graph, mut p: Pending, most: u64, mut link_bytes: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
-    let written: u64 = 0
-    if !p.nodes.is_empty() || !p.rows.is_empty() {
-        let b = builder_for(mut g, p)
-        add_nodes(mut g, mut b, p)?
-        add_counters(mut b, g, p)?
-        written += b.batch.byte_len()
-        commit(mut g, move b)?
-        saved.nodes += p.puts
-    }
+/// of the nodes that they lead to. Nothing that waits may remove a node, and it's gone after this. `saved` counts what is on
+/// disk for sure, also when this fails. Returns how many bytes it wrote.
+///
+/// Everything goes together when it fits. A new graph is one sorted file then, and `kv` never has to merge anything.
+priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u64, mut saved: Loaded) -> u64 needs { std.sys.Fs } fails { Error } {
     let links = std.mem.take(mut p.links)
     sort_changes(mut links)
     let from: u64 = 0
-    while from < links.len() {
-        let (n, bytes) = write_links(mut g, p, links.view_of()[from..], most, mut link_bytes)?
-        written += bytes
-        saved.links += n
+    let has_nodes = !p.nodes.is_empty() || !p.rows.is_empty()
+    let written: u64 = 0
+    while has_nodes || from < links.len() {
+        let b = builder_for(mut g, p)
+        if has_nodes { add_nodes(mut g, mut b, p)? }
+        let room = most.saturating_sub(b.batch.byte_len())
+        // A few links are no reason for another write.
+        let has_room = !has_nodes || room >= most / 2 || (links.len() - from) * link_bytes <= room
+        let n: u64 = if has_room && from < links.len() { add_some_links(mut g, mut b, p, links.view_of()[from..], room, mut link_bytes)? } else { 0 }
         from += n
+        add_counters(mut b, g, p)?
+        let done = Loaded { nodes: if has_nodes { p.puts } else { 0 }, links: n }
+        has_nodes = false
+        if from == links.len() {
+            // `kv` needs the room now.
+            p = nothing_pending(g)
+            links = []
+            from = 0
+        }
+        written += b.batch.byte_len()
+        commit(mut g, move b)?
+        saved = Loaded { nodes: saved.nodes + done.nodes, links: saved.links + done.links }
     }
     written
 }
 
-/// Writes the first of these links, which are sorted, together. Returns how many those were, and how many bytes they took.
-/// `link_bytes` is what one took the last time, and says how many to take.
-priv fn write_links(mut g: Graph, p: Pending, links: [Edit], most: u64, mut link_bytes: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
-    let b = builder_for(mut g, p)
+/// Adds the first of these links, which are sorted and take about `room` bytes together, and returns how many those are.
+/// `link_bytes` is what a link took the last time, and says how many to take.
+priv fn add_some_links(mut g: Graph, mut b: Builder, p: Pending, links: [Edit], room: u64, mut link_bytes: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let before = b.batch.byte_len()
     // Links usually come in the order of where they start. So these are the lists that are spread out most.
-    let n = change_lists(mut g, mut b, p, true, links[..std.num.min(links.len, most / link_bytes + 1)], most / 2)?
+    let n = change_lists(mut g, mut b, p, true, links[..std.num.min(links.len, room / link_bytes + 1)], before + room / 2)?
     let turned: Vec<Edit> = [turned_edit(e) for e in links[..n]]
     sort_changes(mut turned)
     let _ = change_lists(mut g, mut b, p, false, turned, std.u64.MAX)?
-    add_counters(mut b, g, p)?
-    let bytes = b.batch.byte_len()
-    commit(mut g, move b)?
     // Links that are there already take nothing, so there are never more than twice as many the next time.
-    link_bytes = std.num.max(bytes / n, link_bytes / 2 + 1)
-    (n, bytes)
+    link_bytes = std.num.max((b.batch.byte_len() - before) / n, link_bytes / 2 + 1)
+    n
 }
 
 /// Adds the nodes that waited, and changes what finds them.
