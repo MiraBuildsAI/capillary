@@ -50,7 +50,7 @@ priv fn cut_edits(move edits: Vec<Edit>, each: u64, s: Sizes) -> EditRanges need
     add_samples(edits, false, each, mut samples)
     let bounds = bounds_from(mut samples, each, s)
     let run = s.part * 16
-    let runs = [EditRun {} for _ in 0..(edits.len() + run - 1) / run]
+    let runs = [EditRun { edits: Vec.with_capacity(std.num.min(run, edits.len() - i * run)) } for i in 0..(edits.len() + run - 1) / run]
     std.tasks.par_for_chunks_mut(mut runs, 1) { i, mut one => fill_run(edits.view_of()[i * run..std.num.min((i + 1) * run, edits.len())], false, bounds, mut one[0]) }
     EditRanges { runs: move runs, bounds: move bounds }
 }
@@ -60,7 +60,7 @@ priv fn cut_turned(r: EditRanges, from: u64, to: u64, each: u64, s: Sizes) -> Ed
     let samples: Vec<u64> = []
     for run in r.runs { add_samples(run.edits.view_of()[run.starts[from].to_u64()..run.starts[to].to_u64()], true, each, mut samples) }
     let bounds = bounds_from(mut samples, each, s)
-    let runs = [EditRun {} for _ in 0..r.runs.len()]
+    let runs = [EditRun { edits: Vec.with_capacity((run.starts[to] - run.starts[from]).to_u64()) } for run in r.runs]
     let old: [EditRun] = r.runs
     std.tasks.par_for_chunks_mut(mut runs, 1) { i, mut one => fill_run(old[i].edits.view_of()[old[i].starts[from].to_u64()..old[i].starts[to].to_u64()], true, bounds, mut one[0]) }
     EditRanges { runs: move runs, bounds: move bounds }
@@ -116,7 +116,7 @@ priv fn fill_run(edits: [Edit], is_turned: bool, bounds: [u64], mut run: EditRun
     }
     for i in 1..next.len() { next[i] = next[i] + next[i - 1] }
     run.starts = next.clone()
-    run.edits = Vec.filled(edits.len, Edit { list: 0, link: 0 })
+    for _ in 0..edits.len { run.edits.push(Edit { list: 0, link: 0 }) }
     for i in 0..edits.len {
         let at = next[ranges[i].to_u64()]
         next[ranges[i].to_u64()] = at + 1
@@ -124,8 +124,9 @@ priv fn fill_run(edits: [Edit], is_turned: bool, bounds: [u64], mut run: EditRun
     }
 }
 
-/// Room for a range, and what comes out of it.
+/// Room for a range of so many changes, and what comes out of it.
 priv struct RangeWork {
+    priv room: u64 = 0
     priv edits: Vec<Edit> = []
     priv sorted: Vec<Edit> = []
     priv order: Vec<u64> = []
@@ -145,6 +146,7 @@ priv fn change_ranges(mut g: Graph, mut b: Builder, p: Pending, back: bool, mut 
         let to = std.num.min(r.next + parts_at_once(), count_ranges(r))
         while to > r.next + 1 && edits_in(r, from, to) > links { to -= 1 }
         for _ in work.len()..to - r.next { work.push(RangeWork { b: part_builder(b, g) }) }
+        for i in 0..to - r.next { range_room(mut work[i], edits_in(r, r.next + i, r.next + i + 1)) }
         make_ranges(g, p, back, r, r.next, mut work.items.slice_mut(0, to - r.next))
         for i in 0..to - r.next {
             if r.next > from && (b.batch.byte_len() >= most || edits_in(r, from, r.next + 1) > links) { return }
@@ -152,6 +154,17 @@ priv fn change_ranges(mut g: Graph, mut b: Builder, p: Pending, back: bool, mut 
             r.next += 1
         }
     }
+}
+
+/// Makes room for a range before a thread works on it. What the threads ask for themselves often stays with them for later, and
+/// doesn't go back to the system.
+priv fn range_room(mut w: RangeWork, edits: u64) {
+    if edits <= w.room { return }
+    // The next one can be a bit bigger.
+    w.room = edits + edits / 8
+    w.edits = Vec.with_capacity(w.room)
+    w.sorted = Vec.with_capacity(w.room)
+    w.order = Vec.with_capacity(w.room)
 }
 
 priv fn make_ranges(g: Graph, p: Pending, back: bool, r: EditRanges, first: u64, mut work: [RangeWork]) needs { std.tasks.Tasks } { std.tasks.par_for_chunks_mut(mut work, 1) { i, mut one => make_range(g, p, back, r, first + i, mut one[0]) } }
