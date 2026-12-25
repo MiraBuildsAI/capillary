@@ -124,6 +124,40 @@ test "a write puts back only a few blocks and rows" {
     }
 }
 
+test "in a page with several blocks only those with many changes are made again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Ten pages of 16 nodes, each with two blocks.
+        let g = open_sized("/g", Sizes { direct: 0, block_bytes: 500, ..small_pages(100_000) })?
+        defer g.close_quiet()
+        g.apply_all(some_people(160))?
+        assert g.nodes.changed == 0 && g.nodes.pages.all({ p => p.cut == 2 })
+        // Two of eight are a quarter. The other block has nothing to do with it.
+        g.apply_all([other_text(0, "x"), other_text(8, "x")])?
+        assert g.nodes.changed == 2
+        g.apply(other_text(1, "x"))?
+        assert g.nodes.changed == 1 && g.nodes.pages[0].cut == 2
+        // Five go from the next page, and each second one brings the block along.
+        for i in 16..21 { g.apply(.Remove { id: "p$i" })? }
+        assert g.nodes.pages[1].stale == [1u32, 0]
+        g.apply(.Remove { id: "p21" })?
+        assert g.nodes.pages[1].stale.is_empty()
+        // One of the two that are left there is a half of them, and still not worth it.
+        g.apply(other_text(22, "x"))?
+        assert g.nodes.changed == 2
+        g.apply(other_text(23, "x"))?
+        assert g.nodes.changed == 1 && faults_in(mut g)? == ""
+        // Sixteen blocks are due, and each write takes a few of them, however many pages it's about.
+        g.sizes.back = 0
+        for i in 32..160 { if i % 8 < 3 { g.apply(other_text(i, "x"))? } }
+        assert g.nodes.changed == 1 + 48
+        g.sizes.back = 4
+        g.sizes.back_changes = 8
+        g.apply_all([other_text(i * 8 + 3, "x") for i in 4..20])?
+        assert g.nodes.changed == 1 + 48 + 16 - 3 * 4
+        assert faults_in(mut g)? == ""
+    }
+}
+
 /// Everything in the star is in a block, and then most of it changes without coming back.
 priv fn waiting_star(sizes: Sizes) -> Vec<Change> needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let g = open_sized("/g", Sizes { direct: 0, back: 0, ..sizes.clone() })?
