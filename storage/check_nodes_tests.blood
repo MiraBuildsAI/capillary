@@ -217,10 +217,6 @@ priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fail
                 if place > 0 { free += 1 }
                 continue
             }
-            .Ids(list) => {
-                if place > 0 && g.nodes.held_ids[list.to_u64()].to_u64() != place { wrong.push("list $list isn't where it should be in memory\n") }
-                row_key('h', list)
-            }
             .Block { page, at } => {
                 let p: view Page = g.nodes.pages[page.to_u64()]
                 if place > 0 && (at.to_u64() >= p.held.len() || p.held[at.to_u64()].to_u64() != place) { wrong.push("block $at of page $page isn't where it should be in memory\n") }
@@ -234,17 +230,11 @@ priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fail
                 set_links_key(mut key, table, part_first(g.sizes, page.to_u64(), cut, part.to_u64()))
                 std.bytes.Bytes.into_vec(move key)
             }
-            // [[check_held_index]] looks at what's in it.
-            .Index { index, row } => {
-                if place > 0 && g.nodes.indexes.held.lookup(index.to_u64() << 32 | row.to_u64()) != .Some(place.to_u32()) { wrong.push("row $row of index $index isn't where it should be in memory\n") }
-                []
-            }
         }
         if place > 0 {
             used += row.size
             held += 1
         }
-        if row.of is .Index { .. } { continue }
         if rows.get_view(key) is .Some(stored) && std.bytes.eq(stored.view_of(), row.bytes.view_of()) {} else { wrong.push("another row in memory than under ${shown_key(key)}\n") }
         if row.of is .Block { .. } {
             let block = NodeBlock {}
@@ -258,6 +248,26 @@ priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fail
             if head.links != row.list.links || head.long != row.list.long || head.ends != row.list.ends || block.strips.len() != row.block.strips.len() { wrong.push("another head of a row with links in memory\n") }
         }
     }
+    let free_plain: u64 = 0
+    for place in 0..m.plain.len() {
+        let row: view PlainRow = m.plain[place]
+        if place > 0 {
+            if row.of == .Nothing { free_plain += 1 } else {
+                used += row.size.to_u64()
+                held += 1
+                if row.size.to_u64() != row.bytes.len() + PLAIN_ROOM { wrong.push("${row.bytes.len()} bytes in memory are counted as ${row.size}\n") }
+            }
+        }
+        match row.of {
+            .Nothing => {}
+            .Ids(list) => {
+                if place > 0 && g.nodes.held_ids[list.to_u64()].to_u64() != place { wrong.push("list $list isn't where it should be in memory\n") }
+                if rows.get_view(row_key('h', list)) is .Some(stored) && std.bytes.eq(stored.view_of(), row.bytes.view_of()) {} else { wrong.push("another list $list in memory\n") }
+            }
+            // [[check_held_index]] looks at what's in it.
+            .Index { index, row } => if place > 0 && g.nodes.indexes.held.lookup(index.to_u64() << 32 | row.to_u64()) != .Some(place.to_u32()) { wrong.push("row $row of index $index isn't where it should be in memory\n") }
+        }
+    }
     let noted: u64 = g.nodes.indexes.held.len()
     for place in g.nodes.held_ids { if place > 0 { noted += 1 } }
     for p in g.nodes.pages {
@@ -265,5 +275,5 @@ priv fn check_memory(g: Graph, rows: Map<Vec<u8>, Vec<u8>>, mut wrong: str) fail
         for place in p.held { if place > 0 { noted += 1 } }
     }
     for p in g.nodes.links.pages { for place in p.held { if place > 0 { noted += 1 } } }
-    if noted != held || used != m.used || used > g.nodes.limit || free != m.free.len() { wrong.push("$held rows in memory and $noted noted, ${m.used} bytes and not $used of ${g.nodes.limit}\n") }
+    if noted != held || used != m.used || used > g.nodes.limit || free != m.free.len() || free_plain != m.free_plain.len() { wrong.push("$held rows in memory and $noted noted, ${m.used} bytes and not $used of ${g.nodes.limit}\n") }
 }
