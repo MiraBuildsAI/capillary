@@ -243,20 +243,30 @@ priv fn place_of_value(mut x: IndexEdits, sip: std.crypto.SipKey, value: [u8]) -
     place
 }
 
-/// Adds more edits to the same index.
-priv fn join_index_edits(mut x: IndexEdits, sip: std.crypto.SipKey, more: IndexEdits) {
+/// Adds more edits to the same index. Without a key, a value that's there already is there once more after this, and only
+/// [[sort_index_edits]] finds out.
+priv fn join_index_edits(mut x: IndexEdits, sip: Option<std.crypto.SipKey>, more: IndexEdits) {
     let places = Vec.with_capacity<u64>(more.values.spans.len())
-    for span in more.values.spans { places.push(place_of_value(mut x, sip, more.bytes.view_range(span.from, span.to)) << 32) }
+    if sip is .Some(key) { for span in more.values.spans { places.push(place_of_value(mut x, key, more.bytes.view_range(span.from, span.to)) << 32) } } else {
+        let from = x.bytes.len()
+        x.bytes.push_bytes(more.bytes.view_of())
+        x.values.spans.reserve(more.values.spans.len())
+        for span in more.values.spans {
+            places.push(x.values.spans.len() << 32)
+            x.values.spans.push(Span { from: from + span.from, to: from + span.to })
+        }
+    }
     x.added.reserve(more.added.len())
     for edit in more.added { x.added.push(places[edit >> 32] | edit & 0xffff_ffff) }
     for edit in more.taken { x.taken.push(places[edit >> 32] | edit & 0xffff_ffff) }
 }
 
-/// Puts what a write does to an index in order. What it takes out and adds again isn't in there.
-priv fn sort_index_edits(mut e: IndexEdits) -> Edits {
+/// Puts what a write does to an index in order. What it takes out and adds again isn't in there. With `repeats` a value can be
+/// in `e.values` more than once.
+priv fn sort_index_edits(mut e: IndexEdits, repeats: bool = false) -> Edits {
     let order = order_of_values(e)
     let places = Vec.filled(order.len(), 0u64)
-    for i in 0..order.len() { places[order[i].to_u64()] = i << 32 }
+    if repeats { drop_repeats(e, mut order, mut places) } else { for i in 0..order.len() { places[order[i].to_u64()] = i << 32 } }
     for edit in mut e.added { edit = places[edit >> 32] | edit & 0xffff_ffff }
     for edit in mut e.taken { edit = places[edit >> 32] | edit & 0xffff_ffff }
     e.added.sort_u64()
@@ -281,6 +291,20 @@ priv fn sort_index_edits(mut e: IndexEdits) -> Edits {
         out.acts.push(if a < t { ADDED } else { TAKEN })
     }
     out
+}
+
+/// Keeps only the first of equal values in `order`, and notes in the higher half of `places` where each value is then.
+priv fn drop_repeats(e: IndexEdits, mut order: Vec<u32>, mut places: Vec<u64>) {
+    let n: u64 = 0
+    for i in 0..order.len() {
+        let span = e.values.spans[order[i].to_u64()]
+        if n == 0 || !is_piece(e.values, e.bytes.view_of(), order[n - 1].to_u64(), e.bytes.view_range(span.from, span.to)) {
+            order[n] = order[i]
+            n += 1
+        }
+        places[order[i].to_u64()] = n - 1 << 32
+    }
+    order.truncate(n)
 }
 
 /// The places of the different values, in the order of the values.

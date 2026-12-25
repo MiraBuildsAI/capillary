@@ -15,13 +15,6 @@ priv fn parts_at_once() -> u64 needs { std.tasks.Tasks } {
 /// Adds the nodes that waited like [[add_nodes]], also when they are very many.
 priv fn add_many_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if node_edits(p).len <= g.sizes.part { return add_nodes(mut g, mut b, p)? }
-    // Which indexes an earlier write knew would change the order here, and with more threads that's forgotten.
-    b.entries = no_edits(g.key)
-    if std.tasks.Tasks.width() == 1 {
-        add_nodes(mut g, mut b, p)?
-        b.entries = NodeEdits { among: std.mem.take(mut b.entries.among), ..no_edits(g.key) }
-        return
-    }
     let news = change_nodes(mut g, mut b, p)?
     index_many(mut g, mut b, p, news)?
     place_many(mut g, mut b, p, news)?
@@ -80,7 +73,7 @@ priv fn index_many(mut g: Graph, mut b: Builder, p: Pending, news: [NewNode]) ne
             if jobs[at].is_new {
                 b.batch.append_batch(rooms[i].b.batch)
                 for new in move std.mem.take(mut rooms[i].b.indexes) { b.indexes.push(move new) }
-            } else if are_few(rooms[i].e) {
+            } else if jobs[at].edits <= FEW_EDITS {
                 if !let_few_wait(mut g, mut b, rooms[i].e)? { change_index(mut g, mut b, key, sort_index_edits(mut rooms[i].e), false)? }
             } else { change_index(mut g, mut b, key, move std.mem.replace(mut rooms[i].edits, Edits {}), false)? }
         }
@@ -118,8 +111,8 @@ priv fn index_jobs(g: Graph, parts: [NotedNodes]) -> Vec<IndexJob> {
     jobs
 }
 
-/// Whether [[let_few_wait]] should have a look at these edits.
-priv fn are_few(e: IndexEdits) -> bool { e.added.len() + e.taken.len() <= 2 }
+/// [[let_few_wait]] should have a look at so many edits.
+priv const FEW_EDITS: u64 = 2
 
 priv fn make_indexes(g: Graph, parts: [NotedNodes], jobs: [IndexJob], order: [u64], mut rooms: [IndexRoom]) needs { std.tasks.Tasks } { std.tasks.par_for_chunks_mut(mut rooms, 1) { i, mut one => make_index(g, parts, jobs[order[i]], mut one[0]) } }
 
@@ -127,9 +120,10 @@ priv fn make_index(g: Graph, parts: [NotedNodes], job: IndexJob, mut room: Index
     clear_index_edits(mut room.e)
     room.e.key = job.key.clone()
     room.b.batch.clear()
-    for (i, k) in job.from { join_index_edits(mut room.e, g.key, parts[i].e.all[k]) }
-    if !job.is_new && are_few(room.e) { return }
-    room.edits = sort_index_edits(mut room.e)
+    let is_few = !job.is_new && job.edits <= FEW_EDITS
+    for (i, k) in job.from { join_index_edits(mut room.e, if is_few { .Some(g.key) } else { .None }, parts[i].e.all[k]) }
+    if is_few { return }
+    room.edits = sort_index_edits(mut room.e, true)
     if job.is_new { room.wrong = (try make_new_index(mut room.b, g.sizes, job.key, move std.mem.replace(mut room.edits, Edits {}))).err() }
 }
 
