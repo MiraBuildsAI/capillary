@@ -1,0 +1,368 @@
+/// Breaks one rule of the layout after the other, each in a graph where all the rest is right. The check has to say just that.
+namespace capillary
+
+/// Writes a record with the right sum.
+priv fn put_body(mut g: Graph, key: std.bytes.Bytes, body: [u8]) needs { std.sys.Fs } fails { Error } {
+    try { g.db.put(key.view_of(), sealed_as(key.view_of(), body))? } catch { e => fail .Storage { cause: e } }
+}
+
+/// Changes the first place where a record has these bytes.
+priv fn patch(mut g: Graph, key: std.bytes.Bytes, old: [u8], new: [u8]) needs { std.sys.Fs } fails { Error } {
+    let row = std.bytes.Bytes.new()
+    let _ = fetch_sealed(mut g, key, "", mut row)?
+    let body = row.view_of()
+    for at in 0..body.len {
+        if at + old.len > body.len || !std.bytes.eq(body[at..at + old.len], old) { continue }
+        let out = body[..at].to_vec()
+        out.append_copy(new.to_vec())
+        out.append_copy(body[at + old.len..].to_vec())
+        return put_body(mut g, key, out)?
+    }
+    // Nobody expects this one.
+    fail .BadValue { why: "nothing to patch" }
+}
+
+/// Writes a row with lists. Each link is its number and where it leads. Each list is its slot, how many pieces it has when it's
+/// long, and how many links.
+priv fn put_lists(mut g: Graph, key: std.bytes.Bytes, links: Vec<(u64, u32)>, lists: Vec<(u64, u64, u64)>, slots: u64) needs { std.sys.Fs } fails { Error } {
+    let w = BlockWriter { key: g.key }
+    let row = std.bytes.Bytes.new()
+    let items = [LinkItem { number: l.0, other: l.1, from: 0, to: 0 } for l in links]
+    push_list_row(mut w, b"", items, [ListItems { slot: l.0, pieces: l.1, links: l.2 } for l in lists], slots, mut row)?
+    put_body(mut g, key, row.view_of())?
+}
+
+/// Writes the first list of a graph in pieces. Each piece has its links, and up to where it goes.
+priv fn put_pieces(mut g: Graph, pieces: u64, links: u64, parts: Vec<(Vec<(u64, u32)>, LinkAt)>) needs { std.sys.Fs } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    set_links_key(mut key, 2, 1)
+    put_lists(mut g, key, [(0, 1)], [(0, pieces, links), (1, 0, 1)], 2)?
+    for (some, high) in parts {
+        set_piece_key(mut key, 2, NodeRef { number: 1 }, high)
+        put_lists(mut g, key, some, [(0, 0, some.len())], 1)?
+    }
+}
+
+/// Breaks one of the rules about links, and returns what the check should say. When there are no more it's nothing.
+priv fn break_links(mut g: Graph, rule: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for id in ["a", "b", "c", "d", "e"] { g.put(id, "T")? }
+    for (number, to) in [(0u64, "b"), (3, "b"), (5, "b"), (0, "c"), (0, "d")] { g.apply(.Connect(Link { from: "a", kind: "k", to: to.clone(), number }))? }
+    g.connect("b", "k", "a")?
+    let _ = put_back(mut g, 100)?
+    let key = std.bytes.Bytes.new()
+    set_links_key(mut key, 2, 1)
+    let all: Vec<(u64, u32)> = [(0, 2), (3, 2), (5, 2), (0, 3), (0, 4)]
+    let both = all.clone()
+    both.push((0, 1))
+    let row = "links \"k\" of \"a\": The links from it can't be read, and neither can those of 4 others."
+    let some = "links \"k\" of \"a\": Some of the links from it can't be read."
+    let few = "links \"k\" of \"a\": Not all of the links from it are there."
+    let b5 = LinkAt { other: 2, number: 5 }
+    match rule {
+        // It's the same as the graph wrote it.
+        0 => {
+            put_lists(mut g, key, both, [(0, 0, 5), (1, 0, 1)], 2)?
+            return .Some("")
+        }
+        1 => {
+            put_lists(mut g, key, [(0, 2), (5, 2), (3, 2), (0, 3), (0, 4), (0, 1)], [(0, 0, 5), (1, 0, 1)], 2)?
+            return .Some("links \"k\" of \"a\": The links from it can't be read.")
+        }
+        2 => {
+            put_lists(mut g, key, [(0, 2), (3, 2), (3, 2), (0, 3), (0, 4), (0, 1)], [(0, 0, 5), (1, 0, 1)], 2)?
+            return .Some("links \"k\" of \"a\": The links from it can't be read.")
+        }
+        // More slots than nodes, slots that don't rise, a list in two places and one that belongs to nobody.
+        3 => put_lists(mut g, key, both, [(0, 0, 5), (1, 0, 1)], 9)?
+        4 => put_lists(mut g, key, [(0, 1), (0, 2), (3, 2), (5, 2), (0, 3), (0, 4)], [(1, 0, 1), (0, 0, 5)], 8)?
+        5 => put_lists(mut g, key, both, [(0, 0, 5), (0, 1, 5), (1, 0, 1)], 2)?
+        6 => put_lists(mut g, key, both, [(0, 0, 5), (9, 0, 1)], 8)?
+        7 => {
+            put_pieces(mut g, 2, 5, [([(0, 2), (3, 2), (5, 2)], b5), ([(0, 3), (0, 4)], LAST_LINK)])?
+            return .Some("")
+        }
+        // A link that belongs into the piece before, and one that belongs into the next one.
+        8 => {
+            put_pieces(mut g, 2, 5, [([(0, 2), (5, 2)], b5), ([(3, 2), (0, 3), (0, 4)], LAST_LINK)])?
+            return .Some("$some\nlink \"a\" \"k\" \"b\" number 3: It's there from its end, but missing at its start.")
+        }
+        9 => {
+            put_pieces(mut g, 2, 5, [([(0, 2), (3, 2), (5, 2), (0, 3)], b5), ([(0, 4)], LAST_LINK)])?
+            return .Some("$some\nlink \"a\" \"k\" \"c\": It's there from its end, but missing at its start.")
+        }
+        // An empty piece that isn't the last one, and one that says that its list is somewhere else.
+        10 => {
+            put_pieces(mut g, 3, 5, [([(0, 2), (3, 2), (5, 2)], b5), ([], LinkAt { other: 2, number: 7 }), ([(0, 3), (0, 4)], LAST_LINK)])?
+            return .Some(some)
+        }
+        11 => {
+            put_pieces(mut g, 2, 5, [(all, LinkAt { other: 4, number: 0 })])?
+            set_piece_key(mut key, 2, NodeRef { number: 1 }, LAST_LINK)
+            put_lists(mut g, key, [], [(0, 1, 1)], 1)?
+            return .Some(some)
+        }
+        // Too many pieces, no last one, and too many links.
+        12 => {
+            put_pieces(mut g, 3, 5, [([(0, 2), (3, 2), (5, 2)], b5), ([(0, 3), (0, 4)], LAST_LINK)])?
+            return .Some(few)
+        }
+        13 => {
+            put_pieces(mut g, 1, 5, [(all, LinkAt { other: 4, number: 0 })])?
+            return .Some(few)
+        }
+        14 => {
+            put_pieces(mut g, 2, 6, [([(0, 2), (3, 2), (5, 2)], b5), ([(0, 3), (0, 4)], LAST_LINK)])?
+            return .Some(few)
+        }
+        // A list that changed is still compared when the row where it was before can't be read.
+        15 => {
+            g.connect("a", "k", "e")?
+            try { g.db.put(key.view_of(), b"nothing")? } catch { e => fail .Storage { cause: e } }
+            set_own_key(mut key, 2, NodeRef { number: 1 })
+            put_lists(mut g, key, all, [(0, 0, 5)], 1)?
+            return .Some("links \"k\" of \"b\": The links from it can't be read, and neither can those of 3 others.\nlink \"a\" \"k\" \"e\": It's there from its end, but missing at its start.")
+        }
+        _ => return .None
+    }
+    .Some(row)
+}
+
+/// The same for nodes that have records of their own, and for what belongs to the whole graph.
+priv fn break_nodes(mut g: Graph, rule: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for id in ["a", "b", "c", "d", "e", "f", "g", "h"] { g.put(id, "T")? }
+    let _ = put_back(mut g, 100)?
+    g.apply(.Put(Node { id: "a", props: [Prop { name: "long", value: .Text("x".repeat(60)) }] }))?
+    let key = std.bytes.Bytes.new()
+    set_number_key(mut key, 'n', 1)
+    // Its entry in the index is the only one.
+    let lost = "node \"a\": It can't be read."
+    let long = "node \"a\": Its property \"long\" can't be read."
+    match rule {
+        // The same label or property twice, more than fits into a node, and no value.
+        0 => put_body(mut g, key, b"\x01a\x04\x01T\x01T")?
+        1 => put_body(mut g, key, b"\x01a\x00\x01p\x07\x02\x01p\x07\x02")?
+        2 => {
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(b"\x01a\x00\x01p")
+            push_value(mut body, .Text("x".repeat(MAX_RECORD)))
+            put_body(mut g, key, body.view_of())?
+        }
+        3 => put_body(mut g, key, b"\x01a\x00\x01p\x63")?
+        4 => {
+            let _ = put_back(mut g, 100)?
+            return .Some("")
+        }
+        // A long value that is shorter than its block says, and one that ends too early.
+        5 => {
+            let _ = put_back(mut g, 100)?
+            set_long_key(mut key, b"long", NodeRef { number: 1 })
+            let value = std.bytes.Bytes.new()
+            push_value(mut value, .Text("x".repeat(59)))
+            put_body(mut g, key, value.view_of())?
+            return .Some(long)
+        }
+        6 => {
+            let _ = put_back(mut g, 100)?
+            set_long_key(mut key, b"long", NodeRef { number: 1 })
+            patch(mut g, key, [60], [59])?
+            return .Some(long)
+        }
+        7 => {
+            set_number_key(mut key, 'e', 0)
+            put_body(mut g, key, b"\x00")?
+            return .Some("graph: A record that says which nodes are gone can't be read, or isn't right.")
+        }
+        8 => {
+            start_key(mut key, 'z')
+            put_body(mut g, key, b"0123456789abcdef")?
+            return .Some("graph: Something that it needs to be opened again can't be read, or isn't right.")
+        }
+        _ => return .None
+    }
+    .Some(lost)
+}
+
+/// The same for the strips of a block, which has eight nodes.
+priv fn break_strips(mut g: Graph, rule: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for i in 1u64..9 {
+        let props: Vec<Prop> = [
+            Prop { name: if i % 2 == 0 { "x1" } else { "x2" }, value: .Int(1) }
+            Prop { name: "color", value: .Text(if i % 2 == 0 { "crimson" } else { "crimsom" }) }
+            Prop { name: "n", value: .Int(100 + i.to_i64()) }
+        ]
+        if i == 2 || i == 3 { props.push(Prop { name: "few", value: if i == 2 { .Text("tt") } else { .Int(5) } }) }
+        if i < 7 { props.push(Prop { name: "text", value: .Text("abcdef"[..i - 1].clone()) }) }
+        g.apply(.Put(Node { id: "n$i", props }))?
+    }
+    let _ = put_back(mut g, 100)?
+    let key = std.bytes.Bytes.new()
+    set_number_key(mut key, 'b', 1)
+    match rule {
+        0 => {
+            patch(mut g, key, b"\x02x1", b"\x02x1")?
+            return .Some("")
+        }
+        // Two strips with one name, and a value that's listed twice.
+        1 => patch(mut g, key, b"\x02x2", b"\x02x1")?
+        2 => patch(mut g, key, b"crimsom", b"crimson")?
+        // A number above the highest one.
+        3 => patch(mut g, key, [108, 0, 0, 0, 0, 0, 0, 128], [107, 0, 0, 0, 0, 0, 0, 128])?
+        // Two slots that change places, and one that's another one.
+        4 => patch(mut g, key, [1, 0, 2, 0, 4, 0, 6, 0], [2, 0, 1, 0, 4, 0, 6, 0])?
+        5 => patch(mut g, key, [1, 0, 2, 0, 4, 0, 6, 0], [1, 0, 3, 0, 4, 0, 6, 0])?
+        // An empty text without gaps is a text.
+        6 => patch(mut g, key, b"\x04text\x0a", b"\x04text\x02")?
+        // A node that's gone can't have a value that isn't listed.
+        7 => {
+            g.apply(.Remove { id: "n8" })?
+            patch(mut g, key, [0, 1, 0, 1, 0, 1, 0, 1], [0, 1, 0, 1, 0, 1, 0, 2])?
+            return .Some("node \"n7\": It can't be read, and neither can 6 others in the same record.")
+        }
+        _ => return .None
+    }
+    .Some("node \"n8\": It can't be read, and neither can 7 others in the same record.")
+}
+
+/// The same for indexes. The one for `n` is a tree, and some changes wait for the one for `U`.
+priv fn break_indexes(mut g: Graph, rule: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for i in 1u64..41 { g.apply(.Put(Node { id: "n$i", labels: [if i < 3 { "U" } else { "T" }], props: [Prop { name: "n", value: .Int(100 + i.to_i64()) }] }))? }
+    let _ = put_back(mut g, 100)?
+    let (key, row) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    set_index_key(mut key, b"pn\x00", 0)
+    let _ = fetch_sealed(mut g, key, "", mut row)?
+    let x = read_index(b"pn\x00", row.view_of())?
+    row.clear()
+    let part = "property \"n\": A part of its index can't be read."
+    match rule {
+        0 => {
+            if x.root == 0 { fail .BadValue { why: "the index isn't a tree" } }
+            return .Some("")
+        }
+        1 => {
+            x.stored += 1
+            push_index(mut row, x)
+            put_body(mut g, key, row.view_of())?
+            .Some("property \"n\": Its index says that it has 41 entries, but there are 40.")
+        }
+        2 => {
+            x.next -= 1
+            push_index(mut row, x)
+            put_body(mut g, key, row.view_of())?
+            .Some(part)
+        }
+        3 => {
+            set_index_key(mut key, b"pn\x00", x.root)
+            let _ = fetch_sealed(mut g, key, "", mut row)?
+            let b = read_branch_rows(row.view_of())?
+            let turned = BranchRows { rows: b.rows.clone() }
+            add_record(mut turned.keys, b"")
+            for i in 1..b.rows.len() { add_record(mut turned.keys, record(b.keys, b.rows.len() - i)) }
+            row.clear()
+            push_branch(mut row, turned, 0, b.rows.len())
+            put_body(mut g, key, row.view_of())?
+            .Some(part)
+        }
+        // What waits says something else than it did, or its index is gone.
+        4 => {
+            g.apply(.Put(Node { id: "n5", labels: ["T"], props: [Prop { name: "n", value: .Int(999) }] }))?
+            for r in every_record(g)? {
+                if r.key[0] != 'P' { continue }
+                key.clear()
+                key.push_bytes(r.key)
+                put_body(mut g, key, [1 - r.value[0]])?
+                return .Some("property \"n\": A change that waits to go into its index can't be read.")
+            }
+            .Some("nothing waits")
+        }
+        5 => {
+            g.apply(.Put(Node { id: "n5", labels: ["T"], props: [Prop { name: "n", value: .Int(999) }] }))?
+            try { g.db.delete(key.view_of())? } catch { e => fail .Storage { cause: e } }
+            .Some(if tags_in(g)?.contains("P") { "property \"n\": Its index can't be read." } else { "nothing waits" })
+        }
+        // An index that nobody finished is no index, and without that it shouldn't be there.
+        6 => {
+            let _ = put_options(mut g, IndexOptions { without: ["n"] }, [b"pn\x00".to_vec()])?
+            .Some("")
+        }
+        7 => {
+            let _ = put_options(mut g, IndexOptions { without: ["n"] }, [])?
+            .Some("property \"n\": It has an index, but shouldn't.")
+        }
+        // Everything in the index is taken out again.
+        8 => {
+            g.apply(.Put(Node { id: "n2", labels: ["T"], props: [Prop { name: "n", value: .Int(102) }] }))?
+            g.apply(.Put(Node { id: "n1", labels: ["U"], props: [Prop { name: "n", value: .Int(998) }] }))?
+            set_number_key(mut key, 'n', 1)
+            patch(mut g, key, b"\x02\x01U", b"\x00")?
+            set_index_key(mut key, b"lU\x00", 0)
+            let e = Entries { nodes: [NodeRef { number: 2 }], ends: [1] }
+            add_record(mut e.values, b"")
+            push_index(mut row, Index { key: b"lU\x00".to_vec(), stored: 1, next: 1 })
+            push_leaf(mut row, e, LeafCut { value: 0, from: 0, to: 1, size: 0 })
+            put_body(mut g, key, row.view_of())?
+            .Some("label \"U\": Its index is there, but has no entries.")
+        }
+        // The same as with `n`, but this one has only its first row.
+        9 => {
+            g.apply(.Put(Node { id: "n2", labels: ["T"], props: [Prop { name: "n", value: .Int(102) }] }))?
+            set_index_key(mut key, b"lU\x00", 0)
+            try { g.db.delete(key.view_of())? } catch { e => fail .Storage { cause: e } }
+            .Some("label \"U\": Its index can't be read.")
+        }
+        _ => .None
+    }
+}
+
+/// Goes through all rules of one sort.
+priv fn check_rules(rules: u64, sizes: Sizes, mut wrong: str) needs {} {
+    let rule: u64 = 0
+    loop {
+        let done: bool = provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let result: Result<bool, Error> = try {
+                let g = open_sized("/g", sizes)?
+                defer g.close_quiet()
+                let want = if rules == 0 { break_links(mut g, rule)? } else if rules == 1 { break_nodes(mut g, rule)? } else if rules == 2 { break_strips(mut g, rule)? } else { break_indexes(mut g, rule)? }
+                if want is .Some(want) {
+                    let said = said_of(mut g)?
+                    if said != want { wrong.push("rule $rule: $said\n") }
+                    let other = serious(try { broken_in(mut g)? } catch { e => std.text.show(e) })
+                    if other.is_empty() != want.is_empty() { wrong.push("rule $rule, and the other checker: $other\n") }
+                }
+                want is .None
+            }
+            match result {
+                .Ok(done) => done
+                .Err(e) => {
+                    wrong.push("rule $rule: ${std.text.show(e)}\n")
+                    rule > 30
+                }
+            }
+        }
+        if done { return }
+        rule += 1
+    }
+}
+
+test "the check knows each rule about links" {
+    let wrong: str = ""
+    check_rules(0, Sizes { page_bits: 3, back: 0 }, mut wrong)
+    assert wrong == ""
+}
+
+test "the check knows each rule about nodes" {
+    let wrong: str = ""
+    check_rules(1, Sizes { page_bits: 3, back: 0, long_value: 50 }, mut wrong)
+    assert wrong == ""
+}
+
+test "the check knows each rule about strips" {
+    let wrong: str = ""
+    check_rules(2, Sizes { page_bits: 3, back: 0 }, mut wrong)
+    assert wrong == ""
+}
+
+test "the check knows each rule about indexes" {
+    let wrong: str = ""
+    check_rules(3, Sizes { page_bits: 3, back: 0, index_bytes: 60, small_index: 0, index_waits: 8 }, mut wrong)
+    assert wrong == ""
+}

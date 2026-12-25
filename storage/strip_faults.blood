@@ -1,0 +1,89 @@
+/// The part of the check that is about strips. [[Check]] says how it works.
+namespace capillary
+
+/// Room for what [[is_whole_block]] needs while it reads one, so that the next one can use the same.
+priv struct StripCheck {
+    /// For finding the same bytes again.
+    priv key: std.crypto.SipKey
+    priv pieces: Pieces = Pieces {}
+    /// The shape of each slot, and whether each shape has the strip that is read now.
+    priv shapes: Vec<u64> = []
+    priv having: Vec<bool> = []
+}
+
+/// Whether the strips of a block say the same as its shapes, and no more than that.
+///
+/// Whoever reads one node or link goes by its shape. But a question about one property of many of them reads only the strip,
+/// and believes what it says: which ones have a value, which numbers are in there at most, and that each value and each
+/// name comes once. When that's wrong, the question gets a wrong answer and no error.
+priv fn is_whole_block(bytes: [u8], b: NodeBlock, mut c: StripCheck) -> bool {
+    c.shapes.clear()
+    // Without properties all strips but the first two are empty.
+    if b.strips.len() > NAMED { for slot in 0..b.slots { c.shapes.push(shape_at(bytes, b, slot)) } }
+    clear_pieces(mut c.pieces)
+    for place in NAMED..b.strips.len() { if !is_new_piece(mut c, bytes, b.strips[place].name) { return false } }
+    for place in 0..b.strips.len() {
+        let s: view Strip = b.strips[place]
+        if s.form == CODES {
+            clear_pieces(mut c.pieces)
+            for i in s.first..s.first + s.count { if !is_new_piece(mut c, bytes, b.listed[i]) { return false } }
+        }
+        if place < NAMED {
+            if s.form == NUMBERS && !has_right_end(bytes, b, s) { return false }
+            continue
+        }
+        c.having.clear()
+        for shape in b.shapes { c.having.push(b.order.view_of()[shape.from..shape.to].any({ i => i.to_u64() == place })) }
+        if !(if s.form == NUMBERS { has_right_end(bytes, b, s) } else { true }) || !(try fits_shapes(bytes, b, s, c)).is_ok() { return false }
+    }
+    true
+}
+
+/// Whether these bytes weren't there before.
+priv fn is_new_piece(mut c: StripCheck, bytes: [u8], piece: Span) -> bool {
+    let n = c.pieces.spans.len()
+    place_of_piece(mut c.pieces, c.key, bytes, piece.from, piece.to) == n
+}
+
+/// Whether the highest number in a strip is the one that it says. All of them are kept as how far they're above the lowest.
+priv fn has_right_end(bytes: [u8], b: NodeBlock, s: Strip) -> bool {
+    if s.high < s.low || (s.high - s.low) % s.step > 0 { return false }
+    let gap: u64 = if s.gaps { 1 } else { 0 }
+    let most: u64 = 0
+    if s.width > 0 { for slot in 0..b.slots { most = std.num.max(most, packed_number(bytes, s.at, s.width, slot)) } }
+    most.saturating_sub(gap) == (s.high - s.low) / s.step
+}
+
+/// Fails when a strip has a value for a slot whose shape doesn't have the strip, or none for one that does.
+priv fn fits_shapes(bytes: [u8], b: NodeBlock, s: Strip, c: StripCheck) fails { Error } {
+    if s.form == FEW {
+        let (width, last, found) = (slot_width(b.slots), 0u64, 0u64)
+        for i in 0..s.count {
+            let slot = packed_number(bytes, s.at, width, i)
+            if i > 0 && slot <= last || slot >= b.slots || !has_shape_strip(c, slot) || value_at(bytes, s.at + s.count * width, s, i)?.len == 0 { fail damaged("property") }
+            last = slot
+        }
+        for slot in 0..b.slots { found += if has_shape_strip(c, slot) { 1 } else { 0 } }
+        if found != s.count { fail damaged("property") }
+        return
+    }
+    for slot in 0..b.slots {
+        let is_wanted = has_shape_strip(c, slot)
+        let is_there: bool = if s.form <= CODES {
+            let n = packed_number(bytes, s.at, s.width, slot)
+            if s.form == CODES && n.saturating_sub(if s.gaps { 1 } else { 0 }) >= s.count { fail damaged("property") }
+            !s.gaps || n > 0
+        } else {
+            let len = value_at(bytes, s.at, s, slot)?.len
+            // An empty text looks the same as none, and then the shape decides. But without gaps nobody asks it.
+            if s.form == TEXTS && len == 0 { is_wanted || !s.gaps } else { len > 0 }
+        }
+        if is_there != is_wanted { fail damaged("property") }
+    }
+}
+
+@inline(always)
+priv fn has_shape_strip(c: StripCheck, slot: u64) -> bool {
+    let shape = c.shapes[slot]
+    shape >= SHAPES && shape - SHAPES < c.having.len() && c.having[shape - SHAPES]
+}

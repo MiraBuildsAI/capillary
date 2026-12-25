@@ -1,0 +1,222 @@
+/// The part of the check that is about indexes. [[Check]] says how it works.
+namespace capillary
+
+/// Notes every entry that the indexes should have for a node with this record.
+priv fn note_wanted(mut c: Check, g: Graph, node: NodeRef, record: [u8]) fails { Error } {
+    if c.holes.props.contains(node.number) { return }
+    let labels = node_labels(record)?
+    let at: u64 = 0
+    while at < labels.len {
+        start_index_entry(mut c.entry, LABEL, read_sized(labels, mut at)?)
+        note_index_entry(mut c, node, true)
+    }
+    let props = node_props(record)?
+    at = 0
+    while at < props.len {
+        let name = read_sized(props, mut at)?
+        if g.nodes.indexes.options.without.any({ off => std.bytes.eq(off, name) }) {
+            step_over(props, mut at)?
+            continue
+        }
+        start_index_entry(mut c.entry, PROPERTY, name)
+        let start = c.entry.len()
+        push_sorted(mut c.entry, props, mut at)?
+        if c.entry.len() > start + MAX_INDEXED { c.entry.truncate(start + MAX_INDEXED) }
+        note_index_entry(mut c, node, true)
+    }
+    for (first, second) in g.nodes.indexes.options.pairs {
+        let read: u64 = 0
+        let .Some(value) = find_prop(props, first, mut read)? else { continue }
+        start_index_entry(mut c.entry, PAIR, first)
+        c.entry.push_str(second)
+        c.entry.push_byte(0)
+        let start = c.entry.len()
+        at = 0
+        push_sorted(mut c.entry, value, mut at)?
+        let len = c.entry.len() - start
+        if len < MAX_INDEXED {
+            // The second one comes after all of the first, and has a place even when it isn't there.
+            start += len
+            if find_prop(props, second, mut read)? is .Some(next) {
+                at = 0
+                push_sorted(mut c.entry, next, mut at)?
+            } else { c.entry.push_byte(MISSING) }
+        }
+        if c.entry.len() > start + MAX_INDEXED { c.entry.truncate(start + MAX_INDEXED) }
+        note_index_entry(mut c, node, true)
+    }
+}
+
+/// Starts an entry with the key of an index over what has this name.
+priv fn start_index_entry(mut entry: std.bytes.Bytes, tag: u8, name: [u8]) {
+    entry.clear()
+    entry.push_byte(INDEX_ENTRY)
+    entry.push_byte(tag)
+    entry.push_bytes(name)
+    entry.push_byte(0)
+}
+
+/// Notes what is in `c.entry`, after the number of its node was added.
+priv fn note_index_entry(mut c: Check, node: NodeRef, ours: bool) {
+    c.entry.push_u32_be(node.number)
+    if !c.holes.entries.is_empty() && is_entry_hole(c.holes, c.entry.view_of()[1..]) { return }
+    note_side(mut c.sides, c.entry.view_of(), ours)
+}
+
+/// Reads all rows of all indexes, and what waits to go into them.
+priv fn go_through_indexes(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    for tag in [LABEL, PROPERTY, PAIR] {
+        let range = everything_in(tag)
+        loop {
+            if is_full(c) { return }
+            // The first row of the next index says which one that is.
+            let key: Vec<u8> = []
+            let found = try scan(g, mut range, 1, { k, _ => key = k.to_vec(); .Ok(false) })
+            if found is .Err(e) {
+                if !is_damage(e) { fail e }
+                lose_entries(mut c, range.from.view_of(), range.to.view_of(), .Graph, "Some of its indexes can't be read.")
+                break
+            }
+            if key.is_empty() { break }
+            let end = index_end(key)
+            if end > key.len() || end < 3 { continue }
+            key.truncate(end)
+            go_through_index(mut g, mut c, key)?
+            range.from.clear()
+            range.from.push_bytes(key_after(key).view_of())
+        }
+    }
+    // An index that isn't there can't have anything waiting for it.
+    for key in g.nodes.indexes.numbers.keys_view().to_vec() {
+        let x = Index { key: key.clone() }
+        if g.nodes.indexes.unfinished.contains(key) || waiting_in(g, x, b"", .None).is_empty() { continue }
+        set_index_key(mut c.key, key, 0)
+        let is_there: bool = (try g.db.contains(c.key.view_of())) != .Ok(false)
+        if !is_there { lose_entries(mut c, key, key_after(key), .Index(key.clone()), "Its index can't be read.") }
+    }
+}
+
+/// The first key after all rows of an index.
+priv fn key_after(index: [u8]) -> Vec<u8> {
+    let out = index.to_vec()
+    out[out.len() - 1] = 1
+    out
+}
+
+/// Notes that the entries from one key up to another can't be read.
+priv fn lose_entries(mut c: Check, from: [u8], to: [u8], move thing: FaultyThing, what: str) {
+    add_entry_hole(mut c.holes, from, to)
+    add_fault(mut c, thing, what)
+}
+
+/// What the walk through the tree of an index keeps, and how many entries came by.
+priv struct TreeWalk { priv x: Index, priv entries: u64 = 0, priv is_whole: bool = true }
+
+priv fn go_through_index(mut g: Graph, mut c: Check, key: [u8]) needs { std.sys.Fs } fails { Error } {
+    // What is left of an index that was never finished can't be wrong.
+    if g.nodes.indexes.unfinished.any({ index => std.bytes.eq(index, key) }) { return }
+    let thing: FaultyThing = .Index(key.to_vec())
+    let known: Result<bool, Error> = try {
+        if key[0] == LABEL { stored_name(key[1..key.len - 1])?; true } else {
+            let (first, second) = names_in(key)?
+            if key[0] == PAIR { has_pair(g.nodes.indexes.options, first, second) } else { !is_off(g, first) }
+        }
+    }
+    // What has no names isn't an index, and then it's a record that nothing uses.
+    let .Ok(is_used) = known else { return }
+    if !is_used { return lose_entries(mut c, key, key_after(key), thing, "It has an index, but shouldn't.") }
+    let row = std.bytes.Bytes.new()
+    set_index_key(mut c.key, key, 0)
+    let got = read_record(mut g, mut c, mut row)?
+    let read = try { if got == .There { read_index(key, row.view_of())? } else { fail damaged("index") } }
+    let .Ok(x) = read else { return lose_entries(mut c, key, key_after(key), thing, "Its index can't be read.") }
+    let w = TreeWalk { x: x.clone() }
+    if x.root == 0 { note_leaf(mut c, mut w, row.view_of()[row.len() - x.bytes..], b"", b"") } else { go_through_rows(mut g, mut c, mut w, x.level, x.root, b"", b"")? }
+    let left = w.entries
+    if w.is_whole && left != x.stored { add_fault(mut c, .Index(key.to_vec()), "Its index says that it has ${x.stored} entries, but there are $left.") }
+    for (entry, put) in waiting_in(g, x, b"", .None) {
+        set_waiting_key(mut c.key, key, entry)
+        let is_right = read_record(mut g, mut c, mut row)? == .There && row.len() == 1 && row.view_of()[0] == (if put { 1 } else { 0 })
+        if !is_right || entry.len() < 4 {
+            let from = key.to_vec()
+            from.append_copy(entry)
+            let to = from.clone()
+            to.push(0)
+            lose_entries(mut c, from, to, .Index(key.to_vec()), "A change that waits to go into its index can't be read.")
+            continue
+        }
+        // What is taken out is still in the leaves. So with that, both sides have the same again.
+        note_leaf_entry(mut c, key, entry.view_of()[..entry.len() - 4], NodeRef { number: std.bytes.load_u32_be(entry, entry.len() - 4) }, !put)
+        if put { left += 1 } else { left = left.saturating_sub(1) }
+    }
+    if w.is_whole && left == 0 { add_fault(mut c, .Index(key.to_vec()), "Its index is there, but has no entries.") }
+}
+
+/// Reads the rows of an index under this one, which has the entries from one key up to another. An empty one is the end of
+/// the index.
+priv fn go_through_rows(mut g: Graph, mut c: Check, mut w: TreeWalk, level: u64, number: u32, from: [u8], to: [u8]) needs { std.sys.Fs } fails { Error } {
+    let row = std.bytes.Bytes.new()
+    // The next new row would write over one with a higher number.
+    let is_right = number > 0 && number < w.x.next
+    if is_right {
+        set_index_key(mut c.key, w.x.key, number)
+        is_right = read_record(mut g, mut c, mut row)? == .There
+    }
+    if is_right && level == 0 { return note_leaf(mut c, mut w, row.view_of(), from, to) }
+    let branch = try { if is_right { read_branch_rows(row.view_of())? } else { fail damaged("index") } }
+    let .Ok(b) = branch else { return lose_part(mut c, mut w, from, to) }
+    // The first row has everything from where this one begins, and the last one everything up to its end.
+    for i in 1..b.rows.len() {
+        let last = if i == 1 { from } else { record(b.keys, i - 1) }
+        if !(std.bytes.cmp(last, record(b.keys, i)) is .Less) || !is_before_end(record(b.keys, i), to) { return lose_part(mut c, mut w, from, to) }
+    }
+    for i in 0..b.rows.len() {
+        if is_full(c) { return }
+        let low = if i == 0 { from } else { record(b.keys, i) }
+        let high = if i + 1 == b.rows.len() { to } else { record(b.keys, i + 1) }
+        go_through_rows(mut g, mut c, mut w, level - 1, b.rows[i], low, high)?
+    }
+}
+
+/// Whether a key comes before the end of a row, which has none when this is empty.
+priv fn is_before_end(key: [u8], end: [u8]) -> bool { end.len == 0 || std.bytes.cmp(key, end) is .Less }
+
+/// Notes that a part of an index can't be read.
+priv fn lose_part(mut c: Check, mut w: TreeWalk, from: [u8], to: [u8]) {
+    w.is_whole = false
+    let low = w.x.key.clone()
+    low.append_copy(from.to_vec())
+    let high = key_after(w.x.key)
+    if to.len > 0 {
+        high = w.x.key.clone()
+        high.append_copy(to.to_vec())
+    }
+    lose_entries(mut c, low, high, .Index(w.x.key.clone()), "A part of its index can't be read.")
+}
+
+/// Notes the entries of a leaf, which come after one key and before another.
+priv fn note_leaf(mut c: Check, mut w: TreeWalk, row: [u8], from: [u8], to: [u8]) {
+    let e = Entries {}
+    if row.len == 0 || (try read_whole_leaf(row, mut e)).is_err() { return lose_part(mut c, mut w, from, to) }
+    let (last, key) = (from.to_vec(), std.bytes.Bytes.new())
+    for i in 0..e.ends.len() {
+        for k in value_start(e, i)..e.ends[i] {
+            set_entry(mut key, record(e.values, i), e.nodes[k])
+            let order = std.bytes.cmp(last, key)
+            if order is .Greater || order is .Equal && (i > 0 || k > 0) || !is_before_end(key.view_of(), to) { return lose_part(mut c, mut w, from, to) }
+            last.clear()
+            last.append_copy(key.view_of().to_vec())
+        }
+    }
+    w.entries += e.nodes.len()
+    for i in 0..e.ends.len() { for k in value_start(e, i)..e.ends[i] { note_leaf_entry(mut c, w.x.key, record(e.values, i), e.nodes[k], false) } }
+}
+
+priv fn note_leaf_entry(mut c: Check, index: [u8], value: [u8], node: NodeRef, ours: bool) {
+    if c.holes.props.contains(node.number) { return }
+    c.entry.clear()
+    c.entry.push_byte(INDEX_ENTRY)
+    c.entry.push_bytes(index)
+    c.entry.push_bytes(value)
+    note_index_entry(mut c, node, ours)
+}

@@ -1,0 +1,252 @@
+/// Damages graphs in every way, and then the check has to find it, or everything has to be as if nothing had happened.
+namespace capillary
+
+/// What is left of what the other checker says without what's only about sizes. Whoever writes keeps to them so that
+/// questions are fast, but every answer is right without that too, so the check doesn't look at them.
+priv fn serious(wrong: str) -> str {
+    let sizes: Vec<str> = ["isn't cut", "a long value in a block", "a short value with a record of its own", "bytes in the wrong place", "a piece of ", "a small piece", "that needs no pieces", "a long property in a row", "a short property", " lists for ", "a slot for nothing", "that nobody uses"]
+    std.text.join(wrong.lines().filter { line => !line.is_empty() && !sizes.any({ size => line.contains(size) }) }, ", and that ")
+}
+
+/// Compares what the check says with the other checker, and with every question there is. `what` is what was done to the graph.
+/// Returns where they don't agree, or nothing.
+priv fn judged(mut g: Graph, what: str, mut found: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, LoadError } {
+    let checked = try g.check()
+    let faults = match checked {
+        .Ok(faults) => faults
+        .Err(e) => return "the check fails with ${std.text.show(e)} after $what"
+    }
+    let wrong = serious(try { broken_in(mut g)? } catch { e => std.text.show(e) })
+    if !faults.is_empty() {
+        found += 1
+        // Then the other checker has to find something too, or a question.
+        if !wrong.is_empty() { return "" }
+        let says = ask_all(mut g)
+        let .Some(copy) = copy_says(mut g)? else { return "" }
+        for i in 0..says.len() { if says[i].text is .None || says[i].text != copy[i].text { return "" } }
+        return "nothing is wrong, but the check says ${faults[0].to_str()} after $what"
+    }
+    if !wrong.is_empty() { return "the check doesn't see that $wrong after $what" }
+    // Now a new graph that is loaded from this one's file has to say the same about everything.
+    let says = ask_all(mut g)
+    let .Some(copy) = copy_says(mut g)? else { return "the check says nothing, but the graph can't be saved after $what" }
+    for i in 0..says.len() { if says[i].text is .None || says[i].text != copy[i].text { return "answer $i is ${std.text.show(says[i].text)} and not ${std.text.show(copy[i].text)}, and the check says nothing after $what" } }
+    ""
+}
+
+/// Changes one record of a graph at random and checks it.
+priv fn checked_life(mut t: std.Tape, mut found: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, LoadError } {
+    let sizes = tiny_sizes(mut t)
+    sizes.from_end = .Some(false)
+    let sealed = t.bool()
+    let damaged = make_damaged(mut t, sizes, sealed)?
+    let opened = try open_sized("/g", sizes)
+    let .Ok(g) = move opened else { return "" }
+    defer g.close_quiet()
+    judged(mut g, damaged, mut found)?
+}
+
+/// Changes a graph, and then takes back only some of the records that changed. Each of them is as good as new, so only what
+/// they say together can be wrong.
+priv fn mixed_life(mut t: std.Tape, mut found: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, LoadError } {
+    let sizes = tiny_sizes(mut t)
+    sizes.from_end = .Some(false)
+    let what = mix_graph(mut t, sizes)?
+    let opened = try open_sized("/g", sizes)
+    let .Ok(g) = move opened else { return "" }
+    defer g.close_quiet()
+    judged(mut g, what, mut found)?
+}
+
+priv fn mix_graph(mut t: std.Tape, sizes: Sizes) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    for _ in 0..3 { let _ = try g.apply_all(draw_changes(mut t)) }
+    let before: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for r in every_record(g)? { before.insert(r.key.clone(), r.value.clone()) }
+    let changes: Vec<Change> = []
+    for _ in 0..=t.pick(3) { changes.push(draw_change(mut t)) }
+    let _ = try g.apply_all(changes)
+    if t.pick(3) == 0 { let _ = put_back(mut g, 100)? }
+    if t.pick(5) == 0 { g.set_indexes(draw_options(mut t, ["p", "q"]))? }
+    // Either all of one sort go together, or each record by itself.
+    let by_tag = t.bool()
+    let tags: Map<u8, bool> = Map.new()
+    let edits: Vec<(Vec<u8>, Option<Vec<u8>>)> = []
+    for r in every_record(g)? {
+        let old = before.remove(r.key)
+        if old == .Some(r.value.clone()) { continue }
+        if !tags.contains(r.key[0]) { tags.insert(r.key[0], t.bool()) }
+        if if by_tag { tags.lookup(r.key[0]) == .Some(true) } else { t.bool() } { edits.push((r.key.clone(), old)) }
+    }
+    for i in 0..before.len() {
+        let key = before.keys_view()[i].clone()
+        if !tags.contains(key[0]) { tags.insert(key[0], t.bool()) }
+        if if by_tag { tags.lookup(key[0]) == .Some(true) } else { t.bool() } { edits.push((key, .Some(before.values_view()[i].clone()))) }
+    }
+    for (key, old) in edits { let _ = if old is .Some(value) { try g.db.put(key, value) } else { try g.db.delete(key) } }
+    "${std.text.show(changes)} but without ${std.text.show(edits)}"
+}
+
+test "the check finds whatever changes in a record" {
+    let found: u64 = 0
+    let trials: u64 = 800
+    let proof = verify.check(name: "check", seed: 20261225, trials: trials, shrink_replays: 100) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+            is_fine(.Ok(try { checked_life(mut t, mut found)? } catch {
+                LoadError { line, cause, .. } => "line $line of the copy: ${std.text.show(cause)}"
+                e => std.text.show(e)
+            }))
+        }
+    }
+    proof.assert_ok()
+    assert found > trials / 3
+}
+
+test "the check finds records that don't fit together" {
+    let found: u64 = 0
+    let trials: u64 = 800
+    let proof = verify.check(name: "mixed", seed: 20261226, trials: trials, shrink_replays: 100) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+            is_fine(.Ok(try { mixed_life(mut t, mut found)? } catch {
+                LoadError { line, cause, .. } => "line $line of the copy: ${std.text.show(cause)}"
+                e => std.text.show(e)
+            }))
+        }
+    }
+    proof.assert_ok()
+    // Most of the others don't even open.
+    assert found > trials / 8
+}
+
+/// So small that a graph with nine nodes has every sort of record.
+priv fn small_sizes() -> Sizes { Sizes { page_bits: 3, block_bytes: 150, long_value: 12, big_node: 40, list_ids: 3, long_list: 40, piece: 3, piece_bytes: 60, big_link: 30, long_prop: 12, index_bytes: 60, small_index: 40, index_waits: 2, back: 4, back_changes: 3 } }
+
+/// Fills a graph with every sort of record.
+priv fn fill_whole(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    g.apply_all(whole_graph())?
+    g.set_indexes(IndexOptions { without: ["w"], pairs: [("age", "d")] })?
+    for id in ["n1", "n2"] { g.apply(.Put(Node { id: id.clone(), labels: ["T"], props: [Prop { name: "long", value: .Text("a text that has a record of its own when long") }, Prop { name: "other", value: .Text("x".repeat(30)) }] }))? }
+    g.apply(.Connect(Link { from: "n2", kind: "k1", to: "n5", props: [Prop { name: "note", value: .Text("y".repeat(80)) }] }))?
+}
+
+/// What the check says, one fault in each line.
+priv fn said_of(mut g: Graph, most: u64 = 100) -> str needs { std.sys.Fs } fails { Error } { std.text.join([f.to_str() for f in g.check(most)?], "\n") }
+
+test "a record that is missing or damaged is one fault" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", small_sizes())?
+        defer g.close_quiet()
+        fill_whole(mut g)?
+        let tags = tags_in(g)?
+        assert tags == "IObceghijklmoprsvxyz" && said_of(mut g)? == ""
+        let all = every_record(g)?
+        for r in all {
+            for damaged in [false, true] {
+                if damaged { g.db.put(r.key, r.value[..r.value.len() - 1])? } else { g.db.delete(r.key)? }
+                let faults = g.check()?
+                if faults.len() != 1 { assert "${std.text.show(r.key)}: ${std.text.show(faults)}" == "" }
+                assert std.text.show(faults[0].about).starts_with(match r.key[0] {
+                    'O' | 'I' | 'o' | 'i' | 'j' => "About.Links"
+                    'h' | 'b' | 'r' | 'x' => "About.Node"
+                    'y' => "About.Link {"
+                    'k' => "About.Kind"
+                    'l' => "About.Label"
+                    'p' => "About.Prop"
+                    'm' => "About.Pair"
+                    _ => "About.Graph"
+                })
+                g.db.put(r.key, r.value)?
+            }
+        }
+        assert said_of(mut g)? == ""
+    }
+}
+
+test "the check stops when it found enough" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", small_sizes())?
+        defer g.close_quiet()
+        fill_whole(mut g)?
+        for r in every_record(g)? { g.db.put(r.key, b"nothing")? }
+        for most in [0u64, 1, 3, 7] { assert g.check(most)?.len() == most }
+        // What wasn't looked at anymore isn't said to be useless.
+        for most in 1..30 { assert !said_of(mut g, most)?.contains("needed") }
+        // Nothing can be compared anymore, and still each record is a fault of its own.
+        let all = g.check()?.len()
+        assert all >= 30 && all < 100
+    }
+}
+
+/// Changes a small graph, and then takes back the records with these tags. Returns what the check says about it.
+priv fn half_done(dir: str, changes: [Change], back: str, sizes: Sizes = Sizes { page_bits: 3, back: 0, index_waits: 0 }) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    {
+        let g = open_sized(dir, sizes)?
+        defer g.close_quiet()
+        for id in ["a", "b", "c"] { g.apply(.Put(Node { id: id.clone(), labels: ["T"], props: since(1) }))? }
+        for to in ["a", "b"] { g.apply(.Connect(Link { from: "a", kind: "k", to: to.clone(), props: since(1) }))? }
+        let before = every_record(g)?
+        g.apply_all(changes)?
+        for r in every_record(g)? { if back.contains(text_of([r.key[0]])?) { let _ = try g.db.delete(r.key) } }
+        for r in before { if back.contains(text_of([r.key[0]])?) { let _ = try g.db.put(r.key, r.value) } }
+    }
+    let opened = try open_sized(dir, sizes)
+    let .Ok(g) = move opened else { return "It doesn't open." }
+    defer g.close_quiet()
+    said_of(mut g)?
+}
+
+test "the check says what doesn't fit together" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let cut: Vec<Change> = [.Disconnect { from: "a", kind: "k", to: "b" }]
+        let changed: Vec<Change> = [.Connect(Link { from: "a", kind: "k", to: "b", props: since(2) })]
+        let long: Vec<Change> = [.Connect(Link { from: "a", kind: "k", to: "b", props: [Prop { name: "note", value: .Text("y".repeat(300)) }] })]
+        let gone: Vec<Change> = [.Remove { id: "c" }]
+        let node = Node { id: "c", labels: ["T"], props: since(2) }
+        let bare: Vec<Change> = [Change.Put(Node { id: id.clone() }) for id in ["a", "b", "c"]]
+        let cases: Vec<(Vec<Change>, str, str)> = [
+            (cut.clone(), "", "")
+            (cut.clone(), "iI", "link \"a\" \"k\" \"b\": It's there from its end, but missing at its start.")
+            (cut.clone(), "oO", "link \"a\" \"k\" \"b\": It's there from its start, but missing at its end.")
+            (cut.clone(), "k", "kind \"k\": There should be 2 links of this kind, but there are 1.")
+            (changed.clone(), "iI", "link \"a\" \"k\" \"b\": It has other properties at its start than at its end.")
+            (changed.clone(), "oO", "link \"a\" \"k\" \"b\": It has other properties at its start than at its end.")
+            (long.clone(), "iI", "link \"a\" \"k\" \"b\": It has other properties at its start than at its end.")
+            (long.clone(), "y", "link \"a\" \"k\" \"b\": Its property \"note\" can't be read.")
+            (long.clone(), "oOiI", "link \"a\" \"k\" \"b\": There's a record about it that nothing uses.")
+            (gone.clone(), "h", "node \"c\": Its id is still known, but there's no such node.")
+            (gone.clone(), "lpLP", "label \"T\": Its index leads to a node that's gone.\nproperty \"since\": Its index leads to a node that's gone.")
+            ([.Remove { id: "b" }], "iI", "graph: There are still links of a node that's gone.")
+            ([.Remove { id: "b" }], "iIoOk", "links \"k\" of \"a\": One of the links from it leads to a node that's gone.\ngraph: There are still links of a node that's gone.")
+            ([.Put(Node { id: "d" })], "h", "node \"d\": It can't be found by its id.")
+            ([.Remove { id: "c" }, .Put(Node { id: "c" })], "h", "node \"c\": Its id leads to another node.")
+            ([.Put(Node { id: "c" })], "lpLP", "node \"c\": The index of the label \"T\" has it, but shouldn't.\nnode \"c\": The index of the property \"since\" has it, but shouldn't.")
+            ([.Put(node)], "lpLP", "node \"c\": The index of the property \"since\" has another value for it.")
+            ([.Put(Node { id: "c", labels: ["U"], props: since(1) })], "lL", "label \"U\": Its index is missing.\nnode \"c\": The index of the label \"T\" has it, but shouldn't.")
+            ([.Put(Node { id: "d", labels: ["T"] })], "lL", "node \"d\": The index of the label \"T\" leaves it out.")
+            (bare, "", "")
+        ]
+        for i in 0..cases.len() { assert half_done("/g$i", cases[i].0, cases[i].1)? == cases[i].2 }
+    }
+}
+
+test "an id leads to one node, and a node has one id" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for (ids, numbers, want) in [
+            ("abc", [1u32, 2, 3, 0], "")
+            ("abcd", [1u32, 2, 3, 1], "node \"a\": Another id leads to it too.")
+            ("aac", [1u32, 2, 3, 0], "node \"a\": There are two nodes with this id.\nnode \"b\": It can't be found by its id.\nnode \"b\": Another id leads to it too.")
+        ] {
+            let g = open_sized("/$ids", Sizes {})?
+            defer g.close_quiet()
+            for id in ["a", "b", "c"] { g.put(id, "T")? }
+            let entries: Vec<IdEntry> = []
+            for i in 0..ids.len() { entries.push(IdEntry { check: check_of(g.nodes.id_key, std.bytes.of_str(ids[i..i + 1])), number: numbers[i], from: i, to: i + 1 }) }
+            let (key, row) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            set_number_key(mut key, 'h', 0)
+            push_ids(mut row, std.bytes.of_str(ids), IdChanges { entries: move entries }, [0u64, 1, 2, 3][..ids.len()])
+            g.db.put(key, sealed_as(key, row))?
+            assert said_of(mut g)? == want
+        }
+    }
+}

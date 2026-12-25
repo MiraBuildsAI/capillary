@@ -1,0 +1,159 @@
+/// Damages the files of the key/value store, and then the check has to find it, also when the graph itself doesn't notice
+/// before it's opened again.
+namespace capillary
+
+/// Fills a graph so that it has a table and a log with changes in it, and returns it open.
+priv fn filled_files(dir: str) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    {
+        let g = open_sized(dir, small_sizes())?
+        defer g.close_quiet()
+        fill_whole(mut g)?
+        try { g.db.flush()? } catch { e => fail .Storage { cause: e } }
+    }
+    let g = open_sized(dir, small_sizes())?
+    errdefer g.close_quiet()
+    g.put("n1", "T")?
+    g.put("n9", "T")?
+    move g
+}
+
+/// The names of all files in a folder that start like this.
+priv fn names_like(dir: str, start: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { if entry.name.starts_with(start) { out.push(entry.name.clone()) } }
+    out.sort()
+    out
+}
+
+test "a byte that changes in any file is found" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = filled_files("/g")?
+        defer g.close_quiet()
+        assert said_of(mut g)? == ""
+        for start in ["sst-", "wal-", "MANIFEST-", "CURRENT"] {
+            let names = names_like("/g", start)?
+            assert names.len() == 1
+            let path = "/g/${names[0]}"
+            let bytes = std.sys.Fs.read(path)?
+            let step = bytes.len() / 60 + 1
+            for i in 0..60 {
+                let at = std.num.min(i * step, bytes.len() - 1)
+                let other = bytes.clone()
+                other[at] = other[at] ^ 16
+                std.sys.Fs.write(path, other)?
+                let faults = g.check()?
+                assert faults.len() > 0
+            }
+            std.sys.Fs.write(path, bytes[..bytes.len() - 1].to_vec())?
+            assert g.check()?.len() > 0
+            std.sys.Fs.write(path, bytes)?
+            assert said_of(mut g)? == ""
+        }
+    }
+}
+
+test "files that are missing or were put in place of others are found" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = filled_files("/g")?
+        defer g.close_quiet()
+        {
+            let other = filled_files("/other")?
+            defer other.close_quiet()
+            other.db.flush()?
+        }
+        let (table, log) = (names_like("/g", "sst-")?[0].clone(), names_like("/g", "wal-")?[0].clone())
+        let list = names_like("/g", "MANIFEST-")?[0].clone()
+        for (name, want) in [
+            (table.clone(), "file $table: It's missing.")
+            (log.clone(), "file $log: It can't be read to its end, so the last changes will be missing, or the graph won't open again.")
+            (list.clone(), "file $list: It or CURRENT can't be read, so the graph won't open again.")
+            ("CURRENT", "file $list: It or CURRENT can't be read, so the graph won't open again.")
+        ] {
+            let bytes = std.sys.Fs.read("/g/$name")?
+            std.sys.Fs.remove("/g/$name")?
+            assert said_of(mut g)? == want
+            std.sys.Fs.write("/g/$name", bytes)?
+        }
+        assert said_of(mut g)? == ""
+        // A table of another graph is whole too, but this one was written with another sum.
+        let bytes = std.sys.Fs.read("/g/$table")?
+        let others = names_like("/other", "sst-")?
+        std.sys.Fs.write("/g/$table", std.sys.Fs.read("/other/${others[others.len() - 1]}")?)?
+        assert said_of(mut g)? == "file $table: Something in it changed since it was written."
+        std.sys.Fs.write("/g/$table", bytes)?
+        assert said_of(mut g)? == ""
+    }
+}
+
+test "an older list of files is found" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = filled_files("/g")?
+        defer g.close_quiet()
+        let old = names_like("/g", "MANIFEST-")?[0].clone()
+        let (list, current) = (std.sys.Fs.read("/g/$old")?, std.sys.Fs.read("/g/CURRENT")?)
+        g.db.flush()?
+        let new = names_like("/g", "MANIFEST-")?[0].clone()
+        assert new != old
+        std.sys.Fs.write("/g/$old", list)?
+        std.sys.Fs.write("/g/CURRENT", current)?
+        assert said_of(mut g)? == "file CURRENT: It doesn't lead to $new, so the graph will open without its last changes."
+    }
+}
+
+test "damage in a real file is found while the graph is open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("capillary-check-")?
+        defer dir.close_quiet()
+        let g = filled_files("${dir.path()}/g")?
+        defer g.close_quiet()
+        assert said_of(mut g)? == ""
+        let name = names_like("${dir.path()}/g", "sst-")?[0].clone()
+        let path = "${dir.path()}/g/$name"
+        let bytes = std.sys.Fs.read(path)?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for i in 0..20 {
+            let at = i * (bytes.len() / 20)
+            let _ = std.sys.Fs.write_at(fd, at, [bytes[at] ^ 1])?
+            assert g.check()?[0] == Fault { about: .File { name: name.clone() }, what: "Something in it changed since it was written." }
+            let _ = std.sys.Fs.write_at(fd, at, [bytes[at]])?
+        }
+        assert said_of(mut g)? == ""
+    }
+}
+
+test "one part of a file that can't be read is a few faults" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        {
+            let g = open_sized("/g", Sizes { page_bits: 3 })?
+            defer g.close_quiet()
+            let changes: Vec<Change> = []
+            for i in 0u64..2_000 { changes.push(.Put(Node { id: "n$i", labels: ["T"], props: [Prop { name: "n", value: .Int(i.to_i64()) }] })) }
+            for i in 0u64..2_000 { changes.push(.Connect(Link { from: "n$i", kind: "k", to: "n${(i * 7) % 2_000}" })) }
+            g.apply_all(changes)?
+            let _ = put_back(mut g, 100_000)?
+            g.db.flush()?
+            assert said_of(mut g)? == ""
+        }
+        let names = names_like("/g", "sst-")?
+        assert names.len() == 1
+        let path = "/g/${names[0]}"
+        let bytes = std.sys.Fs.read(path)?
+        let checked: u64 = 0
+        for i in 0..40 {
+            let other = bytes.clone()
+            let at = i * (bytes.len() / 40)
+            other[at] = other[at] ^ 1
+            std.sys.Fs.write(path, other)?
+            let opened = try open_sized("/g", Sizes { page_bits: 3 })
+            let .Ok(g) = move opened else { continue }
+            defer g.close_quiet()
+            checked += 1
+            let said = said_of(mut g)?.lines()
+            // Nothing else than what is in that part, and nothing is said to be wrong or missing that only can't be read.
+            assert said.len() > 1 && said[0] == "file ${names[0]}: Something in it changed since it was written."
+            for line in said.slice(1, said.len()) { if !line.contains("can't be ") { assert "$i: $line" == "" } }
+        }
+        assert checked > 30
+    }
+}

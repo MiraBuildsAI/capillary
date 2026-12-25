@@ -1,0 +1,63 @@
+/// Reads the files of the key/value store without opening it, because `kv` changes files when it opens a store: it cuts the
+/// end of a log and deletes what it doesn't need. Nothing here writes anything.
+///
+/// It follows the layout that `kv` 0.0.22 describes in `wal/scan.blood` and `sst/block.blood`.
+namespace capillary
+
+/// The header of a log. After that come frames, one for each write, in sectors of 512 bytes. Every sector except the first
+/// starts with a mark, which isn't part of a frame.
+priv const LOG_HEADER: u64 = 32
+priv const SECTOR: u64 = 512
+priv const SECTOR_MARK: u8 = 0xa5
+
+/// The frames of a log without the marks. Returns whether all of those are right.
+priv fn without_marks(log: [u8], mut into: std.bytes.Bytes) -> bool {
+    into.clear()
+    into.push_bytes(log[std.num.min(LOG_HEADER, log.len)..std.num.min(SECTOR, log.len)])
+    let is_right: bool = true
+    let at = SECTOR
+    while at < log.len {
+        is_right = is_right && log[at] == SECTOR_MARK
+        into.push_bytes(log[at + 1..std.num.min(at + SECTOR, log.len)])
+        at += SECTOR
+    }
+    is_right
+}
+
+/// The number of the first change that goes into a log, or nothing when its header isn't right.
+priv fn log_start(log: [u8]) -> Option<u64> {
+    if log.len < LOG_HEADER || std.hash.xxh64(log[..24], 0) != std.bytes.load_u64_le(log, 24) { return .None }
+    .Some(std.bytes.load_u64_le(log, 16))
+}
+
+/// Whether a log has only whole frames, one after the other, up to its end.
+priv fn is_whole_log(log: [u8]) -> bool {
+    let frames = std.bytes.Bytes.new()
+    let .Some(next) = log_start(log) else { return false }
+    if !without_marks(log, mut frames) { return false }
+    let at: u64 = 0
+    while at < frames.len() {
+        let .Some(frame) = kv.internal.wal_frame_at(frames, at) else { return false }
+        if frame.base_seq != next { return false }
+        next += frame.op_count.to_u64()
+        at = frame.end
+    }
+    true
+}
+
+priv fn file_name(path: str) -> str { if std.path.file_name_view(path) is .Some(name) { name.to_owned() } else { path.clone() } }
+
+// What `kv` calls a file with this number.
+priv fn table_name(id: u32) -> str { "sst-${std.text.fmt_hex_u64(id.to_u64(), 8)}.sst" }
+priv fn log_name(id: u32) -> str { "wal-${std.text.fmt_hex_u64(id.to_u64(), 8)}.log" }
+priv fn list_name(id: u32) -> str { "MANIFEST-${std.text.fmt_hex_u64(id.to_u64(), 8)}" }
+
+/// What is in the file `CURRENT` when this list of files counts.
+priv fn current_for(list: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x3130_3052_5543_3242)
+    out.push_u32_le(1)
+    out.push_u32_le(list)
+    out.push_u64_le(std.hash.xxh64(out.view_of(), 0))
+    std.bytes.Bytes.into_vec(move out)
+}

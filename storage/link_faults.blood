@@ -1,0 +1,251 @@
+/// The part of the check that is about links. [[Check]] says how it works.
+namespace capillary
+
+/// Reads all lists of links, both ways.
+priv fn go_through_links(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    let kinds: Vec<KindRef> = []
+    add_kinds(g, [.None], mut kinds)
+    for kind in kinds {
+        let name = kind_name(g, kind)?
+        let links: u64 = if g.kinds.by_name.get_view_str(name) is .Some(k) { k.links } else { 0 }
+        set_kind_key(mut c.key, name)
+        let want = kind_record(LinkKind { number: kind.number, links })
+        let row = std.bytes.Bytes.new()
+        let got: Got = try { if fetch(mut g, c.key, mut row)? { .There } else { .Missing } } catch { e => if is_damage(e) { .Unreadable } else { fail e } }
+        if got != .Missing { note_used(g, mut c) }
+        if got != .There || !std.bytes.eq(row.view_of(), want.view_of()) { add_fault(mut c, .Kind(name.clone()), "Its record can't be read, or isn't right.") }
+        // When one way has as many as there should be, then the other one is wrong, and all of those are said one by one.
+        let counted: Vec<u64> = []
+        for back in [false, true] {
+            if is_full(c) { return }
+            let n = go_through_table(mut g, mut c, table_of(kind, back))?
+            if !c.holes.tables.contains(table_of(kind, back)) { counted.push(n) }
+        }
+        if !counted.is_empty() && !counted.contains(links) && !is_full(c) { add_fault(mut c, .Kind(name), "There should be $links links of this kind, but there are ${counted[0]}.") }
+    }
+}
+
+/// Reads all lists of one kind, one way, and returns how many links there are.
+priv fn go_through_table(mut g: Graph, mut c: Check, table: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let place = table_place(g.nodes.links, table)
+    if place == NO_TABLE { return 0 }
+    let links: u64 = 0
+    for chunk in 0..g.nodes.links.tables[place].chunks.len() {
+        let cuts = g.nodes.links.tables[place].chunks[chunk].cuts.clone()
+        if cuts.is_empty() { continue }
+        set_cuts_key(mut c.key, table, chunk)
+        if !is_record(mut g, mut c, cuts)? { add_fault(mut c, .Graph, "A record that says where links are can't be read, or isn't right.") }
+        for i in 0..cuts.len() {
+            if is_full(c) { return links }
+            if cuts[i] > 0 { links += go_through_lists(mut g, mut c, table, (chunk << g.sizes.chunk_bits) + i)? }
+        }
+    }
+    links
+}
+
+/// Reads the lists of the nodes of one page, and returns how many links are in them.
+priv fn go_through_lists(mut g: Graph, mut c: Check, table: u64, page: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (cut, place) = find_lists(g.nodes.links, g.sizes, table, page)
+    let size = page_size(g.sizes) / cut
+    let row = HeldRow {}
+    let links: u64 = 0
+    for part in 0..cut {
+        let first = part_first(g.sizes, page, cut, part)
+        set_links_key(mut c.key, table, first)
+        let is_right = read_record(mut g, mut c, mut row.bytes)? == .There && is_whole_row(mut c, mut row, size)
+        let lost: Vec<NodeRef> = []
+        for slot in 0..size {
+            // The very last row may have slots that no number is left for.
+            if first.to_u64() + slot > std.u32.MAX.to_u64() { break }
+            let node = NodeRef { number: first + slot.to_u32() }
+            if is_own(g.nodes.links, place, part * size + slot) {
+                links += go_through_own(mut g, mut c, table, node)?
+                continue
+            }
+            if is_right { if slot < row.list.slots { links += go_through_list(mut g, mut c, table, node, row, slot)? } } else if is_node(g, node) { lost.push(node) }
+        }
+        if is_right { continue }
+        if c.holes.rows.insert(ListsAt { table, first }) { c.holes.count += 1 }
+        let _ = c.holes.tables.insert(table)
+        // Without any node that needs it, it can't be about one.
+        if lost.is_empty() { add_fault(mut c, .Graph, "Some links can't be read that aren't needed anymore.") } else { add_fault(mut c, .Links { node: lost[0], table }, "${ways(table)} it can't be read${if lost.len() == 1 { "" } else { ", and neither can those of ${others(lost.len() - 1)}" }}.") }
+    }
+    links
+}
+
+/// What the links in a table are for a node, in words.
+priv fn ways(table: u64) -> str { if table % 2 == 0 { "The links from" } else { "The links to" } }
+
+/// Reads the head of a row, and says whether every link in it belongs to one of at most `size` lists. That also means that
+/// every list is found.
+priv fn is_whole_row(mut c: Check, mut row: HeldRow, size: u64) -> bool {
+    let links: Result<u64, Error> = try {
+        read_list_row(row.bytes.view_of(), mut row.list, mut row.block)?
+        let bytes = row.bytes.view_of()
+        let n: u64 = 0
+        for slot in 0..row.list.slots {
+            let span = list_span(bytes, row.list, slot)?
+            n += span.to - span.from
+            if span.to > span.from && long_at(row.list, slot) is .Some(_) { fail damaged("links") }
+        }
+        n
+    }
+    row.list.slots <= size && links == .Ok(row.list.links) && is_whole_block(row.bytes.view_of(), row.block, mut c.strips)
+}
+
+/// Notes that some links of a node can't be read.
+priv fn lose_links(mut c: Check, table: u64, node: NodeRef, hole: LinkHole, move thing: FaultyThing, what: str) {
+    let _ = c.holes.tables.insert(table)
+    let at = ListsAt { table, first: node.number }
+    let holes = c.holes.links.lookup(at) ?? []
+    if !holes.contains(hole) {
+        holes.push(hole)
+        c.holes.links.insert(at, holes)
+        c.holes.count += 1
+    }
+    add_fault(mut c, thing, what)
+}
+
+/// The same, with the words for it.
+priv fn lose_some(mut c: Check, table: u64, node: NodeRef, low: LinkAt, high: LinkAt) {
+    let is_all = low.other == 0 && high == LAST_LINK
+    lose_links(mut c, table, node, LinkHole { low, high }, .Links { node, table }, if is_all { "${ways(table)} it can't be read." } else { "Some of the links ${if table % 2 == 0 { "from" } else { "to" }} it can't be read." })
+}
+
+/// Reads the list of a node that has a row of its own because it changed.
+priv fn go_through_own(mut g: Graph, mut c: Check, table: u64, node: NodeRef) -> u64 needs { std.sys.Fs } fails { Error } {
+    let own = HeldRow {}
+    set_own_key(mut c.key, table, node)
+    let is_right = read_record(mut g, mut c, mut own.bytes)? == .There && is_whole_row(mut c, mut own, 1)
+    if is_right { return go_through_list(mut g, mut c, table, node, own, 0)? }
+    lose_some(mut c, table, node, LinkAt { other: 0, number: 0 }, LAST_LINK)
+    0
+}
+
+/// Reads the list in a slot of a row, wherever its links are, and returns how many there are.
+priv fn go_through_list(mut g: Graph, mut c: Check, table: u64, node: NodeRef, row: HeldRow, slot: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let none = LinkAt { other: 0, number: 0 }
+    let counted = try links_in(row.bytes.view_of(), row.list, slot)
+    let .Ok(links) = counted else {
+        lose_some(mut c, table, node, none, LAST_LINK)
+        return 0
+    }
+    if links == 0 { return 0 }
+    if !is_node(g, node) {
+        lose_links(mut c, table, node, LinkHole {}, .Graph, "There are still links of a node that's gone.")
+        return links
+    }
+    let .Some(long) = long_at(row.list, slot) else {
+        let span = try list_span(row.bytes.view_of(), row.list, slot)
+        let is_right: bool = if span is .Ok(s) { go_through_items(mut g, mut c, table, node, row, s, none, LAST_LINK)? } else { false }
+        if !is_right { lose_some(mut c, table, node, none, LAST_LINK) }
+        return links
+    }
+    go_through_pieces(mut g, mut c, table, node, long)?
+    links
+}
+
+/// Reads all pieces of a long list.
+priv fn go_through_pieces(mut g: Graph, mut c: Check, table: u64, node: NodeRef, long: LongList) needs { std.sys.Fs } fails { Error } {
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    set_piece_key(mut range.from, table, node, LinkAt { other: 0, number: 0 })
+    set_piece_key(mut range.to, table, node, LAST_LINK)
+    range.to.push_byte(0)
+    let piece = HeldRow {}
+    let low = LinkAt { other: 0, number: 0 }
+    let (pieces, links): (u64, u64) = (0, 0)
+    let is_whole: bool = true
+    let has_last: bool = false
+    loop {
+        if is_full(c) { return }
+        let keys: Vec<Vec<u8>> = []
+        let found = try scan(g, mut range, MOST_PIECES, { k, _ => keys.push(k.to_vec()); .Ok(true) })
+        if found is .Err(e) {
+            if !is_damage(e) { fail e }
+            // Nobody knows which pieces come after the last one that was seen.
+            if keys.is_empty() { return lose_some(mut c, table, node, low, LAST_LINK) }
+            range.from.clear()
+            range.from.push_bytes(keys[keys.len() - 1].view_of())
+            range.from.push_byte(0)
+        }
+        if keys.is_empty() { break }
+        for key in keys {
+            // Without an end it isn't a piece, and then it's a record that nothing uses.
+            let end = try piece_end(key)
+            let .Ok(high) = end else { continue }
+            c.key.clear()
+            c.key.push_bytes(key)
+            let is_right = read_record(mut g, mut c, mut piece.bytes)? == .There && is_whole_row(mut c, mut piece, 1) && piece.list.long.is_empty() && (piece.list.links > 0 || high == LAST_LINK)
+            if is_right && piece.list.links > 0 { is_right = go_through_items(mut g, mut c, table, node, piece, whole_span(piece.list), low, high)? }
+            if !is_right {
+                is_whole = false
+                lose_some(mut c, table, node, low, high)
+            }
+            pieces += 1
+            links += piece.list.links
+            low = high
+            has_last = high == LAST_LINK
+        }
+    }
+    // When a piece is missing nobody knows which links those are.
+    if pieces != long.pieces || !has_last || is_whole && links != long.links { lose_links(mut c, table, node, LinkHole {}, .Links { node, table }, "Not all of the links ${if table % 2 == 0 { "from" } else { "to" }} it are there.") }
+}
+
+/// Notes the links in a row that belong to one node, which come after `low` and go up to `high`. Returns false when they can't
+/// be right. Then some of them may be noted, but all of it is done again without them.
+priv fn go_through_items(mut g: Graph, mut c: Check, table: u64, node: NodeRef, row: HeldRow, span: ListSpan, low: LinkAt, high: LinkAt) -> bool needs { std.sys.Fs } fails { Error } {
+    let ends: Vec<NodeRef> = []
+    let bytes = row.bytes.view_of()
+    if (try read_others(bytes, row.list, span, g.next_node - 1, mut ends)).is_err() { return false }
+    let last = low
+    for i in 0..ends.len() {
+        let at = LinkAt { other: ends[i].number, number: link_number(bytes, row.list, row.block, span.from + i) }
+        if at <= last || at > high { return false }
+        last = at
+    }
+    let picks: Vec<bool> = []
+    let raw = std.bytes.Bytes.new()
+    let back = table % 2 == 1
+    for i in 0..ends.len() {
+        let number = link_number(bytes, row.list, row.block, span.from + i)
+        // When a part of the list is missing, the other end can't be compared with any of it.
+        if is_link_hole(g, c.holes, table, node.number, LinkAt { other: ends[i].number, number }) { continue }
+        if !is_node(g, ends[i]) {
+            lose_links(mut c, table, node, LinkHole { low: LinkAt { other: ends[i].number - 1, number: std.u64.MAX }, high: LinkAt { other: ends[i].number, number: std.u64.MAX } }, .Links { node, table }, "One of the links ${if back { "to" } else { "from" }} it leads to a node that's gone.")
+            continue
+        }
+        raw.clear()
+        let is_far = try push_raw(mut raw, row, mut picks, span.from + i)
+        let l = link_of(table, node, ends[i].number, number)
+        // What isn't at its other end can't be compared. Then this end has to say what's wrong with its properties.
+        let is_alone = is_link_hole(g, c.holes, other_table(table), ends[i].number, LinkAt { other: node.number, number })
+        if !back || is_alone { if is_far is .Ok(far) { check_link_props(mut g, mut c, l, raw.view_of(), far)? } }
+        if is_far is .Err(_) { add_fault(mut c, .Link(l), "Its properties can't be read.") }
+        if is_alone { continue }
+        c.entry.clear()
+        c.entry.push_byte(LINK_ENTRY)
+        for n in [l.kind.number, l.from.number, l.to.number] { c.entry.push_u32_be(n) }
+        c.entry.push_u64_be(number)
+        c.entry.push_bytes(raw.view_of())
+        note_side(mut c.sides, c.entry.view_of(), !back)
+    }
+    true
+}
+
+/// The table with the same links from their other end.
+priv fn other_table(table: u64) -> u64 { table ^ 1 }
+
+/// Says when the properties of a link can't be right. `raw` is how they are in a row.
+priv fn check_link_props(mut g: Graph, mut c: Check, l: LinkRef, raw: [u8], is_far: bool) needs { std.sys.Fs } fails { Error } {
+    if raw.len == 0 { return }
+    let is_right: bool = true
+    if !is_far { is_right = are_stored_props(raw) } else {
+        let whole = std.bytes.Bytes.new()
+        if raw.len == 1 && raw[0] == ALL_LONG {
+            set_link_value_key(mut c.key, l, b"")
+            is_right = read_record(mut g, mut c, mut whole)? == .There
+        } else if !fill_long_ones(mut g, mut c, .Link(l), raw, 0, mut whole)? { return }
+        is_right = is_right && are_stored_props(whole.view_of())
+    }
+    if !is_right { add_fault(mut c, .Link(l), "Its properties can't be read.") }
+}

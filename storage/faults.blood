@@ -1,0 +1,472 @@
+/// What the check of a whole graph keeps while it goes on, and how it says what it found. [[Graph.check]] is about when
+/// each part comes, and `storage/node_faults.blood`, `storage/index_faults.blood` and `storage/link_faults.blood` have the
+/// parts.
+///
+/// It reads one record after the other, straight from the store, and never through the rows in memory. So each one that
+/// can't be read is known by itself, and nothing gets pushed out of memory.
+///
+/// What is stored twice, or follows from something else, is compared by [[Sides]]:
+///
+/// ```text
+/// ours                                    theirs
+/// the number and the id of each node      the same in the lists of ids
+/// what indexes should have for a node     what is in their leaves and what waits to be added
+/// what waits to be taken out of them
+/// each link in the list it starts from    the same in the list where it ends
+/// the key of each record that was used    the keys of all records there are
+/// ```
+namespace capillary
+
+/// What a fault is about, before anyone looked up the names for it.
+priv enum FaultyThing {
+    Graph
+    File(str)
+    Node(NodeRef)
+    /// A node by its id, when its number doesn't lead to it.
+    Id(Vec<u8>)
+    /// All nodes whose ids are in this list.
+    IdList(u32)
+    Link(LinkRef)
+    /// The links of a node in this table.
+    Links { node: NodeRef, table: u64 }
+    Kind(str)
+    /// An index, by what the keys of its rows start with.
+    Index(Vec<u8>)
+}
+
+priv struct FoundFault { priv thing: FaultyThing, priv what: str }
+
+/// Links that can't be compared with their other end, because the record with them can't be read. They come after `low` and
+/// up to `high`.
+@derive(Copy, Eq)
+priv struct LinkHole { priv low: LinkAt = LinkAt { other: 0, number: 0 }, priv high: LinkAt = LAST_LINK }
+
+/// The lists of a node, or of all nodes in a row that starts with this one.
+@derive(Copy, Eq, Hash)
+priv struct ListsAt { priv table: u64, priv first: u32 }
+
+/// What can't be compared, because one of the sides can't be read.
+priv struct Holes {
+    priv count: u64 = 0
+    /// Nodes of which not even the id is known, and those whose labels or properties aren't.
+    priv nodes: Set<u32> = Set.new()
+    priv props: Set<u32> = Set.new()
+    /// Lists of ids. For each an id that should be in there, and how many those are, once the nodes came by.
+    priv lists: Map<u32, (Vec<u8>, u64)> = Map.new()
+    /// Entries of indexes, from the first key up to the second. They are in order, and none touches the next one.
+    priv entries: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// Links of a node, and whole rows with the links of many nodes. Lists that changed aren't in those rows.
+    priv links: Map<ListsAt, Vec<LinkHole>> = Map.new()
+    priv rows: Set<ListsAt> = Set.new()
+    /// The tables that have any of those.
+    priv tables: Set<u64> = Set.new()
+    /// The first bytes of keys that can't all be listed.
+    priv tags: Set<u8> = Set.new()
+}
+
+priv struct Check {
+    priv most: u64
+    priv found: Vec<FoundFault> = []
+    /// All of those as text, so that nothing is said twice.
+    priv said: std.SecureMap<str, ()>
+    priv holes: Holes = Holes {}
+    priv sides: Sides
+    priv strips: StripCheck
+    // Room for one key, one entry and one record.
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv entry: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv row: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn new_check(g: Graph, most: u64) -> Check {
+    // Every link comes by at both ends. A node has an id, and about so many labels and properties.
+    let entries = g.nodes.count.saturating_mul(8)
+    for kind in g.kinds.by_name.values_view() { entries = entries.saturating_add(kind.links) }
+    Check { most, said: std.SecureMap.with_key(g.key), sides: sides_for(g.key.hash13(b"check"), entries, most, g.sizes.memory / 8), strips: StripCheck { key: g.key } }
+}
+
+priv fn is_full(c: Check) -> bool { c.found.len() >= c.most }
+
+/// Adds a fault, unless it was found before or there are enough of them.
+priv fn add_fault(mut c: Check, move thing: FaultyThing, what: str) {
+    if is_full(c) { return }
+    let text = "${shown_thing(thing)} $what"
+    if c.said.contains_str(text) { return }
+    c.said.insert(text, ())
+    c.found.push(FoundFault { thing, what: what.clone() })
+}
+
+/// Something that only this thing has, to tell it from others.
+priv fn shown_thing(thing: FaultyThing) -> str {
+    match thing {
+        .Graph => "g"
+        .File(name) => "f$name"
+        .Node(node) => "n${node.number}"
+        .Id(id) => "d${std.text.show(id)}"
+        .IdList(list) => "h$list"
+        .Link(l) => "l${l.from.number} ${l.kind.number} ${l.to.number} ${l.number}"
+        .Links { node, table } => "s${node.number} $table"
+        .Kind(name) => "k$name"
+        .Index(key) => "x${std.text.show(key)}"
+    }
+}
+
+/// What came of reading a record.
+@derive(Copy, Eq)
+priv enum Got { There, Missing, Unreadable }
+
+/// Whether this only means that something can't be read. Everything else ends the check.
+priv fn is_damage(e: Error) -> bool {
+    match e {
+        .Damaged { .. } => true
+        .Storage { cause } => cause == .Corrupt || cause == .Io
+        _ => false
+    }
+}
+
+/// Reads the sealed record with the key in `c.key` into `out`, and notes that it's used.
+priv fn read_record(mut g: Graph, mut c: Check, mut out: std.bytes.Bytes) -> Got needs { std.sys.Fs } fails { Error } {
+    let got: Got = try { if fetch_sealed(mut g, c.key, "", mut out)? { .There } else { .Missing } } catch { e => if is_damage(e) { .Unreadable } else { fail e } }
+    if got != .Missing { note_used(g, mut c) }
+    got
+}
+
+/// Notes that the record with the key in `c.key` is used. [[go_through_keys]] leaves out the same ones.
+priv fn note_used(g: Graph, mut c: Check) {
+    if is_unknown_key(g, c.holes, c.key) { return }
+    c.entry.clear()
+    c.entry.push_byte(KEY_ENTRY)
+    c.entry.push_bytes(c.key.view_of())
+    note_side(mut c.sides, c.entry.view_of(), true)
+}
+
+/// Whether the record with the key in `c.key` has exactly this in it, or isn't there when this is empty.
+priv fn is_record(mut g: Graph, mut c: Check, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let row = std.mem.take(mut c.row)
+    let got = read_record(mut g, mut c, mut row)?
+    let is_same = if want.len == 0 { got == .Missing } else { got == .There && std.bytes.eq(row.view_of(), want) }
+    c.row = move row
+    is_same
+}
+
+/// Compares what is kept in memory about the whole graph with its records. All of that was read when it was opened, so
+/// this is only about what happened since then.
+priv fn go_through_counters(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    let want = std.bytes.Bytes.new()
+    let is_same: bool = true
+    let now = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.links.records, g.nodes.links.changed, g.nodes.indexes.waiting.len(), option_count(g.nodes.indexes.options, g.nodes.indexes.unfinished))
+    if now != [1u64, 1, 0, 0, 0, 0, 0, 0, 0] { for n in now { push_count(mut want, n) } }
+    start_key(mut c.key, 'c')
+    // A graph that was empty from the start may have none.
+    if !is_record(mut g, mut c, want.view_of())? && !want.is_empty() { is_same = false }
+    want.clear()
+    let x: view Indexes = g.nodes.indexes
+    if option_count(x.options, x.unfinished) > 0 { push_options(mut want, x.options, x.unfinished) }
+    start_key(mut c.key, 's')
+    is_same = is_record(mut g, mut c, want.view_of())? && is_same
+    start_key(mut c.key, 'z')
+    let row = std.mem.take(mut c.row)
+    let got = read_record(mut g, mut c, mut row)?
+    is_same = got == .There && row.len() == 16 && id_key(row.view_of())?.hash13(b"x") == g.nodes.id_key.hash13(b"x") && is_same
+    start_key(mut c.key, 'v')
+    let has_version: bool = try { fetch(mut g, c.key, mut row)? } catch { e => if is_damage(e) { false } else { fail e } }
+    if has_version { note_used(g, mut c) }
+    want.clear()
+    push_count(mut want, VERSION)
+    is_same = has_version && std.bytes.eq(row.view_of(), want) && is_same
+    c.row = move row
+    if !is_same { add_fault(mut c, .Graph, "Something that it needs to be opened again can't be read, or isn't right.") }
+}
+
+/// Lists all records there are, so that one that nobody used stands out.
+priv fn go_through_keys(g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    let entry = std.mem.take(mut c.entry)
+    let sides = std.mem.replace(mut c.sides, Sides { seed: 0, sums: [], shift: 0 })
+    // It stops at a part of a file that can't be read, and then goes on with the next sort of record.
+    let from: u64 = 0
+    while from < 256 {
+        let start: [u8; 1] = [from.to_u8()]
+        let last = from
+        let done: Result<(), Error> = try {
+            let _ = try {
+                g.db.scan_each(.Some(start), .None, { key, _ =>
+                    last = if key.len == 0 { from } else { key[0].to_u64() }
+                    if key.len == 0 || !is_unknown_key(g, c.holes, key) {
+                        entry.clear()
+                        entry.push_byte(KEY_ENTRY)
+                        entry.push_bytes(key)
+                        note_side(mut sides, entry.view_of(), false)
+                    }
+                })?
+            } catch { e => fail .Storage { cause: e } }
+        }
+        from = 256
+        if done is .Err(e) {
+            if !is_damage(e) {
+                c.sides = move sides
+                fail e
+            }
+            if c.holes.tags.insert(last.to_u8()) { c.holes.count += 1 }
+            from = last + 1
+        }
+    }
+    c.sides = move sides
+    c.entry = move entry
+}
+
+/// Whether nobody can say if a record with this key is used, because what would use it can't be read.
+priv fn is_unknown_key(g: Graph, holes: Holes, key: [u8]) -> bool {
+    let tag = key[0]
+    if holes.tags.contains(tag) { return true }
+    if holes.count == 0 && g.nodes.indexes.unfinished.is_empty() { return false }
+    let end = key.len.saturating_sub(4)
+    match tag {
+        LABEL | PROPERTY | PAIR => {
+            // What is left of an index that was never finished can't be wrong.
+            g.nodes.indexes.unfinished.any({ index => std.bytes.starts_with(key, index) }) || is_near_entry_hole(holes, key)
+        }
+        'L' | 'P' | 'M' => {
+            // Without the index nobody looks for what waits to go into it.
+            let index = key.to_vec()
+            index[0] += 32
+            index.truncate(std.num.min(index_end(index), key.len))
+            is_entry_hole(holes, index)
+        }
+        'r' | 'x' => key.len > 4 && holes.nodes.contains(std.bytes.load_u32_be(key, end))
+        'j' => key.len == 22 && {
+            let table = std.bytes.load_u32_be(key, 2).to_u64() * 2 + key[1].to_u64()
+            is_link_hole(g, holes, table, std.bytes.load_u32_be(key, 6), LinkAt { other: std.bytes.load_u32_be(key, 10), number: std.bytes.load_u64_be(key, 14) })
+        }
+        'y' => key.len >= 21 && {
+            let l = link_in_key(key)
+            is_link_hole(g, holes, table_of(l.kind, false), l.from.number, LinkAt { other: l.to.number, number: l.number }) && is_link_hole(g, holes, table_of(l.kind, true), l.to.number, LinkAt { other: l.from.number, number: l.number })
+        }
+        _ => false
+    }
+}
+
+/// Whether some entries of the index to which this key belongs can't be read.
+priv fn is_near_entry_hole(holes: Holes, key: [u8]) -> bool {
+    let end = index_end(key)
+    if end > key.len { return is_entry_hole(holes, key) }
+    holes.entries.any({ hole => std.bytes.starts_with(hole.0, key[..end]) }) || is_entry_hole(holes, key[..end])
+}
+
+/// How long the first part of a key of an index is, which all of its rows have. It's longer than the key when that isn't one.
+priv fn index_end(key: [u8]) -> u64 {
+    let end = std.bytes.find_byte(key, 0, key.len, 0) + 1
+    if key[0] == PAIR && end < key.len { std.bytes.find_byte(key, end, key.len, 0) + 1 } else if key[0] == PAIR { key.len + 1 } else { end }
+}
+
+/// The link in a key from [[set_link_value_key]].
+priv fn link_in_key(key: [u8]) -> LinkRef { LinkRef { kind: KindRef { number: std.bytes.load_u32_be(key, 1) }, from: NodeRef { number: std.bytes.load_u32_be(key, 5) }, to: NodeRef { number: std.bytes.load_u32_be(key, 9) }, number: std.bytes.load_u64_be(key, 13) } }
+
+/// Whether the link at this place in the list of a node can't be read.
+priv fn is_link_hole(g: Graph, holes: Holes, table: u64, node: u32, at: LinkAt) -> bool {
+    if !holes.tables.contains(table) { return false }
+    if holes.links.get_view(ListsAt { table, first: node }) is .Some(some) && some.any({ h => at > h.low && at <= h.high }) { return true }
+    if holes.rows.is_empty() || node == 0 { return false }
+    let (page, slot) = page_of(g.sizes, NodeRef { number: node })
+    let (cut, place) = find_lists(g.nodes.links, g.sizes, table, page)
+    cut > 0 && !is_own(g.nodes.links, place, slot) && holes.rows.contains(ListsAt { table, first: part_first(g.sizes, page, cut, slot / (page_size(g.sizes) / cut)) })
+}
+
+/// Whether an entry of an index can't be read. It starts with the key of the index.
+priv fn is_entry_hole(holes: Holes, entry: [u8]) -> bool {
+    // Only the last one that starts at or before it can have it.
+    let (low, high) = (0u64, holes.entries.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if std.bytes.cmp(holes.entries[middle].0, entry) is .Greater { high = middle } else { low = middle + 1 }
+    }
+    low > 0 && std.bytes.cmp(entry, holes.entries[low - 1].1) is .Less
+}
+
+/// Notes that entries from one key up to another can't be read.
+priv fn add_entry_hole(mut holes: Holes, from: [u8], to: [u8]) {
+    // All that it touches become one with it.
+    let first: u64 = 0
+    while first < holes.entries.len() && std.bytes.cmp(holes.entries[first].1, from) is .Less { first += 1 }
+    let next = first
+    let (low, high) = (from.to_vec(), to.to_vec())
+    while next < holes.entries.len() && !(std.bytes.cmp(holes.entries[next].0, to) is .Greater) {
+        if std.bytes.cmp(holes.entries[next].0, low) is .Less { low = holes.entries[next].0.clone() }
+        if std.bytes.cmp(holes.entries[next].1, high) is .Greater { high = holes.entries[next].1.clone() }
+        next += 1
+    }
+    if next == first + 1 && holes.entries[first].0 == low && holes.entries[first].1 == high { return }
+    let after = holes.entries.slice(next, holes.entries.len())
+    holes.entries.truncate(first)
+    holes.entries.push((low, high))
+    for hole in after { holes.entries.push(hole.clone()) }
+    holes.count += 1
+}
+
+/// Says what is different on both sides, after the second look.
+priv fn explain_sides(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    let (ours, theirs) = different(mut c.sides)
+    // Without its first row an index has no entries at all, and that's one fault and not one for each node.
+    let missing: Map<Vec<u8>, bool> = Map.new()
+    let kept: Vec<Vec<u8>> = []
+    for entry in ours {
+        if entry[0] == INDEX_ENTRY {
+            let index = entry.view_of()[1..1 + index_end(entry.view_of()[1..])].to_vec()
+            if !missing.contains(index) {
+                set_index_key(mut c.key, index, 0)
+                missing.insert(index.clone(), !fetch(mut g, c.key, mut c.row)?)
+            }
+            if missing.lookup(index) == .Some(true) {
+                add_fault(mut c, .Index(index), "Its index is missing.")
+                continue
+            }
+        }
+        kept.push(entry.clone())
+    }
+    ours = move kept
+    let i: u64 = 0
+    while i < ours.len() || i < theirs.len() {
+        if i < ours.len() { explain_entry(g, mut c, ours[i], true, theirs) }
+        if i < theirs.len() { explain_entry(g, mut c, theirs[i], false, ours) }
+        i += 1
+    }
+}
+
+/// Says what it means that only one side has an entry. `others` are those that only the other side has.
+priv fn explain_entry(g: Graph, mut c: Check, whole: [u8], ours: bool, others: [Vec<u8>]) {
+    let entry = whole[1..]
+    match whole[0] {
+        ID_ENTRY => {
+            let node = NodeRef { number: std.bytes.load_u32_be(entry, 0) }
+            let has_other = others.any({ other => other[0] == ID_ENTRY && std.bytes.eq(other.view_of()[5..], entry[4..]) })
+            if ours { if !has_other { add_fault(mut c, .Id(entry[4..].to_vec()), "It can't be found by its id.") } } else if has_other { add_fault(mut c, .Id(entry[4..].to_vec()), "Its id leads to another node.") } else if is_node(g, node) { add_fault(mut c, .Node(node), "Another id leads to it too.") } else { add_fault(mut c, .Id(entry[4..].to_vec()), "Its id is still known, but there's no such node.") }
+        }
+        INDEX_ENTRY => {
+            let end = index_end(entry)
+            let index = entry[..end]
+            let node = NodeRef { number: std.bytes.load_u32_be(entry, entry.len - 4) }
+            let name = index_name(index)
+            let has_other = others.any({ other => other[0] == INDEX_ENTRY && other.len() >= end + 5 && std.bytes.starts_with(other.view_of()[1..], index) && std.bytes.load_u32_be(other, other.len() - 4) == node.number })
+            if !is_node(g, node) { add_fault(mut c, .Index(index.to_vec()), "Its index leads to a node that's gone.") } else if has_other { add_fault(mut c, .Node(node), "The index of $name has another value for it.") } else if ours { add_fault(mut c, .Node(node), "The index of $name leaves it out.") } else { add_fault(mut c, .Node(node), "The index of $name has it, but shouldn't.") }
+        }
+        LINK_ENTRY => {
+            let l = LinkRef { kind: KindRef { number: std.bytes.load_u32_be(entry, 0) }, from: NodeRef { number: std.bytes.load_u32_be(entry, 4) }, to: NodeRef { number: std.bytes.load_u32_be(entry, 8) }, number: std.bytes.load_u64_be(entry, 12) }
+            let has_other = others.any({ other => other.len() >= 21 && std.bytes.eq(other.view_of()[..21], whole[..21]) })
+            add_fault(mut c, .Link(l), if has_other { "It has other properties at its start than at its end." } else if ours { "It's there from its start, but missing at its end." } else { "It's there from its end, but missing at its start." })
+        }
+        _ => {
+            // Only what is there can be used, so it's never ours.
+            let (thing, about) = thing_of_key(g, entry)
+            add_fault(mut c, thing, if about.is_empty() { "It has a record that no version of capillary knows." } else { "There's a record about $about that nothing uses." })
+        }
+    }
+}
+
+/// What the index with this key is of, in words.
+priv fn index_name(index: [u8]) -> str {
+    let name = quoted(std.text.from_utf8_lossy(index[1..index.len - 1]))
+    match index[0] {
+        LABEL => "the label $name"
+        PROPERTY => "the property $name"
+        _ => "the properties ${name.replace("\0", "\" and \"")}"
+    }
+}
+
+/// What a record with this key is about, and the same in words. Those are empty when the key can't be from a graph.
+priv fn thing_of_key(g: Graph, key: [u8]) -> (FaultyThing, str) {
+    if key.len == 0 { return (.Graph, "") }
+    match key[0] {
+        'r' | 'x' | 'n' => if key.len > 4 {
+            let node = NodeRef { number: std.bytes.load_u32_be(key, key.len - 4) }
+            if is_node(g, node) { return (.Node(node), "it") }
+            return (.Graph, "a node that's gone")
+        }
+        'y' => if key.len >= 21 {
+            let l = link_in_key(key)
+            if is_node(g, l.from) && is_node(g, l.to) && g.kinds.names.contains(l.kind.number) { return (.Link(l), "it") }
+            return (.Graph, "a link that's gone")
+        }
+        'o' | 'i' | 'O' | 'I' | 'j' | 'g' => return (.Graph, "links")
+        'k' => if (try stored_name(key[1..])) is .Ok(name) { return (.Kind(name), "it") }
+        LABEL | PROPERTY | PAIR => {
+            let end = index_end(key)
+            if end > 2 && end <= key.len && (try std.bytes.validate_utf8(key[..end])).is_ok() { return (.Index(key[..end].to_vec()), "its index") }
+        }
+        'L' | 'P' | 'M' => return (.Graph, "a change to an index")
+        'b' | 'e' | 'h' => return (.Graph, "nodes")
+        _ => {}
+    }
+    (.Graph, "")
+}
+
+/// Looks up the names of everything that the faults are about.
+priv fn name_faults(mut g: Graph, c: Check) -> Vec<Fault> needs { std.sys.Fs } fails { Error } {
+    let ids: Map<u32, str> = Map.new()
+    let missing: Set<u32> = Set.new()
+    for f in c.found {
+        for node in nodes_of(f.thing) {
+            if ids.contains(node.number) || missing.contains(node.number) { continue }
+            if id_in_block(mut g, node)? is .Some(id) { ids.insert(node.number, id) } else { let _ = missing.insert(node.number) }
+        }
+    }
+    if !missing.is_empty() { ids_from_lists(mut g, missing, mut ids)? }
+    [name_fault(g, c, f, ids) for f in c.found]
+}
+
+priv fn nodes_of(thing: FaultyThing) -> Vec<NodeRef> {
+    match thing {
+        .Node(node) => [node]
+        .Link(l) => [l.from, l.to]
+        .Links { node, .. } => [node]
+        _ => []
+    }
+}
+
+priv fn name_fault(g: Graph, c: Check, f: FoundFault, ids: Map<u32, str>) -> Fault {
+    let what = f.what.clone()
+    let about: About = match f.thing {
+        .Graph => .Graph
+        .File(name) => .File { name: name.clone() }
+        .Node(node) => if ids.lookup(node.number) is .Some(id) { .Node { id } } else {
+            what = "One of its nodes, whose id can't be read either: $what"
+            .Graph
+        }
+        .Id(id) => .Node { id: std.text.from_utf8_lossy(id) }
+        .IdList(list) => {
+            let (id, n) = c.holes.lists.lookup(list) ?? ([], 0)
+            // With enough faults it stops before all nodes came by, so nobody knows how many need this list.
+            let is_known = !is_full(c)
+            if n > 1 && is_known { what = "It can't be found by its id, and neither can ${others(n - 1)}." }
+            if n > 0 { .Node { id: std.text.from_utf8_lossy(id) } } else {
+                what = if is_known { "Some ids can't be read that aren't needed anymore." } else { "Some nodes can't be found by their ids." }
+                .Graph
+            }
+        }
+        .Link(l) => {
+            let kind = g.kinds.names.lookup(l.kind.number)
+            if ids.lookup(l.from.number) is .Some(from) && ids.lookup(l.to.number) is .Some(to) && kind is .Some(kind) { .Link { from, kind, to, number: l.number } } else {
+                what = "One of its links, whose names can't be read either: $what"
+                .Graph
+            }
+        }
+        .Links { node, table } => {
+            let kind = g.kinds.names.lookup(kind_of_table(table).number)
+            if ids.lookup(node.number) is .Some(id) && kind is .Some(kind) { .Links { id, kind } } else {
+                what = "The links of one of its nodes, whose id can't be read either: $what"
+                .Graph
+            }
+        }
+        .Kind(name) => .Kind { name: name.clone() }
+        .Index(key) => {
+            let names = std.text.from_utf8_lossy(key.view_of()[1..key.len() - 1]).split("\0")
+            match key[0] {
+                LABEL => .Label { name: names[0].clone() }
+                PROPERTY => .Prop { name: names[0].clone() }
+                _ => .Pair { first: names[0].clone(), second: names[names.len() - 1].clone() }
+            }
+        }
+    }
+    Fault { about, what }
+}
+
+/// So many others, in words.
+priv fn others(n: u64) -> str { if n == 1 { "1 other" } else { "$n others" } }

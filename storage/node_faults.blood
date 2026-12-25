@@ -1,0 +1,341 @@
+/// The part of the check that is about nodes and what finds them by their ids. [[Check]] says how it works.
+namespace capillary
+
+/// Reads every node, and notes its id and what the indexes should have for it.
+priv fn go_through_nodes(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    // Those that should be in a list that can't be read are counted again each time.
+    for list in c.holes.lists.keys_view().to_vec() { c.holes.lists.insert(list, ([], 0)) }
+    let special = std.bytes.Bytes.new()
+    let size = page_size(g.sizes)
+    for page in 0..g.nodes.pages.len() {
+        if is_full(c) { return }
+        special.clear()
+        push_page(mut special, g.nodes.pages[page], size)
+        set_number_key(mut c.key, 'e', page.to_u32())
+        if !is_record(mut g, mut c, special.view_of())? { add_fault(mut c, .Graph, "A record that says which nodes are gone can't be read, or isn't right.") }
+        if g.nodes.pages[page].lost.to_u64() == size { continue }
+        for part in 0..g.nodes.pages[page].cut.to_u64() { go_through_block(mut g, mut c, page, part)? }
+    }
+}
+
+/// Reads one block of a page, and the nodes from there that have a record of their own.
+priv fn go_through_block(mut g: Graph, mut c: Check, page: u64, part: u64) needs { std.sys.Fs } fails { Error } {
+    let cut = g.nodes.pages[page].cut.to_u64()
+    let size = page_size(g.sizes) / cut
+    let first = block_first(g.sizes, page, cut, part)
+    let given = given_out(g.sizes, page, g.next_node)
+    let (bytes, block) = (std.bytes.Bytes.new(), NodeBlock {})
+    let picks: Vec<bool> = []
+    set_number_key(mut c.key, 'b', first)
+    let got = read_record(mut g, mut c, mut bytes)?
+    if got == .There && (try {
+        read_block(bytes.view_of(), mut block)?
+        pick_strips(bytes.view_of(), block, whole_node(), mut picks)?
+        if !is_whole_block(bytes.view_of(), block, mut c.strips) { fail damaged("node") }
+    }).is_err() { got = .Unreadable }
+    if got != .There { clear_block(mut block) }
+    // Those that should be in the block but can't be read, and one of them.
+    let (lost, one) = (0u64, NodeRef { number: 0 })
+    let (stale, stray) = (0u64, block.slots > size)
+    let record = std.bytes.Bytes.new()
+    for slot in 0..size {
+        let at = part * size + slot
+        let is_there = got == .There && shape_at(bytes.view_of(), block, slot) != NO_NODE
+        if at >= given {
+            stray = stray || is_there
+            continue
+        }
+        let node = NodeRef { number: first + slot.to_u32() }
+        if is_gone(g.nodes.pages[page], at) {
+            if is_there { stale += 1 }
+            continue
+        }
+        if bit_in(g.nodes.pages[page].changed, at) {
+            set_number_key(mut c.key, 'n', node.number)
+            if read_record(mut g, mut c, mut record)? == .There && is_stored_node(record.view_of()) { note_node(mut c, g, node, record.view_of())? } else { lose_node(mut c, node, "It can't be read.") }
+            continue
+        }
+        if is_there { go_through_slot(mut g, mut c, bytes.view_of(), block, picks, slot, node, mut record)? } else {
+            lost += 1
+            one = node
+            lose_node(mut c, node, "")
+        }
+    }
+    if lost > 0 { add_fault(mut c, .Node(one), if lost == 1 { "It can't be read." } else { "It can't be read, and neither can ${others(lost - 1)} in the same record." }) } else if got == .Unreadable { add_fault(mut c, .Graph, "Some nodes can't be read that aren't needed anymore.") }
+    let counted: u64 = if g.nodes.pages[page].stale.is_empty() { 0 } else { g.nodes.pages[page].stale[part].to_u64() }
+    if got != .Unreadable && stale != counted || stray { add_fault(mut c, .Graph, "Some nodes that are gone are still there, or counted wrong.") }
+}
+
+/// Notes that a node can't be read. An empty text is for one that is said together with others.
+priv fn lose_node(mut c: Check, node: NodeRef, what: str) {
+    if c.holes.nodes.insert(node.number) { c.holes.count += 1 }
+    let _ = c.holes.props.insert(node.number)
+    if !what.is_empty() { add_fault(mut c, .Node(node), what) }
+}
+
+/// Reads the node in a slot of a block, with whatever of it is in records of its own.
+priv fn go_through_slot(mut g: Graph, mut c: Check, bytes: [u8], block: NodeBlock, picks: [bool], slot: u64, node: NodeRef, mut record: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    record.clear()
+    let stored = try id_at(bytes, block, slot)
+    let id: Vec<u8> = if stored is .Ok(id) { id.to_vec() } else { [] }
+    let rest = try push_slot(mut record, bytes, block, whole_node(), picks, slot)
+    if id.is_empty() || rest is .Err(_) { return lose_node(mut c, node, "It can't be read.") }
+    let is_right: bool = match rest {
+        .Ok(.Here) => true
+        .Ok(.LongValues) => {
+            let raw = std.mem.take(mut record)
+            // Everything before the properties is there already.
+            let at: u64 = 0
+            let head: Result<(), Error> = try {
+                let _ = read_sized(raw.view_of(), mut at)?
+                let _ = read_sized(raw.view_of(), mut at)?
+            }
+            record.push_bytes(raw.view_range(0, at))
+            head.is_ok() && fill_long_ones(mut g, mut c, .Node(node), raw.view_of(), at, mut record)?
+        }
+        _ => {
+            set_number_key(mut c.key, 'r', node.number)
+            let is_there = read_record(mut g, mut c, mut record)? == .There && std.bytes.starts_with(record, sized(id))
+            if !is_there { add_fault(mut c, .Node(node), "Its labels and properties can't be read.") }
+            is_there
+        }
+    }
+    if is_right && !is_stored_node(record.view_of()) {
+        add_fault(mut c, .Node(node), "Its labels and properties can't be read.")
+        is_right = false
+    }
+    if is_right { return note_node(mut c, g, node, record.view_of())? }
+    // Its id is still known.
+    if c.holes.props.insert(node.number) { c.holes.count += 1 }
+    note_id(mut c, g, node, id)
+}
+
+priv fn sized(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_sized(mut out, bytes)
+    out
+}
+
+/// Adds the properties that are in `raw` from `from` on, with the long ones that are only marked there. Says which of those
+/// can't be read, and returns false when there is one.
+priv fn fill_long_ones(mut g: Graph, mut c: Check, whose: Whose, raw: [u8], from: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let at = from
+    let is_right: bool = true
+    let value = std.bytes.Bytes.new()
+    while at < raw.len {
+        let start = at
+        let head = at
+        let inside: u64 = 0
+        let len: u64 = 0
+        let name: [u8] = b""
+        let read: Result<(), Error> = try {
+            name = read_sized(raw, mut at)?
+            head = at
+            step_over_raw(raw, mut at)?
+            inside = head + 1
+            if raw[head] == LONG { len = read_count(raw, mut inside)? }
+        }
+        if read is .Err(_) { return false }
+        if raw[head] != LONG {
+            out.push_bytes(raw[start..at])
+            continue
+        }
+        match whose {
+            .Node(node) => set_long_key(mut c.key, name, node)
+            .Link(l) => set_link_value_key(mut c.key, l, name)
+        }
+        if read_record(mut g, mut c, mut value)? != .There || value.len() != len || !is_stored_value(value.view_of()) {
+            let thing: FaultyThing = match whose {
+                .Node(node) => .Node(node)
+                .Link(l) => .Link(l)
+            }
+            add_fault(mut c, thing, "Its property ${quoted(std.text.from_utf8_lossy(name))} can't be read.")
+            is_right = false
+            continue
+        }
+        out.push_bytes(raw[start..head])
+        out.push_bytes(value.view_of())
+    }
+    is_right
+}
+
+/// Notes a node that could be read: its id, and all of its entries in the indexes. Nothing in a record from
+/// [[is_stored_node]] makes this fail.
+priv fn note_node(mut c: Check, g: Graph, node: NodeRef, record: [u8]) fails { Error } {
+    note_id(mut c, g, node, node_id(record)?)
+    note_wanted(mut c, g, node, record)?
+}
+
+priv fn note_id(mut c: Check, g: Graph, node: NodeRef, id: [u8]) {
+    let lists = g.nodes.held_ids.len()
+    if lists == 0 { return }
+    let list = list_of(check_of(g.nodes.id_key, id), lists)
+    if c.holes.lists.lookup(list) is .Some((some, n)) {
+        c.holes.lists.insert(list, if n == 0 { (id.to_vec(), 1) } else { (some, n + 1) })
+        return
+    }
+    c.entry.clear()
+    c.entry.push_byte(ID_ENTRY)
+    c.entry.push_u32_be(node.number)
+    c.entry.push_bytes(id)
+    note_side(mut c.sides, c.entry.view_of(), true)
+}
+
+/// Reads every list of ids.
+priv fn go_through_ids(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    let lists = g.nodes.held_ids.len()
+    let row = std.bytes.Bytes.new()
+    for list in 0..lists {
+        if is_full(c) { return }
+        set_number_key(mut c.key, 'h', list.to_u32())
+        let is_right = read_record(mut g, mut c, mut row)? == .There && (try note_list(mut c, g, row.view_of(), list)).is_ok()
+        if is_right || c.holes.lists.contains(list.to_u32()) { continue }
+        c.holes.lists.insert(list.to_u32(), ([], 0))
+        c.holes.count += 1
+        add_fault(mut c, .IdList(list.to_u32()), "It can't be found by its id.")
+    }
+}
+
+/// Notes the ids of one list. When this fails, some of them may be noted, but then all of it is done again without them.
+priv fn note_list(mut c: Check, g: Graph, row: [u8], list: u64) fails { Error } {
+    let l = read_ids(row)?
+    let same = Vec.with_capacity<u64>(l.count)
+    for i in 0..l.count {
+        let id = id_in(row, l, i)?
+        let check = std.bytes.load_u32_le(row, l.checks + 4 * i)
+        let number = std.bytes.load_u32_le(row, l.numbers + 4 * i)
+        same.push(check.to_u64() << 32 | i)
+        if check != check_of(g.nodes.id_key, id) || list_of(check, g.nodes.held_ids.len()).to_u64() != list {
+            // Nobody who looks for it gets here, so it's as if it wasn't in any list.
+            add_fault(mut c, .Id(id.to_vec()), "It can't be found by its id.")
+            continue
+        }
+        if c.holes.nodes.contains(number) { continue }
+        c.entry.clear()
+        c.entry.push_byte(ID_ENTRY)
+        c.entry.push_u32_be(number)
+        c.entry.push_bytes(id)
+        note_side(mut c.sides, c.entry.view_of(), false)
+    }
+    // Two nodes with the same id would both be in this list.
+    same.sort_u64()
+    for i in 1..same.len() {
+        let k = i
+        while k > 0 && same[k - 1] >> 32 == same[i] >> 32 {
+            k -= 1
+            let id = id_in(row, l, same[i] & 0xffff_ffff)?
+            if std.bytes.eq(id_in(row, l, same[k] & 0xffff_ffff)?, id) { add_fault(mut c, .Id(id.to_vec()), "There are two nodes with this id.") }
+        }
+    }
+}
+
+/// The id of a node from its block, or from its own record when it changed. It's `.None` when neither can be read.
+priv fn id_in_block(mut g: Graph, node: NodeRef) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if !is_node(g, node) { return .None }
+    let (page, at) = page_of(g.sizes, node)
+    let size = page_size(g.sizes) / g.nodes.pages[page].cut.to_u64()
+    let (key, row) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let own = is_changed(g, node)
+    if own { set_number_key(mut key, 'n', node.number) } else { set_number_key(mut key, 'b', block_first(g.sizes, page, g.nodes.pages[page].cut.to_u64(), at / size)) }
+    try {
+        if !fetch_sealed(mut g, key, "", mut row)? { return .None }
+        if own { return .Some(text_of(node_id(row.view_of())?)?) }
+        let block = NodeBlock {}
+        read_block(row.view_of(), mut block)?
+        .Some(text_of(id_at(row.view_of(), block, at % size)?)?)
+    } catch { e => if is_damage(e) { .None } else { fail e } }
+}
+
+/// Adds the ids of these nodes, as far as the lists of ids still have them.
+priv fn ids_from_lists(mut g: Graph, wanted: Set<u32>, mut into: Map<u32, str>) needs { std.sys.Fs } fails { Error } {
+    let (key, row) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for list in 0..g.nodes.held_ids.len() {
+        set_number_key(mut key, 'h', list.to_u32())
+        try {
+            if !fetch_sealed(mut g, key, "", mut row)? { continue }
+            let l = read_ids(row.view_of())?
+            for i in 0..l.count {
+                let number = std.bytes.load_u32_le(row.view_of(), l.numbers + 4 * i)
+                if wanted.contains(number) { into.insert(number, text_of(id_in(row.view_of(), l, i)?)?) }
+            }
+        } catch { e => if !is_damage(e) { fail e } }
+    }
+}
+
+/// Whether a whole record of a node keeps every rule that [[check_node]] has. This doesn't make a [[Node]] of it, because
+/// that takes longer than all the rest of the check.
+priv fn is_stored_node(record: [u8]) -> bool {
+    let bytes: Result<u64, Error> = try {
+        let at: u64 = 0
+        let id = read_stored_name(record, mut at)?
+        let labels = read_sized(record, mut at)?
+        let bytes = id.len + size_of_props(record[at..record.len])?
+        let names: Vec<Span> = []
+        at = 0
+        while at < labels.len {
+            let label = read_stored_name(labels, mut at)?
+            names.push(Span { from: at - label.len, to: at })
+            bytes += label.len
+        }
+        check_different(labels, names)?
+        bytes
+    }
+    if bytes is .Ok(n) { n <= MAX_RECORD } else { false }
+}
+
+/// The same for the properties of a link and [[check_props]].
+priv fn are_stored_props(props: [u8]) -> bool { if (try size_of_props(props)) is .Ok(n) { n <= MAX_RECORD } else { false } }
+
+/// The same for a single value.
+priv fn is_stored_value(value: [u8]) -> bool {
+    let at: u64 = 0
+    (try size_of_value(value, mut at)).is_ok() && at == value.len
+}
+
+/// How much of [[MAX_RECORD]] some properties take. Fails when they break another rule.
+priv fn size_of_props(props: [u8]) -> u64 fails { Error } {
+    let names: Vec<Span> = []
+    let bytes: u64 = 0
+    let at: u64 = 0
+    while at < props.len {
+        let name = read_stored_name(props, mut at)?
+        names.push(Span { from: at - name.len, to: at })
+        bytes += name.len + size_of_value(props, mut at)?
+    }
+    check_different(props, names)?
+    bytes
+}
+
+/// The same for the value that starts at `at`, which moves past it.
+priv fn size_of_value(src: [u8], mut at: u64) -> u64 fails { Error } {
+    let from = at
+    skip_value(src, mut at)?
+    match src[from] {
+        INT | FALSE | TRUE => 8
+        TEXT => {
+            let inside = from + 1
+            let text = read_sized(src, mut inside)?
+            check_text(text)?
+            text.len
+        }
+        _ => value_bytes(value_of(src[from..at])?)
+    }
+}
+
+priv fn read_stored_name(src: [u8], mut at: u64) -> [u8] from { src } fails { Error } {
+    let name = read_sized(src, mut at)?
+    if name.len == 0 || name.len > MAX_NAME || std.bytes.find_byte(name, 0, name.len, 0) < name.len { fail damaged("name") }
+    check_text(name)?
+    name
+}
+
+priv fn check_text(bytes: [u8]) fails { Error } { try { std.bytes.validate_utf8(bytes)? } catch { _ => fail damaged("text") } }
+
+/// Fails when two of these names are the same.
+priv fn check_different(src: [u8], names: [Span]) fails { Error } {
+    if names.len > FEW_NAMES {
+        try { check_once([std.text.from_utf8_lossy(src[name.from..name.to]) for name in names])? } catch { _ => fail damaged("name") }
+        return
+    }
+    for i in 1..names.len { for j in 0..i { if std.bytes.eq(src[names[i].from..names[i].to], src[names[j].from..names[j].to]) { fail damaged("name") } } }
+}

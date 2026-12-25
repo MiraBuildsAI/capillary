@@ -1,0 +1,44 @@
+/// The part of the check that is about the files of the key/value store.
+namespace capillary
+
+/// Reads every file that the graph will need when it's opened the next time, and compares it with the sums that were written
+/// with it. Damage in the log or in the list of files doesn't matter before that, so nothing else would notice it.
+priv fn check_files(mut g: Graph, mut c: Check) needs { std.sys.Fs } {
+    let list = file_name(g.db.active_manifest_path())
+    let dir = std.path.parent(g.db.active_wal_path()) catch { NotFound {} => "." }
+    let .Some(state) = stored_state(dir) else { return add_fault(mut c, .File(list), "It or CURRENT can't be read, so the graph won't open again.") }
+    // After a write that failed it can be a newer one, and that has the same in it.
+    if list_name(state.version_id) < list { return add_fault(mut c, .File("CURRENT"), "It doesn't lead to $list, so the graph will open without its last changes.") }
+    let log = log_name(state.wal_id)
+    let is_right: bool = try { is_whole_log(std.sys.Fs.read(std.path.join(dir, log))?) } catch { std.sys.IoError { .. } => false }
+    if !is_right { add_fault(mut c, .File(log), "It can't be read to its end, so the last changes will be missing, or the graph won't open again.") }
+    // `KvDb.fsck` does the same, but stops at the first one and doesn't say which that is.
+    for level in state.levels {
+        for table in level {
+            if is_full(c) { return }
+            let name = table_name(table.id)
+            let path = std.path.join(dir, name)
+            let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+            if size == 0 { add_fault(mut c, .File(name), "It's missing.") } else if !is_whole_table(path, table.seal) { add_fault(mut c, .File(name), "Something in it changed since it was written.") }
+        }
+    }
+}
+
+/// What the store says about its files, or nothing when that can't be read.
+priv fn stored_state(dir: str) -> Option<kv.ManifestState> needs { std.sys.Fs } {
+    // Without this file, `kv` would delete some when it's asked.
+    if (try std.sys.Fs.exists(std.path.join(dir, "CURRENT"))) != .Ok(true) { return .None }
+    let state = try kv.internal.manifest_load(dir)
+    if state is .Ok(state) { state } else { .None }
+}
+
+/// Whether all of a table is as it was written, with this sum.
+priv fn is_whole_table(path: str, seal: [u8; 32]) -> bool needs { std.sys.Fs } {
+    let is_same: Result<bool, kv.Error> = try {
+        let table = kv.SstReader.open_pread(path, .Full)?
+        let is_same = table.meta().seal == seal
+        kv.SstReader.close(move table)?
+        is_same
+    }
+    is_same == .Ok(true)
+}

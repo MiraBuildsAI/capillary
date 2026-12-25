@@ -140,6 +140,7 @@ Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer co
 - Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
+- A record that can't be right gives an error when it's read, and not a wrong answer. `Graph.check` goes through a whole graph and lists everything that is wrong with it, also what no question would notice, like a link that only one of its ends knows. It only reads. With ten million links it takes about 2 seconds, and little memory. When something is wrong it takes a few times as long.
 
 ## What it doesn't do yet
 
@@ -153,7 +154,6 @@ Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer co
 - Open a graph that another version of capillary made.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
-- Check a whole graph for damage. A record that can't be right gives an error when it's read, and saving also notices when things or links are missing. Nothing notices yet when an entry of the index is missing, or when a link is there in only one direction.
 - Run in a browser. Blood's `std.sys.MemFs` uses a lock that isn't available there.
 
 ## Speed
@@ -200,11 +200,13 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `load/stretches_tests.blood` loads the same files with 1, 2, 3 and 8 threads. The graph has to be the same, byte for byte, and a wrong line has to give the same error.
 
-`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `storage/check_tests.blood` goes through everything in the store and checks every rule of the layout.
+`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `Graph.check` has to find nothing, and `storage/check_tests.blood`, a second checker that is written another way, goes through everything in the store and checks every rule of the layout.
 
 `storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, putting back, merging, loading, closing and changing with text, and checks that nothing is lost or left half done.
 
-`storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that nothing notices yet.
+`storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that only `Graph.check` notices.
+
+`storage/faults_tests.blood` does the same with `Graph.check`: whatever changes, either it finds something, or the graph gives the same answers as a new one that is loaded from its file. `storage/sweep_tests.blood` changes the records byte by byte, `storage/rules_tests.blood` breaks one rule of the layout after the other, and `storage/file_faults_tests.blood` damages the files.
 
 `storage/store_tests.blood` has the big cases: a thing with 100,000 links, links with a megabyte each, hundreds of kinds, and graphs of other versions.
 

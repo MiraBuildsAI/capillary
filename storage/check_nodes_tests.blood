@@ -105,18 +105,24 @@ priv fn check_page(g: Graph, page: u64, rows: Map<Vec<u8>, Vec<u8>>, mut s: Stor
         for at in i * (size / cut)..(i + 1) * (size / cut) { if at < given && !is_gone(p, at) && !bit_in(p.changed, at) { needed += 1 } }
         let .Some(stored) = rows.get_view(row_key('b', first)) else {
             if needed > 0 { wrong.push("block $first is missing\n") }
+            if !p.stale.is_empty() && p.stale[i] > 0 { wrong.push("a count of gone nodes for a block that isn't there\n") }
             continue
         }
         let bytes = stored.view_of()
         let block = NodeBlock {}
         read_block(bytes, mut block)?
         if cut == 1 && size > 1 && bytes.len() > g.sizes.block_bytes { wrong.push("a block of ${bytes.len()} bytes that isn't cut\n") }
-        if block.slots > size / cut || shape_at(bytes, block, block.slots - 1) == NO_NODE { wrong.push("a block with ${block.slots} slots\n") }
+        if block.slots > size / cut || shape_at(bytes, block, block.slots - 1) == NO_NODE {
+            wrong.push("a block with ${block.slots} slots\n")
+            continue
+        }
+        check_strips(bytes, block, mut wrong)?
         let picks: Vec<bool> = []
         pick_strips(bytes, block, whole_node(), mut picks)?
         for slot in 0..block.slots {
             let at = i * (size / cut) + slot
             if shape_at(bytes, block, slot) == NO_NODE { continue }
+            if at >= given { wrong.push("block $first has a node with a number that wasn't given out\n") }
             if is_gone(p, at) { stale += 1 }
             if at >= given || is_gone(p, at) || bit_in(p.changed, at) { continue }
             needed -= 1
@@ -125,6 +131,31 @@ priv fn check_page(g: Graph, page: u64, rows: Map<Vec<u8>, Vec<u8>>, mut s: Stor
         if needed > 0 { wrong.push("$needed nodes aren't in block $first\n") }
         let counted: u64 = if p.stale.is_empty() { 0 } else { p.stale[i].to_u64() }
         if stale != counted { wrong.push("$stale nodes in block $first are gone, not $counted\n") }
+    }
+}
+
+/// Every strip says about its slots what their shapes say.
+priv fn check_strips(bytes: [u8], block: NodeBlock, mut wrong: str) fails { Error } {
+    let names: Set<Vec<u8>> = Set.new()
+    for at in 0..block.strips.len() {
+        let s: view Strip = block.strips[at]
+        if at >= NAMED && !names.insert(bytes[s.name.from..s.name.to].to_vec()) { wrong.push("two strips with one name\n") }
+        let numbers: Vec<u64> = []
+        for slot in 0..block.slots {
+            if at < NAMED {
+                numbers.push(s.low.wrapping_add(packed_number(bytes, s.at, s.width, slot)))
+                continue
+            }
+            let value = std.bytes.Bytes.new()
+            let is_there = push_if_there(mut value, bytes, block, at, slot)?
+            if is_there != has_strip(bytes, block, at, slot) { wrong.push("slot $slot has a value in strip $at, but not in its shape, or the other way around\n") }
+            if is_there && s.form == NUMBERS { numbers.push(rank_of(value.view_of())?) }
+        }
+        numbers.sort()
+        if s.form == NUMBERS && !numbers.is_empty() && (numbers[0] < s.low || numbers[numbers.len() - 1] != s.high) { wrong.push("strip $at doesn't go from ${s.low} to ${s.high}\n") }
+        let listed: Set<Vec<u8>> = Set.new()
+        for i in s.first..s.first + (if s.form == CODES { s.count } else { 0 }) { if !listed.insert(bytes[block.listed[i].from..block.listed[i].to].to_vec()) { wrong.push("strip $at lists a value twice\n") } }
+        if s.form == FEW { for i in 1..s.count { if packed_number(bytes, s.at, slot_width(block.slots), i - 1) >= packed_number(bytes, s.at, slot_width(block.slots), i) { wrong.push("strip $at has slots that don't rise\n") } } }
     }
 }
 

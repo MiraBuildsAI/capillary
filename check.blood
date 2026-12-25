@@ -1,0 +1,89 @@
+/// Goes through a whole graph and says what is wrong with it.
+namespace capillary
+
+/// Something that is wrong with a graph.
+@derive(Eq, Show)
+pub struct Fault {
+    pub about: About
+    /// What is wrong with it, as a sentence.
+    pub what: str
+}
+
+/// What a [[Fault]] is about.
+@derive(Eq, Show)
+pub enum About {
+    /// All of it, or something that has no name, or whose name can't be read either.
+    Graph
+    /// A file in the folder of the graph.
+    File { name: str }
+    Node { id: str }
+    Link { from: str, kind: str, to: str, number: u64 }
+    /// The links of one kind from this node, or to it.
+    Links { id: str, kind: str }
+    /// A kind of link.
+    Kind { name: str }
+    /// The index of a label, of a property, or of two properties together.
+    Label { name: str }
+    Prop { name: str }
+    Pair { first: str, second: str }
+}
+
+/// The fault in one line, like `node "sara": It can't be read.`
+pub fn Fault.to_str(f: Fault) -> str {
+    let about = match f.about {
+        .Graph => "graph"
+        .File { name } => "file $name"
+        .Node { id } => "node ${quoted(id)}"
+        .Link { from, kind, to, number } => "link ${quoted(from)} ${quoted(kind)} ${quoted(to)}${if number == 0 { "" } else { " number $number" }}"
+        .Links { id, kind } => "links ${quoted(kind)} of ${quoted(id)}"
+        .Kind { name } => "kind ${quoted(name)}"
+        .Label { name } => "label ${quoted(name)}"
+        .Prop { name } => "property ${quoted(name)}"
+        .Pair { first, second } => "properties ${quoted(first)} and ${quoted(second)}"
+    }
+    "$about: ${f.what}"
+}
+
+/// Goes through everything in the graph and returns what is wrong, at most `most` things. The list is empty when all is
+/// well. When it's full there may be more, because the check stops there.
+///
+/// A question notices when a record that it reads can't be right, but not when one is missing that it never asks for. This
+/// also finds links that only one of their ends knows, nodes that an index leaves out or still has, wrong counts, records
+/// that nothing uses, and files in which something changed since they were written. A record that can't be read is
+/// one fault, and the check goes on with all others. What depends on that record isn't a fault of its own.
+///
+/// It only reads, and nothing in the graph changes. It reads every file about twice, and needs little memory besides what
+/// the graph may take anyway, however big the graph is. When something is wrong it goes through all of it a few more
+/// times, to find out what.
+///
+/// Two things it can't know: whether a text or a number that's stored only once is the one that somebody wrote, and what
+/// is wrong with a graph that is so damaged that it doesn't open.
+pub fn Graph.check(mut g: Graph, most: u64 = 100) -> Vec<Fault> needs { std.sys.Fs } fails { Error } {
+    let c = new_check(g, most)
+    check_files(mut g, mut c)
+    // What can't be read is only known after going through all of it, and then others have to be left out too.
+    loop {
+        let holes = c.holes.count
+        clear_sides(mut c.sides)
+        go_through(mut g, mut c)?
+        if c.holes.count == holes || is_full(c) { break }
+    }
+    let known = c.found.len()
+    if !is_full(c) && look_closer(mut c.sides, most - known) {
+        go_through(mut g, mut c)?
+        explain_sides(mut g, mut c)?
+        // Nothing can make this happen except a disk that gives back something else each time.
+        if c.found.len() == known { add_fault(mut c, .Graph, "Some of its records don't fit together, and it isn't clear which.") }
+    }
+    name_faults(mut g, c)?
+}
+
+/// Visits every record once, and notes both sides of everything that is stored twice or that follows from something else.
+priv fn go_through(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    go_through_counters(mut g, mut c)?
+    go_through_nodes(mut g, mut c)?
+    go_through_ids(mut g, mut c)?
+    go_through_indexes(mut g, mut c)?
+    go_through_links(mut g, mut c)?
+    go_through_keys(g, mut c)?
+}

@@ -1,0 +1,100 @@
+/// Changes every byte of every record in a small graph and gives it the right sum again, as if a mistake in capillary had
+/// written it. Damage by chance hardly ever gets this far, because the sum is wrong then.
+namespace capillary
+
+/// Returns the first change about which the two checkers don't agree, or nothing. Only one of `every` changes gets a turn.
+/// `quiet` counts those that neither of them minds.
+priv fn swept(tags: str, every: u64, mut quiet: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, LoadError } {
+    let all: Vec<kv.Entry> = {
+        let g = open_sized("/g", small_sizes())?
+        defer g.close_quiet()
+        fill_whole(mut g)?
+        every_record(g)?
+    }
+    let n: u64 = 0
+    for r in all {
+        if !tags.contains(text_of([r.key[0]])?) { continue }
+        let body = r.value.view_of()[..r.value.len() - SEAL].to_vec()
+        for i in 0..body.len() {
+            for way in 0..5 {
+                n += 1
+                if n % every > 0 { continue }
+                let changed = changed_at(body, i, way)
+                if changed == body { continue }
+                let wrong = swept_one(r, changed, mut quiet)?
+                if !wrong.is_empty() { return "$wrong after ${std.text.show(r.key)} ${std.text.show(body)} said ${std.text.show(changed)}" }
+            }
+        }
+    }
+    ""
+}
+
+/// One of the ways to change the byte at `i`.
+priv fn changed_at(body: Vec<u8>, i: u64, way: u64) -> Vec<u8> {
+    let out = body.clone()
+    let next = (i + 1) % body.len()
+    match way {
+        0 => out[i] = ((body[i].to_u64() + 1) % 256).to_u8()
+        1 => out[i] = ((body[i].to_u64() + 255) % 256).to_u8()
+        2 => out[i] = body[i] ^ 128
+        // Two that change places break an order.
+        3 => {
+            out[i] = body[next]
+            out[next] = body[i]
+        }
+        _ => {
+            out.truncate(i)
+            out.append_copy(body.slice(i + 1, body.len()))
+        }
+    }
+    out
+}
+
+priv fn swept_one(r: kv.Entry, body: Vec<u8>, mut quiet: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, LoadError } {
+    write_record(r.key, sealed_as(r.key, body))?
+    let wrong: str = ""
+    {
+        let opened = try open_sized("/g", small_sizes())
+        if move opened is .Ok(g) {
+            defer g.close_quiet()
+            let faults = g.check()?
+            let other = serious(try { broken_in(mut g)? } catch { e => std.text.show(e) })
+            if faults.is_empty() || other.is_empty() {
+                if faults.is_empty() { quiet += 1 }
+                let found: u64 = 0
+                wrong = judged(mut g, "this", mut found)?
+            }
+        }
+    }
+    write_record(r.key, r.value)?
+    wrong
+}
+
+/// Writes a record while the graph is closed.
+priv fn write_record(key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        let db = kv.KvDb.open_with("/g", store_config(small_sizes()))?
+        defer db.close_quiet()
+        db.put(key, value)?
+    } catch { e => fail .Storage { cause: e } }
+}
+
+/// Sweeps through these records, and says whether at most so many changes are quiet.
+priv fn sweep_all(tags: str, every: u64, most: u64) -> str needs { std.tasks.Tasks } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Threads(4) } {
+        let quiet: u64 = 0
+        let wrong = try { swept(tags, every, mut quiet)? } catch {
+            LoadError { line, cause, .. } => "line $line of the copy: ${std.text.show(cause)}"
+            e => std.text.show(e)
+        }
+        if !wrong.is_empty() || quiet <= most { wrong } else { "$quiet quiet changes in $tags" }
+    }
+}
+
+test "the check sees each byte of the nodes" { assert provide { std.tasks.PoolTasks } { sweep_all("behn", 11, 2) } == "" }
+
+test "the check sees each byte of the links" { assert provide { std.tasks.PoolTasks } { sweep_all("goiOIj", 29, 5) } == "" }
+
+test "the check sees each byte of the indexes" { assert provide { std.tasks.PoolTasks } { sweep_all("lpmLPM", 13, 1) } == "" }
+
+test "the check sees each byte of the long values" { assert provide { std.tasks.PoolTasks } { sweep_all("rxy", 37, 27) } == "" }

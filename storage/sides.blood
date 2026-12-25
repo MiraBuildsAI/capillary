@@ -1,0 +1,93 @@
+/// Finds out whether two sides that should have the same entries do, although neither fits into memory.
+///
+/// Every entry is added to one of many sums, and which one follows from what's in it. What one side has is added, and
+/// what the other has is taken off, so a sum is 0 again when both had the same. Then only the entries of those sums that
+/// aren't 0 have to be looked at, by going through both sides once more.
+///
+/// The hash of an entry has 64 bits, and its key is a new one each time a graph is opened. So a difference that adds up to
+/// 0 is about as likely as guessing such a number.
+namespace capillary
+
+/// What an entry is about. It's the first byte of each.
+priv const ID_ENTRY: u8 = 'h'
+priv const INDEX_ENTRY: u8 = 'x'
+priv const LINK_ENTRY: u8 = 'l'
+priv const KEY_ENTRY: u8 = 'k'
+
+priv struct Sides {
+    /// The key of the hash.
+    priv seed: u64
+    priv sums: Vec<u64>
+    /// How far the hash is shifted to get the place of a sum.
+    priv shift: u64
+    /// The second time, which sums to look at, and what goes into those.
+    priv is_second: bool = false
+    priv picked: Vec<u64> = []
+    priv ours: Vec<Vec<u8>> = []
+    priv theirs: Vec<Vec<u8>> = []
+}
+
+/// Room to compare about this many entries, and then to look closer at `most` of the sums, in about `bytes` bytes for each.
+/// Few sums are much faster, because they fit into the fast memory of a processor. So it takes only as many as it needs
+/// to have room for the second look.
+priv fn sides_for(seed: u64, entries: u64, most: u64, bytes: u64) -> Sides {
+    let bits: u64 = 6
+    while bits < 32 && 16u64 << bits <= bytes && (entries >> bits).saturating_mul(most).saturating_mul(ENTRY_BYTES) > bytes { bits += 1 }
+    Sides { seed, sums: Vec.filled(1u64 << bits, 0u64), shift: 64 - bits }
+}
+
+/// About how many bytes an entry takes in the second look.
+priv const ENTRY_BYTES: u64 = 128
+
+priv fn clear_sides(mut s: Sides) { for sum in mut s.sums { sum = 0 } }
+
+/// Adds an entry that is on our side, or else on the other one.
+@overflow(wrap)
+priv fn note_side(mut s: Sides, entry: [u8], ours: bool) {
+    let hash = std.hash.wyhash(entry, s.seed)
+    let at = hash >> s.shift
+    if s.is_second {
+        if bit_in(s.picked, at) { if ours { s.ours.push(entry.to_vec()) } else { s.theirs.push(entry.to_vec()) } }
+        return
+    }
+    s.sums[at] = if ours { s.sums[at] + hash } else { s.sums[at] - hash }
+}
+
+/// Gets ready to look closer at the first `most` sums that aren't 0. Returns false when there are none.
+priv fn look_closer(mut s: Sides, most: u64) -> bool {
+    let n: u64 = 0
+    for i in 0..s.sums.len() {
+        if s.sums[i] == 0 { continue }
+        if n == most { break }
+        set_bit(mut s.picked, i)
+        n += 1
+    }
+    s.is_second = n > 0
+    n > 0
+}
+
+/// What only we have and what only the other side has, after the second look. Each is in order.
+priv fn different(mut s: Sides) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    s.ours.sort_by { a, b => std.bytes.cmp(a, b) }
+    s.theirs.sort_by { a, b => std.bytes.cmp(a, b) }
+    let (ours, theirs): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+    let (i, j) = (0u64, 0u64)
+    while i < s.ours.len() || j < s.theirs.len() {
+        let order: Ordering = if i == s.ours.len() { .Greater } else if j == s.theirs.len() { .Less } else { std.bytes.cmp(s.ours[i], s.theirs[j]) }
+        match order {
+            .Less => {
+                ours.push(s.ours[i].clone())
+                i += 1
+            }
+            .Greater => {
+                theirs.push(s.theirs[j].clone())
+                j += 1
+            }
+            .Equal => {
+                i += 1
+                j += 1
+            }
+        }
+    }
+    (ours, theirs)
+}
