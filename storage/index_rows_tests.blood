@@ -93,7 +93,8 @@ priv fn leaf_trouble(mut t: std.Tape, e: Entries, mut rows: Vec<Vec<u8>>, mut fo
         if !((try read_entries(row.view_of(), l, EntryAt {}, last, highest - 1, true, mut all)) is .Err(.Damaged { .. })) { return "a node that isn't there" }
         for _ in 0..4 {
             let (from, to) = (draw_key(mut t, mine.to_vec()), draw_key(mut t, mine.to_vec()))
-            let (a, b) = (entry_at(row.view_of(), l, from)?, entry_at(row.view_of(), l, to)?)
+            let (a, b) = (entry_at(row.view_of(), l, from, 0)?, entry_at(row.view_of(), l, to, 0)?)
+            if !is_below(to, from) && entry_at(row.view_of(), l, to, a.value)? != b { return "another end after a start" }
             let want: Vec<Vec<u8>> = [k.clone() for k in mine if !is_below(k, from) && is_below(k, to)]
             let some = Entries {}
             read_entries(row.view_of(), l, a, b, highest, true, mut some)?
@@ -174,7 +175,10 @@ priv fn branch_trouble(mut t: std.Tape, e: Entries, mut rows: Vec<Vec<u8>>, mut 
         let head = read_branch(row.view_of())?
         for i in from + 1..to {
             let key = record(b.keys, i)
-            if keys_before(row.view_of(), head.keys, key, true)? != i - from || keys_before(row.view_of(), head.keys, key, false)? != i - from - 1 { return "key $i is elsewhere" }
+            // Any number of those that come before may be known.
+            for least in [0u64, t.pick(i - from), i - from - 1] {
+                if keys_before(row.view_of(), head.keys, key, true, least)? != i - from || keys_before(row.view_of(), head.keys, key, false, least)? != i - from - 1 { return "key $i is elsewhere" }
+            }
         }
         rows.push(row.view_of().to_vec())
         from = to
@@ -188,7 +192,7 @@ priv fn reads_wrong(row: [u8], keys: Vec<Vec<u8>>, mut t: std.Tape) -> bool {
         if row.len > 0 && row[0] == BRANCH {
             let b = read_branch(row)?
             if b.keys.count > row.len { return false }
-            let _ = keys_before(row, b.keys, draw_key(mut t, keys), t.bool())?
+            let _ = keys_before(row, b.keys, draw_key(mut t, keys), t.bool(), 0)?
             let _ = read_branch_rows(row)?
         } else {
             let l = read_leaf(row)?
@@ -196,7 +200,7 @@ priv fn reads_wrong(row: [u8], keys: Vec<Vec<u8>>, mut t: std.Tape) -> bool {
             let all = Entries {}
             let _ = try read_entries(row, l, EntryAt {}, EntryAt { value: l.values.count }, 0xffff_fffe, true, mut all)
             if all.nodes.len() > row.len * 8 + 1 || all.values.bytes.len() > (row.len + 1) * (row.len + 1) { return false }
-            let (a, b) = (entry_at(row, l, draw_key(mut t, keys))?, entry_at(row, l, draw_key(mut t, keys))?)
+            let (a, b) = (entry_at(row, l, draw_key(mut t, keys), 0)?, entry_at(row, l, draw_key(mut t, keys), 0)?)
             let some = Entries {}
             read_entries(row, l, a, b, 0xffff_fffe, t.bool(), mut some)?
             let _ = entries_between(row, l, a, b)?

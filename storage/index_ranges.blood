@@ -12,7 +12,7 @@ priv enum Op { Is, Less, AtMost, More, AtLeast }
 /// Entries of one index that come one after the other: from the key `from` on, and up to the key `to` when it `has_end`.
 /// Reading takes what it read out of the range, so the next time goes on from there. A write in between doesn't matter.
 priv struct IndexRange {
-    priv key: std.bytes.Bytes
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
     priv from: std.bytes.Bytes = std.bytes.Bytes.new()
     priv to: std.bytes.Bytes = std.bytes.Bytes.new()
     priv has_end: bool = false
@@ -28,7 +28,7 @@ priv fn set_index_name(mut key: std.bytes.Bytes, tag: u8, name: [u8]) {
 
 /// Every entry of an index.
 priv fn whole_index(tag: u8, name: [u8]) -> IndexRange {
-    let r = IndexRange { key: std.bytes.Bytes.new() }
+    let r = IndexRange { key: std.bytes.Bytes.with_capacity(name.len + 2) }
     set_index_name(mut r.key, tag, name)
     r
 }
@@ -49,26 +49,26 @@ priv fn piece_of(sorted: [u8]) -> [u8] from { sorted } { sorted[..std.num.min(so
 priv fn compare_range(mut r: IndexRange, op: Op, sorted: [u8]) {
     // The first and the last byte that a value of the same type can start with.
     let (first, last) = if is_bool(sorted[0]) { (FALSE, TRUE) } else { (sorted[0], sorted[0]) }
+    // When the piece was cut off, the entries with it may or may not match, so they always stay in.
     let whole = sorted.len < MAX_INDEXED
-    let start = r.from.clone()
-    // The entries with this piece are from `at` up to `past`. When it was cut off they may or may not match, so they
-    // always stay in.
-    let at = start.clone()
-    at.push_bytes(piece_of(sorted))
-    let past = after_all(at.view_of())
-    r.from.push_byte(first)
-    r.to = move start
-    r.to.push_byte(last + 1)
     r.has_end = true
     match op {
         .Is => {
-            r.from = move at
-            r.to = move past
+            r.from.push_bytes(piece_of(sorted))
+            r.to = after_all(r.from.view_of())
         }
-        .Less => r.to = if whole { move at } else { move past }
-        .AtMost => r.to = move past
-        .More => r.from = if whole { move past } else { move at }
-        .AtLeast => r.from = move at
+        .Less | .AtMost => {
+            r.to = r.from.clone()
+            r.to.push_bytes(piece_of(sorted))
+            if op is .AtMost || !whole { r.to = after_all(r.to.view_of()) }
+            r.from.push_byte(first)
+        }
+        .More | .AtLeast => {
+            r.to = r.from.clone()
+            r.to.push_byte(last + 1)
+            r.from.push_bytes(piece_of(sorted))
+            if op is .More && whole { r.from = after_all(r.from.view_of()) }
+        }
     }
 }
 
@@ -108,15 +108,17 @@ priv struct LeafPart { priv place: u64, priv from: EntryAt, priv to: EntryAt }
 
 /// Takes the next leaf out of the range, or with `down` the last one. Returns `.None` when nothing is left.
 priv fn next_leaf(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool) -> Option<LeafPart> needs { std.sys.Fs } fails { Error } {
-    let leaf = LeafAt {}
-    let part = part_of_leaf(mut g, r, down, sweep, mut leaf)?
-    if part is .None { r.is_over = true } else if down {
-        r.is_over = !(std.bytes.cmp(r.from, leaf.from) is .Less)
-        std.mem.swap(mut r.to, mut leaf.from)
+    let part = part_of_leaf(mut g, r, down, sweep)?
+    let leaf: view LeafAt = g.nodes.indexes.near
+    r.is_over = part is .None || (if down { !(std.bytes.cmp(r.from, leaf.from) is .Less) } else { ends_in_leaf(r, leaf) })
+    if r.is_over { return part }
+    if down {
+        r.to.clear()
+        r.to.push_bytes(leaf.from.view_of())
         r.has_end = true
     } else {
-        r.is_over = ends_in_leaf(r, leaf)
-        std.mem.swap(mut r.from, mut leaf.to)
+        r.from.clear()
+        r.from.push_bytes(leaf.to.view_of())
     }
     part
 }
@@ -124,18 +126,20 @@ priv fn next_leaf(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool) -> O
 /// Whether nothing of the range comes after this leaf.
 priv fn ends_in_leaf(r: IndexRange, leaf: LeafAt) -> bool { leaf.is_last || r.has_end && !(std.bytes.cmp(leaf.to, r.to) is .Less) }
 
-/// Finds the first leaf of the range, or with `down` the last one, and which part of it is in the range.
-priv fn part_of_leaf(mut g: Graph, r: IndexRange, down: bool, sweep: bool, mut leaf: LeafAt) -> Option<LeafPart> needs { std.sys.Fs } fails { Error } {
+/// Finds the first leaf of the range, or with `down` the last one, and which part of it is in the range. The leaf is in
+/// `near` after that.
+priv fn part_of_leaf(mut g: Graph, r: IndexRange, down: bool, sweep: bool) -> Option<LeafPart> needs { std.sys.Fs } fails { Error } {
     if r.is_over || r.has_end && !(std.bytes.cmp(r.from, r.to) is .Less) { return .None }
     let .Some(index) = find_index(mut g, r.key.view_of())? else { return .None }
-    if !down { find_leaf(mut g, index, .Some(r.from.view_of()), false, mut leaf)? } else if r.has_end { find_leaf(mut g, index, .Some(r.to.view_of()), true, mut leaf)? } else { find_leaf(mut g, index, .None, true, mut leaf)? }
-    let place = hold_leaf(mut g, index, leaf, sweep)?
+    if !down { find_near(mut g, index, .Some(r.from.view_of()), false)? } else if r.has_end { find_near(mut g, index, .Some(r.to.view_of()), true)? } else { find_near(mut g, index, .None, true)? }
+    let place = hold_near(mut g, sweep)?
+    let leaf: view LeafAt = g.nodes.indexes.near
     let row = g.nodes.memory.plain[place].bytes.view_of()
     let part = LeafPart { place, from: EntryAt {}, to: EntryAt {} }
     if row.len > 0 {
         let l = read_leaf(row)?
-        if std.bytes.cmp(leaf.from, r.from) is .Less { part.from = entry_at(row, l, r.from.view_of())? }
-        part.to = if r.has_end && (leaf.is_last || std.bytes.cmp(r.to, leaf.to) is .Less) { entry_at(row, l, r.to.view_of())? } else { EntryAt { value: l.values.count } }
+        if std.bytes.cmp(leaf.from, r.from) is .Less { part.from = entry_at(row, l, r.from.view_of(), 0)? }
+        part.to = if r.has_end && (leaf.is_last || std.bytes.cmp(r.to, leaf.to) is .Less) { entry_at(row, l, r.to.view_of(), part.from.value)? } else { EntryAt { value: l.values.count } }
     }
     .Some(part)
 }
@@ -170,8 +174,28 @@ priv fn read_range(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool, wit
             r.is_over = false
         }
     }
+    check_are_nodes(g, into.nodes.view_of()[first..])?
+    true
+}
+
+priv fn check_are_nodes(g: Graph, nodes: [NodeRef]) fails { Error } {
     // Most graphs never lost a node.
-    if g.nodes.count + 1 < g.next_node.to_u64() { for node in into.nodes.view_of()[first..] { if !is_node(g, node) { fail damaged("index") } } }
+    if g.nodes.count + 1 < g.next_node.to_u64() { for node in nodes { if !is_node(g, node) { fail damaged("index") } } }
+}
+
+/// Where all entries of a range are, when those are in one leaf.
+@derive(Copy)
+priv struct FoundPart { priv part: LeafPart, priv of: PlainOf, priv times: u64 }
+
+/// Adds the entries that are there, or returns false when that leaf isn't in the same place anymore. Nothing may have been
+/// written since it was found.
+priv fn read_found_part(g: Graph, f: FoundPart, with_values: bool, mut into: Entries) -> bool fails { Error } {
+    if f.times != g.nodes.indexes.times || g.nodes.memory.plain[f.part.place].of != f.of { return false }
+    let row = g.nodes.memory.plain[f.part.place].bytes.view_of()
+    if row.len == 0 { return true }
+    let first = into.nodes.len()
+    read_entries(row, read_leaf(row)?, f.part.from, f.part.to, g.next_node - 1, with_values, mut into)?
+    check_are_nodes(g, into.nodes.view_of()[first..])?
     true
 }
 
@@ -244,13 +268,23 @@ priv fn read_all(mut g: Graph, move range: IndexRange, mut into: Entries) needs 
 
 /// How many entries are left in the range. It stops counting once there are more than `most`.
 priv fn count_range(mut g: Graph, r: IndexRange, most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let found: Option<FoundPart> = .None
+    count_and_find(mut g, r, most, mut found)?
+}
+
+/// The same, and also says where they are, if that's in one leaf.
+priv fn count_and_find(mut g: Graph, r: IndexRange, most: u64, mut found: Option<FoundPart>) -> u64 needs { std.sys.Fs } fails { Error } {
+    found = .None
     if !r.has_end && r.from.is_empty() && !r.is_over { return if find_index(mut g, r.key.view_of())? is .Some(i) { g.nodes.indexes.all[i].nodes } else { 0 } }
     // Most ranges are in one leaf.
-    let leaf = LeafAt {}
-    let .Some(first) = part_of_leaf(mut g, r, false, false, mut leaf)? else { return 0 }
+    let .Some(first) = part_of_leaf(mut g, r, false, false)? else { return 0 }
     let held = g.nodes.memory.plain[first.place].bytes.view_of()
     let n = if held.len == 0 { 0 } else { entries_between(held, read_leaf(held)?, first.from, first.to)? }
-    if ends_in_leaf(r, leaf) { return n }
+    let leaf: view LeafAt = g.nodes.indexes.near
+    if ends_in_leaf(r, leaf) {
+        found = .Some(FoundPart { part: first, of: g.nodes.memory.plain[first.place].of, times: g.nodes.indexes.times })
+        return n
+    }
     let left = IndexRange { key: r.key.clone(), from: leaf.to.clone(), to: r.to.clone(), has_end: r.has_end }
     while n <= most {
         let .Some(part) = next_leaf(mut g, mut left, false, false)? else { break }
@@ -269,12 +303,13 @@ priv fn keep_in_index(mut g: Graph, r: IndexRange, mut hits: Vec<Hit>) needs { s
     }
     let value = r.from.view_of()
     let key = std.bytes.Bytes.new()
-    let leaf = LeafAt {}
     let there: Vec<NodeRef> = []
     let (i, kept) = (0u64, 0u64)
     while i < hits.len() {
         set_entry(mut key, value, hits[i].node)
-        find_leaf(mut g, index, .Some(key.view_of()), false, mut leaf)?
+        find_near(mut g, index, .Some(key.view_of()), false)?
+        let place = hold_near(mut g, is_most(g, hits.len()))?
+        let leaf: view LeafAt = g.nodes.indexes.near
         let to = hits.len()
         if !leaf.is_last && std.bytes.starts_with(leaf.to, value) {
             let least = node_after_key(leaf.to.view_of()[value.len..])
@@ -282,11 +317,10 @@ priv fn keep_in_index(mut g: Graph, r: IndexRange, mut hits: Vec<Hit>) needs { s
             while to < hits.len() && hits[to].node.number.to_u64() < least { to += 1 }
             if to == i { fail damaged("index") }
         }
-        let place = hold_leaf(mut g, index, leaf, is_most(g, hits.len()))?
         let row = g.nodes.memory.plain[place].bytes.view_of()
         there.clear()
         let l = if row.len > 0 { read_leaf(row)? } else { IndexLeaf {} }
-        let at = if row.len > 0 { entry_at(row, l, key.view_of())? } else { EntryAt {} }
+        let at = if row.len > 0 { entry_at(row, l, key.view_of(), 0)? } else { EntryAt {} }
         // Without a node to start from, the value isn't there.
         let has_value = at.node > 0
         let is_bits = has_value && l.form == BITS

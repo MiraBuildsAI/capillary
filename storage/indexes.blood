@@ -41,6 +41,8 @@ priv struct Indexes {
     /// The leaf that was found last, and of which index. Most questions look for the same one again at once.
     priv near: LeafAt = LeafAt {}
     priv near_index: u64 = std.u64.MAX
+    /// How often all of this was forgotten. After that the place of an index can be the one of another.
+    priv times: u64 = 0
     /// All entries that wait, and whether each is added or taken out. And the indexes that some wait or waited for: an
     /// index has its place there as its number.
     priv waiting: std.BTreeMap<WaitingKey, bool> = std.BTreeMap.new()
@@ -139,6 +141,7 @@ priv fn forget_indexes(mut n: Nodes, s: Sizes) {
     n.indexes.places.clear()
     n.indexes.counts.clear()
     n.indexes.near_index = std.u64.MAX
+    n.indexes.times += 1
 }
 
 /// An entry that waits. They are in the order of the numbers of their indexes, and then in the order that those have.
@@ -209,17 +212,33 @@ priv struct LeafAt {
 /// Finds the leaf that has the first entry from `key` on, or with `before` the last one before that. Without a key it's
 /// the last leaf.
 priv fn find_leaf(mut g: Graph, index: u64, key: Option<[u8]>, before: bool, mut leaf: LeafAt) needs { std.sys.Fs } fails { Error } {
+    find_near(mut g, index, key, before)?
+    let near: view LeafAt = g.nodes.indexes.near
+    leaf.row = near.row
+    leaf.is_last = near.is_last
+    leaf.from.clear()
+    leaf.from.push_bytes(near.from.view_of())
+    leaf.to.clear()
+    leaf.to.push_bytes(near.to.view_of())
+}
+
+/// The same, but it only leaves the leaf in `near`.
+priv fn find_near(mut g: Graph, index: u64, key: Option<[u8]>, before: bool) needs { std.sys.Fs } fails { Error } {
+    if key is .Some(k) {
+        if g.nodes.indexes.near_index == index && is_in_leaf(g.nodes.indexes.near, k, before) { return }
+    }
+    // Nothing is there when this fails.
+    g.nodes.indexes.near_index = std.u64.MAX
+    let leaf = std.mem.replace(mut g.nodes.indexes.near, LeafAt {})
     leaf.row = g.nodes.indexes.all[index].root
     leaf.from.clear()
     leaf.to.clear()
     leaf.is_last = true
-    if g.nodes.indexes.all[index].level == 0 { return }
-    if key is .Some(k) && g.nodes.indexes.near_index == index && is_in_leaf(g.nodes.indexes.near, k, before) { return copy_leaf(g.nodes.indexes.near, mut leaf) }
     for _ in 0..g.nodes.indexes.all[index].level {
         let place = hold_index_row(mut g, index, leaf.row, false)?
         let row = g.nodes.memory.plain[place].bytes.view_of()
         let b = read_branch(row)?
-        let i = if key is .Some(k) { keys_before(row, b.keys, k, !before)? } else { b.keys.count }
+        let i = if key is .Some(k) { keys_before(row, b.keys, k, !before, 0)? } else { b.keys.count }
         if i > 0 {
             leaf.from.clear()
             push_key(mut leaf.from, row, b.keys, i - 1)?
@@ -231,26 +250,17 @@ priv fn find_leaf(mut g: Graph, index: u64, key: Option<[u8]>, before: bool, mut
         }
         leaf.row = branch_row(row, b, i)
     }
-    copy_leaf(leaf, mut g.nodes.indexes.near)
+    g.nodes.indexes.near = move leaf
     g.nodes.indexes.near_index = index
 }
 
-/// Whether [[find_leaf]] would find this one.
+/// Whether [[find_near]] would find this one.
 priv fn is_in_leaf(leaf: LeafAt, key: [u8], before: bool) -> bool {
     let low = std.bytes.cmp(leaf.from, key)
     if low is .Greater || before && low is .Equal { return false }
     if leaf.is_last { return true }
     let high = std.bytes.cmp(key, leaf.to)
     high is .Less || before && high is .Equal
-}
-
-priv fn copy_leaf(leaf: LeafAt, mut into: LeafAt) {
-    into.row = leaf.row
-    into.is_last = leaf.is_last
-    into.from.clear()
-    into.from.push_bytes(leaf.from.view_of())
-    into.to.clear()
-    into.to.push_bytes(leaf.to.view_of())
 }
 
 priv fn set_index_key(mut key: std.bytes.Bytes, index: [u8], row: u32) {
@@ -289,6 +299,14 @@ priv fn fetch_index_row(mut g: Graph, index: u64, row: u32) -> PlainRow needs { 
     if held.bytes.is_empty() { fail damaged("index") }
     held.of = .Index { index: index.to_u32(), row }
     held
+}
+
+/// Gets the leaf that was found last into memory.
+priv fn hold_near(mut g: Graph, sweep: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (index, row) = (g.nodes.indexes.near_index, g.nodes.indexes.near.row)
+    if held_place(mut g, index, row, sweep) is .Some(place) { return place }
+    let leaf = g.nodes.indexes.near.clone()
+    hold_leaf(mut g, index, leaf, sweep)?
 }
 
 /// Like [[hold_index_row]] for a leaf, with the entries that wait for it.
