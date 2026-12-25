@@ -41,7 +41,7 @@ test "a list of changes is written together, or not at all" {
 }
 
 test "loads nodes and links from JSON lines" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         // The odd start is a byte order mark, and the last line has no line break.
@@ -59,7 +59,7 @@ test "loads nodes and links from JSON lines" {
 }
 
 test "loads nodes and links from CSV" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         put_file("/n", "\u{FEFF}id,labels,city,age:int,member:bool,note:x\r\nali,Person;Doctor,\"Leeds, \"\"UK\"\"\",41,true,\r\n\r\nmina,,,,,\"\"\r\n")?
@@ -78,7 +78,7 @@ test "loads nodes and links from CSV" {
 }
 
 test "loads several links of one kind, and saves their numbers" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         g.apply_all([.Put(Node { id: "a" }), .Put(Node { id: "b" })])?
@@ -105,7 +105,7 @@ test "loads several links of one kind, and saves their numbers" {
 priv enum Format { Json, Nodes, Links }
 
 /// Which line of the text is refused, and the reason in words.
-priv fn refusal(way: Format, text: str) -> (u64, str) needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+priv fn refusal(way: Format, text: str) -> (u64, str) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, std.sys.IoError } {
     let g = Graph.open("/g")?
     defer g.close_quiet()
     put_file("/bad", text)?
@@ -124,7 +124,7 @@ priv fn refusal(way: Format, text: str) -> (u64, str) needs { std.sys.Fs, std.sy
 }
 
 test "says which line is wrong, and why" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let bad: Vec<(Format, str, u64, str)> = [
             (.Json, "{\"id\":\"a\"}\n{\"id\":\"b\",\"props\":{\"x\":99999999999999999999}}", 2, "doesn't fit in 64 bits")
             (.Json, "{\"id\":\"b\",\"props\":{\"x\":1e400}}", 1, "too big")
@@ -199,7 +199,7 @@ test "says which line is wrong, and why" {
 }
 
 test "text that isn't UTF-8 and files that aren't there are refused" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         std.sys.Fs.write("/n", [105, 100, 10, 255, 10])?
@@ -212,7 +212,7 @@ test "text that isn't UTF-8 and files that aren't there are refused" {
 }
 
 test "a big file is written in parts, and a bad line keeps every row before it" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         let text = std.bytes.Bytes.new()
@@ -229,22 +229,26 @@ test "a big file is written in parts, and a bad line keeps every row before it" 
 }
 
 test "rows are written before they fill the memory" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         let l = loader_for(g, LoadOptions { memory: 1000 })
-        add_row(mut l, mut g, .Put(Node { id: "a" }), 1)?
-        assert l.p.puts == 1 && l.saved.nodes == 0
-        add_row(mut l, mut g, .Put(Node { id: "b", props: [Prop { name: "p", value: .Text(long_text("x", 200)) }] }), 2)?
-        assert l.p.puts == 0 && l.saved.nodes == 2
-        assert g.node("b")? is .Some(_)
+        let keys = HashKeys { ids: g.nodes.id_key, other: g.key }
+        for i in 0..2 {
+            clear_stretch(mut l.stretches[0])
+            add_stretch_row(keys, b"", mut l.stretches[0], .Put(Node { id: "n$i", props: [Prop { name: "p", value: .Text(long_text("x", i * 400)) }] }))
+            l.stretches[0].lines = 1
+            add_text(mut l, mut g, b"", 1)?
+            assert l.p.puts == 1 - i && l.saved.nodes == i * 2
+        }
+        assert g.node("n0")? is .Some(_) && g.node("n1")? is .Some(_)
     }
 }
 
 test "links are written in parts that stay small, however long the lists are" {
     // The long lists are those of the nodes that the links lead to, or of those that they start at.
     for back in [true, false] {
-        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
             let g = open_sized("/g", Sizes { long_list: 1_000_000, page_bits: 8 })?
             defer g.close_quiet()
             assert first_link_bytes(g) == 16
@@ -292,17 +296,17 @@ test "a file read a few bytes at a time gives the same graph" {
     let nodes = "\u{FEFF}id,labels,x\r\né,T,\r\n\r\nb,,\"\"\"\n\""
     let links = "from,kind,to\né,k,b"
     for piece in 1..=9 {
-        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
             put_file("/j", json)?
             put_file("/n", nodes)?
             put_file("/l", links)?
             let a = Graph.open("/a")?
             defer a.close_quiet()
-            assert load_lines(mut a, "/j", LoadOptions {}, piece)? == Loaded { nodes: 2, links: 1 }
+            assert load_file(mut a, "/j", .Json, LoadOptions {}, piece)? == Loaded { nodes: 2, links: 1 }
             let b = Graph.open("/b")?
             defer b.close_quiet()
-            assert load_csv(mut b, "/n", true, LoadOptions {}, piece)? == Loaded { nodes: 2, links: 0 }
-            assert load_csv(mut b, "/l", false, LoadOptions {}, piece)? == Loaded { nodes: 0, links: 1 }
+            assert load_file(mut b, "/n", .Nodes, LoadOptions {}, piece)? == Loaded { nodes: 2, links: 0 }
+            assert load_file(mut b, "/l", .Links, LoadOptions {}, piece)? == Loaded { nodes: 0, links: 1 }
             for id in ["é", "b"] { assert a.node(id)? is .Some(_) && a.node(id)? == b.node(id)? }
             assert a.link("é", "k", "b")? is .Some(_) && b.link("é", "k", "b")? is .Some(_)
         }
@@ -316,7 +320,7 @@ priv fn long_text(of: str, bytes: u64) -> str {
 }
 
 test "the biggest node comes back from a file, and a bigger one is refused" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         // A list of as many small items as fit, each with as long a text as its type can have.
@@ -350,7 +354,7 @@ test "the biggest node comes back from a file, and a bigger one is refused" {
 }
 
 test "a node with very many properties comes back from CSV" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         let n = Node { id: "n" }
@@ -435,7 +439,7 @@ priv fn holds(mut g: Graph, nodes: [Node], links: [Link], csv: bool) -> bool nee
     ends == links.len * 2
 }
 
-priv fn there_and_back(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Random } fails { Error, LoadError } {
+priv fn there_and_back(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, LoadError } {
     let nodes: Vec<Node> = []
     let changes: Vec<Change> = []
     for id in odd() {
@@ -478,7 +482,7 @@ priv fn there_and_back(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Rand
 
 test "any graph comes back the same from JSON lines and from CSV" {
     let proof = verify.check(name: "there_and_back", seed: 20261223, trials: 100, shrink_replays: 300) { mut t =>
-        provide { std.sys.MemFs, std.sys.Random.Fixed } { (try there_and_back(mut t)).ok() == .Some(true) }
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } { (try there_and_back(mut t)).ok() == .Some(true) }
     }
     proof.assert_ok()
 }

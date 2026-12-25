@@ -1,0 +1,157 @@
+/// Looks for very many ids at once, on several cores.
+///
+/// The hash of an id says which group it's in. Two groups never have an id in common, so a thread can go through one of
+/// them without asking the others. It only touches its own part of all lists of ids, and most of that stays in its cache.
+namespace capillary
+
+priv const ID_GROUPS: u64 = 64
+
+/// An id on some line, as [[check_of]] says it, and what it's for: a node, or an end of a link.
+@derive(Copy)
+priv struct IdUse {
+    priv check: u32
+    /// The place of the node in its stretch. Or twice the place of the link, and one more for the node it leads to.
+    priv row: u32
+    /// Where the id of an end is, as in [[id_in_text]]. A node has its own in its record, and `len` is 0.
+    priv from: u32
+    priv len: u32
+}
+
+/// The nodes of a group that wait to be written, and what was found out about the ids in one text.
+priv struct IdGroup {
+    /// Where to find those that wait. Each slot is 0, or the hash and the place in `Pending.rows` plus one.
+    priv slots: Vec<u64> = []
+    priv count: u64 = 0
+    /// For every end of a link the number of its node, or [[WAITS]] and the place of a node that waits.
+    priv found: Vec<u64> = []
+    /// Nodes in the text that are in the store already, each with its number. And those that were waiting already: where
+    /// the older version is, and the newer one.
+    priv stored: Vec<(u32, u32)> = []
+    priv again: Vec<(u32, u32)> = []
+    /// Lists of ids that weren't in memory, and where each is.
+    priv lists: Vec<(u32, std.bytes.Bytes)> = []
+    priv list_at: Map<u32, u32> = Map.new()
+    /// The first id with an error, and which. That's twice its line in the text, and one more when a link leads to it.
+    priv wrong: Option<(u64, Error)> = .None
+}
+
+/// Says that the rest is a place in `Pending.rows`.
+priv const WAITS: u64 = 1 << 63
+
+/// Forgets the nodes that waited.
+priv fn empty_group(mut group: IdGroup) {
+    group.slots = []
+    group.count = 0
+}
+
+/// Goes through the ids of group `i` in all stretches of a text, in the order of the lines. `firsts` says for each stretch
+/// where its first node is in `Pending.rows`.
+priv fn find_ids(g: Graph, p: Pending, text: [u8], stretches: [Stretch], firsts: [u64], i: u64, mut group: IdGroup) needs { std.sys.Fs } {
+    group.found.clear()
+    group.stored.clear()
+    group.again.clear()
+    group.lists.clear()
+    group.list_at.clear()
+    group.wrong = .None
+    for k in 0..stretches.len {
+        let s: view Stretch = stretches[k]
+        for use in s.uses[i] {
+            let done = try { if use.len == 0 { find_row(g, p, mut group, use.check, firsts[k] + use.row.to_u64())? } else { find_end(g, p, mut group, use.check, id_in_text(text, s.ids, Span { from: use.from.to_u64(), to: (use.from + use.len).to_u64() }))? } }
+            if done is .Err(e) {
+                let line = if use.len == 0 { s.node_lines[use.row.to_u64()] } else { s.links[use.row.to_u64() / 2].line }
+                group.wrong = .Some(((s.before + line.to_u64()) * 2 + if use.len == 0 { 0 } else { use.row.to_u64() % 2 }, e))
+                return
+            }
+        }
+    }
+}
+
+/// Finds out whether the node at this place is a new one.
+priv fn find_row(g: Graph, p: Pending, mut group: IdGroup, check: u32, place: u64) needs { std.sys.Fs } fails { Error } {
+    if group.count * 2 >= group.slots.len() { grow_slots(mut group) }
+    let id = waiting_id(p, place)?
+    let at = slot_of(group.slots, p, check, id)?
+    let old = group.slots[at]
+    group.slots[at] = check.to_u64() << 32 | place + 1
+    if old != 0 { return group.again.push(((old & 0xffff_ffff).to_u32() - 1, place.to_u32())) }
+    group.count += 1
+    let number = stored_number(g, mut group, check, id)?
+    if number != 0 { group.stored.push((place.to_u32(), number)) }
+}
+
+/// Finds the node at the end of a link.
+@inline
+priv fn find_end(g: Graph, p: Pending, mut group: IdGroup, check: u32, id: [u8]) needs { std.sys.Fs } fails { Error } {
+    if group.count > 0 {
+        let slot = group.slots[slot_of(group.slots, p, check, id)?]
+        if slot != 0 { return group.found.push(WAITS | (slot & 0xffff_ffff) - 1) }
+    }
+    let number = stored_number(g, mut group, check, id)?
+    if number == 0 { fail .NoSuchNode { id: text_of(id)? } }
+    group.found.push(number.to_u64())
+}
+
+/// The slot of the node that waits and has this id, or the free one where it belongs.
+@inline
+priv fn slot_of(slots: [u64], p: Pending, check: u32, id: [u8]) -> u64 fails { Error } {
+    let last = slots.len - 1
+    // All ids of a group have the same lowest bits.
+    let at = check.to_u64() / ID_GROUPS & last
+    while slots[at] != 0 {
+        if slots[at] >> 32 == check.to_u64() && std.bytes.eq(waiting_id(p, (slots[at] & 0xffff_ffff) - 1)?, id) { return at }
+        at = (at + 1) & last
+    }
+    at
+}
+
+priv fn grow_slots(mut group: IdGroup) {
+    let slots = Vec.filled(std.num.max(group.slots.len() * 2, 64), 0u64)
+    let last = slots.len() - 1
+    for slot in group.slots {
+        if slot == 0 { continue }
+        let at = (slot >> 32) / ID_GROUPS & last
+        while slots[at] != 0 { at = (at + 1) & last }
+        slots[at] = slot
+    }
+    group.slots = move slots
+}
+
+/// The number that the node with this id has in the store, or 0.
+@inline
+priv fn stored_number(g: Graph, mut group: IdGroup, check: u32, id: [u8]) -> u32 needs { std.sys.Fs } fails { Error } {
+    if g.nodes.held_ids.is_empty() { return 0 }
+    let list = list_of(check, g.nodes.held_ids.len())
+    let held = g.nodes.held_ids[list.to_u64()].to_u64()
+    let number = if held > 0 { find_in_list(g.nodes.memory.plain[held].bytes.view_of(), check, id)? } else {
+        let at = read_list(g, mut group, list)?
+        find_in_list(group.lists[at].1.view_of(), check, id)?
+    }
+    if number != 0 && !is_node(g, NodeRef { number }) { fail damaged("id") }
+    number
+}
+
+/// The place of a list in `group.lists`, which is read when it isn't there.
+priv fn read_list(g: Graph, mut group: IdGroup, list: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    if group.list_at.lookup(list) is .Some(at) { return at.to_u64() }
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    set_number_key(mut range.from, 'h', list)
+    set_number_key(mut range.to, 'h', list)
+    range.to.push_byte(0)
+    let row = std.bytes.Bytes.new()
+    let n = each_record(g, move range, { k, v => try { row.push_bytes(unsealed(k, v, "id")?) } })?
+    if n == 0 { fail damaged("id") }
+    check_id_list(row.view_of())?
+    group.lists.push((list, move row))
+    group.list_at.insert(list, (group.lists.len() - 1).to_u32())
+    group.lists.len() - 1
+}
+
+/// Keeps the lists that were read, as long as there's room for them.
+priv fn keep_lists(mut g: Graph, mut group: IdGroup) {
+    for (list, bytes) in move std.mem.take(mut group.lists) {
+        // When there are few lists, several groups need the same one.
+        if g.nodes.held_ids[list.to_u64()] > 0 { continue }
+        let row = PlainRow { bytes: move bytes, of: .Ids(list) }
+        let _ = place_plain(mut g, move row, false)
+    }
+}

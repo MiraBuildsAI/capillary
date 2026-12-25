@@ -21,6 +21,9 @@ priv const MAX_WAITING: u64 = 4_000_000_000
 /// is removed and added again counts as two. The graph itself doesn't change before the write.
 priv struct Pending {
     priv nodes: std.SecureMap<str, NodeEdit>
+    /// The same for the nodes from a file, which [[IdGroup]] finds. When an id is there more than once, only the last of
+    /// them has numbers.
+    priv rows: Vec<NodeEdit> = []
     priv records: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Every number that was removed. Whatever links to one of them goes too.
     priv removed: Set<u32> = Set.new()
@@ -47,7 +50,16 @@ priv fn nothing_pending(g: Graph) -> Pending { Pending { nodes: std.SecureMap.wi
 
 /// About how much memory the waiting changes take. A node counts for more than it takes here, because
 /// it's written as several small records, and `kv` needs room for each.
-priv fn waiting_bytes(p: Pending) -> u64 { p.records.len() + p.props.len() + p.nodes.len() * 160 + p.links.len() * 16 }
+priv fn waiting_bytes(p: Pending) -> u64 { p.records.len() + p.props.len() + (p.nodes.len() + p.rows.len()) * 160 + p.links.len() * 16 }
+
+/// What becomes of each node that waits, and its id.
+priv fn node_edits(p: Pending) -> [NodeEdit] { if p.rows.is_empty() { p.nodes.values_view() } else { p.rows.view_of() } }
+
+priv fn edited_id(p: Pending, i: u64) -> [u8] fails { Error } { if p.rows.is_empty() { p.nodes.keys_view()[i] } else { waiting_id(p, i)? } }
+
+/// The id of the node at this place in `p.rows`.
+@inline
+priv fn waiting_id(p: Pending, place: u64) -> [u8] fails { Error } { node_id(p.records.view_range(p.rows[place].from, p.rows[place].to))? }
 
 /// The node as it will be, if it will be there.
 priv fn node_after(mut g: Graph, p: Pending, id: [u8]) -> Option<NodeRef> needs { std.sys.Fs } fails { Error } {

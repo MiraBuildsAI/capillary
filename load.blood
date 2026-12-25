@@ -39,9 +39,6 @@ namespace capillary
 /// stops a file that isn't made of lines from filling the memory.
 priv const MAX_LINE: u64 = 16 * MAX_RECORD
 
-/// How much of a file is read at a time.
-priv const PIECE: u64 = 65_536
-
 /// How many rows were read. A row that replaces an earlier one counts too.
 @derive(Eq, Show, Copy)
 pub struct Loaded { pub nodes: u64 = 0, pub links: u64 = 0 }
@@ -81,8 +78,20 @@ priv struct Loader {
     /// How many bytes were written.
     priv written: u64 = 0
     priv saved: Loaded = Loaded {}
-    priv row: LinkRow = LinkRow {}
+    /// How many lines were read.
+    priv lines: u64 = 0
+    /// How long a stretch is.
+    priv stretch: u64
+    priv stretches: Vec<Stretch> = []
+    priv groups: Vec<IdGroup> = []
 }
+
+/// How many stretches of a file are read together. Threads share them, but how many threads there are changes nothing here.
+priv const STRETCHES: u64 = 32
+
+/// How long a stretch is at most, and what part of the memory it may take.
+priv const MAX_STRETCH: u64 = 262_144
+priv const STRETCH_PART: u64 = 1024
 
 /// A link that was read straight from its line: where each name is there, and the properties in their stored form.
 priv struct LinkRow {
@@ -96,43 +105,47 @@ priv struct LinkRow {
 priv fn loader_for(g: Graph, options: LoadOptions) -> Loader {
     // Measured: a part takes four times as much as its bytes, because `kv` has it as it was given, for its log, with marks
     // for the log, and in its table in memory. Smaller parts are far slower. More rows that wait cost nearly nothing.
-    Loader { p: nothing_pending(g), most: std.num.clamp(options.memory / 9 * 2, 1, MAX_WAITING), link_bytes: first_link_bytes(g) }
+    let l = Loader {
+        p: nothing_pending(g)
+        most: std.num.clamp(options.memory / 9 * 2, 1, MAX_WAITING)
+        link_bytes: first_link_bytes(g)
+        stretch: std.num.clamp(options.memory / STRETCH_PART, 1, MAX_STRETCH)
+    }
+    for _ in 0..STRETCHES { l.stretches.push(Stretch {}) }
+    for _ in 0..ID_GROUPS { l.groups.push(IdGroup {}) }
+    l
 }
 
 priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { LoadError { line, cause: move cause, saved: l.saved } }
 
-/// Adds the row on this line. If it's refused, the rows before it are still written.
-priv fn add_row(mut l: Loader, mut g: Graph, change: Change, line: u64) needs { std.sys.Fs } fails { LoadError } {
-    if change is .Connect(_) { l.before_link(mut g)? }
-    try { stage(mut g, mut l.p, change)? } catch { e => fail l.refuse(mut g, line, e)? }
+/// Adds the rows in the first `n` stretches to those that wait, and writes them when they are enough. When one is refused,
+/// the rows before it are still written.
+priv fn add_text(mut l: Loader, mut g: Graph, text: [u8], n: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } {
+    let stretches = std.mem.take(mut l.stretches)
+    let groups = std.mem.take(mut l.groups)
+    let refused = add_stretches(mut g, mut l.p, text, mut stretches.items.slice_mut(0, n), mut groups)
+    let before = l.lines
+    for s in stretches.view_of()[..n] { l.lines += s.lines }
+    l.stretches = move stretches
+    l.groups = move groups
+    if refused is .Some((line, e)) { fail l.refuse(mut g, before + line + 1, e)? }
     if waiting_bytes(l.p) >= l.most { l.write(mut g)? }
 }
 
-/// The same for the link in `l.row`, which was read from this text.
-priv fn add_link_row(mut l: Loader, mut g: Graph, text: [u8], line: u64) needs { std.sys.Fs } fails { LoadError } {
-    l.before_link(mut g)?
-    let row: view LinkRow = l.row
-    try { stage_link(mut g, mut l.p, text[row.from.from..row.from.to], text[row.kind.from..row.kind.to], text[row.to.from..row.to.to], row.number, row.props.view_of())? } catch { e => fail l.refuse(mut g, line, e)? }
-    if waiting_bytes(l.p) >= l.most { l.write(mut g)? }
-}
-
-/// Finding a node among those that wait is slower than among those in the graph, so it pays to write many of them before
-/// the links that need them.
-priv fn Loader.before_link(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } { if l.p.links.is_empty() && waiting_bytes(l.p) >= l.most / 8 { l.write(mut g)? } }
-
-priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
+priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } {
+    for group in mut l.groups { empty_group(mut group) }
     try { l.written += write_parts(mut g, mut l.p, l.most, mut l.link_bytes, mut l.saved)? } catch { e => fail l.stop(0, e) }
     l.p = nothing_pending(g)
 }
 
 /// Writes what still waits.
-priv fn Loader.finish(mut l: Loader, mut g: Graph) needs { std.sys.Fs } fails { LoadError } {
+priv fn Loader.finish(mut l: Loader, mut g: Graph) needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } {
     l.write(mut g)?
     tidy(mut g, l.written)
 }
 
 /// Writes the rows before a line that is refused.
-priv fn Loader.refuse(mut l: Loader, mut g: Graph, line: u64, move cause: Error) -> LoadError needs { std.sys.Fs } fails { LoadError } {
+priv fn Loader.refuse(mut l: Loader, mut g: Graph, line: u64, move cause: Error) -> LoadError needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } {
     l.finish(mut g)?
     l.stop(line, move cause)
 }
@@ -151,38 +164,82 @@ priv fn skip_mark(data: [u8]) -> u64 { csv.bom_len(data) }
 
 /// Loads nodes and links from a JSON lines file. Empty lines are skipped. [[LoadError]] says what is in
 /// the graph when it fails, and what can go wrong afterwards.
-pub fn Graph.load_json(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_lines(mut g, path, options, PIECE)? }
+pub fn Graph.load_json(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } { load_file(mut g, path, .Json, options, 0)? }
 
-priv fn load_lines(mut g: Graph, path: str, options: LoadOptions, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+@derive(Copy, Eq)
+priv enum FileKind { Json, Nodes, Links }
+
+/// Loads a file in stretches of this length, or as long as they usually are with 0.
+priv fn load_file(mut g: Graph, path: str, what: FileKind, options: LoadOptions, stretch: u64) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } {
     let l = loader_for(g, options)
+    if stretch > 0 { l.stretch = stretch }
     let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
     defer std.sys.Fs.close_quiet(move fd)
+    let keys = HashKeys { ids: g.nodes.id_key, other: g.key }
+    let columns: Vec<CsvColumn> = []
     let buf = std.bytes.Bytes.new()
-    let line: u64 = 1
-    // Everything before this was already searched for a line break.
-    let searched: u64 = 0
+    let is_start: bool = true
     loop {
-        let got = try { read_more(fd, path, mut buf, piece)? } catch { e => fail l.stop(0, e) }
-        let from: u64 = if line == 1 { skip_mark(buf.view_of()) } else { 0 }
+        // More every time, for a line that's longer than all stretches.
+        let bytes = buf.len() + std.num.clamp(buf.len(), l.stretch * STRETCHES, MAX_STRETCH * STRETCHES)
+        let is_end = try { fill_up(fd, path, mut buf, bytes)? } catch { e => fail l.stop(0, e) }
+        let text = buf.view_of()
+        let from: u64 = if is_start { skip_mark(text) } else { 0 }
+        is_start = false
+        if what != .Json { from = l.read_names(text, from, is_end, what, mut columns)? }
         loop {
-            let end = std.bytes.find_byte(buf.view_of(), std.num.max(from, searched), buf.len(), '\n')
-            // The last line may have no line break after it.
-            if end == buf.len() && (got > 0 || from == end) { break }
-            let text = buf.view_range(from, end)
-            if read_link_row(text, mut l.row) { add_link_row(mut l, mut g, text, line)? } else {
-                let row = try { json_row(text)? } catch { e => fail l.refuse(mut g, line, e)? }
-                if row is .Some(change) { add_row(mut l, mut g, change, line)? }
+            let n: u64 = 0
+            while n < STRETCHES {
+                let to = cut_at(text, from, l.stretch, what, is_end)
+                if to == from { break }
+                l.stretches[n].from = from
+                l.stretches[n].to = to
+                from = to
+                n += 1
             }
-            line += 1
-            from = if end < buf.len() { end + 1 } else { end }
+            if n == 0 { break }
+            let stretches = std.mem.take(mut l.stretches)
+            std.tasks.par_for_chunks_mut(mut stretches.items.slice_mut(0, n), 1) { _, mut one => if what == .Json { read_stretch(keys, text, mut one[0]) } else { read_csv_stretch(keys, text, columns, what == .Nodes, mut one[0]) } }
+            l.stretches = move stretches
+            add_text(mut l, mut g, text, n)?
         }
-        if got == 0 { break }
-        if line > 1 { buf.consume(from) }
-        searched = buf.len()
-        if searched > MAX_LINE { fail l.refuse(mut g, line, .BadRow { why: "the line is too long" })? }
+        if is_end { break }
+        buf.consume(from)
+        if buf.len() > MAX_LINE { fail l.refuse(mut g, l.lines + 1, .BadRow { why: if what == .Json { "the line is too long" } else { why_too_long(buf.view_of()) } })? }
     }
+    if what != .Json && columns.is_empty() { fail l.stop(1, .BadRow { why: "the file has no line with column names" }) }
     l.finish(mut g)?
     l.saved
+}
+
+/// Reads until there are so many bytes, or up to the end of the file. Returns whether that's reached.
+priv fn fill_up(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes, bytes: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    while into.len() < bytes { if read_more(fd, path, mut into, bytes - into.len())? == 0 { return true } }
+    false
+}
+
+/// Where a stretch ends that starts here: after the first line that is as far away as `stretch`, or else after the last
+/// whole one. That's `from` when there's none.
+priv fn cut_at(text: [u8], from: u64, stretch: u64, what: FileKind, is_end: bool) -> u64 {
+    if from == text.len { return from }
+    let last = std.num.min(from + stretch, text.len) - 1
+    if what != .Json {
+        let is_open: bool = count_quotes(text[from..last]) % 2 == 1
+        let end = row_end(text, last, mut is_open)
+        if end > 0 || is_end { return if end > 0 { end } else { text.len } }
+        is_open = false
+        let at = from
+        loop {
+            let next = row_end(text[..last], at, mut is_open)
+            if next == 0 { return at }
+            at = next
+        }
+    }
+    let end = std.bytes.find_byte(text, last, text.len, '\n')
+    if end < text.len { return end + 1 }
+    // The last line may have no line break after it.
+    if is_end { return text.len }
+    if std.bytes.rfind_byte(text[from..last], '\n') is .Some(at) { from + at + 1 } else { from }
 }
 
 // The fields that a JSON row can have, a bit for each.
@@ -513,46 +570,72 @@ priv enum CsvColumn { Id, Labels, From, Kind, To, Number, Prop { name: str, kind
 ///
 /// An empty cell means the node doesn't have that property. Write `""` for an empty text. When it fails,
 /// it's as with `Graph.load_json`.
-pub fn Graph.load_nodes(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, true, options, PIECE)? }
+pub fn Graph.load_nodes(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } { load_file(mut g, path, .Nodes, options, 0)? }
 
 /// Loads links from a CSV file with the columns `from`, `kind` and `to`. A column `number` is about [[Link.number]],
 /// and an empty cell there means 0. When it fails, it's as with `Graph.load_json`.
-pub fn Graph.load_links(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs } fails { LoadError } { load_csv(mut g, path, false, options, PIECE)? }
+pub fn Graph.load_links(mut g: Graph, path: str, options: LoadOptions = LoadOptions {}) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } { load_file(mut g, path, .Links, options, 0)? }
 
-priv fn load_csv(mut g: Graph, path: str, nodes: bool, options: LoadOptions, piece: u64) -> Loaded needs { std.sys.Fs } fails { LoadError } {
-    let l = loader_for(g, options)
-    let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
-    defer std.sys.Fs.close_quiet(move fd)
-    let rows = csv.StreamReader.new(csv.Options { strict_quotes: true, max_field_bytes: MAX_LINE, max_fields_per_row: MAX_RECORD })
+priv fn csv_options() -> csv.Options { csv.Options { strict_quotes: true, max_field_bytes: MAX_LINE, max_fields_per_row: MAX_RECORD } }
+
+/// Reads the first line that isn't empty, unless it was read already. Returns where the next one starts.
+priv fn Loader.read_names(mut l: Loader, text: [u8], from: u64, is_end: bool, what: FileKind, mut columns: Vec<CsvColumn>) -> u64 fails { LoadError } {
+    let at = from
     let spans: Vec<csv.FieldSpan> = []
-    let columns: Vec<CsvColumn> = []
-    let fresh = std.bytes.Bytes.new()
-    let started: bool = false
-    loop {
-        let got = try { read_more(fd, path, mut fresh, piece)? } catch { e => fail l.stop(0, e) }
-        // The mark at the start is three bytes, and the first read could stop inside it.
-        if !started && fresh.len() < 3 && got > 0 { continue }
-        rows.feed(fresh.view_of()[(if started { 0 } else { skip_mark(fresh.view_of()) })..fresh.len()])
-        started = true
-        fresh.clear()
-        if got == 0 { rows.finish() }
-        loop {
-            let line = rows.line()
-            let step = try { rows.next_row(mut spans)? } catch { e => fail l.refuse(mut g, csv_line(e), .BadRow { why: csv_why(e) })? }
-            if !(step is .Row { .. }) { break }
-            if spans.is_empty() { continue }
-            if columns.is_empty() {
-                columns = try { read_header(rows.buffer(), spans, nodes)? } catch { e => fail l.stop(line, e) }
-                continue
-            }
-            let change = try { csv_change(rows.buffer(), spans, columns, nodes)? } catch { e => fail l.refuse(mut g, line, e)? }
-            add_row(mut l, mut g, change, line)?
-        }
-        if got == 0 { break }
+    while columns.is_empty() {
+        let to = cut_at(text, at, 1, what, is_end)
+        if to == at { break }
+        let rows = csv.Cursor.new(at, l.lines + 1)
+        try { let _ = rows.next_row(text[..to], csv_options(), mut spans)? } catch { e => fail l.stop(csv_line(e), .BadRow { why: csv_why(e) }) }
+        if !spans.is_empty() { columns = try { read_header(text, spans, what == .Nodes)? } catch { e => fail l.stop(l.lines + 1, e) } }
+        l.lines = rows.line - 1
+        at = to
     }
-    if columns.is_empty() { fail l.stop(1, .BadRow { why: "the file has no line with column names" }) }
-    l.finish(mut g)?
-    l.saved
+    at
+}
+
+/// Reads the lines of a stretch from a CSV file.
+priv fn read_csv_stretch(keys: HashKeys, text: [u8], columns: [CsvColumn], nodes: bool, mut s: Stretch) {
+    clear_stretch(mut s)
+    let rows = csv.Cursor.new(s.from, 1)
+    let spans: Vec<csv.FieldSpan> = []
+    while s.wrong is .None {
+        s.lines = rows.line - 1
+        match (try rows.next_row(text[..s.to], csv_options(), mut spans)) {
+            .Ok(.Some(_)) => if !spans.is_empty() {
+                match (try csv_change(text, spans, columns, nodes)) {
+                    .Ok(change) => add_stretch_row(keys, text, mut s, change)
+                    .Err(e) => s.wrong = .Some((s.lines.to_u32(), e))
+                }
+            }
+            .Ok(.None) => return
+            .Err(e) => s.wrong = .Some(((csv_line(e) - 1).to_u32(), .BadRow { why: csv_why(e) }))
+        }
+    }
+}
+
+priv fn count_quotes(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { n += if b == '"' { 1 } else { 0 } }
+    n
+}
+
+/// Where the first line ends that isn't over at `from`, or 0. `is_open` says whether that's inside quotes.
+priv fn row_end(text: [u8], from: u64, mut is_open: bool) -> u64 {
+    for i in from..text.len {
+        let b = text[i]
+        if b == '"' { is_open = !is_open } else if !is_open && (b == '\n' || b == '\r' && i + 1 < text.len && text[i + 1] != '\n') { return i + 1 }
+    }
+    0
+}
+
+/// What's wrong with a line that doesn't seem to end.
+priv fn why_too_long(text: [u8]) -> str {
+    let spans: Vec<csv.FieldSpan> = []
+    match (try csv.parse_row(text, 0, csv_options(), 1, mut spans)) {
+        .Err(.UnclosedQuote { .. }) | .Ok(_) => "the line is too long"
+        .Err(e) => csv_why(e)
+    }
 }
 
 priv fn csv_line(e: csv.Error) -> u64 {
