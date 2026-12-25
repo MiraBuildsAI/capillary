@@ -41,11 +41,14 @@ priv struct Builder {
     priv waiting: u64
     /// How many properties and pairs of them there are in the options for indexes.
     priv options: u64
+    /// How many blocks and rows this write may still make again because of older changes.
+    priv back: u64
     priv work: ListWork
 }
 
-/// A page as it will be after a write. When it's `built`, its blocks are other ones than before.
-priv struct NewPage { priv number: u64, priv page: Page, priv is_built: bool = false }
+/// A page as it will be after a write. All of its blocks are other ones than before when it's `built`, or only these parts.
+/// It's `placed` when its new nodes are in it.
+priv struct NewPage { priv number: u64, priv page: Page, priv is_built: bool = false, priv is_placed: bool = false, priv parts: Vec<u64> = [] }
 
 priv fn builder_for(mut g: Graph, p: Pending) -> Builder {
     Builder {
@@ -58,6 +61,7 @@ priv fn builder_for(mut g: Graph, p: Pending) -> Builder {
         cut_records: g.nodes.links.records
         waiting: g.nodes.indexes.waiting.len()
         options: option_count(g.nodes.indexes.options, g.nodes.indexes.unfinished)
+        back: 1 + (p.nodes.len() + p.links.len()) / g.sizes.back_changes
         entries: std.mem.replace(mut g.nodes.edits, no_edits(g.key))
         work: std.mem.replace(mut g.nodes.work, list_work(g.key))
         page_writer: page_writer(g.key)
@@ -144,11 +148,12 @@ priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs }
     }
     b.count += (p.next_node - g.next_node).to_u64()
     for number in p.removed.items_view() {
-        let (page, at) = page_of(g.sizes, NodeRef { number })
+        let node = NodeRef { number }
+        let (page, at) = page_of(g.sizes, node)
         let i = open_page(mut b, g, page)
         set_bit(mut b.pages[i].page.gone, at)
         b.pages[i].page.lost += 1
-        b.pages[i].page.stale += 1
+        if is_in_block(mut g, node)? { note_stale(mut b.pages[i].page, g.sizes, at) }
         b.count -= 1
     }
     let news: Vec<NewNode> = []
@@ -215,8 +220,8 @@ priv fn open_page(mut b: Builder, g: Graph, number: u64) -> u64 {
     b.pages.len() - 1
 }
 
-/// Puts new versions of nodes into their pages. When that's a good part of a page, its blocks are made again.
-/// Otherwise each gets a record of its own.
+/// Puts new versions of nodes into their pages. When that's a good part of a page, its blocks are made again. When only
+/// one of the blocks has many changes, also from before, that one is. Otherwise each node gets a record of its own.
 priv fn place_nodes(mut g: Graph, mut b: Builder, p: Pending, news: [NewNode]) needs { std.sys.Fs } fails { Error } {
     let from: u64 = 0
     while from < news.len {
@@ -225,26 +230,70 @@ priv fn place_nodes(mut g: Graph, mut b: Builder, p: Pending, news: [NewNode]) n
         while to < news.len && page_of(g.sizes, NodeRef { number: news[to].number }).0 == page { to += 1 }
         let i = open_page(mut b, g, page)
         let nodes = given_out(g.sizes, page, b.next_node) - b.pages[i].page.lost.to_u64()
-        if (to - from) * g.sizes.direct >= nodes { build_page(mut g, mut b, i, p, news[from..to])? } else {
-            for new in news[from..to] {
-                set_number_key(mut b.key, 'n', new.number)
-                put_sealed(mut b, p.records.view_range(new.from, new.to))
-                let (_, at) = page_of(g.sizes, NodeRef { number: new.number })
-                set_bit(mut b.pages[i].page.changed, at)
-                b.pages[i].page.changes += 1
-                b.changed += 1
+        if (to - from) * g.sizes.direct >= nodes { build_page(mut g, mut b, i, p, news[from..to], 0, page_size(g.sizes), g.sizes.back_bytes)? } else { place_in_page(mut g, mut b, i, p, news[from..to])? }
+        b.pages[i].is_placed = true
+        from = to
+    }
+    // The others only lost nodes.
+    for i in 0..b.pages.len() {
+        if b.pages[i].is_placed { continue }
+        let lost = b.pages[i].page.lost.to_u64()
+        if lost < given_out(g.sizes, b.pages[i].number, b.next_node) {
+            if !b.pages[i].page.stale.is_empty() { place_in_page(mut g, mut b, i, p, [])? }
+            continue
+        }
+        // Nothing is left of a page without nodes.
+        build_page(mut g, mut b, i, p, [], 0, 0, 0)?
+        if lost == page_size(g.sizes) { b.pages[i].page.gone = [] }
+    }
+}
+
+/// The same for the page at place `i` in `b.pages`, when these are few of its nodes.
+priv fn place_in_page(mut g: Graph, mut b: Builder, i: u64, p: Pending, news: [NewNode]) needs { std.sys.Fs } fails { Error } {
+    let size = page_size(g.sizes) / b.pages[i].page.cut.to_u64()
+    let first = (b.pages[i].number << g.sizes.page_bits) + 1
+    let made: Vec<NewBlock> = []
+    let from: u64 = 0
+    for part in 0..b.pages[i].page.cut.to_u64() {
+        let to = from
+        while to < news.len && (news[to].number.to_u64() - first) / size == part { to += 1 }
+        if made.len() < b.back && is_part_due(b, g, i, part, to - from) {
+            // With a single block there's nothing to gain from making only that one.
+            if b.pages[i].page.cut == 1 || !make_block(mut g, mut b, i, p, part, news[from..to], mut made)? {
+                b.back -= 1
+                return build_page(mut g, mut b, i, p, news, part * size, (part + 1) * size, g.sizes.back_once)?
             }
         }
         from = to
     }
-    // Nothing is left of a page without nodes.
-    for i in 0..b.pages.len() {
-        let lost = b.pages[i].page.lost.to_u64()
-        if b.pages[i].is_built || lost < given_out(g.sizes, b.pages[i].number, b.next_node) { continue }
-        build_page(mut g, mut b, i, p, [])?
-        if lost == page_size(g.sizes) { b.pages[i].page.gone = [] }
+    b.back -= made.len()
+    from = 0
+    for new in news {
+        let at = new.number.to_u64() - first
+        while from < made.len() && made[from].part < at / size { from += 1 }
+        if from < made.len() && made[from].part == at / size { continue }
+        set_number_key(mut b.key, 'n', new.number)
+        put_sealed(mut b, p.records.view_range(new.from, new.to))
+        set_bit(mut b.pages[i].page.changed, at)
+        b.pages[i].page.changes += 1
+        b.changed += 1
     }
+    for new in made { put_block(mut b, g, i, new) }
 }
+
+/// Whether so many nodes of a block changed or went away, `news` of them now, that it's best to make it again.
+priv fn is_part_due(b: Builder, g: Graph, i: u64, part: u64, news: u64) -> bool {
+    let p: view Page = b.pages[i].page
+    let size = page_size(g.sizes) / p.cut.to_u64()
+    let (from, to) = (part * size, std.num.min((part + 1) * size, given_out(g.sizes, b.pages[i].number, b.next_node)))
+    if from >= to || g.sizes.back == 0 { return false }
+    let stale: u64 = if p.stale.is_empty() { 0 } else { p.stale[part].to_u64() }
+    let changes = bits_in(p.changed, from, to) + news + stale
+    changes * g.sizes.back >= to - from - bits_in(p.gone, from, to) + stale && (p.cut == 1 || changes * g.sizes.back >= FEW_THERE)
+}
+
+/// Changing fewer nodes or lists than one in so many never makes it worth to write all that's together with them again.
+priv const FEW_THERE: u64 = 8
 
 /// Adds what is special about each page, when that changed.
 priv fn add_pages(mut b: Builder, g: Graph) {
@@ -342,7 +391,7 @@ priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     for _ in n.held_ids.len()..b.id_lists { n.held_ids.push(0) }
     for new in move b.pages {
         for _ in n.pages.len()..=new.number { n.pages.push(Page {}) }
-        if new.is_built { drop_blocks(mut n, s, new.number) }
+        if new.is_built { drop_blocks(mut n, s, new.number) } else { for part in new.parts { drop_block(mut n, s, new.number, part) } }
         new.page.held = std.mem.take(mut n.pages[new.number].held)
         n.pages[new.number] = std.mem.replace(mut new.page, Page {})
     }
@@ -382,10 +431,10 @@ priv fn put_back(mut g: Graph, most: u64) -> bool needs { std.sys.Fs } fails { E
 /// The part of [[put_back]] that is about nodes.
 priv fn put_nodes_back(mut g: Graph, mut b: Builder, p: Pending, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
     for page in 0..g.nodes.pages.len() {
-        if g.nodes.pages[page].changes == 0 && g.nodes.pages[page].stale == 0 || g.nodes.pages[page].lost.to_u64() == page_size(g.sizes) { continue }
+        if g.nodes.pages[page].changes == 0 && g.nodes.pages[page].stale.is_empty() || g.nodes.pages[page].lost.to_u64() == page_size(g.sizes) { continue }
         if b.pages.len() == most || b.batch.byte_len() > g.sizes.back_bytes { return true }
         let i = open_page(mut b, g, page)
-        build_page(mut g, mut b, i, p, [])?
+        build_page(mut g, mut b, i, p, [], 0, page_size(g.sizes), g.sizes.back_bytes)?
         if b.pages[i].page.changes > 0 { return true }
     }
     false

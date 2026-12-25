@@ -17,14 +17,25 @@ priv struct PageWriter {
 priv fn page_writer(key: std.crypto.SipKey) -> PageWriter { PageWriter { block: BlockWriter { key } } }
 
 /// Makes all blocks of the page at place `i` in `b.pages` again, with these new nodes in it. The nodes that changed
-/// before are put into them too, as many as fit in memory. Whatever isn't needed anymore is deleted.
-priv fn build_page(mut g: Graph, mut b: Builder, i: u64, p: Pending, news: [NewNode]) needs { std.sys.Fs } fails { Error } {
+/// before in the slots from `from` up to `to` are put into them too, until those are about `most` bytes long. Whatever isn't
+/// needed anymore is deleted.
+priv fn build_page(mut g: Graph, mut b: Builder, i: u64, p: Pending, news: [NewNode], from: u64, to: u64, most: u64) needs { std.sys.Fs } fails { Error } {
     let page = b.pages[i].number
     let w = std.mem.replace(mut b.page_writer, page_writer(g.key))
     w.src.clear()
     w.entries.clear()
     let records = Records {}
-    let taken = if b.pages[i].page.changes > 0 { take_changed(mut g, mut b, i, mut records)? } else { [] }
+    let taken = read_own_nodes(mut g, b, i, from, to, most, mut records)?
+    add_places(mut g, mut b, mut w, i, p, news, taken, records, 0, page_size(g.sizes))?
+    forget_own_nodes(mut b, g, i, taken)
+    write_blocks(g, mut b, mut w, i)?
+    b.page_writer = move w
+}
+
+/// Adds the nodes from the slots `from` up to `to` of a page to `w`: new ones, those of `taken` that have these records,
+/// and the rest from the blocks where they are now. The slots count from `from`.
+priv fn add_places(mut g: Graph, mut b: Builder, mut w: PageWriter, i: u64, p: Pending, news: [NewNode], taken: [NodeRef], records: Records, from: u64, to: u64) needs { std.sys.Fs } fails { Error } {
+    let page = b.pages[i].number
     let old = page < g.nodes.pages.len()
     let part = if old { page_size(g.sizes) / g.nodes.pages[page].cut.to_u64() } else { 1 }
     let stored = given_out(g.sizes, page, g.next_node)
@@ -32,13 +43,13 @@ priv fn build_page(mut g: Graph, mut b: Builder, i: u64, p: Pending, news: [NewN
     // The block whose strips are picked, plus one.
     let picked: u64 = 0
     let (k, used): (u64, u64) = (0, 0)
-    for at in 0..given_out(g.sizes, page, b.next_node) {
+    for at in from..std.num.min(to, given_out(g.sizes, page, b.next_node)) {
         let node = NodeRef { number: ((page << g.sizes.page_bits) + at + 1).to_u32() }
         if k < news.len && news[k].number == node.number {
-            add_to_page(mut b, mut w, g.sizes, at, node, p.records.view_range(news[k].from, news[k].to))?
+            add_to_page(mut b, mut w, g.sizes, at - from, node, p.records.view_range(news[k].from, news[k].to))?
             k += 1
-        } else if used < taken.len() && taken[used] == node {
-            add_to_page(mut b, mut w, g.sizes, at, node, record(records, used))?
+        } else if used < taken.len && taken[used] == node {
+            add_to_page(mut b, mut w, g.sizes, at - from, node, record(records, used))?
             used += 1
         } else if !is_gone(b.pages[i].page, at) && !bit_in(b.pages[i].page.changed, at) {
             if at >= stored { fail damaged("node") }
@@ -48,31 +59,95 @@ priv fn build_page(mut g: Graph, mut b: Builder, i: u64, p: Pending, news: [NewN
                 pick_strips(row.bytes.view_of(), row.block, whole_node(), mut picks)?
                 picked = at / part + 1
             }
-            let from = w.src.len()
+            let start = w.src.len()
             let is_big = push_slot(mut w.src, row.bytes.view_of(), row.block, whole_node(), picks, at % part)? == .OwnRecord
             // The big record itself stays where it is.
             if is_big { push_sized(mut w.src, id_at(row.bytes.view_of(), row.block, at % part)?) }
-            w.entries.push(InBlock { slot: at.to_u32(), from: from.to_u32(), to: w.src.len().to_u32(), is_big })
+            w.entries.push(InBlock { slot: (at - from).to_u32(), from: start.to_u32(), to: w.src.len().to_u32(), is_big })
         }
     }
-    write_blocks(g, mut b, mut w, i)?
-    b.page_writer = move w
 }
 
-/// Reads the nodes of a page that changed and stay as they are now, and deletes their records. When those are very
-/// long, it's only the first of them. Returns which ones it took.
-priv fn take_changed(mut g: Graph, mut b: Builder, i: u64, mut records: Records) -> Vec<NodeRef> needs { std.sys.Fs } fails { Error } {
-    let nodes: Vec<NodeRef> = []
-    for at in 0..page_size(g.sizes) { if bit_in(b.pages[i].page.changed, at) { nodes.push(NodeRef { number: ((b.pages[i].number << g.sizes.page_bits) + at + 1).to_u32() }) } }
-    nodes.truncate(read_nodes(mut g, nodes, whole_node(), g.sizes.back_bytes, true, mut records)?)
+/// A block of a page that's made again, which nodes with a record of their own are in it now, and the records for what is
+/// too long for it.
+priv struct NewBlock { priv part: u64, priv bytes: std.bytes.Bytes, priv taken: Vec<NodeRef>, priv long: kv.WriteBatch }
+
+/// Makes one block of a page again, with these new nodes and all in it that changed before, and adds it to `made`. Returns
+/// false when the whole page has to be cut in another way. Nothing counts before [[put_block]].
+priv fn make_block(mut g: Graph, mut b: Builder, i: u64, p: Pending, part: u64, news: [NewNode], mut made: Vec<NewBlock>) -> bool needs { std.sys.Fs } fails { Error } {
+    let size = page_size(g.sizes) / b.pages[i].page.cut.to_u64()
+    let w = std.mem.replace(mut b.page_writer, page_writer(g.key))
+    w.src.clear()
+    w.entries.clear()
+    let records = Records {}
+    let taken = read_own_nodes(mut g, b, i, part * size, (part + 1) * size, g.sizes.back_once, mut records)?
+    // The records for long values wait here. When the block isn't used, others may be needed.
+    let batch = std.mem.replace(mut b.batch, kv.WriteBatch.new())
+    add_places(mut g, mut b, mut w, i, p, news, taken, records, part * size, (part + 1) * size)?
+    let new = NewBlock { part, bytes: std.bytes.Bytes.new(), taken, long: std.mem.replace(mut b.batch, batch) }
+    if !w.entries.is_empty() { push_block(mut w.block, w.src.view_of(), w.entries, mut new.bytes)? }
+    b.page_writer = move w
+    if size > 1 && new.bytes.len() > g.sizes.block_bytes * 2 { return false }
+    made.push(move new)
+    true
+}
+
+/// Writes a block from [[make_block]], and deletes the records that nodes in it had for themselves.
+priv fn put_block(mut b: Builder, g: Graph, i: u64, new: NewBlock) {
+    set_number_key(mut b.key, 'b', block_first(g.sizes, b.pages[i].number, b.pages[i].page.cut.to_u64(), new.part))
+    if new.bytes.is_empty() { b.batch.delete(b.key.view_of()) } else { put_sealed(mut b, new.bytes.view_of()) }
+    b.batch.append_batch(new.long)
+    forget_own_nodes(mut b, g, i, new.taken)
+    if !b.pages[i].page.stale.is_empty() {
+        b.pages[i].page.stale[new.part] = 0
+        if b.pages[i].page.stale.all({ n => n == 0 }) { b.pages[i].page.stale = [] }
+    }
+    b.pages[i].parts.push(new.part)
+}
+
+/// Reads the nodes in the slots `from` up to `to` of a page that changed before and stay as they are now. When their records
+/// are longer than `most` bytes, it's only the first of them. Returns which ones those are.
+priv fn read_own_nodes(mut g: Graph, b: Builder, i: u64, from: u64, to: u64, most: u64, mut records: Records) -> Vec<NodeRef> needs { std.sys.Fs } fails { Error } {
+    if b.pages[i].page.changes == 0 { return [] }
+    let first = (b.pages[i].number << g.sizes.page_bits) + 1
+    let nodes: Vec<NodeRef> = [NodeRef { number: (first + at).to_u32() } for at in from..to if bit_in(b.pages[i].page.changed, at)]
+    nodes.truncate(read_nodes(mut g, nodes, whole_node(), most, true, mut records)?)
+    nodes
+}
+
+/// Deletes the records that these nodes of a page have for themselves, because they're in a block again.
+priv fn forget_own_nodes(mut b: Builder, g: Graph, i: u64, nodes: [NodeRef]) {
     for node in nodes {
         set_number_key(mut b.key, 'n', node.number)
         b.batch.delete(b.key.view_of())
         clear_bit(mut b.pages[i].page.changed, page_of(g.sizes, node).1)
     }
-    b.pages[i].page.changes -= nodes.len().to_u32()
-    b.changed -= nodes.len()
-    nodes
+    b.pages[i].page.changes -= nodes.len.to_u32()
+    b.changed -= nodes.len
+    if b.pages[i].page.changes == 0 { b.pages[i].page.changed = [] }
+}
+
+/// Whether a block has a place for this node, maybe with an older version of it.
+priv fn is_in_block(mut g: Graph, node: NodeRef) -> bool needs { std.sys.Fs } fails { Error } {
+    if node.number >= g.next_node { return false }
+    let (page, at) = page_of(g.sizes, node)
+    if !is_changed(g, node) { return true }
+    let part = page_size(g.sizes) / g.nodes.pages[page].cut.to_u64()
+    if !has_block(mut g, page, at / part)? { return false }
+    let place = hold_block(mut g, page, at / part, false)?
+    let row: view HeldRow = g.nodes.memory.rows[place]
+    shape_at(row.bytes.view_of(), row.block, at % part) != NO_NODE
+}
+
+/// Whether there's a block for this part of a page. There isn't always one when all of its nodes have records of their own.
+priv fn has_block(mut g: Graph, page: u64, part: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let p: view Page = g.nodes.pages[page]
+    let size = page_size(g.sizes) / p.cut.to_u64()
+    for at in part * size..std.num.min((part + 1) * size, given_out(g.sizes, page, g.next_node)) { if !is_gone(p, at) && !bit_in(p.changed, at) { return true } }
+    let key = std.bytes.Bytes.new()
+    set_number_key(mut key, 'b', block_first(g.sizes, page, p.cut.to_u64(), part))
+    let found = std.bytes.Bytes.new()
+    fetch(mut g, key, mut found)?
 }
 
 /// Adds a node with a whole record. What is too long for a block gets a record of its own.
@@ -173,7 +248,6 @@ priv fn write_blocks(g: Graph, mut b: Builder, mut w: PageWriter, i: u64) fails 
         }
     }
     b.pages[i].page.cut = cut.to_u32()
-    b.pages[i].page.stale = 0
-    if b.pages[i].page.changes == 0 { b.pages[i].page.changed = [] }
+    b.pages[i].page.stale = []
     b.pages[i].is_built = true
 }

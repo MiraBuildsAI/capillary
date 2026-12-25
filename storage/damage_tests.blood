@@ -157,7 +157,7 @@ priv fn make_damaged(mut t: std.Tape, sizes: Sizes, sealed: bool) -> str needs {
     }
     if t.bool() { g.set_indexes(draw_options(mut t, ["age", "w", "d"]))? }
     // Every sort of record gets a turn.
-    let tag = if sealed { b"behnrxgoiOIjylpmLPMs"[t.pick(20)] } else { b"vcbehnrxlpmLPMskgoiOIjy"[t.pick(23)] }
+    let tag = if sealed { b"behnrxgoiOIjylpmLPMs"[t.pick(20)] } else { b"vzcbehnrxlpmLPMskgoiOIjy"[t.pick(24)] }
     let some: Vec<kv.Entry> = []
     for r in every_record(g)? { if r.key[0] == tag { some.push(r.clone()) } }
     if some.is_empty() { return "" }
@@ -238,9 +238,9 @@ test "a damaged record gives an error, and never a crash or a wrong answer" {
     assert noticed > trials / 3
 }
 
-/// A small graph with nodes 1 to 3 and kinds 1 and 2, with one record written over.
+/// A small graph with nodes 1 to 3 and kinds 1 and 2, with one record written over. Three of its lists changed, and wait.
 priv fn small_with(key: [u8], value: [u8]) needs { std.sys.Fs, std.sys.Random } fails { Error } {
-    let g = Graph.open("/g")?
+    let g = open_sized("/g", Sizes { back: 0 })?
     defer g.close_quiet()
     for id in ["a", "b", "c"] { g.put(id, "T")? }
     for to in ["a", "b", "c"] { g.connect("a", "k", to)? }
@@ -277,10 +277,14 @@ test "a number that wasn't given out, or twice, is found when the graph is opene
         ("c", [4, 3, 3, 0, 1, 4, 4, 0, 0])
         ("c", [4, 3, 3, 0, 1, 4, 3, 1, 0])
         ("c", [4, 3, 3, 0, 1, 4, 3, 0, 1])
-        ("c", [4, 3, 3, 0, 1, 0, 4, 3, 0])
-        ("c", [4, 3, 3, 0, 1, 0, 4, 3, 0, 0, 0])
-        // How the only page is cut, how many nodes left its blocks, and which numbers are gone.
-        ("e\0\0\0\0", [1, 1, 1, 0, 0, 0, 0, 0, 0, 0])
+        ("c", [4, 3, 3, 0, 1, 4, 3, 0])
+        ("c", [4, 3, 3, 0, 1, 4, 3, 0, 0, 0])
+        // How the only page is cut, whether nodes left its blocks and then how many did for each, and which numbers are gone.
+        ("e\0\0\0\0", [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0])
+        ("e\0\0\0\0", [1, 1])
+        ("e\0\0\0\0", [2, 1, 0, 0])
+        ("e\0\0\0\0", [2, 1, 1, 0])
+        ("e\0\0\0\0", [2, 2, 0, 0])
         ("e\0\0\0\0", [1, 0])
         ("e\0\0\0\0", [3, 0])
         ("e\0\0\0\0", [2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -311,7 +315,7 @@ test "a number that wasn't given out, or twice, is found when the graph is opene
     let wrong: Vec<(str, Vec<u8>)> = [
         // Right, but without its sum, or with the one for another key.
         ("c", [4, 3, 3, 0, 1, 4, 3, 0, 0])
-        ("c", sealed_as("e", [4, 3, 3, 0, 1, 0, 4, 3, 0, 0]))
+        ("c", sealed_as("e", [4, 3, 3, 0, 1, 4, 3, 0, 0]))
         // The number of a kind, and how many links there are.
         ("kkk", [0, 1])
         ("kkk", [1, 1])
@@ -330,11 +334,45 @@ test "a number that wasn't given out, or twice, is found when the graph is opene
             assert open_error("/g") is .Some(.Damaged { .. })
         }
     }
-    let right: Vec<(str, Vec<u8>)> = [("c", [4, 3, 3, 0, 1, 4, 3, 0, 0]), ("e\0\0\0\0", [2, 0]), ("e\0\0\0\0", [1, 1]), ("g\0\0\0\0\u{1}\0\0\0\0", [1])]
+    let right: Vec<(str, Vec<u8>)> = [("c", [4, 3, 3, 0, 1, 4, 3, 0, 0]), ("e\0\0\0\0", [2, 0]), ("g\0\0\0\0\u{1}\0\0\0\0", [1])]
     for (key, body) in right {
         provide { std.sys.MemFs, std.sys.Random.Fixed } {
             small_with(key, sealed_as(key, body))?
             assert open_error("/g") is .None
+        }
+    }
+}
+
+test "how many nodes left each block has to fit to which are gone" {
+    // Node 2 of 5 is gone, so it left the first of four blocks. Or something else is said about that.
+    let cases: Vec<(Vec<u8>, bool)> = [
+        ([4, 1, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], true)
+        // It never was in a block.
+        ([4, 0, 2, 0, 0, 0, 0, 0, 0, 0], true)
+        ([4, 1, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], false)
+        ([4, 1, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], false)
+        ([4, 1, 1, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], false)
+        ([4, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], false)
+        ([4, 1, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], false)
+        ([4, 1, 1, 0, 0, 0], false)
+        // Two of them, or one that wasn't given out.
+        ([4, 1, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0], false)
+        ([4, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], false)
+    ]
+    for (body, is_right) in cases {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let sizes = Sizes { page_bits: 3, block_bytes: 60, back: 0 }
+            {
+                let g = open_sized("/g", sizes)?
+                defer g.close_quiet()
+                g.apply_all([.Put(Node { id: "node $i", props: noted("one of several nodes, $i") }) for i in 0..5])?
+                g.apply(.Remove { id: "node 1" })?
+                assert g.nodes.pages[0].cut == 4 && g.nodes.pages[0].stale == [1u32, 0, 0, 0]
+                g.db.put("e\0\0\0\0", sealed_as("e\0\0\0\0", body))?
+            }
+            let opened = try open_sized("/g", sizes)
+            assert opened.is_ok() == is_right
+            if move opened is .Ok(g) { g.close_quiet() }
         }
     }
 }
@@ -753,7 +791,8 @@ test "a list in a list is refused before it can go deep" {
         push_sized(mut record, "p")
         for _ in 0..1_000_000 { record.push_bytes([LIST, 1]) }
         record.push_bytes([INT, 2])
-        let g = open_sized("/g", Sizes { direct: 0 })?
+        // Nothing goes into a block, so this is the only record of the node.
+        let g = open_sized("/g", Sizes { direct: 0, back: 0 })?
         defer g.close_quiet()
         for id in ["a", "b"] { g.put(id, "T")? }
         let key = row_key('n', 1)

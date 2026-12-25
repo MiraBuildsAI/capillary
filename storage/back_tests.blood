@@ -1,0 +1,186 @@
+/// How changed nodes and lists come back into their blocks by themselves, a few with each write.
+namespace capillary
+
+test "nothing stays behind of a block that was made for nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Four nodes in a page with two blocks. One in each changes.
+        let g = open_sized("/g", Sizes { page_bits: 2, block_bytes: 60, long_value: 50, big_node: 10_000, direct: 0, back: 0, back_changes: 1 })?
+        defer g.close_quiet()
+        for id in ["a", "b", "c", "d"] { g.apply(.Put(Node { id: id.clone(), props: noted("short enough for a block") }))? }
+        settle(mut g)?
+        assert g.nodes.pages[0].cut == 2 && g.nodes.changed == 0
+        let long = noted("a text that is too long for a block, so that it has a record of its own")
+        let many: Vec<Prop> = [Prop { name: "name$i", value: .Int(i.to_i64()) } for i in 0..30]
+        g.apply_all([.Put(Node { id: "a", props: long.clone() }), .Put(Node { id: "c", props: many.clone() })])?
+        // Now both blocks are due. The first is fine, and then the second gets so long that the whole page is made again. Only
+        // the nodes from the second one come back with that.
+        g.sizes.back = 4
+        g.apply_all([.Put(Node { id: "b" }), .Put(Node { id: "d", props: many.clone() })])?
+        assert g.nodes.pages[0].cut == 4 && g.nodes.changed == 1
+        assert faults_in(mut g)? == ""
+        assert g.node("a")? == .Some(Node { id: "a", props: long.clone() }) && g.node("c")? == .Some(Node { id: "c", props: many.clone() })
+        g.apply(.Remove { id: "a" })?
+        settle(mut g)?
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "very long nodes come back a few with each write" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", Sizes { direct: 0, back: 0 })?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "p$i", props: noted("$i".repeat(20_000)) }) for i in 0..30]
+        g.apply_all(changes)?
+        assert g.nodes.changed == 30
+        let before = picture_of(mut g)?
+        g.sizes.back = 4
+        let writes: u64 = 0
+        while g.nodes.changed > 7 {
+            let changed = g.nodes.changed
+            // Afterwards it's as it was, so nobody sees these two writes.
+            g.apply(.Put(Node { id: "p29" }))?
+            g.apply(changes[29])?
+            writes += 2
+            // The records are 20,000 or 40,000 bytes long, and a write stops once it has more than 64 KB of them.
+            assert g.nodes.changed < changed && g.nodes.changed + 8 >= changed
+            assert faults_in(mut g)? == "" && picture_of(mut g)? == before
+        }
+        assert writes >= 6
+    }
+}
+
+/// Changes node `i` of those from [[some_people]], or changes it back.
+priv fn other_text(i: u64, text: str) -> Change { .Put(Node { id: "p$i", labels: ["Person"], props: [Prop { name: "n", value: .Int(i.to_i64()) }, Prop { name: "text", value: .Text(text.clone()) }] }) }
+
+test "a block is made again when a quarter of its nodes changed or went away" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Ten pages of 16 nodes, each with one block.
+        let g = open_sized("/g", Sizes { direct: 0, ..small_pages(100_000) })?
+        defer g.close_quiet()
+        g.apply_all(some_people(160))?
+        assert g.nodes.changed == 0 && g.nodes.pages[0].cut == 1
+        for i in 0..3 {
+            g.apply(other_text(i, "x"))?
+            assert g.nodes.changed == i + 1
+        }
+        // The same one again isn't one more.
+        g.apply(other_text(2, "y"))?
+        assert g.nodes.changed == 3
+        // Another page has nothing to do with it.
+        g.apply(other_text(16, "x"))?
+        assert g.nodes.changed == 4
+        g.apply(other_text(3, "x"))?
+        assert g.nodes.changed == 1 && faults_in(mut g)? == ""
+        // Nodes that go, some of them after they changed.
+        for i in 32..35 {
+            if i == 33 { g.apply(other_text(i, "x"))? }
+            g.apply(.Remove { id: "p$i" })?
+            assert g.nodes.pages[2].stale == [(i - 31).to_u32()]
+        }
+        g.apply(.Remove { id: "p35" })?
+        assert g.nodes.pages[2].stale.is_empty() && g.nodes.changed == 1 && g.nodes.count == 156
+        assert faults_in(mut g)? == ""
+        // Both together.
+        g.apply_all([.Remove { id: "p48" }, .Remove { id: "p49" }])?
+        g.apply(other_text(50, "x"))?
+        assert g.nodes.changed == 2 && g.nodes.pages[3].stale == [2u32]
+        g.apply(other_text(51, "x"))?
+        assert g.nodes.changed == 1 && g.nodes.pages[3].stale.is_empty()
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "a write puts back only a few blocks and rows" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", Sizes { direct: 0, back: 0, ..small_pages(1_000_000) })?
+        defer g.close_quiet()
+        g.apply_all(some_people(160))?
+        g.apply_all(some_links(160))?
+        settle(mut g)?
+        assert g.nodes.changed == 0 && g.nodes.links.changed == 0
+        // Half of the nodes in each page change, and so do half of the lists.
+        for i in 0..160 { if i % 2 == 0 {
+            g.apply(other_text(i, "x"))?
+            g.apply(.Connect(Link { from: "p$i", kind: "k", to: "p$i" }))?
+        } }
+        let lists = g.nodes.links.changed
+        assert g.nodes.changed == 80 && lists >= 160
+        let before = picture_of(mut g)?
+        g.sizes.back = 4
+        // Ten changes, one for each page, may make two blocks. Each has nine of these nodes then.
+        g.apply_all([other_text(i * 16 + 1, "a text about number ${i * 16 + 1}, again") for i in 0..10])?
+        assert g.nodes.changed == 80 + 10 - 2 * 9
+        // One change of a node makes one.
+        g.apply(other_text(159, "a text about number 159, again"))?
+        assert g.nodes.changed == 90 - 2 * 9 + 1 - 10
+        // One link is in two lists, but only one row is made again.
+        g.apply(.Connect(Link { from: "p1", kind: "k", to: "p1" }))?
+        assert g.nodes.links.changed == lists + 2 - 9
+        assert faults_in(mut g)? == ""
+        for i in 0..10 { g.apply(other_text(i * 16 + 1, "a text about number ${i * 16 + 1}"))? }
+        g.apply(other_text(159, "a text about number 159"))?
+        g.apply(.Disconnect { from: "p1", kind: "k", to: "p1" })?
+        assert picture_of(mut g)? == before && faults_in(mut g)? == ""
+    }
+}
+
+/// Everything in the star is in a block, and then most of it changes without coming back.
+priv fn waiting_star(sizes: Sizes) -> Vec<Change> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized("/g", Sizes { direct: 0, back: 0, ..sizes.clone() })?
+    defer g.close_quiet()
+    g.apply_all(star())?
+    settle(mut g)?
+    let changes: Vec<Change> = [
+        .Put(Node { id: "p0", labels: ["Person"], props: noted("longer than what fits into a block") })
+        .Put(Node { id: "p2", props: [Prop { name: "p$i", value: .Text("eight $i") } for i in 0..5] })
+        .Put(Node { id: "p4", labels: ["Robot"] })
+        .Remove { id: "p6" }
+        .Connect(Link { from: "p1", kind: "k", to: "p2", props: noted("longer than what is kept twice") })
+        .Connect(Link { from: "p3", kind: "k", to: "p2" })
+        .Disconnect { from: "hub", kind: "k", to: "p1" }
+    ]
+    for c in changes { g.apply(c)? }
+    changes
+}
+
+test "power loss while nodes and lists come back leaves all of it or nothing" (seed: u64) {
+    let last: Vec<Change> = [
+        .Put(Node { id: "p1", props: noted("also longer than what fits") })
+        .Put(Node { id: "p5", labels: ["Robot"] })
+        .Connect(Link { from: "p4", kind: "k", to: "p2" })
+        .Connect(Link { from: "p5", kind: "k", to: "p3" })
+    ]
+    for back in [4u64, 8, 20] {
+        let sizes = Sizes { direct: 0, back, back_changes: 1 + seed % 3, page_bits: 3, ..few_links() }
+        let m = empty_model()
+        assert edit_model(mut m, star())
+        // It really puts something back.
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            assert edit_model(mut m, waiting_star(sizes)?)
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            let (nodes, lists) = (g.nodes.changed, g.nodes.links.changed)
+            g.apply_all(last)?
+            assert g.nodes.changed < nodes && g.nodes.links.changed < lists + 4
+            assert faults_in(mut g)? == ""
+        }
+        let before = picture(m)
+        assert edit_model(mut m, last)
+        let after = picture(m)
+        let (stopped, finished): (u64, u64) = (0, 0)
+        for at in 30..=90 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+                let _ = waiting_star(sizes)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let (done, wrong) = edit_star(last, "", before, sizes)
+                assert wrong == ""
+                std.sim.Disk.crash(seed * 100 + at)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let left = left_behind(sizes)?
+                assert left == after || !done && left == before
+                if done { finished += 1 } else { stopped += 1 }
+            }
+        }
+        assert stopped > 0 && finished > 0
+    }
+}

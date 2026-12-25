@@ -1,7 +1,7 @@
 /// Changes to lists of links. All the changes to one list are made together, so it's read and written once.
 ///
-/// When only some lists in a row change, each of them gets a row of its own. When it's a good part of them, the whole row is
-/// made again, which is what happens while loading.
+/// When only some lists in a row change, each of them gets a row of its own. When it's a good part of them, together with
+/// those that have one already, the whole row is made again, which is what happens while loading.
 ///
 /// In a long list only the pieces change that have to. One that grew too much is cut. At the end of a list new pieces are
 /// filled up, because higher numbers usually come last, and elsewhere they're left with some room. A piece that became
@@ -149,9 +149,6 @@ priv fn change_lists(mut g: Graph, mut b: Builder, p: Pending, back: bool, edits
     from
 }
 
-/// Changing fewer lists than one in so many never makes it worth to write a whole row again.
-priv const FEW_LISTS_THERE: u64 = 8
-
 /// Makes changes to the lists of the page at place `i` in `b.lists`.
 priv fn change_page_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edits: [Edit]) needs { std.sys.Fs } fails { Error } {
     let (table, page, cut) = (b.lists[i].table, b.lists[i].page, b.lists[i].cut)
@@ -168,7 +165,12 @@ priv fn change_page_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edit
             if edits[to].list != edits[to - 1].list { lists += 1 }
             to += 1
         }
-        if is_good_part(mut g, table, page, cut, part, lists)? {
+        let is_good = is_good_part(mut g, table, page, cut, part, lists)?
+        if !is_good && b.back > 0 && is_row_due(mut g, b, i, part, edits[from..to])? {
+            is_good = true
+            b.back -= 1
+        }
+        if is_good {
             if !change_part(mut g, mut b, p, i, part, edits[from..to])? {
                 // Everything about this page is done again then, and written over what was there until now.
                 b.counts.insert(kind, counts)
@@ -188,10 +190,24 @@ priv fn change_page_lists(mut g: Graph, mut b: Builder, p: Pending, i: u64, edit
 
 /// Whether these are so many of the lists in a row that it's best to write all of it again.
 priv fn is_good_part(mut g: Graph, table: u64, page: u64, cut: u64, part: u64, lists: u64) -> bool needs { std.sys.Fs } fails { Error } {
-    if lists * g.sizes.direct < FEW_LISTS_THERE { return false }
+    if lists * g.sizes.direct < FEW_THERE { return false }
     let (_, place) = find_lists(g.nodes.links, g.sizes, table, page)
     let held = hold_links(mut g, table, page, place, cut, part, true)?
     lists * g.sizes.direct >= g.nodes.memory.rows[held].list.lists
+}
+
+/// Whether so many lists of a row have rows of their own with these changes that it's best to put all of them back into it.
+/// That can only be when there's one more than before.
+priv fn is_row_due(mut g: Graph, b: Builder, i: u64, part: u64, edits: [Edit]) -> bool needs { std.sys.Fs } fails { Error } {
+    let (table, page, cut) = (b.lists[i].table, b.lists[i].page, b.lists[i].cut)
+    let size = page_size(g.sizes) / cut
+    let more: u64 = 0
+    for k in 0..edits.len { if (k == 0 || edits[k].list != edits[k - 1].list) && !bit_in(b.lists[i].changed, page_of(g.sizes, node_in(edits[k])).1) { more += 1 } }
+    let own = more + bits_in(b.lists[i].changed, part * size, (part + 1) * size)
+    if more == 0 || own * g.sizes.back < FEW_THERE { return false }
+    let (_, place) = find_lists(g.nodes.links, g.sizes, table, page)
+    let held = hold_links(mut g, table, page, place, cut, part, false)?
+    own * g.sizes.back >= g.nodes.memory.rows[held].list.lists
 }
 
 /// Changes one list, which gets a row of its own.

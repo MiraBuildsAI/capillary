@@ -4,14 +4,14 @@
 /// page, unless that would get too long. Then it's cut into two, four or more, which stand for equally many
 /// numbers each.
 ///
-/// A node that changes gets a record of its own, and its place in the block means nothing from then on. Now and
-/// then such nodes are put back into the blocks. [[put_back]] does that.
+/// A node that changes gets a record of its own, and its place in the block means nothing from then on. When there are
+/// enough of them, the write that brings one more makes the block again with all of them in it. [[place_nodes]] does that.
 ///
 /// What is special about a page is kept in memory, and in a record under the key `e page`:
 ///
 /// ```text
 /// cut       into how many blocks it's cut, or 0 when all of its numbers were given out and nobody is left
-/// stale     how many nodes were removed since the blocks were made
+/// stale     for each block, how many of the nodes in it were removed. It's only one 0 when that's none at all
 /// gone      one bit for each number that was given out and has no node, without the empty words at the end
 /// ```
 ///
@@ -20,7 +20,8 @@ namespace capillary
 
 priv struct Page {
     priv cut: u32 = 1
-    priv stale: u32 = 0
+    /// How many nodes in each block were removed since that was made. It's empty when that's none at all.
+    priv stale: Vec<u32> = []
     /// Which numbers have no node anymore, and how many those are. There are no bits when all of them are gone.
     priv gone: Vec<u64> = []
     priv lost: u32 = 0
@@ -63,7 +64,29 @@ priv fn set_bit(mut bits: Vec<u64>, i: u64) {
     bits[i / 64] = bits[i / 64] | 1u64 << i % 64
 }
 
+/// How many of these bits are 1.
+priv fn bits_in(bits: [u64], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i = from
+    while i < to && i / 64 < bits.len {
+        // Up to the end of this word, or of what was asked for.
+        let end = std.num.min((i / 64 + 1) * 64, to)
+        let word = bits[i / 64] >> i % 64
+        if end - i < 64 { word &= (1u64 << (end - i)) - 1 }
+        n += word.popcount()
+        i = end
+    }
+    n
+}
+
 priv fn clear_bit(mut bits: Vec<u64>, i: u64) { if i / 64 < bits.len() { bits[i / 64] = bits[i / 64] & ~(1u64 << i % 64) } }
+
+/// Notes that a node went away that is in a block.
+priv fn note_stale(mut p: Page, s: Sizes, at: u64) {
+    if p.stale.is_empty() { p.stale = Vec.filled(p.cut.to_u64(), 0u32) }
+    let part = at / (page_size(s) / p.cut.to_u64())
+    p.stale[part] = p.stale[part] + 1
+}
 
 /// How many numbers a page stands for.
 @inline
@@ -129,10 +152,13 @@ priv fn next_numbers(g: Graph, mut next: u64, max: u64, mut into: Vec<Hit>) -> u
 
 /// Adds the record of a page, or nothing when there's nothing special about it.
 priv fn push_page(mut out: std.bytes.Bytes, p: Page, size: u64) {
-    if p.cut == 1 && p.stale == 0 && p.lost == 0 { return }
+    if p.cut == 1 && p.stale.is_empty() && p.lost == 0 { return }
     if p.lost.to_u64() == size { return push_count(mut out, 0) }
     push_count(mut out, p.cut.to_u64())
-    push_count(mut out, p.stale.to_u64())
+    if p.stale.is_empty() { out.push_byte(0) } else {
+        out.push_byte(1)
+        for n in p.stale { push_count(mut out, n.to_u64()) }
+    }
     let words = p.gone.len()
     while words > 0 && p.gone[words - 1] == 0 { words -= 1 }
     for i in 0..words { out.push_u64_le(p.gone[i]) }
@@ -147,10 +173,18 @@ priv fn page_from(record: [u8], size: u64, given: u64) -> Page fails { Error } {
         if at != record.len || given != size { fail damaged("page") }
         return Page { lost: size.to_u32() }
     }
-    let stale = read_count(record, mut at)?
-    if cut.popcount() != 1 || cut > size || stale > size || (record.len - at) % 8 != 0 || record.len - at > (size + 63) / 64 * 8 { fail damaged("page") }
+    if cut.popcount() != 1 || cut > size { fail damaged("page") }
     p.cut = cut.to_u32()
-    p.stale = stale.to_u32()
+    let has_stale = read_count(record, mut at)?
+    if has_stale > 1 { fail damaged("page") }
+    let stale: u64 = 0
+    for _ in 0..cut * has_stale {
+        let n = read_count(record, mut at)?
+        if n > size / cut { fail damaged("page") }
+        stale += n
+        p.stale.push(n.to_u32())
+    }
+    if (stale > 0) != (has_stale == 1) || (record.len - at) % 8 != 0 || record.len - at > (size + 63) / 64 * 8 { fail damaged("page") }
     while at < record.len {
         let word = std.bytes.load_u64_le(record, at)
         p.gone.push(word)
@@ -158,6 +192,7 @@ priv fn page_from(record: [u8], size: u64, given: u64) -> Page fails { Error } {
         at += 8
     }
     for i in given..p.gone.len() * 64 { if bit_in(p.gone, i) { fail damaged("page") } }
-    if p.gone.len() > 0 && p.gone[p.gone.len() - 1] == 0 || p.lost.to_u64() == size || p.cut == 1 && p.stale == 0 && p.lost == 0 { fail damaged("page") }
+    if p.gone.len() > 0 && p.gone[p.gone.len() - 1] == 0 || p.lost.to_u64() == size || p.cut == 1 && p.lost == 0 { fail damaged("page") }
+    for i in 0..p.stale.len() { if p.stale[i].to_u64() > bits_in(p.gone, i * (size / cut), (i + 1) * (size / cut)) { fail damaged("page") } }
     p
 }
