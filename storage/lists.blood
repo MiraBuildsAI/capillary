@@ -79,8 +79,10 @@ priv fn scan_lists(g: Graph, kinds: [Option<KindRef>], back: bool, sweep: bool) 
 priv fn start_scan(mut s: ListScan, g: Graph, kinds: [Option<KindRef>], back: bool, sweep: bool) {
     s.back = back
     s.sweep = sweep
-    s.kinds = kinds_of(g, kinds)
-    s.tables = [table_place(g.nodes.links, table_of(kind, back)) for kind in s.kinds]
+    s.kinds.clear()
+    add_kinds(g, kinds, mut s.kinds)
+    s.tables.clear()
+    for kind in s.kinds { s.tables.push(table_place(g.nodes.links, table_of(kind, back))) }
     s.at = 0
     s.until = 0
     s.next = 0
@@ -90,18 +92,18 @@ priv fn start_scan(mut s: ListScan, g: Graph, kinds: [Option<KindRef>], back: bo
     s.is_part = false
 }
 
-/// The kinds that these stand for. A list with `.None` in it stands for all that there are.
-priv fn kinds_of(g: Graph, kinds: [Option<KindRef>]) -> Vec<KindRef> {
-    let out: Vec<KindRef> = []
+/// Adds the kinds that these stand for to an empty list. One with `.None` in it stands for all that there are.
+priv fn add_kinds(g: Graph, kinds: [Option<KindRef>], mut into: Vec<KindRef>) {
     for kind in kinds {
         let .Some(k) = kind else {
             let numbers: Vec<u32> = [known.number for known in g.kinds.by_name.values_view()]
             numbers.sort()
-            return [KindRef { number } for number in numbers]
+            into.clear()
+            for number in numbers { into.push(KindRef { number }) }
+            return
         }
-        out.push(k)
+        into.push(k)
     }
-    out
 }
 
 /// The row that a list is in.
@@ -369,19 +371,16 @@ priv fn place_in(row: HeldRow, span: ListSpan, to: NodeRef, number: u64) -> (Opt
     (.None, end < span.to)
 }
 
-/// Reads the properties of a link into `out` and says whether the link is there.
-priv fn read_link(mut g: Graph, l: LinkRef, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
-    let s = ListScan {}
+/// Reads the properties of a link into `out` and says whether the link is there. `s` is room for looking for it.
+priv fn read_link(mut g: Graph, mut s: ListScan, l: LinkRef, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some((f, place, number)) = find_link(mut g, mut s, l.from, l.kind, l.to, l.number)? else { return false }
     if number != l.number { return false }
     out.clear()
-    let raw = std.bytes.Bytes.new()
     let picks: Vec<bool> = []
-    if !push_raw(mut raw, row_at(g, s, f.place), mut picks, place)? {
-        std.mem.swap(mut out, mut raw)
-        return true
+    if push_raw(mut out, row_at(g, s, f.place), mut picks, place)? {
+        let raw = std.mem.replace(mut out, std.bytes.Bytes.new())
+        fill_link(mut g, l, raw.view_of(), mut s.key, mut out)?
     }
-    fill_link(mut g, l, raw.view_of(), mut s.key, mut out)?
     true
 }
 
