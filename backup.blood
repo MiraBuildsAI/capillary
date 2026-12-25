@@ -1,0 +1,81 @@
+/// Makes a backup of a graph that's in use.
+namespace capillary
+
+/// How many bytes of a file are read and written together.
+priv const COPY_BYTES: u64 = 1_048_576
+
+/// How to make a backup.
+@derive(Copy, Eq, Show)
+pub struct BackupOptions {
+    /// Whether to write everything again, so that the backup shares no file with the graph.
+    pub copy: bool = false
+}
+
+/// Makes a backup of the graph in a new folder, which is a graph like any other: `Graph.open` opens it. It holds exactly
+/// what the graph holds now, and nothing that happens to one of them later changes the other.
+///
+/// This takes a few milliseconds, however big the graph is, because the backup shares its files with the graph. They never
+/// change once written, so both only delete them. Only the last changes, usually at most 16 MB, are written again.
+/// The backup takes no room at first, and more as the graph writes its files anew. So it helps against wrong
+/// changes and against deleting the graph, but not against a broken disk, because the bytes are there only once.
+///
+/// With `BackupOptions { copy: true }` nothing is shared. That takes as long as copying the files does. This also
+/// happens when the files can't be shared, as on another disk. For a big graph that others wait for, make a quick backup
+/// first, and copy that folder while the graph goes on being used.
+///
+/// The folder must not be there yet, and the one around it has to be. The backup gets its name once it's
+/// complete, so it's there as a whole or not at all, and `Unconfirmed` means that it's there, but may be gone when the power
+/// goes out now. If the program is killed before, a folder with `.blood-tmp-` in its name stays behind. It's safe to delete.
+///
+/// Nothing is written into the folder of the graph. Fails when the last write to the graph failed, because it isn't clear
+/// then what is on the disk. Open the graph again first. Damaged tables are taken as they are. `Graph.check`
+/// finds that, in the graph and in the backup.
+pub fn Graph.back_up(mut g: Graph, dir: str, options: BackupOptions = BackupOptions {}) needs { std.sys.Fs } fails { Error } {
+    if g.db.is_poisoned() { fail .Storage { cause: .Poisoned } }
+    let from = folder_of(g)
+    let .Some(state) = stored_state(from) else { fail damaged("list of files") }
+    let name = log_name(state.wal_id)
+    let log = try { std.sys.Fs.read(std.path.join(from, name))? } catch { std.sys.IoError { kind, .. } => fail .File { path: std.path.join(from, name), kind } }
+    // The log has every change up to now only because each write waits for the disk. `kv` could also keep some in memory for a
+    // while, and then the backup would be older than the graph.
+    if log_end(log) != .Some(g.db.stats().next_seq) { fail damaged("log") }
+    let to = new_folder(dir, from)?
+    try {
+        for level in state.levels { for table in level { share_file(from, to.path, table_name(table.id), options.copy)? } }
+        share_file(from, to.path, list_name(state.version_id), options.copy)?
+        share_file(from, to.path, "CURRENT", options.copy)?
+        // `kv` goes on writing into its log, so that can't be shared. It makes the file `LOCK` when it opens the backup.
+        write_file(std.path.join(to.path, name), log)?
+    } catch { std.sys.IoError { path, kind } => {
+        drop_folder(to)
+        fail .File { path, kind }
+    } }
+    finish_folder(to)?
+}
+
+/// Puts a file of the graph into the backup too.
+priv fn share_file(from: str, to: str, name: str, copy: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (old, new) = (std.path.join(from, name), std.path.join(to, name))
+    if !copy && (try std.sys.Fs.link_os(std.path.OsPath.from_str(old), std.path.OsPath.from_str(new))).is_ok() { return }
+    // The system can copy files too, but on some disks the new file shares its bytes with the old one then.
+    let source = std.sys.Fs.open(old, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open(new, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move target)
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while std.sys.Fs.read_at(source, at, COPY_BYTES, mut part)? > 0 {
+        std.sys.Fs.write_all(target, part.view_of())?
+        at += part.len()
+        part.clear()
+    }
+    std.sys.Fs.sync(target, .Stable)?
+}
+
+/// Writes a new file and waits until it's on the disk.
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.sync(file, .Stable)?
+}

@@ -1,0 +1,313 @@
+/// Makes backups at any moment and breaks the disk while they are made. A backup has to be there as a whole or not at all, and
+/// nobody may notice in one graph what happens to the other.
+namespace capillary
+
+/// Makes random changes in a graph and in its model, and now and then puts all files in order, so that `kv` deletes some.
+priv fn change_both(mut t: std.Tape, mut g: Graph, mut m: Model) needs { std.sys.Fs } fails { Error } {
+    for _ in 0..=t.pick(3) {
+        let changes = draw_changes(mut t)
+        if (try g.apply_all(changes)).is_ok() { let _ = edit_model(mut m, changes) }
+    }
+    if t.pick(4) == 0 { g.tidy()? }
+}
+
+/// Changes a graph and its backups by turns. Returns what is wrong when one of them has something else in it than what was
+/// done to that one, and to the graph before the backup was made.
+priv fn copied_life(mut t: std.Tape, mut merged: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let sizes = tiny_sizes(mut t)
+    let config = store_config(sizes)
+    if t.bool() { config.memtable_bytes = 2000 }
+    let g = open_graph("/g", config, sizes)?
+    defer g.close_quiet()
+    let m = empty_model()
+    let copies: Vec<Model> = []
+    for turn in 0..8 {
+        change_both(mut t, mut g, mut m)?
+        if t.pick(3) > 0 {
+            g.back_up("/b${copies.len()}", BackupOptions { copy: t.pick(3) == 0 })?
+            copies.push(m.clone())
+        }
+        if copies.is_empty() { continue }
+        let i = t.pick(copies.len())
+        let before = names_like("/b$i", "sst-") ?? []
+        let b = open_graph("/b$i", config, sizes)?
+        defer b.close_quiet()
+        let wrong = trouble(mut b, copies[i])?
+        if !wrong.is_empty() { return "backup $i, turn $turn: $wrong" }
+        change_both(mut t, mut b, mut copies[i])?
+        wrong = trouble(mut b, copies[i])?
+        if wrong.is_empty() { wrong = trouble(mut g, m)? }
+        if !wrong.is_empty() { return "after a change in backup $i, turn $turn: $wrong" }
+        let after = names_like("/b$i", "sst-") ?? []
+        if before.any({ name => !after.contains(name) }) { merged += 1 }
+    }
+    ""
+}
+
+test "a backup holds what the graph held, and later changes stay apart" {
+    let merged: u64 = 0
+    let proof = verify.check(name: "random_backups", seed: 20261225, trials: 60, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            is_fine(try copied_life(mut t, mut merged))
+        }
+    }
+    proof.assert_ok()
+    // Files that were shared went away in one of the folders.
+    assert merged > 20
+}
+
+/// A graph with tables and a log, and what is in it.
+priv fn open_star(sizes: Sizes) -> (Graph, str) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    seed_star(sizes)?
+    let g = open_sized("/g", sizes)?
+    errdefer g.close_quiet()
+    try { g.db.flush()? } catch { e => fail .Storage { cause: e } }
+    g.apply_all(edits()[0])?
+    let held = picture_of(mut g)?
+    (move g, held)
+}
+
+/// What is wrong with a folder that should have a backup with this in it.
+priv fn wrong_backup(dir: str, sizes: Sizes, held: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized(dir, sizes)?
+    defer g.close_quiet()
+    let wrong = faults_in(mut g)?
+    if !wrong.is_empty() { return "the backup is damaged: $wrong" }
+    if picture_of(mut g)? == held { "" } else { "the backup holds something else" }
+}
+
+/// Lets a step of making a backup fail, or all from then on. Returns what is wrong after that, or nothing when the disk
+/// has no such step.
+priv fn fault_in_step(at: u64, stays: bool, copy: bool, links: bool) -> Option<str> needs { std.sys.Fs, std.sys.Random, Breaker } fails { Error, std.sys.IoError } {
+    let sizes = few_links()
+    let (g, held) = open_star(sizes)?
+    defer g.close_quiet()
+    let files = names_like("/g", "")?
+    Breaker.allow_links(links)
+    Breaker.set(at, stays)
+    let made = try g.back_up("/b", BackupOptions { copy })
+    let was_hit = Breaker.was_hit()
+    Breaker.set(0, false)
+    if !was_hit { return .None }
+    if Breaker.too_early() { return .Some("the backup got its name before its files were on the disk") }
+    let is_there = std.sys.Fs.exists("/b")?
+    let left = names_like("/", ".b.blood-tmp-")?
+    let is_right = match made {
+        .Ok(_) => is_there && left.is_empty()
+        .Err(.Unconfirmed { path }) => is_there && left.is_empty() && path == "/b"
+        // Nothing can be deleted when the disk doesn't do anything anymore.
+        .Err(.File { .. }) => !is_there && (stays || left.is_empty())
+        .Err(.Damaged { .. }) => !is_there && left.is_empty()
+        .Err(_) => false
+    }
+    if !is_right { return .Some("${std.text.show(made)}, and there are ${std.text.join(names_like("/", "")?, " ")}") }
+    if names_like("/g", "")? != files { return .Some("the files of the graph changed") }
+    if is_there { let wrong = wrong_backup("/b", sizes, held)?; if !wrong.is_empty() { return .Some(wrong) } }
+    // The graph goes on, and another backup works.
+    g.put("later", "T")?
+    let now = picture_of(mut g)?
+    g.back_up(if is_there { "/c" } else { "/b" }, BackupOptions { copy })?
+    let wrong = wrong_backup(if is_there { "/c" } else { "/b" }, sizes, now)?
+    if wrong.is_empty() && now != held { wrong = faults_in(mut g)? }
+    .Some(wrong)
+}
+
+test "whichever step of a backup fails, the graph is as before, and the backup is whole or not there" {
+    for (stays, copy, links) in [(false, false, true), (true, false, true), (false, true, true), (true, true, true), (false, false, false)] {
+        let steps: u64 = 0
+        for at in 1..200 {
+            let said = provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed } { fault_in_step(at, stays, copy, links)? }
+            let .Some(wrong) = said else { break }
+            assert wrong == ""
+            steps += 1
+        }
+        assert steps > 15 && steps < 150
+    }
+}
+
+test "a cut of the power at any step leaves a whole backup or none" (seed: u64) {
+    let sizes = few_links(seed)
+    for (copy, is_killed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (whole, none): (u64, u64) = (0, 0)
+        for step in 2..200 {
+            let is_over: bool = false
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+                let (g, held) = open_star(sizes)?
+                let _ = try std.sim.Disk.run(.Cut { at: step / 2, before: step % 2 == 0 })
+                let made = try g.back_up("/b", BackupOptions { copy })
+                g.close_quiet()
+                if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { is_over = !hit }
+                let _ = std.sim.Disk.run(if is_killed { .Cut { at: 0, before: false } } else { .CutCrash { seed: seed * 1000 + step } })?
+                assert left_behind(sizes)? == held
+                if std.sys.Fs.exists("/b")? {
+                    assert wrong_backup("/b", sizes, held)? == ""
+                    whole += 1
+                } else {
+                    assert made.is_err()
+                    none += 1
+                }
+                // What was left of it doesn't matter to the next one.
+                let again = open_sized("/g", sizes)?
+                defer again.close_quiet()
+                again.back_up("/c", BackupOptions { copy: step % 3 == 0 })?
+                let c = open_sized("/c", sizes)?
+                defer c.close_quiet()
+                assert picture_of(mut c)? == held
+            }
+            if is_over { break }
+        }
+        assert whole > 0 && none > 10
+    }
+}
+
+/// Why a backup isn't made, or nothing when it is.
+priv fn why_not(mut g: Graph, dir: str) -> Option<Error> needs { std.sys.Fs } { (try g.back_up(dir)).err() }
+
+test "a backup never replaces anything" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let (g, held) = open_star(few_links())?
+        defer g.close_quiet()
+        std.sys.write_text("/file", "mine")?
+        std.sys.Fs.make_dir_all("/empty")?
+        std.sys.Fs.make_dir_all("/full/inside")?
+        std.sys.Fs.symlink("/file", "/link")?
+        for path in ["/file", "/empty", "/full", "/link", "/g", "/", "/full/"] {
+            assert why_not(mut g, path) == .Some(.File { path: path.clone(), kind: .Exists })
+        }
+        assert why_not(mut g, "/nowhere/b") == .Some(.File { path: "/nowhere/b", kind: .NotFound })
+        assert why_not(mut g, "") is .Some(.File { .. })
+        assert std.sys.Fs.read_text("/file")? == "mine"
+        assert names_like("/", "")? == ["empty", "file", "full", "g", "link"]
+        // Any other name is fine, also beside the files of the graph.
+        g.back_up("/full/inside/../b/")?
+        g.back_up("/g/b")?
+        assert wrong_backup("/full/b", few_links(), held)? == "" && wrong_backup("/g/b", few_links(), held)? == ""
+        assert faults_in(mut g)? == ""
+    }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        {
+            let (g, _) = open_star(few_links())?
+            defer g.close_quiet()
+            g.back_up("/g/b")?
+        }
+        let again = open_sized("/g", few_links())?
+        defer again.close_quiet()
+        assert faults_in(mut again)? == "" && std.sys.Fs.exists("/g/b")?
+    }
+}
+
+test "after a write that failed there is no backup until the graph is opened again" {
+    let sizes = few_links()
+    // The first step writes the change into the log, and the second waits for the disk. Then the log is cut again.
+    for (at, stays) in [(1u64, false), (1, true), (2, false), (2, true)] {
+        provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed } {
+            let before = {
+                let (g, held) = open_star(sizes)?
+                defer g.close_quiet()
+                Breaker.set(at, stays)
+                let written = try g.put("refused", "T")
+                Breaker.set(0, false)
+                assert written.is_err()
+                assert why_not(mut g, "/b") == .Some(.Storage { cause: .Poisoned })
+                assert names_like("/", "")? == ["g"]
+                // The log can have the change now, but nobody was told so, and it's no damage.
+                assert said_of(mut g)? == ""
+                held
+            }
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            // When the disk did nothing at all anymore, nobody knows whether the change is there.
+            let held = picture_of(mut g)?
+            assert held == before || stays
+            g.back_up("/b")?
+            assert wrong_backup("/b", sizes, held)? == ""
+        }
+    }
+}
+
+test "files that don't fit to the open graph don't become a backup" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = filled_files("/g")?
+        defer g.close_quiet()
+        let log = names_like("/g", "wal-")?[0].clone()
+        let list = names_like("/g", "MANIFEST-")?[0].clone()
+        let whole = std.sys.Fs.read("/g/$log")?
+        g.put("last", "T")?
+        let longer = std.sys.Fs.read("/g/$log")?
+        assert longer.len() > whole.len()
+        // The log can be read well, but the last change isn't in it.
+        std.sys.Fs.write("/g/$log", whole)?
+        assert why_not(mut g, "/b") == .Some(damaged("log"))
+        std.sys.Fs.write("/g/$log", longer)?
+        for name in ["CURRENT", list] {
+            let bytes = std.sys.Fs.read("/g/$name")?
+            std.sys.Fs.remove("/g/$name")?
+            assert why_not(mut g, "/b") == .Some(damaged("list of files"))
+            std.sys.Fs.write("/g/$name", bytes)?
+        }
+        for name in names_like("/g", "sst-")? {
+            let bytes = std.sys.Fs.read("/g/$name")?
+            std.sys.Fs.remove("/g/$name")?
+            assert why_not(mut g, "/b") == .Some(.File { path: "/g/$name", kind: .NotFound })
+            std.sys.Fs.write("/g/$name", bytes)?
+        }
+        assert names_like("/", "")? == ["g"]
+        g.back_up("/b")?
+        let b = open_sized("/b", small_sizes())?
+        defer b.close_quiet()
+        assert b.node("last")? != .None && said_of(mut b)? == ""
+    }
+}
+
+test "a backup of real files shares them, and a copy shares nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("capillary-backup-")?
+        defer dir.close_quiet()
+        let at = dir.path()
+        // Nobody else can look into this one.
+        std.sys.Fs.create_dir_mode("$at/g", 0o700)?
+        {
+            let g = filled_files("$at/g")?
+            defer g.close_quiet()
+            // Its file is copied in several parts.
+            g.put("long", "T")?
+            g.apply(.Put(Node { id: "long", props: [Prop { name: "text", value: .Text("0123456789abc".repeat(200_000)) }] }))?
+            g.tidy()?
+        }
+        std.sys.Fs.symlink("g", "$at/way")?
+        let g = open_sized("$at/way", small_sizes())?
+        defer g.close_quiet()
+        g.put("n4", "T")?
+        let held = picture_of(mut g)?
+        for (name, links) in [("shared", 2u64), ("copied", 1)] {
+            g.back_up("$at/$name", BackupOptions { copy: links == 1 })?
+            assert std.sys.Fs.stat("$at/$name")?.mode & 0o777 == 0o700
+            for file in names_like("$at/$name", "")? {
+                let want = if file.starts_with("wal-") { 1 } else { links }
+                assert std.sys.Fs.stat("$at/$name/$file")?.nlink == want
+                assert std.sys.Fs.read("$at/$name/$file")? == std.sys.Fs.read("$at/g/$file")?
+            }
+        }
+        assert names_like(at, "")? == ["copied", "g", "shared", "way"]
+        let held_now: Map<str, str> = Map.new()
+        for name in ["shared", "copied"] {
+            let b = open_sized("$at/$name", small_sizes())?
+            defer b.close_quiet()
+            assert picture_of(mut b)? == held
+            // This deletes the files that are shared, in one folder.
+            b.put("only here", name)?
+            b.tidy()?
+            assert said_of(mut b)? == "" && said_of(mut g)? == ""
+            held_now.insert(name.clone(), picture_of(mut b)?)
+        }
+        assert picture_of(mut g)? == held
+        g.apply(.Remove { id: "n1" })?
+        g.tidy()?
+        assert said_of(mut g)? == ""
+        for name in ["shared", "copied"] {
+            let b = open_sized("$at/$name", small_sizes())?
+            defer b.close_quiet()
+            assert said_of(mut b)? == "" && held_now.lookup(name) == .Some(picture_of(mut b)?)
+        }
+    }
+}

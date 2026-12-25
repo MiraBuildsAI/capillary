@@ -116,6 +116,15 @@ deps: [Dep { name: "capillary", source: .Git { url: "https://github.com/MiraBuil
 
 Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
 
+Make a backup while the graph is in use. It's a graph like any other, in a new folder:
+
+```blood
+g.back_up("people-monday")?
+g.back_up("/mnt/other-disk/people", capillary.BackupOptions { copy: true })?
+```
+
+The first one takes a few milliseconds, also for a big graph, because both share the files that are written already. That helps when somebody deletes the wrong thing, but not when the disk breaks. The second one shares nothing.
+
 ## What it does
 
 - Things have any number of labels and properties. You can find them by either, with nothing to set up.
@@ -136,6 +145,7 @@ Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer co
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
 - You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 1 GB if you don't say, for all threads together, and a small file takes much less. With one thread the program uses up to about 350 MB more than that, and with 16 threads up to 500 MB more. A file that needs more is loaded in parts, which takes longer: ten million links take almost twice as long with 256 MB as with 1 GB, and with 16 threads almost four times.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
+- A backup is there as a whole or not at all, and never replaces anything. If the program is killed halfway, a folder with `.blood-tmp-` in its name may be left beside it. What changes in the graph later doesn't change the backup, and the other way around.
 - One thing or link can hold up to 4 MB.
 - Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
@@ -203,6 +213,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `Graph.check` has to find nothing, and `storage/check_tests.blood`, a second checker that is written another way, goes through everything in the store and checks every rule of the layout.
 
 `storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, putting back, merging, loading, closing and changing with text, and checks that nothing is lost or left half done.
+
+`backup_tests.blood` changes a graph and its backups by turns and compares each with its own copy. It also lets every single step of a backup fail, and cuts the power there.
 
 `storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that only `Graph.check` notices.
 

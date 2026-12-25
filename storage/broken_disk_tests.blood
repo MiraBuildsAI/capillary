@@ -1,0 +1,89 @@
+/// A disk on which one call fails, or all from then on. It breaks at every step in turn, and only when a test says so.
+namespace capillary
+
+/// Which call fails, counted from now on, and whether the later ones do too. 0 means none.
+@derive(Copy)
+priv struct Breaks {
+    priv at: u64 = 0
+    priv stays: bool = false
+    priv done: u64 = 0
+    priv has_links: bool = true
+    /// Whether a file got a name that isn't on the disk yet, and whether a folder was renamed then.
+    priv has_new: bool = false
+    priv too_early: bool = false
+}
+
+pub shareable service Breaker {
+    /// Starts to count again.
+    fn set(at: u64, stays: bool)
+    /// Whether files can have two names.
+    fn allow_links(yes: bool)
+    fn has_links() -> bool
+    /// Counts one call, and says whether that one fails.
+    fn next() -> bool
+    /// Whether a call failed since it was set.
+    fn was_hit() -> bool
+    /// Notes that a file got a name, or that the names in a folder are on the disk now.
+    fn note_name(is_new: bool)
+    fn note_rename()
+    /// Whether a folder was renamed before the names in it were on the disk. `SimFs` never loses those, but real disks may.
+    fn too_early() -> bool
+}
+
+pub layer Breaker.Memory: Breaker {
+    let state: std.sync.Shared<std.sync.Mutex<Breaks>> = std.sync.Shared.new_mutex(Breaks {})
+    fn set(at: u64, stays: bool) { state.with_mutex { s => s = Breaks { at, stays, has_links: s.has_links, too_early: s.too_early } } }
+    fn allow_links(yes: bool) { state.with_mutex { s => s.has_links = yes } }
+    fn has_links() -> bool { state.with_mutex { s => s.has_links } }
+    fn next() -> bool {
+        state.with_mutex { s =>
+            s.done += 1
+            s.at > 0 && (s.done == s.at || s.stays && s.done > s.at)
+        }
+    }
+    fn was_hit() -> bool { state.with_mutex { s => s.at > 0 && s.done >= s.at } }
+    fn note_name(is_new: bool) { state.with_mutex { s => s.has_new = is_new } }
+    fn note_rename() { state.with_mutex { s => s.too_early = s.too_early || s.has_new } }
+    fn too_early() -> bool { state.with_mutex { s => s.too_early } }
+}
+
+priv fn step(path: str) needs { Breaker } fails { std.sys.IoError } { if Breaker.next() { fail std.sys.io(.Other { code: std.os.EIO }, path) } }
+
+pub layer Fs.Breaking: std.sys.Fs needs { std.sys.Fs, Breaker } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { step(path)?; std.sys.Fs.exists(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { step(path)?; std.sys.Fs.resolve(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { step(path)?; std.sys.Fs.stat(path)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { step(dir)?; std.sys.Fs.list(dir)? }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { step(path)?; std.sys.Fs.read(path)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { step("")?; std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        step(path)?
+        if how is .CreateNew { Breaker.note_name(true) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { step("")?; std.sys.Fs.write_all(fd, bytes)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { step("")?; std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { step("")?; std.sys.Fs.truncate(fd, len)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { step("")?; std.sys.Fs.sync(fd, how)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        step("")?
+        std.sys.Fs.sync_dir_os(dir)?
+        Breaker.note_name(false)
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { step(path)?; std.sys.Fs.create_dir_mode(path, mode)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        step(from)?
+        // `kv` renames single files, and waits for the folder after that.
+        if std.sys.Fs.stat(from)?.kind is .Dir { Breaker.note_rename() }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } { step(path)?; std.sys.Fs.remove_tree(path)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        step("")?
+        if !Breaker.has_links() { fail std.sys.io(.Other { code: std.os.EXDEV }, "") }
+        Breaker.note_name(true)
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}

@@ -1,0 +1,47 @@
+/// Makes a folder that is there as a whole or not at all.
+namespace capillary
+
+/// A folder that is being filled, and what it's called in the end.
+priv struct NewFolder { priv path: str, priv target: str }
+
+/// How many names to try when there are folders left of programs that were killed.
+priv const MOST_NAMES: u64 = 1000
+
+/// Makes an empty folder beside `target`, which must not be there yet. Whoever can't look into the folder `like` can't
+/// look into this one either.
+priv fn new_folder(target: str, like: str) -> NewFolder needs { std.sys.Fs } fails { Error } {
+    try { make_folder(target, like)? } catch { std.sys.IoError { kind, .. } => fail .File { path: target.clone(), kind } }
+}
+
+priv fn make_folder(wanted: str, like: str) -> NewFolder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(wanted)?
+    if std.sys.Fs.exists(target)? { fail std.sys.io(.Exists, target) }
+    // 0 means that this kind of storage has no permissions.
+    let mode = std.sys.Fs.stat(std.sys.Fs.resolve(like)?)?.mode.to_u32() & 0o777
+    let name = file_name(target)
+    let (process, number) = std.sys.Fs.temp_seed(name)
+    for i in 0..MOST_NAMES {
+        let path = std.os.temp_name(parent_of(target), name, process, std.u64.wrapping_add(number, i))
+        if std.sys.Fs.exists(path)? { continue }
+        std.sys.Fs.create_dir_mode(path, if mode == 0 { 0o755 } else { mode })?
+        return NewFolder { path, target }
+    }
+    fail std.sys.io(.Exists, target)
+}
+
+/// Gives the folder its name, once every file in it is on the disk. When that fails, nothing is left of it, except after
+/// `Unconfirmed`.
+priv fn finish_folder(f: NewFolder) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.path))?
+        // This never replaces a folder with something in it.
+        std.sys.Fs.rename(f.path, f.target)?
+    } catch { std.sys.IoError { kind, .. } => {
+        drop_folder(f)
+        fail .File { path: f.target.clone(), kind }
+    } }
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_of(f.target)))).is_err() { fail .Unconfirmed { path: f.target.clone() } }
+}
+
+/// Deletes a folder that won't be finished. What can't be deleted stays behind.
+priv fn drop_folder(f: NewFolder) needs { std.sys.Fs } { let _ = (try std.sys.Fs.remove_tree(f.path)).is_ok() }
