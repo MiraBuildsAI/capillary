@@ -275,10 +275,18 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
         let held = batch.records.bytes.len()
         hold(mut w.work, held)?
         let passed: Vec<u64> = []
-        if batch.unsure.is_empty() && !batch.has_records && asks_labels(plan.stages[i].tests, todo) {
+        if batch.unsure.is_empty() && !batch.has_records && asks_numbers(plan.stages[i].tests, todo) {
             // Some way leads to each of these, see [[drop_empty]].
+            passed.reserve(batch.to - batch.from)
             for j in batch.from..batch.to { passed.push(j) }
-            for t in 0..todo.len() { if todo[t] && plan.stages[i].tests[t] is .Labelled { known, .. } { keep_labelled(g, known, batch.nodes, mut passed) } }
+            for t in 0..todo.len() {
+                if !todo[t] { continue }
+                match plan.stages[i].tests[t] {
+                    .Labelled { known, .. } => keep_labelled(g, known, batch.nodes, mut passed)
+                    .Id { node, .. } => keep_named(node, batch.nodes, mut passed)
+                    _ => {}
+                }
+            }
         } else { for j in batch.from..batch.to { if batch.ways[j] > 0 && passes(mut g, plan.stages[i].tests, todo, mut w.work, batch, j)? { passed.push(j) } } }
         note_looks(mut g, mut w.work)
         if i == plan.stages.len() - 1 && plan.after is .Some(hop) { passed = keep_linked(mut g, plan, mut w, hop, mut batch, passed)? }
@@ -290,10 +298,17 @@ priv fn pass(mut g: Graph, plan: Plan, mut w: Walk, i: u64, answered: [u64], mov
     true
 }
 
-/// Whether all of the tests that are left to do can be answered by the labels in memory.
-priv fn asks_labels(tests: [Test], todo: [bool]) -> bool {
-    for t in 0..tests.len { if todo[t] && (!(tests[t] is .Labelled { .. }) || needs_record(tests[t])) { return false } }
+/// Whether the number of a node is enough for all of the tests that are left to do. They ask for one that's known by its
+/// id, or for a label that's in memory.
+priv fn asks_numbers(tests: [Test], todo: [bool]) -> bool {
+    for t in 0..tests.len { if todo[t] && (!(tests[t] is .Labelled { .. } | .Id { .. }) || needs_record(tests[t])) { return false } }
     true
+}
+
+/// Leaves out the places that aren't at this node, or all when there's no node with that id.
+priv fn keep_named(named: Option<NodeRef>, nodes: [NodeRef], mut passed: Vec<u64>) {
+    let .Some(node) = named else { return passed.clear() }
+    passed.retain { j => nodes[j] == node }
 }
 
 /// Leaves out the places whose node doesn't have a label.
