@@ -158,6 +158,35 @@ test "in a page with several blocks only those with many changes are made again"
     }
 }
 
+/// A node with a short text and one that is too long for a block, both different in each version.
+priv fn paper(i: u64, version: u64) -> Node { Node { id: "d$i", props: [Prop { name: "title", value: .Text("${i * 7919 % 1009} and ${i * 104729 % 10007}, version $version") }, Prop { name: "text", value: .Text("version $version of $i ".repeat(300)) }] } }
+
+test "nodes that came back don't become what they were when many others go" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // One page, cut into several blocks.
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply_all([.Put(paper(i, 1)) for i in 0..1024])?
+        let cut = g.nodes.pages[0].cut.to_u64()
+        let slots = 1024 / cut
+        assert cut > 1 && slots >= 64
+        // Nearly a quarter of the first block changes. Together that's more than one write reads again.
+        let few = slots / 4 - 1
+        for i in 0..few { g.apply(.Put(paper(i, 2)))? }
+        assert g.nodes.changed == few && few * 5_000 > g.sizes.back_once
+        // A block that isn't due also lost a node.
+        g.apply(.Remove { id: "d1023" })?
+        // Most others of the first block go together with one more change. What stays behind would make it due again.
+        let last: Vec<Change> = [.Remove { id: "d$i" } for i in few + 11..slots]
+        last.push(.Put(paper(few, 2)))
+        g.apply_all(last)?
+        assert g.nodes.changed > 0 && g.nodes.changed < few
+        for i in 0..=few { assert g.node("d$i")? == .Some(paper(i, 2)) }
+        for i in few + 1..few + 11 { assert g.node("d$i")? == .Some(paper(i, 1)) }
+        assert faults_in(mut g)? == ""
+    }
+}
+
 /// Everything in the star is in a block, and then most of it changes without coming back.
 priv fn waiting_star(sizes: Sizes) -> Vec<Change> needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let g = open_sized("/g", Sizes { direct: 0, back: 0, ..sizes.clone() })?
