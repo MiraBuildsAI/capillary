@@ -226,6 +226,7 @@ MATCH (a)-[r:knows]->(b) WHERE a.age > 40 AND r.since > 2015 AND b.age < 40 RETU
 | Decimal number | `1.75`, `-2e3` |
 | Yes or no | `true`, `false` |
 | Date | `date('2019-05-01')` |
+| Moment | `datetime('2026-12-24T18:30:00Z')`, or with an offset like `+01:00` instead of the `Z` |
 | List | `['en', 'fa']` |
 | Nothing | `null` |
 
@@ -236,6 +237,16 @@ MATCH (p) WHERE p.born < date('1990-01-01') RETURN p.name, p.born, p.speaks
 | p.name | p.born | p.speaks |
 |---|---|---|
 | Sara | 1984-03-09 | [en, fa] |
+
+A moment is exact to the microsecond, and always kept in UTC:
+
+```cypher
+MATCH (p {id: 'omar'}) SET p.seen = datetime('2026-12-24T18:30:00+01:00')
+```
+
+```text
+put (omar:Person {name: Omar, seen: 2026-12-24T17:30:00Z})
+```
 
 Names with other characters need backticks, like `` p.`first name` ``. Comments are `// up to the end of the line` or `/* between these */`. Upper and lower case don't matter for words like `MATCH`, but they do for names, labels, kinds and properties.
 
@@ -543,7 +554,7 @@ Links have no id. Several links of one kind can go from one node to the same oth
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
 - Inside a list, items of different types have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, regular expressions, times of day, lists inside lists, and functions other than the ones on this page.
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
 
 ## Limits
 

@@ -90,7 +90,7 @@ g.save_json("copy.jsonl")?
 ## What it does
 
 - Things have any number of labels and properties. You can find them by either, with nothing to set up.
-- A property is a text, a whole number, a decimal number, yes or no, a date, or a list of those.
+- A property is a text, a whole number, a decimal number, yes or no, a date, a moment like `2026-12-24T18:30:00Z`, or a list of those.
 - Links have a kind and properties, and can be followed forwards, backwards or both at once. Several links of one kind can go from one thing to another.
 - Questions can filter, sort, skip, limit, count, add up, average and group. Filters work on things and on links.
 - Comparing, like `age > 80`, uses an index, so it doesn't look at everything. With several conditions, it uses several indexes when that's less work.
@@ -101,9 +101,11 @@ g.save_json("copy.jsonl")?
 - Questions and changes can be written as text. Values are passed next to it, so what a user types can't change a question. What isn't supported is refused with an error that points at the place.
 - `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question will run.
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
-- Every change is written completely or not at all, and so is a list of changes given to `apply_all`.
+- Every change is written completely or not at all, and so is a list of changes given to `apply_all`. It's on the disk when the call returns, so nothing is lost when the program never gets to close the graph.
+- Closing a graph after many changes takes a few milliseconds more, so that opening it is quick the next time.
+- What changed is put back in order bit by bit, by the writes that come later. `Graph.tidy` does all of that at once and frees what isn't used anymore. It writes the whole graph again, so it's for quiet times.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
-- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 256 MB if you don't say. Loading far more than fits in that gets slower as the graph grows, and then more memory helps a lot.
+- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 256 MB if you don't say, and the program uses up to about 350 MB more than that. A file that needs more is loaded in parts, which takes longer: ten million links take almost twice as long with 256 MB as with 1 GB.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
 - Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
@@ -117,46 +119,22 @@ g.save_json("copy.jsonl")?
 - Questions with more than 100 steps, or more than 1,000 conditions and columns.
 - Compare two things in one question with each other, like "friends who are older than Sara".
 - Go on from a thing that an earlier step named, so a question is always one line of steps.
-- Dates with a time of day, and lists inside lists.
+- Remember the time zone of a moment. It can be given with one, but it's kept in UTC.
+- Lists inside lists.
 - Open a graph that another version of capillary made.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
-- Give space back to the disk right after removing things. The key/value store does that later, when it merges its files.
+- Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
 - Check a whole graph for damage. A record that can't be right gives an error when it's read, and saving also notices when things or links are missing. Nothing notices yet when an entry of the index is missing, or when a link is there in only one direction.
 - Run in a browser. Blood's `std.sys.MemFs` uses a lock that isn't available there.
 
 ## Speed
 
-100,000 people and 1,000,000 links, from a 76 MB file. Ten of the people are known by about 5,000 others each:
-
-| | |
-|---|---|
-| Load | 0.8 s, using 185 MB of memory |
-| Size on disk | 34 MB |
-| Save | 0.14 s |
-| Open | 6 ms |
-| Friends of friends, for 1,000 people | 0.015 s |
-| Shortest way between two people, up to 6 links | 0.02 ms each |
-| Everyone over 80 in one city | 0.04 ms |
-| Someone's friends under 40, sorted, as a `Query` | 0.004 ms |
-| The same as text that was read before | 0.004 ms |
-| Reading that text | 0.002 ms |
-| The 10 oldest people | 0.7 ms the first time, then 0.03 ms |
-| People and average age, for each of 1,000 cities | 5 ms |
-| Follow every link and count | 5 ms |
-| Follow every link backwards, and count the ones since 2015 | 15 ms |
-| Add one link, and wait until the disk has it | 0.5 ms |
-| Remove a person with 100,000 links | 0.08 s |
-
-The middle of six runs on 2026-12-23, on the fast cores of a desktop PC (Core i9-14900K) with little else to do. The questions used up to 135 MB of memory, which includes the parts of the database files that were read. Opening takes longer when the last changes are still in the log.
-
-A bigger graph, with a million people and ten million links, took 58 s to load with the usual 128 MB for loading, and 11 s with 1 GB. With the usual 128 MB, the program used up to 642 MB, which includes the parts of the database files that were read.
-
-If your processor has fast and slow cores, keep the program on the fast ones (`taskset -c 0-15` here), or the times jump around.
-
-To run it yourself (use a real disk, because `/tmp` is often kept in memory):
+`speed` makes a graph of people who know each other, loads it, and times that and many questions. Use a real disk, because `/tmp` is often kept in memory:
 
     blood build speed.main -o speed-data/speed
     speed-data/speed speed-data/people 100000 1000000
+
+If your processor has fast and slow cores, keep the program on the fast ones (`taskset -c 0-15` here), or the times jump around.
 
 ## Tests
 
@@ -166,7 +144,7 @@ To run it yourself (use a real disk, because `/tmp` is often kept in memory):
 
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `storage/check_tests.blood` goes through everything in the store and checks every rule of the layout.
 
-`storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, merging, loading and changing with text, and checks that nothing is left half done.
+`storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, putting back, merging, loading, closing and changing with text, and checks that nothing is lost or left half done.
 
 `storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that nothing notices yet.
 
