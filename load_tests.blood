@@ -245,6 +245,31 @@ test "rows are written before they fill the memory" {
     }
 }
 
+test "rows only wait as long as the next ones still fit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let l = loader_for(g, LoadOptions { memory: 1_024_000 })
+        assert (l.most, l.stretch * STRETCHES) == (256_000, 32_000)
+        let nodes: u64 = 0
+        while !has_enough(l) {
+            stage(mut g, mut l.p, .Put(Node { id: "n$nodes", props: [Prop { name: "text", value: .Text("a".repeat(900)) }] }))?
+            nodes += 1
+        }
+        // All nodes go into one part, so nothing may go beyond that.
+        assert node_bytes(l.p) < 226_000 && node_bytes(l.p) >= 224_000
+        // More links can wait, because they take less when they're written, and don't have to be in one part.
+        l.p = nothing_pending(g)
+        for id in ["a", "b"] { stage(mut g, mut l.p, .Put(Node { id: id.clone() }))? }
+        let links: u64 = 0
+        while !has_enough(l) {
+            stage(mut g, mut l.p, .Connect(Link { from: "a", kind: "k", to: "b", number: links }))?
+            links += 1
+        }
+        assert waiting_bytes(l.p) >= 384_000 && links > 15_000
+    }
+}
+
 test "links are written in parts that stay small, however long the lists are" {
     // The long lists are those of the nodes that the links lead to, or of those that they start at.
     for back in [true, false] {
