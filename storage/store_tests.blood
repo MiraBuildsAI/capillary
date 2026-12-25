@@ -464,8 +464,7 @@ test "the links of each kind are counted, in whatever order the kinds come" {
 
 /// Opens the graph, puts `many` nodes and closes it again. Returns how much is in the log then, and in how many files the
 /// rest.
-priv fn put_and_close(log_bytes: u64, first: u64, many: u64, is_quiet: bool = false) -> (u64, u64) needs { std.sys.Fs, std.sys.Random } fails { Error } {
-    let sizes = Sizes { log_bytes }
+priv fn put_and_close(sizes: Sizes, first: u64, many: u64, is_quiet: bool = false) -> (u64, u64) needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let g = open_sized("/g", sizes)?
     let done = try g.apply_all([.Put(Node { id: "n${first + i}", labels: ["T"] }) for i in 0..many])
     if is_quiet { g.close_quiet() } else { g.close()? }
@@ -486,7 +485,7 @@ test "closing puts a long log into a file, and a graph that was only read stays 
     for is_quiet in [false, true] {
         provide { std.sys.MemFs, std.sys.Random.Fixed } {
             // One change is too little for a file.
-            let (little, none) = put_and_close(2_000, 0, 1, is_quiet)?
+            let (little, none) = put_and_close(Sizes { log_bytes: 2_000 }, 0, 1, is_quiet)?
             assert little > 0 && little < 2_000 && none == 0
             let before = files_of_graph()?
             let g = open_sized("/g", Sizes { log_bytes: 0 })?
@@ -494,7 +493,7 @@ test "closing puts a long log into a file, and a graph that was only read stays 
             if is_quiet { g.close_quiet() } else { g.close()? }
             assert found == .Ok(["n0"])
             assert files_of_graph()? == before
-            let after = put_and_close(2_000, 1, 300, is_quiet)?
+            let after = put_and_close(Sizes { log_bytes: 2_000 }, 1, 300, is_quiet)?
             assert after == (0, 1)
             let g = open_sized("/g", Sizes {})?
             defer g.close_quiet()
@@ -510,7 +509,7 @@ test "programs that make one change each leave few files, and the log never gets
         let last: u64 = 0
         let most: u64 = 0
         for i in 0..600 {
-            let (log, files) = put_and_close(limit, i, 1)?
+            let (log, files) = put_and_close(Sizes { log_bytes: limit }, i, 1)?
             assert files <= 3 && log <= limit * [1u64, 4, 16, 64][files]
             if log < last { made += 1 }
             last = log
@@ -520,5 +519,38 @@ test "programs that make one change each leave few files, and the log never gets
         let g = open_sized("/g", Sizes {})?
         defer g.close_quiet()
         assert g.labelled("T")?.len() == 600 && faults_in(mut g)? == ""
+    }
+}
+
+/// Puts `many` nodes and tidies up, and returns how many bytes are in each level of `kv` then.
+priv fn put_and_tidy(sizes: Sizes, many: u64) -> Vec<u64> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    g.apply_all([.Put(Node { id: "n$i", labels: ["T"] }) for i in 0..many])?
+    // Everything is still in the log, and that has to count too.
+    if stored_bytes(g) > 0 { fail damaged("test") }
+    g.tidy()?
+    g.db.stats().level_bytes.to_vec()
+}
+
+test "a graph that is too big for the first level goes into the second one, and never further" {
+    for (first_level, level) in [(1_000u64, 2u64), (100_000, 1)] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let sizes = Sizes { first_level, log_bytes: 0 }
+            let tidied = put_and_tidy(sizes, 500)?
+            assert tidied[level] > 1_000 && tidied == [if i == level { tidied[level] } else { 0 } for i in 0..5]
+            // The next change doesn't move or merge anything.
+            for turn in 0..3 {
+                let _ = put_and_close(sizes, 500 + turn, 1)?
+                let g = open_sized("/g", sizes)?
+                defer g.close_quiet()
+                assert g.db.stats().level_bytes[level] == tidied[level] && g.db.stats().level_counts[0].to_u64() == turn + 1
+            }
+            for turn in 3..40 { let _ = put_and_close(sizes, 500 + turn * 20, 20)? }
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            assert g.db.stats().level_counts[3] == 0 && g.db.stats().level_counts[4] == 0 && g.db.stats().level_bytes[1] <= first_level
+            assert g.labelled("T")?.len() == 503 + 37 * 20 && faults_in(mut g)? == ""
+        }
     }
 }

@@ -485,9 +485,7 @@ priv fn empty_log(mut g: Graph) needs { std.sys.Fs } {
 /// Puts all changes back and merges everything in the store into one sorted run, after `written` bytes were added
 /// to it. Only when that's a good part of the store, because this writes all of it again.
 priv fn tidy(mut g: Graph, written: u64) needs { std.sys.Fs } {
-    let stored: u64 = 0
-    for bytes in g.db.stats().level_bytes { stored += bytes }
-    if written < MIN_TIDY || written < stored / 4 { return }
+    if written < MIN_TIDY || written < stored_bytes(g) / 4 { return }
     // Nothing is lost when this fails, because all of it was written before.
     if (try settle(mut g)).is_ok() { map_new_tables(mut g) }
 }
@@ -497,10 +495,18 @@ priv const MIN_TIDY: u64 = 4_194_304
 /// How many pages are written together when all changes are put back.
 priv const PAGES_AT_ONCE: u64 = 256
 
-/// Puts all changes back and merges the store.
+priv fn stored_bytes(g: Graph) -> u64 {
+    let sum: u64 = 0
+    for bytes in g.db.stats().level_bytes { sum += bytes }
+    sum
+}
+
+/// Puts all changes back and merges the store. What doesn't fit in the first level goes into the second one at once.
+/// Otherwise `kv` moves it there with the next change, one file after the other, and that takes long.
 priv fn settle(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     while put_back(mut g, PAGES_AT_ONCE)? {}
-    try { g.db.compact()? } catch { e => fail .Storage { cause: e } }
+    let level: u8 = if stored_bytes(g) + g.db.stats().mem_bytes > g.sizes.first_level { 2 } else { 1 }
+    try { g.db.compact_to_level(level)? } catch { e => fail .Storage { cause: e } }
     // This makes a new file even when the log stays the same.
     g.log = NO_LOG
 }
