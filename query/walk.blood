@@ -60,21 +60,19 @@ priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options) -> Vec<Kept
     know_names(mut g, mut plan)?
     if g.sizes.weighs { weigh_ends(g, mut plan) }
     plan = choose_end(mut g, move plan, mut work)?
+    let answer = Answer {}
+    if plan.output.end <= plan.output.skip || add_from_index(mut g, mut plan, mut work, mut answer.groups)? { return finish(mut g, plan, mut work, move answer)? }
     note_parts(mut plan, g.sizes)
-    let w = Walk { waiting: [], room: [], pool: [], answer: Answer {}, work: move work }
+    let w = Walk { waiting: [], room: [], pool: [], answer: move answer, work: move work }
     for _ in plan.stages {
         w.waiting.push(Waiting { width: width_at(plan, w.waiting.len()), sums: sums_at(plan, w.waiting.len()) })
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
     }
-    let is_done: bool = false
-    if plan.output.end > plan.output.skip {
-        is_done = add_from_index(mut g, plan, mut w.work, mut w.answer.groups)?
-        if !is_done && in_order(mut g, mut plan)? is .Some(s) { is_done = start_in_order(mut g, plan, mut w, s)? }
-    }
-    if !is_done && plan.output.end > plan.output.skip && start(mut g, plan, mut w)? {
+    let is_done = in_order(mut g, mut plan)? is .Some(s) && start_in_order(mut g, plan, mut w, s)?
+    if !is_done && start(mut g, mut plan, mut w)? {
         for i in 1..plan.stages.len() { if !drain(mut g, plan, mut w, i)? { break } }
     }
-    let answer = std.mem.replace(mut w.answer, Answer {})
+    answer = std.mem.replace(mut w.answer, Answer {})
     finish(mut g, plan, mut w.work, move answer)?
 }
 
@@ -87,20 +85,19 @@ priv fn width_at(plan: Plan, i: u64) -> u64 {
 
 /// Sends the first nodes on their way. Like everything below that returns a `bool`, it returns false
 /// when there are enough answers.
-priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let entry: view Entry = plan.entry
-    if entry.named_by is .Some(by) {
-        spend(mut w.work, entry.ids.len())?
+priv fn start(mut g: Graph, mut plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if plan.entry.named_by is .Some(by) {
+        spend(mut w.work, plan.entry.ids.len())?
         let hits: Vec<Hit> = []
-        for node in nodes_named(mut g, entry)? { hits.push(Hit { node, sure: true }) }
+        for node in nodes_named(mut g, plan.entry)? { hits.push(Hit { node, sure: true }) }
         // Whatever reads many of them together expects them in the order in which they are stored.
         if !plan.early { hits.sort_by_key { hit => hit.node.number } }
         return hits.is_empty() || send(mut g, plan, mut w, [by], hits, Batch {})? && search(mut g, plan, mut w, 0)?
     }
-    if entry.finders.is_empty() { return start_at_all(mut g, plan, mut w)? }
-    let (best, count) = best_finder(mut g, entry.finders, plan.early)?
-    if !plan.early { return start_sorted(mut g, plan, mut w, best, count)? }
-    let scan = scan_of(entry.finders[best])
+    if plan.entry.finders.is_empty() { return start_at_all(mut g, plan, mut w)? }
+    let (best, count) = if plan.early { best_finder(mut g, mut plan.entry.finders, true)? } else { know_best(mut g, mut plan)? }
+    if !plan.early { return start_sorted(mut g, mut plan, mut w, best, count)? }
+    let scan = scan_of(mut plan.entry.finders[best])
     let size = g.sizes.first_batch
     let seen: u64 = 0
     loop {
@@ -110,16 +107,17 @@ priv fn start(mut g: Graph, plan: Plan, mut w: Walk) -> bool needs { std.sys.Fs,
         if n == 0 { return true }
         spend(mut w.work, n)?
         seen += n
-        if !send(mut g, plan, mut w, entry.finders[best].answers, hits, Batch { is_sweep })? || !search(mut g, plan, mut w, 0)? { return false }
+        if !send(mut g, plan, mut w, plan.entry.finders[best].answers, hits, Batch { is_sweep })? || !search(mut g, plan, mut w, 0)? { return false }
         size = std.num.min(size * 2, g.sizes.batch)
     }
 }
 
 /// Starts at the `count` nodes of a finder, in the order in which they are stored.
-priv fn start_sorted(mut g: Graph, plan: Plan, mut w: Walk, best: u64, count: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
-    let finder: view Finder = plan.entry.finders[best]
+priv fn start_sorted(mut g: Graph, mut plan: Plan, mut w: Walk, best: u64, count: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let is_sweep = is_most(g, count)
-    let helpers = helpers_for(mut g, plan, best, count)?
+    let helpers = helpers_for(mut g, mut plan, best, count)?
+    let scan = scan_of(mut plan.entry.finders[best])
+    let finder: view Finder = plan.entry.finders[best]
     let answers = finder.answers.clone()
     // When a helper isn't in the order of the nodes, it needs all of them at once.
     let sets: Vec<NodeSet> = []
@@ -129,7 +127,6 @@ priv fn start_sorted(mut g: Graph, plan: Plan, mut w: Walk, best: u64, count: u6
         if f.is_sure { answers.append_copy(f.answers) }
         sets.push(if f.is_even { NodeSet {} } else { nodes_in(mut g, f, h.count, mut w.work)? })
     }
-    let scan = scan_of(finder)
     loop {
         let hits: Vec<Hit> = []
         // As many as there's room for, but at least one.

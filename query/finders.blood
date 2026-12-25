@@ -14,26 +14,32 @@ priv struct Finder {
     priv is_even: bool = false
     /// No value in it was cut off.
     priv is_sure: bool = false
+    /// Where its entries are and how many, once somebody counted them and there were few.
+    priv found: Option<FoundPart> = .None
+    priv few: u64 = 0
 }
 
 /// Every index that can find the nodes for which all these tests are true, or a few more than those.
 /// The ones for properties come first, because a label only says which nodes to read.
 priv fn finders_for(g: Graph, tests: [Test]) -> Vec<Finder> {
     let out: Vec<Finder> = []
-    for (first, second) in g.nodes.indexes.options.pairs { if pair_finder(tests, first, second) is .Some(f) { out.push(move f) } }
-    // Without another condition on the second property, the index of the first one says the same.
-    out.retain { f => f.answers.len() > 1 || is_off(g, f.name) }
-    let one_by_one: Vec<Finder> = []
-    for i in 0..tests.len {
-        let .Some(name) = prop_in(tests[i]) else { continue }
-        if is_off(g, name) { continue }
-        let at = one_by_one.find_index({ f => f.name == name }) ?? one_by_one.len()
-        if at == one_by_one.len() { one_by_one.push(Finder { range: whole_index(PROPERTY, name), name: name.clone() }) }
-        limit_finder(mut one_by_one[at], tests[i], i)
+    for (first, second) in g.nodes.indexes.options.pairs {
+        // Without another condition on the second property, the index of the first one says the same.
+        if pair_finder(tests, first, second) is .Some(f) && (f.answers.len() > 1 || is_off(g, first)) { out.push(move f) }
     }
-    out.append_move(move one_by_one)
+    for i in 0..tests.len {
+        // One that answers this test and more has less to go through. That's also this one, when it was for a test before.
+        if prop_in(tests[i]) is .Some(name) && !is_off(g, name) && !out.any({ f => f.answers.contains(i) }) { out.push(prop_finder(tests, name)) }
+    }
     for i in 0..tests.len { if tests[i] is .Labelled { label, .. } { out.push(Finder { range: whole_index(LABEL, label), answers: [i], is_even: true, is_sure: true }) } }
     out
+}
+
+/// The part of the index of a property that has the nodes for which all tests about that are true.
+priv fn prop_finder(tests: [Test], name: str) -> Finder {
+    let f = Finder { range: whole_index(PROPERTY, name), name: name.clone() }
+    for i in 0..tests.len { if prop_in(tests[i]) == .Some(name.clone()) { limit_finder(mut f, tests[i], i) } }
+    f
 }
 
 /// The property that a test is about, if an index can help with it.
@@ -47,8 +53,10 @@ priv fn prop_in(t: Test) -> Option<str> {
 
 /// Leaves only entries in a finder for which one more test is true, or a few more than those.
 priv fn limit_finder(mut f: Finder, t: Test, at: u64) {
-    let part = IndexRange { key: f.range.key.clone() }
-    part.from.push_bytes(f.range.from.view_range(0, f.head))
+    // Until something limits it, there's nothing but its head in the range. Then this can be done right there.
+    let is_first = !f.range.has_end
+    let part = if is_first { std.mem.replace(mut f.range, IndexRange {}) } else { IndexRange {} }
+    if !is_first { part.from.push_bytes(f.range.from.view_range(0, f.head)) }
     match t {
         .Compare { op, value, .. } => {
             let sorted = value.sorted.view_of()
@@ -64,7 +72,7 @@ priv fn limit_finder(mut f: Finder, t: Test, at: u64) {
             part.has_end = true
         }
     }
-    narrow(mut f.range, part)
+    if is_first { f.range = move part } else { narrow(mut f.range, part) }
     f.answers.push(at)
 }
 
@@ -78,14 +86,16 @@ priv fn pair_finder(tests: [Test], first: str, second: str) -> Option<Finder> {
         if name != first || sorted.len >= MAX_INDEXED { continue }
         let f = Finder { range: whole_pair(first, second), name: first.clone(), second: second.clone(), head: sorted.len, answers: [i], is_sure: true }
         f.range.from.push_bytes(sorted)
-        f.range.to = after_all(sorted)
-        f.range.has_end = true
         let is_alone: bool = true
         for j in 0..tests.len {
             if prop_in(tests[j]) != .Some(second.clone()) { continue }
             if is_alone { f.is_sure = false }
             is_alone = false
             limit_finder(mut f, tests[j], j)
+        }
+        if is_alone {
+            f.range.to = after_all(sorted)
+            f.range.has_end = true
         }
         return .Some(move f)
     }
@@ -103,12 +113,15 @@ priv struct HitScan {
     priv at: u64 = 0
     /// How many entries to read at once. Whoever needs more than a few will probably need all of them.
     priv few: u64 = FEW_ENTRIES
+    /// Where all of them are, as in [[Finder]].
+    priv at_once: Option<FoundPart> = .None
 }
 
 /// So many entries of an index are read first.
 priv const FEW_ENTRIES: u64 = 32
 
-priv fn scan_of(f: Finder) -> HitScan { HitScan { range: f.range.clone(), head: f.head, is_sure: f.is_sure } }
+/// Takes the range out of the finder.
+priv fn scan_of(mut f: Finder) -> HitScan { HitScan { range: std.mem.replace(mut f.range, IndexRange { is_over: true }), head: f.head, is_sure: f.is_sure, at_once: f.found } }
 
 /// Adds the next nodes, at most `max`, and returns how many. There are only less when nothing is left.
 priv fn next_hits(mut g: Graph, mut s: HitScan, max: u64, sweep: bool, mut into: Vec<Hit>) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
@@ -119,6 +132,13 @@ priv fn next_hits(mut g: Graph, mut s: HitScan, max: u64, sweep: bool, mut into:
             clear_entries(mut s.found)
             s.value = 0
             s.at = 0
+            if s.at_once is .Some(found) {
+                s.at_once = .None
+                if read_found_part(g, found, !s.is_sure, mut s.found)? {
+                    s.range.is_over = true
+                    continue
+                }
+            }
             if !read_range(mut g, mut s.range, false, sweep, !s.is_sure, std.num.max(left, s.few), mut s.found)? { break }
             s.few = s.few.saturating_mul(4)
             continue
@@ -144,24 +164,41 @@ priv fn count_found(mut g: Graph, f: Finder, most: u64) -> u64 needs { std.sys.F
     std.num.min(count_range(mut g, f.range, most)?, most.saturating_add(1))
 }
 
+/// The same, and notes where they are when there are few.
+priv fn count_and_note(mut g: Graph, mut f: Finder, most: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    if f.found is .Some(_) { return std.num.min(f.few, most.saturating_add(1)) }
+    Patience.check()?
+    let n = count_and_find(mut g, f.range, most, mut f.found)?
+    if n > FEW_ENTRIES { f.found = .None } else { f.few = n }
+    std.num.min(n, most.saturating_add(1))
+}
+
 /// Which finder leads to the fewest nodes. It looks for a short one first, and then for longer ones, so that finding out
 /// never costs much more than the best one does. Without `early` it also says how many nodes that has.
-priv fn best_finder(mut g: Graph, finders: [Finder], early: bool) -> (u64, u64) needs { std.sys.Fs, Patience } fails { Error } {
-    if finders.len < 2 { return (0, if early { 0 } else { count_found(mut g, finders[0], g.nodes.count)? }) }
+priv fn best_finder(mut g: Graph, mut finders: [Finder], early: bool) -> (u64, u64) needs { std.sys.Fs, Patience } fails { Error } {
+    if finders.len < 2 { return (0, if early { 0 } else { count_and_note(mut g, mut finders[0], g.nodes.count)? }) }
     let look = g.sizes.look
     while !early || look <= g.sizes.long_look {
-        if shortest_of(mut g, finders, look)? is .Some(best) { return best }
+        if shortest_of(mut g, mut finders, look)? is .Some(best) { return best }
         look = look.saturating_mul(4)
     }
     (0, 0)
 }
 
+/// The same for a question that doesn't stop early. It's only looked for once.
+priv fn know_best(mut g: Graph, mut plan: Plan) -> (u64, u64) needs { std.sys.Fs, Patience } fails { Error } {
+    if plan.entry.best is .Some(best) { return best }
+    let best = best_finder(mut g, mut plan.entry.finders, false)?
+    plan.entry.best = .Some(best)
+    best
+}
+
 /// The finder with the fewest nodes and how many those are, if that's at most `most`.
-priv fn shortest_of(mut g: Graph, finders: [Finder], most: u64) -> Option<(u64, u64)> needs { std.sys.Fs, Patience } fails { Error } {
+priv fn shortest_of(mut g: Graph, mut finders: [Finder], most: u64) -> Option<(u64, u64)> needs { std.sys.Fs, Patience } fails { Error } {
     let best: Option<(u64, u64)> = .None
     let least = most.saturating_add(1)
     for i in 0..finders.len {
-        let n = count_found(mut g, finders[i], least)?
+        let n = count_and_note(mut g, mut finders[i], least)?
         if n >= least { continue }
         least = n
         best = .Some((i, n))
@@ -180,10 +217,11 @@ priv struct Helper {
 
 /// Chooses the indexes that help with the nodes of the finder `best`, because going through them is less work than reading
 /// what they leave out. That finder has `count` nodes.
-priv fn helpers_for(mut g: Graph, plan: Plan, best: u64, count: u64) -> Vec<Helper> needs { std.sys.Fs, Patience } fails { Error } {
+priv fn helpers_for(mut g: Graph, mut plan: Plan, best: u64, count: u64) -> Vec<Helper> needs { std.sys.Fs, Patience } fails { Error } {
     let out: Vec<Helper> = []
+    if count < g.sizes.node_entries || plan.entry.finders.len() < 2 { return out }
+    note_parts(mut plan, g.sizes)
     let finders: [Finder] = plan.entry.finders
-    if count < g.sizes.node_entries || finders.len < 2 { return out }
     let answered = finders[best].answers.clone()
     // When the indexes have all the answers, nothing has to be read of any node.
     let can_answer = !plan.output.needs.any({ parts => !needs_nothing(parts) })

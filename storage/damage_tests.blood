@@ -715,6 +715,25 @@ test "an index never leads to a node that's gone" {
         assert (try g.labelled("T")).err() is .Some(.Damaged { .. })
         assert (try g.ask(Query.all("T"))).err() is .Some(.Damaged { .. })
     }
+    // Nor does one that is about a value.
+    for changed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            {
+                let g = Graph.open("/g")?
+                defer g.close_quiet()
+                g.apply_all([.Put(Node { id: id.clone(), labels: [if id == "c" { "U" } else { "T" }], props: [prop("v", .Int(5))] }) for id in ["a", "b", "c", "d"]])?
+                let was = g.db.get("pv\0")? ?? []
+                g.apply(.Remove { id: "b" })?
+                g.tidy()?
+                if changed { g.db.put("pv\0", was)? }
+            }
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            assert (try g.ask(Query.everything().with("v", .Int(5)))).err() is .Some(.Damaged { .. }) == changed
+            assert (try g.rows(Query.all("T").with("v", .Int(5)).show([.count()]))).err() is .Some(.Damaged { .. }) == changed
+            assert (try g.rows(Query.all("T").with("v", .Int(5)).show([.largest("v")]))).err() is .Some(.Damaged { .. }) == changed
+        }
+    }
 }
 
 test "a write stops when an index doesn't agree with it" {

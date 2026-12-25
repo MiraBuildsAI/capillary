@@ -28,6 +28,7 @@ priv fn counted_node(i: u64, seed: u64) -> Node {
     // Two nodes share the smallest one, and the first of them has it as a decimal number.
     if i < 4 { node.props.push(prop("few", if i == 2 { .Int(7) } else { .Float(6.0 + i.to_f64()) })) }
     if i > 800 && i < 804 { node.props.push(prop("single", .Float(i.to_f64()))) }
+    if i % 9 == 3 { node.props.push(prop("down", .Int(-i.to_i64()))) }
     node
 }
 
@@ -123,6 +124,40 @@ test "an index alone gives the same answers" {
     }
 }
 
+test "few entries of an index are enough, whatever is in memory" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Without the labels, and with room for so few indexes that each one makes others go.
+        for sizes in [Sizes { few_nodes: 0, few_looks: 0 }, Sizes { few_nodes: 0, few_looks: 0, index_bytes: 60, small_index: 0, memory: 3000 }, Sizes { indexes: 1 }, Sizes { indexes: 2, index_bytes: 60, few_looks: 1, few_nodes: 0 }] {
+            let g = counted_graph(sizes)?
+            defer g.close_quiet()
+            g.set_indexes(IndexOptions { pairs: [("kind", "size"), ("own", "size")] })?
+            for later in [false, true] {
+                if later { g.apply_all([if i % 4 == 0 { .Remove { id: "n${i * 13 + 1}" } } else { .Put(counted_node(i * 13 + 1, 2)) } for i in 0..60])? }
+                let wrong: Vec<str> = []
+                let alone: u64 = 0
+                for n in 0..12i64 {
+                    for (name, value) in [("size", Value.Int(n - 6)), ("half", .Float(n.to_f64() + 0.5)), ("own", .Text("text ${n * 71}")), ("few", .Int(n + 1)), ("rare", .Int(0)), ("nothing", .Int(n))] {
+                        for q in [Query.all("Thing").with(name, value.clone()), Query.all("Third").with(name, value.clone()), Query.all("Thing").with("kind", .Text("blue")).keep(.Less(name.clone(), value.clone())), Query.all("Third").with("flag", .Bool(n % 2 == 0)).with(name, value.clone())] {
+                            let q = q.clone().show([.count(), .largest(name), .smallest(name), Column { field: .Prop(name.clone()), tally: .Some(.Count) }])
+                            if !same_both_ways(mut g, q) { wrong.push(std.json.encode(q)) }
+                            if is_index_only(mut g, q)? { alone += 1 }
+                        }
+                    }
+                    // Some of these don't have a size, and here the last nodes have the smallest values.
+                    let (thing, down) = (Query.all("Thing"), Query.all("Third").keep(.Less("down", .Int(n * 60 - 700))).keep(.AtLeast("down", .Int(n * 60 - 900))))
+                    for (name, q) in [("size", thing.clone().with("own", .Text("text ${n * 4 + 1}"))), ("size", thing.with("own", .Text("text ${n * 4 + 4}"))), ("down", down.clone())] {
+                        let q = q.clone().show([.count(), .largest(name), .smallest(name), Column { field: .Prop(name.clone()), tally: .Some(.Count) }])
+                        if !same_both_ways(mut g, q) { wrong.push(std.json.encode(q)) }
+                        assert is_index_only(mut g, q)?
+                    }
+                }
+                assert std.text.join(wrong, "\n") == ""
+                assert alone > 60
+            }
+        }
+    }
+}
+
 test "values go on from one leaf to the next" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = counted_graph(Sizes { index_bytes: 60, small_index: 0, index_waits: 3, bytes: 100 })?
@@ -178,14 +213,20 @@ test "what an index alone can answer" {
         assert !is_alone(mut g, things.clone().keep(.StartsWith("own", "text 1")).show([.count()]))?
         assert is_alone(mut g, things.clone().keep(.Has("kind")).show([.count()]))?
         assert !is_alone(mut g, things.clone().with("kind", .Text("red")).keep(.Less("size", .Int(3))).show([.prop("kind"), .count()]))?
-        // Few nodes are read in no time, but the first look at a label takes the whole index. So that waits for enough of them.
-        let own = things.clone().with("size", .Int(2)).show([.count()])
+        // Finding out about a label takes the whole index. So that waits until enough questions asked for some of it.
+        let own = things.clone().keep(.More("size", .Int(5))).show([.count()])
         g.among = []
-        assert !is_index_only(mut g, own)?
-        for _ in 0..3 { let _ = g.rows(own)? }
-        assert !is_index_only(mut g, own)?
-        for _ in 0..3 { let _ = g.rows(own)? }
+        let asked: u64 = 1
+        while !is_index_only(mut g, own)? { asked += 1 }
+        assert asked > 2 && asked < 9
         assert is_alone(mut g, own)?
+        // Few entries only need to know about their own nodes.
+        g.among = []
+        for q in [things.clone().with("size", .Int(2)), Query.all("Third").with("size", .Int(2)), things.clone().with("kind", .Text("red")).keep(.More("size", .Int(5)))] {
+            assert is_alone(mut g, q.clone().show([.count(), .smallest("size"), .largest("size")]))?
+            assert g.among.is_empty()
+        }
+        assert !is_index_only(mut g, things.clone().with("size", .Int(2)).show([.prop("size"), .count()]))?
         assert is_alone(mut g, Query.everything().with("own", .Text("text 1")).show([.count()]))?
         // The index only has the start of these, and some of them only differ in the last letter.
         for name in ["0", "1"] { for n in 253..256u64 { let _ = is_alone(mut g, Query.everything().with("long", .Text("${"x".repeat(n)}$name")).show([.count()]))? } }
@@ -349,5 +390,98 @@ test "an index that can't be right is noticed without most of its nodes" {
             let got = count_with_leaf(mut g, e, how == 4)?
             assert if how == 0 { got.is_ok() } else { got.err() is .Some(.Damaged { .. }) }
         }
+    }
+}
+
+/// Which nodes these tests leave when no index helps, because none does with one of several tests.
+priv fn without_index(mut g: Graph, tests: Vec<Filter>) -> Vec<str> needs { std.sys.Fs } fails { Error } { g.ask(Query.everything().keep(.All([.Any([t.clone(), .Any([])]) for t in tests])))? }
+
+test "few entries are read again when something else came into their place" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // With one leaf for each index and room for one index, all of them take turns at the same place.
+        for sizes in [Sizes { indexes: 1, index_bytes: 100_000 }, Sizes { index_bytes: 60, small_index: 0, memory: 3000 }] {
+            let g = counted_graph(sizes)?
+            defer g.close_quiet()
+            for i in 1..200u64 {
+                let size: Filter = .Is("size", .Int(i.to_i64() % 16 - 8))
+                let each: Vec<Vec<Filter>> = [[.Is("own", .Text("text $i")), size.clone()], [size.clone(), .Is("own", .Text("text $i"))], [.Is("rare", .Int(i.to_i64())), .Is("few", .Int(7))], [.Is("few", .Int(i.to_i64() % 3 + 7)), .Is("flag", .Bool(true))]]
+                for tests in each {
+                    assert g.ask(Query.everything().keep(.All(tests.clone())))? == without_index(mut g, tests)?
+                }
+            }
+        }
+    }
+}
+
+test "a condition with a value that's too long for an index misses nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = counted_graph()?
+        defer g.close_quiet()
+        for name in ["", "0", "1", "2"] { for n in 252..257u64 {
+            let value: Value = .Text("${"x".repeat(n)}$name")
+            for t in [Filter.Is("long", value.clone()), .Less("long", value.clone()), .AtMost("long", value.clone()), .More("long", value.clone()), .AtLeast("long", value.clone())] {
+                assert g.ask(Query.everything().keep(t.clone()))? == without_index(mut g, [t.clone()])?
+                for half in [0.5f64, 1.5] { assert g.ask(Query.everything().with("half", .Float(half)).keep(t.clone()))? == without_index(mut g, [.Is("half", .Float(half)), t.clone()])? }
+            }
+        } }
+    }
+}
+
+test "the visits don't change with an index that would have helped" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // All but one have the label, so that rules out nearly nothing.
+        g.apply_all([.Put(Node { id: "n$i", labels: ["T"], props: [prop("v", .Int(i % 5))] }) for i in 0..500i64])?
+        g.put("other", "U")?
+        for q in [Query.all("T").with("v", .Int(3)).show([.largest("v")]), Query.all("T").with("v", .Int(3)).show([.count()])] {
+            for _ in 0..25 { let _ = g.rows(q)? }
+            assert is_index_only(mut g, q)?
+            let alone = most_too_few(mut g, q)?
+            g.sizes.by_index = .Some(false)
+            assert most_too_few(mut g, q)? == alone
+            g.sizes.by_index = .None
+        }
+    }
+}
+
+test "conditions in conditions find an index too" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = counted_graph()?
+        defer g.close_quiet()
+        let (size, kind): (Filter, Filter) = (.Is("size", .Int(3)), .Is("kind", .Text("red")))
+        let said = g.explain(Query.everything().keep(size.clone()).keep(kind.clone()))?
+        for f in [Filter.All([size.clone(), kind.clone()]), .All([.All([size.clone(), kind.clone()])]), .All([size.clone(), .All([.All([]), kind.clone()])]), .All([.All([size.clone()]), .All([kind.clone()])])] {
+            assert g.explain(Query.everything().keep(f.clone()))? == said
+            assert g.ask(Query.everything().keep(f.clone()))? == without_index(mut g, [size.clone(), kind.clone()])?
+        }
+    }
+}
+
+test "a label gets into memory when few entries of an index ask for it often" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = counted_graph(Sizes { few_nodes: 0, few_looks: 1 })?
+        defer g.close_quiet()
+        let q = Query.all("Thing").with("few", .Int(7)).show([.count()])
+        for _ in 0..200 { assert g.rows(q)? == [[.Some(.Int(2))]] }
+        assert g.labels.by_name.values_view()[0].next == 0
+        for _ in 0..200 { assert g.rows(q)? == [[.Some(.Int(2))]] }
+        assert g.labels.by_name.values_view()[0].next == LAST_NUMBER
+    }
+}
+
+test "what a damaged branch left behind isn't used" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = counted_graph(Sizes { index_bytes: 60, small_index: 0 })?
+        defer g.close_quiet()
+        let (first, last) = (Query.everything().with("own", .Text("text 1")), Query.everything().with("own", .Text("text 99")))
+        assert g.ask(first)? == ["n1"] && g.ask(last)? == ["n99"] && g.ask(first)? == ["n1"]
+        let index = find_index(mut g, whole_index(PROPERTY, "own").key.view_of())? ?? 0
+        assert g.nodes.indexes.all[index].level > 0
+        let place = hold_index_row(mut g, index, g.nodes.indexes.all[index].root, false)?
+        let was = std.mem.replace(mut g.nodes.memory.plain[place].bytes, std.bytes.Bytes.new())
+        assert (try g.ask(last)).err() is .Some(.Damaged { .. })
+        g.nodes.memory.plain[place].bytes = move was
+        assert g.ask(last)? == ["n99"] && g.ask(first)? == ["n1"]
     }
 }
