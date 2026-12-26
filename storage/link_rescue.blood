@@ -167,8 +167,8 @@ priv fn go_through_old_list(mut r: Repair, p: ListPage, number: u32) needs { std
     if h.place != NOWHERE {
         let row = row_of_head(p, h)
         long = long_at(row.list, h.slot)
-        if long is .None && (!p.long.contains(number) || newest_piece(mut r, p.table, number)? <= h.trust.at) { return take_row(mut r, p, number, row, list_span(row.bytes.view_of(), row.list, h.slot)?, h.trust, .None)? }
-    } else if h.trust.is_sure { return }
+        if long is .None && !has_newer_pieces(mut r, p, number, h.trust.at)? { return take_row(mut r, p, number, row, list_span(row.bytes.view_of(), row.list, h.slot)?, h.trust, .None)? }
+    } else if h.trust.is_sure && !has_newer_pieces(mut r, p, number, h.trust.at)? { return }
     let range = pieces_from(p.table, number, number)
     let links: u64 = 0
     let piece = next_old_piece(mut r, mut range)?
@@ -237,7 +237,7 @@ priv fn take_link(mut r: Repair, l: LinkRef, back: bool, trust: Trust, is_far: b
         if !trust.is_sure { set_bit(mut r.links.marked, at) }
         return
     }
-    if !bit_in(r.links.marked, at) { return if !back { put_link(mut r, l, raw, is_far)? } }
+    if !bit_in(r.links.marked, at) { return if !back { put_link(mut r, l, raw, is_far, trust.at)? } }
     set_link_value_key(mut r.key, l, b"")
     r.key.set(0, LINK_CLAIM)
     r.key.push_byte(if back { 1 } else { 0 })
@@ -285,7 +285,7 @@ priv fn decide_link(mut r: Repair, l: LinkRef, ours: Option<LinkClaim>, theirs: 
         let is_back = if can_be_right(a) == can_be_right(b) { b.trust > a.trust } else { can_be_right(b) }
         let best = if is_back { b.clone() } else { a.clone() }
         if !best.trust.is_sure { doubt_link(mut r, l, "It may have changed or been removed after the version that can be read.")? } else if a.props != b.props { tell_link(mut r, l, .Back, if can_be_right(a) && can_be_right(b) { "One of its two copies is older, so the other one counts." } else { "One of its two copies is wrong, so the other one counts." })? }
-        return put_link(mut r, l, best.props, best.is_far)?
+        return put_link(mut r, l, best.props, best.is_far, best.trust.at)?
     }
     let (claim, is_back) = if ours is .Some(a) { (a.clone(), false) } else if theirs is .Some(b) { (b.clone(), true) } else { return }
     // The list at the other end doesn't have it.
@@ -297,7 +297,7 @@ priv fn decide_link(mut r: Repair, l: LinkRef, ours: Option<LinkClaim>, theirs: 
         return
     }
     if claim.trust.is_sure { tell_link(mut r, l, .Back, "Only one of its two copies can be read.")? } else { doubt_link(mut r, l, "Only one of its two copies can be read, and it may have changed or been removed after that.")? }
-    put_link(mut r, l, claim.props, claim.is_far)?
+    put_link(mut r, l, claim.props, claim.is_far, claim.trust.at)?
 }
 
 /// Whether the properties of a link are some that it can have. With long ones, only [[put_link]] finds out.
@@ -328,7 +328,7 @@ priv const PAGE_ROOM: u64 = 512
 priv fn trust_in_page(mut r: Repair, p: ListPage, number: u32, at: LinkAt) -> Trust needs { std.sys.Fs } fails { Error } {
     let h = find_head(mut r, p, number)
     let is_long: bool = h.place != NOWHERE && long_at(row_of_head(p, h).list, h.slot) is .Some(_)
-    if !is_long && (!p.long.contains(number) || newest_piece(mut r, p.table, number)? <= h.trust.at) { return h.trust }
+    if !is_long && !has_newer_pieces(mut r, p, number, h.trust.at)? { return h.trust }
     // The piece that would have it. When that isn't there, the next one doesn't know about it.
     let range = pieces_from(p.table, number, number)
     set_piece_key(mut range.from, p.table, NodeRef { number }, at)
@@ -363,23 +363,24 @@ priv fn tell_link(mut r: Repair, l: LinkRef, where: LinkNote, what: str) needs {
     }
 }
 
-/// Puts a link into the new graph, if both of its ends are there.
-priv fn put_link(mut r: Repair, l: LinkRef, raw: [u8], is_far: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+/// Puts a link into the new graph, if both of its ends are there. `at` is the age of the list that has it.
+priv fn put_link(mut r: Repair, l: LinkRef, raw: [u8], is_far: bool, at: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Some(from) = new_number(r.nodes, l.from.number) else { return }
     let .Some(to) = new_number(r.nodes, l.to.number) else { return }
-    let o = OldNode { trust: Trust { is_sure: true } }
+    let o = OldNode { trust: Trust { is_sure: true, at } }
     let is_right = true
     if is_far {
         if raw.len == 1 && raw[0] == ALL_LONG {
             set_link_value_key(mut r.key, l, b"")
-            o.trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
+            note_age(mut o, r.s, newest_of(mut r.old, mut r.s, r.key.view_of())?)
             if !fetch_sealed(mut r.old, r.key, "link", mut o.record)? {
                 tell_link(mut r, l, .Lost, NO_PROPERTIES)?
                 o.trust.is_sure = true
+                o.is_mixed = false
             }
         } else { is_right = could_read(try fill_old_values(mut r, .Link(l), raw, 0, mut o))? }
         for gap in o.gaps { tell_link(mut r, l, .Lost, "Its property ${quoted(std.text.from_utf8_lossy(gap.name))} can't be read.")? }
-        if !o.trust.is_sure { tell_link(mut r, l, .Maybe, "One of its long properties may have changed after the version that can be read.")? }
+        if !o.trust.is_sure { tell_link(mut r, l, .Maybe, "One of its long properties may have changed after the version that can be read.")? } else if o.is_mixed { tell_link(mut r, l, .Maybe, MIXED)? }
     }
     let props: [u8] = if is_far { o.record.view_of() } else { raw }
     if is_right && are_stored_props(props) { return add_new_link(mut r, from, to, l.number, props)? }

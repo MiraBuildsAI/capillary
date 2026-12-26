@@ -288,10 +288,12 @@ pub layer BadSpot.Memory: BadSpot {
     fn can_read(from: u64, to: u64) -> bool { place.with_mutex { p => !p.is_open || to <= p.from || from >= p.to } }
 }
 
-/// A disk that can't read a part of one file. Like a real one, it gives nothing back when that is in what it's asked for.
+/// A disk that can't read a part of one file. Like a real one, it gives nothing back when that is in what it's asked for. When
+/// that part goes on up to the highest place there is, the file can't even be opened.
 pub layer Fs.Worn: std.sys.Fs needs { std.sys.Fs, BadSpot } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         BadSpot.note_open(path)
+        if !BadSpot.can_read(std.u64.MAX - 1, std.u64.MAX) { fail std.sys.io(.Other { code: std.os.EIO }, path) }
         std.sys.Fs.open(path, how)?
     }
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
@@ -446,6 +448,16 @@ priv fn texts_in(dir: str, nodes: u32) -> str needs { std.sys.Fs, std.sys.Random
     out
 }
 
+/// After which changes that are missing there are others, by the numbers of those.
+priv fn gaps_in(dir: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    try { std.sys.Fs.remove_tree("/room")? } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+    let g = salvage_store("/room/work", small_sizes())?
+    defer g.close_quiet()
+    let s = new_salvage(g, 100)
+    salvage_files(mut g, mut s, dir, "/room")?
+    s.gaps.clone()
+}
+
 test "a damaged part of a table makes only what is near it unsure" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         write_texts("/g", "1a 2a 3a 4a 5a .")?
@@ -484,7 +496,7 @@ test "a record isn't sure when a newer version of it can't be read" {
 }
 
 test "a gap between tables and logs is noticed" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, BadSpot.Memory } {
         write_texts("/g", "1a .")?
         let first = files_of("/g")?
         write_texts("/g", "2a 3a . 4a")?
@@ -505,7 +517,8 @@ test "a gap between tables and logs is noticed" {
             if is_table(name[3..]) { bytes.truncate(bytes.len() - 100) } else { bytes[20] = 255 }
             std.sys.Fs.write(name, bytes)?
         }
-        assert texts_in("/h", 2)?.starts_with("a?a? | ")
+        let said = texts_in("/h", 2)?
+        assert said.starts_with("a?a? | ") && said.ends_with("Its start can't be read, so some changes may be missing.")
         // An older list of files, with a newer log.
         for name in names_like("/g", "sst-")? { std.sys.Fs.remove("/g/$name")? }
         let log = names_like("/g", "wal-")?[0]
@@ -514,6 +527,14 @@ test "a gap between tables and logs is noticed" {
         put_missing("/g", first, "")?
         std.sys.Fs.write("/g/${names_like("/g", "wal-")?[0]}", bytes)?
         assert texts_in("/g", 4)?.ends_with("Some changes before the ones in it are missing.")
+        assert gaps_in("/g")? == [log_start(bytes) ?? 0]
+        // The same with a log in between that can't be read at all.
+        std.sys.Fs.make_dir_all("/i")?
+        put_missing("/i", first, "")?
+        BadSpot.set("/i/${names_like("/i", "wal-")?[0]}", 0, std.u64.MAX)
+        std.sys.Fs.write("/i/wal-000000ff.log", bytes)?
+        assert provide { Fs.Worn } { texts_in("/i", 4)? }.ends_with("It can't be read, so the last changes are missing. | file wal-000000ff.log: Some changes before the ones in it are missing.")
+        assert provide { Fs.Worn } { gaps_in("/i")? } == [log_start(bytes) ?? 0]
     }
 }
 

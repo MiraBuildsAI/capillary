@@ -8,6 +8,10 @@ namespace capillary
 priv struct Steps {
     priv past: Past = Past {}
     priv states: Vec<Map<Vec<u8>, Written>> = []
+    /// The nodes and links that are other ones since this step, and were there after it.
+    priv changes: Vec<Model> = []
+    /// The numbers of all nodes after each step.
+    priv numbers: Vec<Map<str, u32>> = []
 }
 
 /// A record and the number of the change that wrote it. The graph also writes records again that stay the same.
@@ -61,6 +65,42 @@ priv fn leave_steps(s: Steps, sizes: Sizes, wrong: Set<Version>, unwritten: Set<
     } catch { e => fail .Storage { cause: e } }
 }
 
+/// Writes the same into one log, with one change of the store for each step. Those of the steps in `lost` can't be read.
+priv fn leave_log(s: Steps, sizes: Sizes, lost: [u64]) needs { std.sys.Fs } fails { Error } {
+    let ends: Vec<u64> = []
+    try {
+        let db = kv.KvDb.open_mapped("/g", store_config(sizes))?
+        defer kv.KvDb.close_quiet(move db)
+        for step in 0..s.states.len() {
+            let batch = kv.WriteBatch.new()
+            for v in versions_of(s) {
+                if v.step != step { continue }
+                if s.states[step].lookup(v.key) is .Some(r) { batch.put(v.key, r.value) } else { batch.delete(v.key) }
+            }
+            db.write_batch(batch)?
+            ends.push(log_in("/g")?.1.len())
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail .File { path, kind }
+        e => fail .Storage { cause: e }
+    }
+    try {
+        let (path, bytes) = log_in("/g")?
+        for step in lost {
+            let start = if step > 0 { ends[step - 1] } else { LOG_HEADER }
+            let at = (start + ends[step]) / 2
+            if start < ends[step] { bytes[at] = bytes[at] ^ 1 }
+        }
+        std.sys.Fs.write(path, bytes)?
+    } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+}
+
+priv fn log_in(dir: str) -> (str, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/${names_like(dir, "wal-")?[0]}"
+    let bytes = std.sys.Fs.read(path)?
+    (path, bytes)
+}
+
 priv fn show_versions(all: Set<Version>) -> str { std.text.join(["${std.text.from_utf8_lossy(v.key[0..1])}${shown_key(v.key[1..])} in step ${v.step}" for v in all.items_view()], ", ") }
 
 /// Changes a graph at random, and notes every step.
@@ -69,6 +109,7 @@ priv fn draw_steps(mut t: std.Tape, sizes: Sizes) -> Steps needs { std.sys.Fs, s
     let g = open_sized("/h", sizes)?
     defer g.close_quiet()
     for _ in 0..2 + t.pick(8) {
+        let before = m.clone()
         match t.pick(6) {
             0 => g.set_indexes(draw_options(mut t, ["p", "q"]))?
             1 => g.tidy()?
@@ -77,6 +118,13 @@ priv fn draw_steps(mut t: std.Tape, sizes: Sizes) -> Steps needs { std.sys.Fs, s
                 if (try g.apply_all(changes)).is_ok() { let _ = edit_model(mut m, changes) }
             }
         }
+        let now = empty_model()
+        for n in m.nodes.values_view() { if before.nodes.get_view(n.id) != .Some(n) { now.nodes.insert(n.id.clone(), n.clone()) } }
+        for l in m.links { if !before.links.contains(l) { now.links.push(l.clone()) } }
+        s.changes.push(move now)
+        let numbers: Map<str, u32> = Map.new()
+        for id in m.nodes.keys_view() { if find_node(mut g, std.bytes.of_str(id))? is .Some(node) { numbers.insert(id.clone(), node.number) } }
+        s.numbers.push(move numbers)
         note_past(mut s.past, m)
         s.past.options = g.indexes()
         note_step(mut s, g)?
@@ -106,6 +154,57 @@ test "a repair says what isn't as it was, whatever versions are damaged" {
     }
     proof.assert_ok()
     assert lost > 100
+}
+
+/// Whether a node got its number in one of these steps. Then nothing may say which node that is.
+priv fn is_from(s: Steps, id: str, steps: [u64]) -> bool {
+    let number = s.numbers[s.numbers.len() - 1].lookup(id)
+    let step: u64 = 0
+    while s.numbers[step].lookup(id) != number { step += 1 }
+    steps.any({ lost => lost == step })
+}
+
+/// What isn't in the new graph although it was written after the last of these steps, which are lost.
+priv fn not_back(s: Steps, lost: [u64], sizes: Sizes) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized("/new", sizes)?
+    defer g.close_quiet()
+    let now = empty_model()
+    each_node(mut g) { n => now.nodes.insert(n.id.clone(), n.clone()); .Ok(()) }?
+    each_link(mut g) { l => now.links.push(l.clone()); .Ok(()) }?
+    for changes in s.changes.view_of()[lost[lost.len - 1] + 1..] {
+        for n in changes.nodes.values_view() { if s.past.last.nodes.get_view(n.id) == .Some(n) && now.nodes.get_view(n.id) != .Some(n) { return "${n.id} isn't back" } }
+        for l in changes.links {
+            if !s.past.last.links.contains(l) || is_from(s, l.from, lost) || is_from(s, l.to, lost) || now.links.contains(l) { continue }
+            // The name of its kind may be from before that.
+            if !now.links.any({ o => o.kind.starts_with("unknown kind") && o.from == l.from && o.to == l.to && o.number == l.number && o.props == l.props }) { return "${std.text.show(l)} isn't back" }
+        }
+    }
+    ""
+}
+
+test "a repair says what isn't as it was, whatever changes are missing" {
+    let (lost, mixed): (u64, u64) = (0, 0)
+    let proof = verify.check(name: "repair_changes", seed: 98000000, trials: 300, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let steps = draw_steps(mut t, sizes)?
+                let hurt = [step for step in 0..steps.states.len() if t.pick(3) == 0]
+                leave_log(steps, sizes, hurt)?
+                let report = Repaired {}
+                let got = try repair_and_judge("/g", sizes, steps.past, false, mut report)
+                if got == .Err(damaged("every node")) { return true }
+                let wrong = got?
+                if !report.lost.is_empty() { lost += 1 }
+                if wrong.is_empty() && !hurt.is_empty() { wrong = not_back(steps, hurt, sizes)? }
+                if report.unsure.any({ f => f.what == MIXED }) { mixed += 1 }
+                if wrong.is_empty() { "" } else { "$wrong\nwithout steps ${std.text.show(hurt)}" }
+            })
+        }
+    }
+    proof.assert_ok()
+    assert lost > 20
+    assert mixed > 5
 }
 
 test "damage in older versions doesn't matter" {

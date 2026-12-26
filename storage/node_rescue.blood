@@ -51,6 +51,8 @@ priv struct OldNodes {
     /// Who is in the new graph: first those in `ready`, and after them those in `late`, both in the order of their numbers.
     priv ready: Ranks = Ranks {}
     priv late: Ranks = Ranks {}
+    /// Those that were removed, because another node got the same id later.
+    priv replaced: Set<u64> = Set.new()
     /// Who needs a closer look, and whether that's anybody.
     priv wanted: Vec<u64> = []
     priv any_wanted: bool = false
@@ -89,6 +91,8 @@ priv struct OldNode {
     priv gaps: Vec<Gap> = []
     /// Only its id is known.
     priv is_bare: bool = false
+    /// A change is missing that came after one of its records and before another one.
+    priv is_mixed: bool = false
 }
 
 @derive(Copy, Eq)
@@ -149,14 +153,39 @@ priv fn start_nodes(mut r: Repair) needs { std.sys.Fs } fails { Error } {
     if last > 0 && !r.nodes.lists.contains(last) { r.nodes.lists.push(last) }
 }
 
-/// Puts all nodes into the new graph that are sure, and notes the others.
-priv fn rescue_nodes(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let o = OldNode {}
+/// Finds the nodes whose id another one got later. The change that said so can be missing, although the new one is there.
+priv fn find_replaced(mut r: Repair) needs { std.sys.Fs } fails { Error } {
+    let (o, row) = (OldNode {}, std.bytes.Bytes.new())
     let size = page_size(r.old.sizes)
     for page in 0..(r.nodes.next - 1 + size - 1) / size {
         let p = read_old_page(mut r, page)?
         for number in p.first..std.num.min(p.first + size, r.nodes.next) {
             if is_gone(p.page, number - p.first) { continue }
+            read_old_node(mut r, p, number, mut o)?
+            if o.record.is_empty() { continue }
+            let id = node_id(o.record.view_of())?
+            let check = check_of(r.old.nodes.id_key, id)
+            for lists in r.nodes.lists {
+                if lists == 0 { continue }
+                set_number_key(mut r.key, 'h', list_of(check, lists))
+                if !fetch_sealed(mut r.old, r.key, "id", mut row)? { continue }
+                let other = find_in_list(row.view_of(), check, id)?.to_u64()
+                // A new node always gets a higher number.
+                if other != 0 && other < number { let _ = r.nodes.replaced.insert(other) }
+            }
+        }
+    }
+}
+
+/// Puts all nodes into the new graph that are sure, and notes the others.
+priv fn rescue_nodes(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if r.nodes.has_key && !knows_all(r.s) { find_replaced(mut r)? }
+    let o = OldNode {}
+    let size = page_size(r.old.sizes)
+    for page in 0..(r.nodes.next - 1 + size - 1) / size {
+        let p = read_old_page(mut r, page)?
+        for number in p.first..std.num.min(p.first + size, r.nodes.next) {
+            if is_gone(p.page, number - p.first) || r.nodes.replaced.contains(number) { continue }
             read_old_node(mut r, p, number, mut o)?
             let is_sure = o.trust.is_sure && o.gaps.is_empty() && !o.is_bare
             match presence_of(mut r, p, number, o)? {
@@ -164,7 +193,7 @@ priv fn rescue_nodes(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails 
                 .Maybe => is_sure = false
                 .There => {}
             }
-            if is_sure && put_record(mut r, o.record.view_of())? { set_bit(mut r.nodes.ready.bits, number) } else {
+            if is_sure && !o.is_mixed && put_record(mut r, o.record.view_of())? { set_bit(mut r.nodes.ready.bits, number) } else {
                 set_bit(mut r.nodes.wanted, number)
                 r.nodes.any_wanted = true
             }
@@ -178,7 +207,7 @@ priv fn read_old_page(mut r: Repair, page: u64) -> OldPage needs { std.sys.Fs } 
     let p = OldPage { first: page * size + 1 }
     let row = std.bytes.Bytes.new()
     set_number_key(mut r.key, 'e', page.to_u32())
-    p.trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
+    p.trust = trust_in_map(mut r.old, mut r.s, r.key.view_of())?
     // A page without anything special has no such record.
     if fetch_sealed(mut r.old, r.key, "page", mut row)? { p.page = page_from(row.view_of(), size, size)? }
     let last = std.num.min(p.first + size - 1, LAST_NUMBER.to_u64())
@@ -230,6 +259,7 @@ priv fn read_old_node(mut r: Repair, p: OldPage, number: u64, mut o: OldNode) ne
     o.record.clear()
     o.gaps.clear()
     o.is_bare = false
+    o.is_mixed = false
     o.trust = Trust {}
     let node = NodeRef { number: number.to_u32() }
     // The newest block that has it.
@@ -302,12 +332,13 @@ priv fn read_from_block(mut r: Repair, b: OldBlock, node: NodeRef, mut o: OldNod
         }
         _ => {
             set_number_key(mut r.key, 'r', node.number)
-            o.trust.is_sure = newest_of(mut r.old, mut r.s, r.key.view_of())?.is_sure && o.trust.is_sure
+            note_age(mut o, r.s, newest_of(mut r.old, mut r.s, r.key.view_of())?)
             if fetch_sealed(mut r.old, r.key, "node", mut o.record)? { return }
             o.record.clear()
             if id is .Ok(id) { push_sized(mut o.record, id) }
             o.record.push_byte(0)
             o.is_bare = true
+            o.is_mixed = false
         }
     }
 }
@@ -337,11 +368,20 @@ priv fn fill_old_values(mut r: Repair, whose: Whose, raw: [u8], from: u64, mut o
             o.gaps.push(Gap { name: name.to_vec(), len, at: o.record.len() })
             continue
         }
-        o.trust.is_sure = known.is_sure && o.trust.is_sure
+        note_age(mut o, r.s, known)
         o.record.push_bytes(raw[start..head])
         o.record.push_bytes(value.view_of())
     }
 }
+
+/// Notes how much to believe another record that belongs to this one.
+priv fn note_age(mut o: OldNode, s: Salvage, known: Trust) {
+    o.trust.is_sure = known.is_sure && o.trust.is_sure
+    o.is_mixed = o.is_mixed || gap_between(s, known.at, o.trust.at)
+}
+
+/// What the report says about something with a record from before a missing change and one from after it.
+priv const MIXED: str = "One of its long properties may be older than the rest of it, because changes are missing in between."
 
 /// Whether a node is still there, as far as its page and the lists of ids say.
 priv fn presence_of(mut r: Repair, p: OldPage, number: u64, o: OldNode) -> Presence needs { std.sys.Fs } fails { Error } {

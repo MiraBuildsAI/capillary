@@ -7,9 +7,9 @@
 /// hole: any key in it may have had a newer version there. A record is sure when no hole with a higher number is around its
 /// key. Most things are stored in two places, and when those don't agree, a sure one counts more, and then a newer one.
 ///
-/// When a part of the log can't be read, nobody knows which keys were in it. Then both places are equally old, and
-/// the numbers still tell which of the rest is newer. When nothing says which tables there were, there may be a missing one
-/// that nobody knows of. So nothing is sure then.
+/// When a part of the log can't be read, nobody knows which keys were in it. Then both places are equally old, and the numbers
+/// still tell which of the rest is newer. What belongs together can still be from before and after that part. When nothing says
+/// which tables there were, there may be a missing one that nobody knows of. So nothing is sure then.
 namespace capillary
 
 /// The first byte of a key with the age of a record. After that comes the key of the record.
@@ -38,6 +38,8 @@ priv struct Salvage {
     priv has_list: bool = true
     /// Whether changes are missing that others came after. Those may lean on something that isn't there.
     priv has_gaps: bool = false
+    /// The number of the first change after each of those, in order.
+    priv gaps: Vec<u64> = []
     /// How many records of that file are wrong, although the file itself is right.
     priv wrong: u64 = 0
     // Room for one block or frame, and for one key.
@@ -216,7 +218,7 @@ priv fn salvage_log(mut g: Graph, mut s: Salvage, dir: str, name: str, next: u64
     let whole = read_if_allowed(std.path.join(dir, name), mut file)?
     if whole.is_err() {
         note_damage(mut s, name, "It can't be read, so the last changes are missing.")
-        return 0
+        return next
     }
     if whole == .Ok(false) { note_damage(mut s, name, DISK_FAILED) }
     let frames = std.bytes.Bytes.new()
@@ -227,13 +229,17 @@ priv fn salvage_log(mut g: Graph, mut s: Salvage, dir: str, name: str, next: u64
     // What was removed and merged away has no number in any table. So without a list this isn't certain.
     if start is .Some(first) && next > 0 && first > next {
         s.has_gaps = true
+        s.gaps.push(first)
         note_damage(mut s, name, "Some changes before the ones in it ${if s.has_list { "are" } else { "may be" }} missing.")
     }
     let entries = std.mem.take(mut s.entries)
     let missing: u64 = 0
     let at: u64 = 0
     while next_frame(frames.view_of(), at, want) is .Some(frame) {
-        if want > 0 { missing += frame.base_seq - want }
+        if frame.base_seq > want {
+            if want > 0 { missing += frame.base_seq - want }
+            s.gaps.push(frame.base_seq)
+        }
         read_frame(frames.view_of(), frame, mut entries)
         for e in entries { keep_entry(mut g, mut s, frames.view_range(e.key.from, e.key.to), frames.view_range(e.value.from, e.value.to), e)? }
         want = frame.base_seq + frame.op_count.to_u64()
@@ -361,6 +367,23 @@ priv fn hole_at(mut s: Salvage, key: [u8]) -> u64 {
 
 /// Whether nothing can be missing that nobody knows of.
 priv fn knows_all(s: Salvage) -> bool { s.has_list && !s.has_gaps }
+
+/// How much to believe a record that says where others are. When it can be older than a change that is missing, one has to look
+/// everywhere, or something that is there would be lost.
+priv fn trust_in_map(mut g: Graph, mut s: Salvage, key: [u8]) -> Trust needs { std.sys.Fs } fails { Error } {
+    let t = trust_in(mut g, mut s, key)?
+    Trust { is_sure: t.is_sure && !gap_between(s, t.at, LAST_CHANGE), at: t.at }
+}
+
+/// Whether changes are missing that came after an older one and before a newer one.
+priv fn gap_between(s: Salvage, older: u64, newer: u64) -> bool {
+    let (low, high) = (0u64, s.gaps.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if s.gaps[middle] <= newer { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && s.gaps[low - 1] > older
+}
 
 /// How much to believe the record with this key, or that there's none.
 priv fn trust_in(mut g: Graph, mut s: Salvage, key: [u8]) -> Trust needs { std.sys.Fs } fails { Error } {
