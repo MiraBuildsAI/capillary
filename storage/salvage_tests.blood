@@ -66,6 +66,8 @@ priv struct Salvaged {
     /// How many are sure although an older version of them may be missing.
     priv newer: u64 = 0
     priv damage: Vec<str> = []
+    /// How many holes there are.
+    priv holes: u64 = 0
     /// What is wrong with one that it's sure of.
     priv wrong: str = ""
     /// One that was never there.
@@ -80,6 +82,7 @@ priv fn salvage_from(dir: str, sizes: Sizes, want: Map<Vec<u8>, Vec<u8>>, versio
     let s = new_salvage(g, 100)
     salvage_files(mut g, mut s, dir, "/room")?
     out.damage = [f.to_str() for f in all_notes(s.damage)]
+    for holes in s.holes { out.holes += holes.len() }
     let found = stored_records(g)?
     for key in found.keys_view() { if hole_at(mut s, key) > 0 && trust_in(mut g, mut s, key)?.is_sure { out.newer += 1 } }
     for key in want.keys_view() {
@@ -182,6 +185,45 @@ test "nothing is sure that a damaged table could have said otherwise" {
     assert hurt > 60
     assert all > 120
     assert newer > 1000
+}
+
+/// Cuts each table to nothing and after each of its blocks. Returns what is wrong then.
+priv fn cut_tables(mut t: std.Tape, mut done: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let sizes = tiny_sizes(mut t)
+    let want = leave_files(mut t, "/g", sizes, mut empty_model())?
+    let versions = all_versions("/g")?
+    let has_list = t.pick(4) > 0
+    if !has_list { let _ = hurt_files(mut t, "/g", "MANIFEST-")? }
+    let files = files_of("/g")?
+    for name in files.keys_view() {
+        if !is_table(name) { continue }
+        let bytes = files.lookup(name) ?? []
+        let end: u64 = 0
+        loop {
+            let less = files.clone()
+            less.insert(name.clone(), bytes[..end].to_vec())
+            start_again(less)?
+            try { if std.sys.Fs.exists("/room")? { std.sys.Fs.remove_tree("/room")? } } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+            let out = salvage_from("/g", sizes, want, versions)?
+            done += 1
+            let next = table_block(bytes, end)
+            if next is .None && has_list && out.holes > 0 { return "nothing of $name is missing, and it says so" }
+            let wrong = if !out.made_up.is_empty() { out.made_up } else if out.wrong.is_empty() && !out.damage.any({ what => what.contains(name) }) { "nobody said so" } else { out.wrong }
+            if !wrong.is_empty() { return "$wrong, after $end bytes of $name" }
+            let .Some(this) = next else { break }
+            end = this.end
+        }
+    }
+    ""
+}
+
+test "a table can end after each of its blocks" {
+    let done: u64 = 0
+    let proof = verify.check(name: "salvage_cuts", seed: 77000000, trials: 150, shrink_replays: 30) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } { is_fine(try cut_tables(mut t, mut done)) }
+    }
+    proof.assert_ok()
+    assert done > 300
 }
 
 test "a damaged log gives what `kv` finds in it, or more when that refuses it" {

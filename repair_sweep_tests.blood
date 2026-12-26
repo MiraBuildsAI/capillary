@@ -8,14 +8,14 @@ priv fn all_records(dir: str, sizes: Sizes) -> Vec<kv.Entry> needs { std.sys.Fs,
     every_record(g)?
 }
 
-/// Every block of every table: the file, and one byte in the block.
-priv fn all_blocks(files: Map<str, Vec<u8>>) -> Vec<(str, u64)> {
-    let out: Vec<(str, u64)> = []
+/// Every block of every table: the file, where the block starts, and one byte in the middle of it.
+priv fn all_blocks(files: Map<str, Vec<u8>>) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
     files.for_each { name, bytes =>
         if is_table(name) {
             let at: u64 = 0
             while table_block(bytes, at) is .Some(b) {
-                out.push((name.clone(), at + (b.end - at) / 2))
+                out.push((name.clone(), at, at + (b.end - at) / 2))
                 at = b.end
             }
         }
@@ -29,25 +29,35 @@ priv fn start_again(files: Map<str, Vec<u8>>) needs { std.sys.Fs } fails { Error
     put_files(files)?
 }
 
-/// Damages each block of the tables in turn, or writes something wrong into each record. Returns what was wrong with a repair,
-/// or nothing.
-priv fn sweep_graph(mut t: std.Tape, by_block: bool, mut done: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+/// What to do with a graph.
+@derive(Eq, Copy)
+priv enum Damage {
+    /// Write something wrong into a record.
+    Record
+    /// Change a byte of a block.
+    Block
+    /// Cut a table off before a block.
+    Cut
+}
+
+/// Does this with each record or each block in turn. Returns what was wrong with a repair, or nothing.
+priv fn sweep_graph(mut t: std.Tape, damage: Damage, mut done: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let sizes = tiny_sizes(mut t)
     let past = leave_graph(mut t, "/g", sizes, true)?
     let files = files_of("/g")?
     let blocks = all_blocks(files)
-    let records = if by_block { [] } else { all_records("/g", sizes)? }
-    for i in 0..if by_block { blocks.len() } else { records.len() } {
+    let records = if damage == .Record { all_records("/g", sizes)? } else { [] }
+    for i in 0..if damage == .Record { records.len() } else { blocks.len() } {
         start_again(files)?
         let what: str = ""
-        if by_block {
-            let (name, at) = blocks[i].clone()
+        if damage != .Record {
+            let (name, start, middle) = blocks[i].clone()
             try {
                 let bytes = std.sys.Fs.read("/g/$name")?
-                bytes[at] = bytes[at] ^ 1
+                if damage == .Cut { bytes.truncate(start) } else { bytes[middle] = bytes[middle] ^ 1 }
                 std.sys.Fs.write("/g/$name", bytes)?
             } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
-            what = "$name at $at"
+            what = "$name at $start"
         } else {
             let key = records[i].key.clone()
             try {
@@ -72,7 +82,7 @@ priv fn sweep_graph(mut t: std.Tape, by_block: bool, mut done: u64) -> str needs
 test "each record of a graph can be damaged" {
     let done: u64 = 0
     let proof = verify.check(name: "sweep_records", seed: 92000000, trials: 6, shrink_replays: 20) { mut t =>
-        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try sweep_graph(mut t, false, mut done)) }
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try sweep_graph(mut t, .Record, mut done)) }
     }
     proof.assert_ok()
     assert done > 300
@@ -81,7 +91,16 @@ test "each record of a graph can be damaged" {
 test "each block of a graph can be damaged" {
     let done: u64 = 0
     let proof = verify.check(name: "sweep_blocks", seed: 93000000, trials: 24, shrink_replays: 20) { mut t =>
-        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try sweep_graph(mut t, true, mut done)) }
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try sweep_graph(mut t, .Block, mut done)) }
+    }
+    proof.assert_ok()
+    assert done > 300
+}
+
+test "each table of a graph can end after any of its blocks" {
+    let done: u64 = 0
+    let proof = verify.check(name: "sweep_cuts", seed: 97000000, trials: 30, shrink_replays: 20) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try sweep_graph(mut t, .Cut, mut done)) }
     }
     proof.assert_ok()
     assert done > 300
