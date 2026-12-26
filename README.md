@@ -87,7 +87,7 @@ g.save_json("copy.jsonl")?
 
 `load_nodes`, `load_links`, `save_nodes` and `save_links` do the same with CSV. [load.blood](load.blood) describes the columns.
 
-Loading uses several cores. So a program that loads provides `std.tasks.PoolTasks` next to `std.sys.Host`, and its functions say that they need `std.tasks.Tasks`:
+Loading and repairing use several cores. So a program that does one of them provides `std.tasks.PoolTasks` next to `std.sys.Host`, and its functions say that they need `std.tasks.Tasks`:
 
 ```blood
 pub fn main() -> u8 {
@@ -114,7 +114,7 @@ grants: [Grant { via: ["capillary", "kv"], caps: [.Fs] }]
 deps: [Dep { name: "capillary", source: .Git { url: "https://github.com/MiraBuildsAI/capillary", rev: "THE COMMIT YOU WANT" }, caps: [.Fs, .Random, .Scheduler] }]
 ```
 
-Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
+Programs that never load or repair don't need `.Scheduler` or `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
 
 Make a backup while the graph is in use. It's a graph like any other, in a new folder:
 
