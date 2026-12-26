@@ -243,3 +243,41 @@ test "a leaf fits into memory when something else waits for it" {
         assert g.find("note", .Text("${start}10300"))? == ["n300"]
     }
 }
+
+/// The index over both properties of this graph.
+priv fn pair_index(mut g: Graph) -> Index needs { std.sys.Fs } fails { Error } { g.nodes.indexes.all[find_index(mut g, whole_pair("p", "q").key.view_of())? ?? 0].clone() }
+
+test "a tree stays low while nodes with long texts come and go" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Only two or three rows fit into a branch.
+        let g = open_sized("/g", Sizes { index_bytes: 60 })?
+        defer g.close_quiet()
+        g.set_indexes(IndexOptions { pairs: [("p", "q")] })?
+        for round in 0..6 {
+            for part in 0..150 {
+                g.apply_all([.Put(Node { id: "n${part * 4 + i}", props: [prop("p", .Text("y".repeat(100))), prop("q", .Text("${"x".repeat(80)}${std.hash.mix64(round * 1000 + part * 4 + i)}"))] }) for i in 0..4])?
+            }
+            for part in 0..150 { g.apply_all([.Remove { id: "n${part * 4 + i}" } for i in 0..4 if std.hash.mix64(part * 4 + i + round) % 10 > 2])? }
+            let x = pair_index(mut g)?
+            // With two rows under each branch, so many levels need as many leaves as that.
+            assert 1u64 << x.level <= x.nodes * 2
+        }
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "branches that lose all but one of their rows come together" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Every leaf has one entry, and every branch two rows.
+        let g = open_sized("/g", Sizes { index_bytes: 1, index_waits: 0 })?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "n$i", props: [prop("p", .Int(i.to_i64())), prop("q", .Int(1))] }) for i in 0..64])?
+        g.set_indexes(IndexOptions { pairs: [("p", "q")] })?
+        assert pair_index(mut g)?.level == 6
+        for step in [2u64, 4, 8, 16] {
+            g.apply_all([.Remove { id: "n$i" } for i in 0..64 if i % step > 0])?
+            assert 1u64 << pair_index(mut g)?.level == 64 / step
+        }
+        assert faults_in(mut g)? == ""
+    }
+}
