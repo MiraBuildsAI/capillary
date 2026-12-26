@@ -15,6 +15,12 @@ pub linear struct Graph {
     priv next_record: u64 = 0
     /// Nobody knows what is in the store, because a write failed in a way that leaves that open.
     priv in_doubt: bool = false
+    /// The number of the first record that may not be on the disk yet, as far as somebody waited for that.
+    priv on_disk: u64 = 0
+    /// The last changes that nobody waited for, and those before them.
+    priv kept: Vec<Unsaved> = []
+    priv kept_bytes: u64 = 0
+    priv kept_before: Vec<Unsaved> = []
     priv nodes: Nodes
     priv kinds: Kinds
     priv labels: Labels
@@ -154,6 +160,13 @@ pub struct OpenOptions {
     /// The last changes are in memory besides, until there are enough of them for a file. That takes up to 50 MB, or
     /// about 10 when this is less than 16 MB.
     pub memory: u64 = 256_000_000
+    /// Whether each change waits until it's on the disk.
+    ///
+    /// Without that a change takes about 10 to 80 microseconds and not 500 or more, but when the power goes out or the program is
+    /// killed, the newest changes can be gone. The graph is then as it was after one of the changes before: no change is there
+    /// in part, and none is missing while a later one is there. `Graph.sync` waits for all changes up to now, and so do
+    /// `Graph.back_up` and `Graph.close`.
+    pub wait_for_disk: bool = true
 }
 
 /// Opens the graph in this folder, or starts an empty one. Fails with `OtherVersion` when another
@@ -171,7 +184,9 @@ pub struct OpenOptions {
 /// a change that wasn't finished goes into a file of its own, with `.torn-` in its name. It's safe to delete.
 pub fn Graph.open(dir: str, options: OpenOptions = OpenOptions {}) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let sizes = Sizes { memory: options.memory }
-    open_graph(dir, store_config(sizes), sizes)?
+    let config = store_config(sizes)
+    if !options.wait_for_disk { config.durability = .Async }
+    open_graph(dir, config, sizes)?
 }
 
 priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
@@ -201,20 +216,37 @@ priv fn empty_graph(dir: str, config: kv.Config, sizes: Sizes, key: std.crypto.S
 /// The last changes are only in a log, and opening a graph reads all of that. When there are many of them, closing writes
 /// them into a file first, so that the next one to open the graph doesn't have to wait. That takes a few milliseconds, and
 /// a few tenths of a second once every few megabytes. Nothing is lost when it doesn't work or never happens.
+///
+/// With `wait_for_disk: false`, closing also waits until all changes are on the disk. When it fails with `NotSaved`, those since
+/// the last `Graph.sync` may be gone, and there's no graph left to try it again. So call `Graph.sync` first where that matters.
+/// After any other error, every change that was reported as saved is there.
 pub fn Graph.close(move g: Graph) needs { std.sys.Fs } fails { Error } {
     empty_log(mut g)
+    let is_saved = is_untouched(g) || (try save_all(mut g)).is_ok()
+    let has_store = !g.db.is_empty()
     let closed = try close_store(mut g)
     drop_graph(move g)
-    if closed is .Err(e) { fail .Storage { cause: e } }
+    if closed is .Err(e) { if is_saved { fail .Storage { cause: e } } else { fail .NotSaved { cause: e } } }
+    if !has_store && !is_saved { fail .NotSaved { cause: .Poisoned } }
 }
 
-/// Closes the graph and ignores a failure. For `defer`.
+/// Closes the graph and ignores a failure. For `defer`. With `wait_for_disk: false`, call `Graph.sync` before the end, or nobody
+/// hears about changes that couldn't be saved.
 pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } { let _ = (try g.close()).is_ok() }
 
 /// Lets go of a graph whose store is closed.
 priv fn drop_graph(move g: Graph) needs { std.sys.Fs } {
     let Graph { db, .. } = move g
     for store in move db { kv.KvDb.close_quiet(move store) }
+}
+
+/// Waits until all changes up to now are on the disk. Without `OpenOptions { wait_for_disk: false }` they are there already,
+/// and this does nothing. It takes as long as one change that waits, however many there were.
+///
+/// When it fails, the changes since the last time may not be on the disk. After `NotSaved` they're still in the graph, and it can
+/// be tried again, for example once the disk has room.
+pub fn Graph.sync(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    save_all(mut g)?
 }
 
 /// The node with this id, or `.None`.

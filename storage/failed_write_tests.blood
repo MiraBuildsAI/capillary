@@ -6,7 +6,7 @@ namespace capillary
 @derive(Copy, Eq, Show)
 priv enum Job {
     Edit { number: u64 }
-    /// A change that takes many sectors of the disk.
+    /// A change that is more than `kv` keeps in memory when nobody waits for the disk.
     Long
     Tidy
     Load
@@ -48,14 +48,16 @@ priv fn picture_after(job: Job) -> str {
     picture(m)
 }
 
-/// How a graph is opened: whether `kv` starts a new file after every few changes.
+/// How a graph is opened: whether it waits for the disk, and whether `kv` starts a new file after every few changes.
 @derive(Copy)
 priv struct Opening {
+    priv waits: bool = true
     priv flushes: bool = false
 }
 
 priv fn config_for(sizes: Sizes, how: Opening) -> kv.Config {
     let config = store_config(sizes)
+    if !how.waits { config.durability = .Async }
     if how.flushes { config.memtable_bytes = 2000 }
     config
 }
@@ -84,9 +86,9 @@ priv fn open_changed(sizes: Sizes, how: Opening) -> Graph needs { std.sys.Fs, st
     g
 }
 
-/// Makes so many changes that the next write starts a new file.
+/// Without waiting, these changes are only in memory. And when there are many, the next write starts a new file.
 priv fn change_some(mut g: Graph, how: Opening) needs { std.sys.Fs } fails { Error } {
-    while how.flushes && g.db[0].stats().mem_bytes < 2000 {
+    while !how.waits && !has_unsaved(g) || how.flushes && g.db[0].stats().mem_bytes < 2000 {
         g.apply(.Put(Node { id: "p5" }))?
         g.apply(star()[6])?
     }
@@ -137,12 +139,14 @@ priv fn least_steps(job: Job, how: Opening) -> u64 {
     if job == .Tidy { return 15 }
     let is_single = changes_of(job).is_some()
     if how.flushes { return 9 }
-    if is_single { 2 } else { 9 }
+    if how.waits { return if is_single { 2 } else { 9 } }
+    // A small change doesn't get to the disk at once.
+    if job == .Long { 1 } else { 0 }
 }
 
 test "whichever step of a write fails, the graph knows what it has, and goes on when the disk does" {
-    for flushes in [false, true] {
-        let how = Opening { flushes }
+    for (waits, flushes) in [(true, false), (true, true), (false, false), (false, true)] {
+        let how = Opening { waits, flushes }
         for job in all_jobs() {
             for stays in [false, true] {
                 let steps: u64 = 0
@@ -219,17 +223,18 @@ priv fn fail_opening_again(at: u64, stays: bool, how: Opening) -> Option<str> ne
     let last = (try write_nothing(mut g, at)).err()
     if last is .None { last = (try g.apply_all(edits()[0])).err() }
     if last is .Some(_) { return .Some("after ${std.text.show(second)} it still says ${std.text.show(last)}") }
+    g.sync()?
     if picture_of(mut g)? != picture_after(.Edit { number: 0 }) { return .Some("something is missing") }
     .Some(faults_in(mut g)?)
 }
 
 test "whichever step of opening the store again fails, a later write does it" {
-    for flushes in [false, true] {
+    for (waits, flushes) in [(true, false), (true, true), (false, false), (false, true)] {
         for stays in [false, true] {
             let steps: u64 = 0
             for at in 1..500 {
                 let said = provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(1) } {
-                    let said = fail_opening_again(at, stays, Opening { flushes })?
+                    let said = fail_opening_again(at, stays, Opening { waits, flushes })?
                     if said is .Some(s) && s == "" {
                         let left = left_behind(few_links(at))?
                         assert left == picture_after(.Edit { number: 0 }) || left == picture_after(.Tidy)
@@ -246,30 +251,100 @@ test "whichever step of opening the store again fails, a later write does it" {
 }
 
 test "when another program changes the graph while the store is closed, nothing is written over it" {
-    provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(1) } {
+    for waits in [true, false] {
+        provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(1) } {
+            let sizes = few_links()
+            seed_star(sizes)?
+            let g = open_changed(sizes, Opening { waits })?
+            defer g.close_quiet()
+            break_store(mut g)
+            // It closes the store, and then can't open it.
+            let at: u64 = 1
+            while !g.db.is_empty() {
+                Breaker.set(at, true)
+                assert (try g.put("mine", "T")).is_err()
+                Breaker.set(0, false)
+                at += 1
+            }
+            assert (try g.node("hub")) is .Err(.Storage { cause: .Poisoned })
+            assert (try g.check()) is .Err(.Storage { cause: .Poisoned }) && (try g.save_json("/saved")) is .Err(.Storage { cause: .Poisoned })
+            let other = open_sized("/g", sizes)?
+            let written = try other.put("other", "T")
+            other.close()?
+            assert written.is_ok()
+            for _ in 0..2 { assert (try g.put("mine", "T")) is .Err(.MaybeSaved { .. }) }
+            assert (try g.node("hub")) is .Err(.Storage { cause: .Poisoned })
+            let again = open_sized("/g", sizes)?
+            defer again.close_quiet()
+            assert again.node("other")?.is_some() && again.node("mine")?.is_none() && faults_in(mut again)? == ""
+        }
+    }
+}
+
+test "changes that only the program still has aren't called saved" {
+    for closes in [false, true] {
+        provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(1) } {
+            let sizes = few_links()
+            seed_star(sizes)?
+            let g = open_changed(sizes, Opening { waits: false })?
+            assert (try g.apply_all(edits()[0])).is_ok()
+            break_store(mut g)
+            // The store can't save them, and then it doesn't open either.
+            let at: u64 = 1
+            while !g.db.is_empty() {
+                Breaker.set(at, true)
+                let said = (try g.sync()).err()
+                Breaker.set(0, false)
+                assert said is .Some(.NotSaved { .. })
+                at += 1
+            }
+            Breaker.set(1, true)
+            assert (try g.sync()).err() is .Some(.NotSaved { .. })
+            if closes {
+                let closed = (try g.close()).err()
+                Breaker.set(0, false)
+                assert closed is .Some(.NotSaved { .. })
+                // Nobody waited for them.
+                assert left_behind(sizes)? == picture_after(.Tidy)
+            } else {
+                Breaker.set(0, false)
+                g.close()?
+                assert left_behind(sizes)? == picture_after(.Edit { number: 0 })
+            }
+        }
+    }
+}
+
+test "a backup has everything, also what nobody waited for" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let sizes = few_links()
         seed_star(sizes)?
-        let g = open_changed(sizes, Opening {})?
+        let g = open_changed(sizes, Opening { waits: false })?
         defer g.close_quiet()
-        break_store(mut g)
-        // It closes the store, and then can't open it.
-        let at: u64 = 1
-        while !g.db.is_empty() {
-            Breaker.set(at, true)
-            assert (try g.put("mine", "T")).is_err()
-            Breaker.set(0, false)
-            at += 1
+        for number in 0..3 {
+            g.apply(.Put(Node { id: "p$number", props: [Prop { name: "text", value: .Text("x".repeat(number * 40_000)) }] }))?
+            assert has_unsaved(g)
+            g.back_up("/b$number")?
+            assert !has_unsaved(g) && wrong_backup("/b$number", sizes, picture_of(mut g)?)? == ""
         }
-        assert (try g.node("hub")) is .Err(.Storage { cause: .Poisoned })
-        assert (try g.check()) is .Err(.Storage { cause: .Poisoned }) && (try g.save_json("/saved")) is .Err(.Storage { cause: .Poisoned })
-        let other = open_sized("/g", sizes)?
-        let written = try other.put("other", "T")
-        other.close()?
-        assert written.is_ok()
-        for _ in 0..2 { assert (try g.put("mine", "T")) is .Err(.MaybeSaved { .. }) }
-        assert (try g.node("hub")) is .Err(.Storage { cause: .Poisoned })
-        let again = open_sized("/g", sizes)?
-        defer again.close_quiet()
-        assert again.node("other")?.is_some() && again.node("mine")?.is_none() && faults_in(mut again)? == ""
+    }
+}
+
+test "however many small changes nobody waited for, none is lost when the disk refuses them" {
+    for count in 0..130 {
+        provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed } {
+            let sizes = Sizes {}
+            let g = open_graph("/g", config_for(sizes, Opening { waits: false }), sizes)?
+            defer g.close_quiet()
+            for i in 0..=count * 7 { g.apply(.Put(Node { id: "n$i", props: [Prop { name: "p", value: .Text("x".repeat(100)) }] }))? }
+            // This one can't write them. Then closing the store can't either, and it doesn't open again.
+            Breaker.set(1, true)
+            assert (try g.sync()).err() is .Some(.NotSaved { .. })
+            Breaker.set(1 + count % 13, true)
+            let _ = (try g.sync()).is_ok()
+            Breaker.set(0, false)
+            g.sync()?
+            assert g.node("n${count * 7}")?.is_some() && faults_in(mut g)? == ""
+        }
     }
 }

@@ -37,9 +37,10 @@ priv fn fill_job(job: Job, room: u64, how: Opening) -> (str, bool) needs { std.s
             if !says_full(e) { return (std.text.show(e), false) }
             let now = picture_of(mut g)?
             if changes_of(job).is_some() && now != held { return ("something changed", false) }
-            // It stays full for a while.
+            // It stays full for a while. Without waiting, a small change would still work, because it doesn't need the disk yet.
             leave_room(.Some(0))?
-            let tries: Vec<Option<Error>> = [(try g.apply(.Put(Node { id: "p0", labels: ["No"] }))).err(), (try g.tidy()).err(), (try g.back_up("/b")).err()]
+            let small = if how.waits { try g.apply(.Put(Node { id: "p0", labels: ["No"] })) } else if has_unsaved(g) { try g.sync() } else { try g.tidy() }
+            let tries: Vec<Option<Error>> = [small.err(), (try g.tidy()).err(), (try g.back_up("/b")).err()]
             for e in tries { if !(e is .Some(.NotSaved { .. } | .File { .. })) { return ("on a full disk: ${std.text.show(e)}", false) } }
             if picture_of(mut g)? != now { return ("something changed on a full disk", false) }
             let wrong = faults_in(mut g)?
@@ -54,14 +55,15 @@ priv fn fill_job(job: Job, room: u64, how: Opening) -> (str, bool) needs { std.s
             leave_room(.None)?
             is_enough = true
         }
+        g.sync()?
     }
     let left = left_behind(sizes)?
     (if left == after { "" } else { left }, is_enough)
 }
 
 test "a full disk at any place loses nothing, and all goes on once there's room" {
-    for flushes in [false, true] {
-        let how = Opening { flushes }
+    for (waits, flushes) in [(true, false), (true, true), (false, false), (false, true)] {
+        let how = Opening { waits, flushes }
         for job in all_jobs() {
             let tries: u64 = 0
             let step: u64 = if job == .Long { 1_499 } else { 97 }
@@ -71,39 +73,55 @@ test "a full disk at any place loses nothing, and all goes on once there's room"
                 if is_enough { break }
                 tries += 1
             }
-            assert tries > 0
+            // Only a small change that doesn't wait needs no room at all.
+            assert tries > 0 || !waits && !flushes
         }
     }
 }
 
-/// Closes a graph with changes while there's only so much room, and opens it before and after there's more. Returns what is wrong.
-priv fn close_full(room: u64, how: Opening) -> str needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error, std.sys.IoError } {
+/// Closes a graph with changes while there's only so much room, and opens it before and after there's more. Returns what is wrong,
+/// and whether closing worked.
+priv fn close_full(room: u64, how: Opening) -> (str, bool) needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error, std.sys.IoError } {
     let sizes = few_links(room)
     seed_star(sizes)?
     let g = open_changed(sizes, how)?
     let m = empty_model()
     let _ = edit_model(mut m, star())
+    let states: Vec<str> = [picture(m)]
     for changes in edits() {
         // Some of them only work when the star is as it was.
-        if (try g.apply_all(changes)).is_ok() { let _ = edit_model(mut m, changes) }
+        if (try g.apply_all(changes)).is_ok() && edit_model(mut m, changes) { states.push(picture(m)) }
     }
     let is_full = (try leave_room(.Some(room))).is_ok()
     let closed = (try g.close()).err()
-    if !is_full || !(closed is .None | .Some(.Storage { .. })) { return "closing said ${std.text.show(closed)}" }
+    let is_right = is_full && match closed {
+        .None => true
+        // With nothing unsaved, no change is in danger.
+        .Some(.Storage { .. }) => how.waits
+        .Some(.NotSaved { .. }) => !how.waits
+        .Some(_) => false
+    }
+    if !is_right { return ("closing said ${std.text.show(closed)}", false) }
+    if how.waits || closed is .None { states = [states[states.len() - 1].clone()] }
     leave_room(.Some(0))?
     let early = try left_behind(sizes)
-    if early != .Ok(picture(m)) && !(early is .Err(.Storage { cause: .Io })) { return "on a full disk: ${std.text.show(early)}" }
+    let is_known = if early is .Ok(left) { states.contains(left) } else { early is .Err(.Storage { cause: .Io }) }
+    if !is_known { return ("on a full disk: ${std.text.show(early)}", false) }
     leave_room(.None)?
     let left = left_behind(sizes)?
-    if left == picture(m) { "" } else { left }
+    (if !states.contains(left) { left } else if early is .Ok(l) && l != left { "it changed" } else { "" }, closed is .None)
 }
 
-test "a graph that was closed on a full disk has everything" {
-    for flushes in [false, true] {
+test "closing on a full disk says when changes aren't saved, and the graph opens again" {
+    for (waits, flushes) in [(true, false), (true, true), (false, false), (false, true)] {
+        let failed: u64 = 0
         for i in 0..200 {
-            let wrong = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { close_full(i * 97, Opening { flushes })? }
+            let (wrong, is_done) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { close_full(i * 97, Opening { waits, flushes })? }
             assert wrong == ""
+            if !is_done { failed += 1 }
         }
+        // When everybody waited, the changes are there already.
+        assert (failed > 0) == !waits
     }
 }
 

@@ -1,4 +1,4 @@
-/// The key/value store under a graph: how it's opened, and what a write that fails means.
+/// The key/value store under a graph: how it's opened, what a write that fails means, and waiting for the disk.
 ///
 /// After a write that failed, `kv` takes no other ones, also when it's sure that nothing of that one is left. Opening it again
 /// is the only way on, so the next write does that first. Everything in memory stays, because the store has the same in
@@ -35,7 +35,7 @@ priv fn open_again(mut g: Graph) needs { std.sys.Fs } fails { Error } {
         // Without a store there are no answers either. So it stays as it is while the disk is full.
         if !disk_has_room(g.folder) { fail .NotSaved { cause: .Io } }
         g.next_record = g.db[0].stats().next_seq
-        // Whatever goes wrong here, all of it was on the disk before.
+        // What this can't save is kept here too.
         let _ = (try close_store(mut g)).is_ok()
     }
     let opened = try open_store(g.folder, g.config)
@@ -43,22 +43,24 @@ priv fn open_again(mut g: Graph) needs { std.sys.Fs } fails { Error } {
         .Ok(db) => hold_store(mut g, move db)
         .Err(e) => fail .NotSaved { cause: e }
     }
+    try { write_kept(mut g)? } catch { e => {
+        // Some of it is missing, so nobody may read this. The next write tries it again.
+        let _ = (try close_store(mut g)).is_ok()
+        fail .NotSaved { cause: e }
+    } }
     if g.db[0].stats().next_seq == g.next_record { return }
-    // Another program was faster and changed something, so what is in memory doesn't fit anymore.
+    // Another program was faster and changed something, or the disk lost more than it may. What is in memory doesn't fit anymore.
     g.in_doubt = true
     let _ = (try close_store(mut g)).is_ok()
     fail .MaybeSaved { cause: .Poisoned }
 }
-
-/// So much has to fit on the disk before the store is opened again.
-priv const ROOM: u64 = 131_072
 
 /// Whether there's some room on the disk.
 priv fn disk_has_room(dir: str) -> bool needs { std.sys.Fs } {
     // `kv` deletes a file with this name when it opens a store, so it can't stay for long.
     let path = std.path.join(dir, "CURRENT.tmp")
     let _ = (try std.sys.Fs.remove(path)).is_ok()
-    let is_written = (try write_file(path, Vec.filled<u8>(ROOM, 1))).is_ok()
+    let is_written = (try write_file(path, Vec.filled<u8>(2 * MOST_WAITING, 1))).is_ok()
     let _ = (try std.sys.Fs.remove(path)).is_ok()
     is_written
 }
@@ -67,6 +69,49 @@ priv fn disk_has_room(dir: str) -> bool needs { std.sys.Fs } {
 priv fn put_batch(mut g: Graph, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Error } {
     ready_to_write(mut g)?
     try { g.db[0].write_batch(batch)? } catch { e => fail write_error(mut g, e) }
+    if g.config.durability == .Async { keep_unsaved(mut g, batch) }
+}
+
+/// When nobody waits for the disk, `kv` has up to so many bytes of changes only in its own memory.
+priv const MOST_WAITING: u64 = 65_536
+
+/// A batch that may not be in any file yet, and the number of its first record.
+priv struct Unsaved { priv first: u64, priv batch: kv.WriteBatch }
+
+/// Keeps a batch that was just written, until `kv` has surely handed it to the disk. When that fails, `kv` drops it as soon as it's
+/// closed, and it has to be closed before it takes anything else.
+priv fn keep_unsaved(mut g: Graph, batch: kv.WriteBatch) {
+    if g.kept_bytes + batch.byte_len() >= MOST_WAITING {
+        g.kept_before = std.mem.take(mut g.kept)
+        g.kept_bytes = 0
+    }
+    // A longer one goes into the file at once, with all before it.
+    if batch.byte_len() >= MOST_WAITING {
+        g.kept_before = []
+        return
+    }
+    let copy = kv.WriteBatch.with_capacity(batch.byte_len())
+    copy.append_batch(batch)
+    g.kept.push(Unsaved { first: g.db[0].stats().next_seq - batch.len().to_u64(), batch: copy })
+    g.kept_bytes += batch.byte_len()
+}
+
+/// Writes those again that the store doesn't have.
+priv fn write_kept(mut g: Graph) needs { std.sys.Fs } fails { kv.Error } {
+    if g.config.durability != .Async { return }
+    let next = g.db[0].stats().next_seq
+    for k in g.kept_before { if k.first == next { next = write_again(mut g.db[0], k)? } }
+    for k in g.kept { if k.first == next { next = write_again(mut g.db[0], k)? } }
+}
+
+/// Every other write goes through [[put_batch]], and the compiler makes that one faster when it's alone.
+@cold
+priv fn write_rarely(mut db: kv.KvDb, batch: kv.WriteBatch, how: kv.Durability) needs { std.sys.Fs } fails { kv.Error } { db.write_batch_with(batch, how)? }
+
+/// Returns the number that the next record will have.
+priv fn write_again(mut db: kv.KvDb, k: Unsaved) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    write_rarely(mut db, k.batch, .Async)?
+    db.stats().next_seq
 }
 
 /// What it means that the store refused a write.
@@ -74,6 +119,31 @@ priv fn write_error(mut g: Graph, e: kv.Error) -> Error {
     if e != .CommitUnknown { return .NotSaved { cause: e } }
     g.in_doubt = true
     .MaybeSaved { cause: e }
+}
+
+/// Whether some changes may not be on the disk yet, because nobody waited for it. `kv` only says that about those in its
+/// files.
+priv fn has_unsaved(g: Graph) -> bool {
+    if g.config.durability != .Async { return false }
+    if g.db.is_empty() { return g.next_record > g.on_disk }
+    let stats = g.db[0].stats()
+    stats.next_seq > std.num.max(g.on_disk, stats.flushed_seq + 1)
+}
+
+/// Waits until everything is on the disk, when some of it isn't.
+priv fn save_all(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    if !has_unsaved(g) { return }
+    ready_to_write(mut g)?
+    // `kv` can't only wait. But a write that waits takes everything before it along, because all of that is in the same
+    // log. So this writes something that is there already.
+    let batch = kv.WriteBatch.new()
+    add_version(mut batch)
+    try { write_rarely(mut g.db[0], batch, .Stable)? } catch { e => fail write_error(mut g, e) }
+    g.on_disk = g.db[0].stats().next_seq
+    g.kept_before = []
+    g.kept = []
+    g.kept_bytes = 0
+    map_new_tables(mut g)
 }
 
 /// Adds the record that says which version made the graph.
