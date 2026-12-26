@@ -1,0 +1,143 @@
+/// One graph with many transactions, kept and undone by turns, and everything else that a graph does in between.
+///
+/// Numbers of nodes, of kinds of link and of rows that were given out in a transaction are used again when it's undone. So whatever was
+/// learned about them inside may not be there anymore afterwards.
+namespace capillary
+
+/// Something random that isn't a question. Returns what is wrong.
+priv fn next_event(mut t: std.Tape, mut g: Graph, p: Palette, mut o: Oracle, sizes: Sizes, mut copies: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    match t.pick(13) {
+        0 => g.tidy()?
+        1 => g.sync()?
+        2 => g.set_indexes(draw_options(mut t, ["p", "n", "pp"]))?
+        3 => {
+            g.back_up("/b$copies", BackupOptions { copy: t.pick(3) == 0 })?
+            let b = open_sized("/b$copies", sizes)?
+            copies += 1
+            defer b.close_quiet()
+            let wrong = faults_in(mut b)?
+            if !wrong.is_empty() { return "in a backup: $wrong" }
+            // What is undone there changes nothing here.
+            let m = o.m.clone()
+            let _ = transact(mut t, mut b, p, mut Oracle { m, steps: o.steps.clone() }, false)?
+        }
+        4 => while put_back(mut g, 1 + t.pick(3))? && t.bool() {}
+        5 | 6 => if !edit(mut t, p, mut g, mut o.m)? { return "it took what the model refuses" }
+        n => return transact(mut t, mut g, p, mut o, n > 10)?
+    }
+    ""
+}
+
+/// A transaction with questions in it, which counts or not.
+priv fn transact(mut t: std.Tape, mut g: Graph, p: Palette, mut o: Oracle, counts: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let before = o.m.clone()
+    let said = ""
+    let ended = try {
+        g.transaction() { mut inside =>
+            for _ in 0..=t.pick(3) {
+                if !edit(mut t, p, mut inside, mut o.m)? { said = "it took what the model refuses" }
+                if said.is_empty() && t.bool() { said = ask_something(mut t, mut inside, o, p)? }
+            }
+            if !counts { fail Halt.Stop }
+        }?
+        true
+    } catch {
+        Halt.Stop => false
+        e => fail e
+    }
+    if !said.is_empty() { return "inside: $said" }
+    if ended != counts { return "it should have ended the other way" }
+    if !counts { o.m = move before }
+    ""
+}
+
+priv fn long_life(mut t: std.Tape, how: Opening) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let p = draw_palette(mut t)
+    let sizes = if t.pick(4) > 0 { tiny_sizes(mut t) } else { Sizes {} }
+    sizes.few_news = choose(mut t, [0u64, 500, 1_048_576])
+    let o = Oracle { m: Model { nodes: Map.new(), links: [] }, steps: p.steps.clone() }
+    let copies: u64 = 0
+    for times in 0..3 {
+        let g = open_graph("/g", config_for(sizes, how), sizes)?
+        let said = try {
+            let said = faults_in(mut g)?
+            for turn in 0..6 {
+                if !said.is_empty() { break }
+                said = next_event(mut t, mut g, p, mut o, sizes, mut copies)?
+                if said.is_empty() { said = faults_in(mut g)? }
+                if said.is_empty() && t.pick(3) > 0 { said = ask_something(mut t, mut g, o, p)? }
+                if !said.is_empty() { said = "$said\nafter being opened $times times, turn $turn" }
+            }
+            if said.is_empty() && picture_of(mut g)? != picture(o.m) { "it holds something else" } else { said }
+        }
+        g.close()?
+        if !(said is .Ok(s) && s.is_empty()) { return std.text.show(said) }
+    }
+    ""
+}
+
+test "a graph goes on after transactions that count and others that don't, whatever comes between them" {
+    for (waits, flushes) in [(true, false), (true, true), (false, false), (false, true)] {
+        let how = Opening { waits, flushes }
+        let proof = verify.check(name: "long_life_$waits$flushes", seed: 20261227, trials: 60, shrink_replays: 200) { mut t =>
+            provide { std.sys.MemFs, std.sys.Random.Fixed } { is_fine(try long_life(mut t, how)) }
+        }
+        proof.assert_ok()
+    }
+}
+
+/// Asks everything about the label `T` that a graph remembers after that. Returns how many nodes have it, how many have it and `p`,
+/// and who does.
+priv fn ask_about_label(mut g: Graph) -> (u64, u64, Vec<str>) needs { std.sys.Fs } fails { Error } {
+    provide { Patience = NoRush } {
+        let _ = learn_label(mut g, "T", true)?
+        let both = count_both(mut g, "p", "T")?
+        (count_labelled(mut g, "T")?, both, g.ask(Query.everything().labelled("T").keep(.Has("p")))?)
+    }
+}
+
+test "a number that was given out in an undone transaction is another node afterwards" {
+    for waits in [true, false] {
+        for few in [false, true] {
+            provide { std.sys.MemFs, std.sys.Random.Fixed } {
+                let sizes = if few { few_links() } else { Sizes {} }
+                let g = open_graph("/g", config_for(sizes, Opening { waits }), sizes)?
+                defer g.close_quiet()
+                let with_label = Node { id: "", labels: ["T"], props: [Prop { name: "p", value: .Text("a longer text than most others") }] }
+                g.apply_all([.Put(Node { id: "a", ..with_label.clone() }), .Put(Node { id: "b" }), .Connect(Link { from: "a", kind: "k", to: "b" })])?
+                assert ask_about_label(mut g)? == (1, 1, ["a"])
+                let inside: Vec<Option<NodeRef>> = []
+                let kind: Option<KindRef> = .None
+                let ended = try {
+                    g.transaction() { mut t =>
+                        t.apply_all([.Put(Node { id: "c", ..with_label.clone() }), .Put(Node { id: "d", ..with_label.clone() })])?
+                        t.apply_all([.Connect(Link { from: "c", kind: "new", to: "d" }), .Connect(Link { from: "a", kind: "new", to: "d" })])?
+                        // Now all of it is in memory: the label, the count, the nodes, their ids and their links.
+                        assert ask_about_label(mut t)? == (3, 3, ["a", "c", "d"])
+                        assert t.targets("a", "new")? == ["d"] && t.node("c")? is .Some(_)
+                        inside = [find_node(mut t, "c")?, find_node(mut t, "d")?]
+                        kind = find_kind(t, "new")
+                        fail Halt.Stop
+                    }?
+                    false
+                } catch {
+                    Halt.Stop => true
+                    e => fail e
+                }
+                assert ended && faults_in(mut g)? == ""
+                assert ask_about_label(mut g)? == (1, 1, ["a"])
+                // They have neither the label nor the property nor such links, and one of them links back.
+                g.apply_all([.Put(Node { id: "x" }), .Put(Node { id: "y" })])?
+                g.connect("y", "other", "a")?
+                assert inside == [find_node(mut g, "x")?, find_node(mut g, "y")?]
+                assert kind.is_some() && kind == find_kind(g, "other") && find_kind(g, "new") is .None
+                assert ask_about_label(mut g)? == (1, 1, ["a"])
+                assert g.node("x")? == .Some(Node { id: "x" }) && g.node("y")? == .Some(Node { id: "y" })
+                assert g.node("c")? is .None && g.node("d")? is .None
+                assert g.targets("a", "new")? == [] && g.targets("y", "other")? == ["a"] && g.targets("a", "other")? == []
+                assert g.find("p", .Text("a longer text than most others"))? == ["a"]
+                assert faults_in(mut g)? == ""
+            }
+        }
+    }
+}
