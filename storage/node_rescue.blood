@@ -110,18 +110,18 @@ priv fn start_nodes(mut r: Repair) needs { std.sys.Fs } fails { Error } {
         r.nodes.next = counters[0]
         r.nodes.next_kind = counters[1]
         r.nodes.lists.push(counters[4])
-        if trust.is_sure && !r.s.has_gaps {
+        if trust.is_sure && knows_all(r.s) {
             r.nodes.is_known = true
             r.nodes.count = .Some(counters[2])
             return
         }
-    } else if trust.is_sure && !r.s.has_gaps {
+    } else if trust.is_sure && knows_all(r.s) {
         // Nothing was ever written.
         r.nodes.is_known = true
         r.nodes.count = .Some(0)
         return
     }
-    if r.s.has_list && !r.s.has_gaps { add_note(mut r.unsure, .Graph, "It can't be read how many nodes and links there were, so more of them may be missing.") }
+    if knows_all(r.s) { add_note(mut r.unsure, .Graph, "It can't be read how many nodes and links there were, so more of them may be missing.") }
     // Whoever has no record at all can't be found anyway.
     let (highest, last) = (0u64, 0u64)
     let block = NodeBlock {}
@@ -247,7 +247,8 @@ priv fn read_old_node(mut r: Repair, p: OldPage, number: u64, mut o: OldNode) ne
     }
     set_number_key(mut r.key, 'n', node.number)
     let hole = if p.own_hole == 0 { 0 } else { hole_at(mut r.s, r.key.view_of()) }
-    if own_record_at(p, number) is .Some(own) && own > at {
+    // While a node has a record of its own, that one counts.
+    if own_record_at(p, number) is .Some(own) && (own > at || own >= hole && knows_all(r.s)) {
         if fetch_sealed(mut r.old, r.key, "node", mut o.record)? { o.trust = Trust { is_sure: own >= hole, at: own } }
         return
     }
@@ -289,7 +290,7 @@ priv fn read_from_block(mut r: Repair, b: OldBlock, node: NodeRef, mut o: OldNod
             let _ = read_sized(raw.view_of(), mut at)?
             let _ = read_sized(raw.view_of(), mut at)?
             o.record.push_bytes(raw.view_range(0, at))
-            fill_old_values(mut r, .Node(node), raw.view_of(), at, mut o)?
+            if !fill_old_values(mut r, .Node(node), raw.view_of(), at, mut o)? { o.record.clear() }
         }
         _ => {
             let head = std.bytes.Bytes.new()
@@ -306,21 +307,26 @@ priv fn read_from_block(mut r: Repair, b: OldBlock, node: NodeRef, mut o: OldNod
 }
 
 /// Adds the properties that are in `raw` from `from` on, with the long ones that are only marked there. Those that can't be
-/// read become gaps.
-priv fn fill_old_values(mut r: Repair, whose: Whose, raw: [u8], from: u64, mut o: OldNode) needs { std.sys.Fs } fails { Error } {
+/// read become gaps. Returns false when these can't be properties.
+priv fn fill_old_values(mut r: Repair, whose: Whose, raw: [u8], from: u64, mut o: OldNode) -> bool needs { std.sys.Fs } fails { Error } {
     let at = from
     let value = std.bytes.Bytes.new()
     while at < raw.len {
         let start = at
-        let name = read_sized(raw, mut at)?
         let head = at
-        step_over_raw(raw, mut at)?
-        if raw[head] != LONG {
+        let (name, len): ([u8], Option<u64>) = (b"", .None)
+        let read: Result<(), Error> = try {
+            name = read_sized(raw, mut at)?
+            head = at
+            step_over_raw(raw, mut at)?
+            let inside = head + 1
+            if raw[head] == LONG { len = .Some(read_count(raw, mut inside)?) }
+        }
+        if read is .Err(_) { return false }
+        let .Some(len) = len else {
             o.record.push_bytes(raw[start..at])
             continue
         }
-        let inside = head + 1
-        let len = read_count(raw, mut inside)?
         match whose {
             .Node(node) => set_long_key(mut r.key, name, node)
             .Link(l) => set_link_value_key(mut r.key, l, name)
@@ -333,12 +339,13 @@ priv fn fill_old_values(mut r: Repair, whose: Whose, raw: [u8], from: u64, mut o
         o.record.push_bytes(raw[start..head])
         o.record.push_bytes(value.view_of())
     }
+    true
 }
 
 /// Whether a node is still there, as far as its page and the lists of ids say.
 priv fn presence_of(mut r: Repair, p: OldPage, number: u64, o: OldNode) -> Presence needs { std.sys.Fs } fails { Error } {
     // Something that was removed can only be back when a change is missing that nobody knows of.
-    if p.trust.is_sure && r.s.has_list && !r.s.has_gaps { return .There }
+    if p.trust.is_sure && knows_all(r.s) { return .There }
     if o.record.is_empty() || !r.nodes.has_key { return .Maybe }
     let row = std.bytes.Bytes.new()
     let id = node_id(o.record.view_of())?.to_vec()

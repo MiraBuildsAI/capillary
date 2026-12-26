@@ -26,8 +26,6 @@ priv struct KeyHole { priv from: Vec<u8>, priv to: Vec<u8>, priv at: u64 }
 priv struct Trust { priv is_sure: bool = false, priv at: u64 = 0 }
 
 priv struct Salvage {
-    /// At most this many things go into each list of the report.
-    priv most: u64
     /// The holes of each file, in order. None of them touches another one of the same file.
     priv holes: Vec<Vec<KeyHole>> = []
     /// Those of the file that is being read.
@@ -35,7 +33,7 @@ priv struct Salvage {
     /// More holes than this in one file become fewer, longer ones.
     priv most_holes: u64 = 65_536
     /// What is wrong with the files.
-    priv damage: Vec<Fault> = []
+    priv damage: Notes
     /// Whether anything said which tables there have to be.
     priv has_list: bool = true
     /// Whether changes are missing that others came after. Those may lean on something that isn't there.
@@ -60,9 +58,9 @@ priv fn salvage_store(dir: str, sizes: Sizes) -> Graph needs { std.sys.Fs, std.s
     Graph { db: move db, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
 }
 
-priv fn new_salvage(g: Graph, most: u64) -> Salvage { Salvage { most, check: RecordCheck { strips: StripCheck { key: g.key } } } }
+priv fn new_salvage(g: Graph, most: u64) -> Salvage { Salvage { damage: Notes { most }, check: RecordCheck { strips: StripCheck { key: g.key } } } }
 
-priv fn note_damage(mut s: Salvage, name: str, what: str) { if s.damage.len() < s.most { s.damage.push(Fault { about: .File { name: name.clone() }, what: what.clone() }) } }
+priv fn note_damage(mut s: Salvage, name: str, what: str) { add_note(mut s.damage, .File { name: name.clone() }, what) }
 
 /// What is known about a table without reading it.
 priv struct TableFacts {
@@ -157,7 +155,7 @@ priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.I
 priv fn salvage_table(mut g: Graph, mut s: Salvage, dir: str, t: TableFacts) needs { std.sys.Fs } fails { Error } {
     let path = std.path.join(dir, t.name)
     let file = std.bytes.Bytes.new()
-    let whole = try read_broken(path, mut file)
+    let whole = read_if_allowed(path, mut file)?
     let is_there = whole.is_ok()
     if whole == .Ok(false) { note_damage(mut s, t.name, DISK_FAILED) }
     let w = if is_there { block_walk(path, file.view_of()) } else { BlockWalk { index: .None, is_lost: true } }
@@ -200,13 +198,20 @@ priv fn salvage_table(mut g: Graph, mut s: Salvage, dir: str, t: TableFacts) nee
     } else if w.index is .None { note_damage(mut s, t.name, if t.entries is .None { "Its index can't be read, so maybe something is missing." } else { "Its index can't be read, but everything else can." }) }
 }
 
+/// The same as [[read_broken]]. But a file that this program isn't allowed to read isn't damaged, so then this fails.
+priv fn read_if_allowed(path: str, mut into: std.bytes.Bytes) -> Result<bool, std.sys.IoError> needs { std.sys.Fs } fails { Error } {
+    let whole = try read_broken(path, mut into)
+    if whole is .Err(e) && e.kind is .Denied { fail .File { path: path.clone(), kind: .Denied } }
+    whole
+}
+
 priv const DISK_FAILED: str = "The disk can't read all of it."
 
 /// Reads a log. `next` is the number of the first change that isn't anywhere else, or 0 when that isn't known. Returns the same
 /// for the log after this one.
 priv fn salvage_log(mut g: Graph, mut s: Salvage, dir: str, name: str, next: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     let file = std.bytes.Bytes.new()
-    let whole = try read_broken(std.path.join(dir, name), mut file)
+    let whole = read_if_allowed(std.path.join(dir, name), mut file)?
     if whole.is_err() {
         note_damage(mut s, name, "It can't be read, so the last changes are missing.")
         return 0
@@ -335,6 +340,9 @@ priv fn hole_at(mut s: Salvage, key: [u8]) -> u64 {
     s.key.push_byte(0)
     hole_in(s, key, s.key.view_of())
 }
+
+/// Whether nothing can be missing that nobody knows of.
+priv fn knows_all(s: Salvage) -> bool { s.has_list && !s.has_gaps }
 
 /// How much to believe the record with this key, or that there's none.
 priv fn trust_in(mut g: Graph, mut s: Salvage, key: [u8]) -> Trust needs { std.sys.Fs } fails { Error } {

@@ -137,7 +137,7 @@ priv fn count_kind(mut r: Repair, kind: OldKind) {
     r.links.before = if r.links.before is .Some(before) && kind.links is .Some(links) { .Some(before + links) } else { .None }
     let about: About = .Kind { name: kind.name.clone() }
     if kind.is_made_up {
-        if kept > 0 { add_note(mut r.lost, move about, "The name of this kind of link can't be read, so this one is made up. It stands for $kept links.") }
+        if kept > 0 { add_note(mut r.lost, move about, "The name of this kind of link can't be read, so this one is made up. It stands for ${if kept == 1 { "one link" } else { "$kept links" }}.") }
         return
     }
     let .Some(links) = kind.links else {
@@ -201,7 +201,15 @@ priv fn take_row(mut r: Repair, p: ListPage, number: u32, row: HeldRow, span: Li
         let known = trust
         if high is .Some(last) && p.piece_hole > trust.at { known.is_sure = trust.is_sure && trust.at >= hole_between(mut r, p.table, number, at, last, true) }
         raw.clear()
-        let is_far = push_raw(mut raw, row, mut picks, span.from + i)?
+        let is_far: bool = match (try push_raw(mut raw, row, mut picks, span.from + i)) {
+            .Ok(is_far) => is_far
+            .Err(_) => {
+                // Then the link is there, with something that nobody takes for its properties.
+                raw.clear()
+                raw.push_byte(255)
+                false
+            }
+        }
         take_link(mut r, link_of(p.table, NodeRef { number }, at.other, at.number), p.table % 2 == 1, known, is_far, raw.view_of())?
     }
 }
@@ -270,8 +278,10 @@ priv fn decide_links(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails 
 /// Decides whether there was such a link, and with which properties.
 priv fn decide_link(mut r: Repair, l: LinkRef, ours: Option<LinkClaim>, theirs: Option<LinkClaim>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if ours is .Some(a) && theirs is .Some(b) {
-        let best = if b.trust > a.trust { b.clone() } else { a.clone() }
-        if !best.trust.is_sure { doubt_link(mut r, l, "It may have changed or been removed after the version that can be read.")? } else if a.props != b.props { tell_link(mut r, l, .Back, "One of its two copies is older, so the other one counts.")? }
+        // One with properties that nobody could have written is only right about the link itself.
+        let is_back = if can_be_right(a) == can_be_right(b) { b.trust > a.trust } else { can_be_right(b) }
+        let best = if is_back { b.clone() } else { a.clone() }
+        if !best.trust.is_sure { doubt_link(mut r, l, "It may have changed or been removed after the version that can be read.")? } else if a.props != b.props { tell_link(mut r, l, .Back, if can_be_right(a) && can_be_right(b) { "One of its two copies is older, so the other one counts." } else { "One of its two copies is wrong, so the other one counts." })? }
         return put_link(mut r, l, best.props, best.is_far)?
     }
     let (claim, is_back) = if ours is .Some(a) { (a.clone(), false) } else if theirs is .Some(b) { (b.clone(), true) } else { return }
@@ -286,6 +296,9 @@ priv fn decide_link(mut r: Repair, l: LinkRef, ours: Option<LinkClaim>, theirs: 
     if claim.trust.is_sure { tell_link(mut r, l, .Back, "Only one of its two copies can be read.")? } else { doubt_link(mut r, l, "Only one of its two copies can be read, and it may have changed or been removed after that.")? }
     put_link(mut r, l, claim.props, claim.is_far)?
 }
+
+/// Whether the properties of a link are some that it can have. With long ones, only [[put_link]] finds out.
+priv fn can_be_right(c: LinkClaim) -> bool { c.is_far || are_stored_props(c.props) }
 
 /// How much to believe that a link isn't in the list of this node, where it wasn't found.
 priv fn trust_without(mut r: Repair, table: u64, number: u32, at: LinkAt) -> Trust needs { std.sys.Fs } fails { Error } {
@@ -350,19 +363,24 @@ priv fn tell_link(mut r: Repair, l: LinkRef, where: LinkNote, what: str) needs {
 priv fn put_link(mut r: Repair, l: LinkRef, raw: [u8], is_far: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Some(from) = new_number(r.nodes, l.from.number) else { return }
     let .Some(to) = new_number(r.nodes, l.to.number) else { return }
+    let o = OldNode { trust: Trust { is_sure: true } }
+    let is_right = true
     if is_far {
-        let o = OldNode { trust: Trust { is_sure: true } }
         if raw.len == 1 && raw[0] == ALL_LONG {
             set_link_value_key(mut r.key, l, b"")
             o.trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
             if !fetch_sealed(mut r.old, r.key, "link", mut o.record)? {
-                tell_link(mut r, l, .Lost, "Its properties can't be read.")?
+                tell_link(mut r, l, .Lost, NO_PROPERTIES)?
                 o.trust.is_sure = true
             }
-        } else { fill_old_values(mut r, .Link(l), raw, 0, mut o)? }
+        } else { is_right = fill_old_values(mut r, .Link(l), raw, 0, mut o)? }
         for (name, _) in o.gaps { tell_link(mut r, l, .Lost, "Its property ${quoted(std.text.from_utf8_lossy(name))} can't be read.")? }
         if !o.trust.is_sure && o.gaps.is_empty() { tell_link(mut r, l, .Maybe, "One of its long properties may have changed after the version that can be read.")? }
-        return add_new_link(mut r, from, to, l.number, o.record.view_of())?
     }
-    add_new_link(mut r, from, to, l.number, raw)?
+    let props: [u8] = if is_far { o.record.view_of() } else { raw }
+    if is_right && (props.len == 0 || are_stored_props(props)) { return add_new_link(mut r, from, to, l.number, props)? }
+    tell_link(mut r, l, .Lost, NO_PROPERTIES)?
+    add_new_link(mut r, from, to, l.number, b"")?
 }
+
+priv const NO_PROPERTIES: str = "Its properties can't be read."
