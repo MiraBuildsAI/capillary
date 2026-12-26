@@ -1,0 +1,150 @@
+/// Compares what a graph keeps in memory with a graph that was just opened from the same store.
+///
+/// A wrong number in memory can hide behind right answers for a long time. So this looks at each field and not at answers.
+/// Every struct is taken apart with all of its fields, so a new one doesn't compile until somebody decides what it has to be here.
+namespace capillary
+
+/// What is different, with a line for each. Empty when nothing is.
+priv fn other_memory(mut g: Graph) -> str needs { std.sys.Fs } {
+    let opened = Graph { db: Vec.new_linear<kv.KvDb>(), held: Vec.new_linear<kv.KvDb>(), inside: nothing_inside(g.key), folder: g.folder.clone(), config: g.config, sizes: g.sizes.clone(), nodes: no_nodes(g.key, g.sizes.memory), kinds: no_kinds(g.key), labels: no_labels(g.key), key: g.key }
+    // The other one borrows the store for this. So it also sees what is only in the memory of `kv`, because nobody waited for it.
+    if (try g.db.pop_linear()) is .Ok(db) { hold_store(mut opened, move db) }
+    let wrong: str = ""
+    let read = try {
+        if opened.db.is_empty() { fail no_store() }
+        read_memory(mut opened)?
+        same_asked(g, mut opened, mut wrong)?
+    }
+    // What a question brings into memory was compared, or `check_memory`, `check_labels` and `check_among` compare it with the store.
+    // The keys and sizes are the same as long as a graph is open. What is about writing isn't in the store: which changes nobody
+    // waited for, and where the log was.
+    let Graph { db, held, inside: _, folder: _, config: _, next_record: _, in_doubt: _, on_disk: _, has_found: _, kept: _, kept_bytes: _, kept_before: _, nodes, kinds, labels: _, key: _, next_node, next_kind, log, settled, first_record: _, among: _, sizes: _ } = move opened
+    for store in move db { g.db.push_linear(move store) }
+    for store in move held { kv.KvDb.close_quiet(move store) }
+    if read is .Err(e) { return "it can't be read again: ${std.text.show(e)}" }
+    same_field(mut wrong, "the next node", g.next_node, next_node)
+    same_field(mut wrong, "the next kind", g.next_kind, next_kind)
+    // It may think that something waits in the memory of `kv` when nothing does, but not the other way around.
+    if g.settled && !(settled && g.log == log) { wrong.push("it doesn't know that something waits in the memory of kv\n") }
+    if is_inside(g) || !g.inside.news.is_empty() || g.inside.last + g.inside.least > 0 || !is_nothing(g.inside.before) { wrong.push("something is left of a transaction\n") }
+    same_nodes(g.nodes, move nodes, mut wrong)
+    let Kinds { by_name, names } = move kinds
+    same_field(mut wrong, "the kinds", kind_lines(g.kinds.by_name), kind_lines(by_name))
+    same_field(mut wrong, "the names of the kinds", sorted_lines([std.text.show((n, g.kinds.names.lookup(n))) for n in g.kinds.names.keys_view()]), sorted_lines([std.text.show((n, names.lookup(n))) for n in names.keys_view()]))
+    wrong
+}
+
+priv fn is_nothing(b: Before) -> bool { b.next_node == 1 && b.count == 0 && b.among.is_empty() && b.pages.is_empty() && b.page_count == 0 && b.lists.is_empty() && b.ids.is_empty() && b.kinds.is_empty() && b.indexes.is_empty() && b.stopped.is_empty() && b.started.is_empty() }
+
+priv fn same_field<T: std.Eq + std.Show>(mut wrong: str, what: str, have: T, want: T) { if have != want { wrong.push("$what: ${std.text.show(have)} in memory, and ${std.text.show(want)} in a graph that was just opened\n") } }
+
+priv fn sorted_lines(move lines: Vec<str>) -> Vec<str> {
+    lines.sort()
+    lines
+}
+
+priv fn kind_lines(kinds: std.SecureMap<str, LinkKind>) -> Vec<str> { sorted_lines(["${kinds.keys_view()[i]} has number ${kinds.values_view()[i].number} and ${kinds.values_view()[i].links} links" for i in 0..kinds.len()]) }
+
+/// Without the zeros at the end, which mean nothing.
+priv fn trimmed(bits: Vec<u64>) -> Vec<u64> {
+    let out = bits.clone()
+    while out.len() > 0 && out[out.len() - 1] == 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+/// What was read because a question asked for it: what is known about indexes and how many nodes have a label.
+priv fn same_asked(g: Graph, mut opened: Graph, mut wrong: str) needs { std.sys.Fs } fails { Error } {
+    let known: view std.SecureMap<Vec<u8>, u32> = g.nodes.indexes.places
+    for i in 0..known.len() {
+        let key: view Vec<u8> = known.keys_view()[i]
+        if g.nodes.indexes.unfinished.contains(key) { continue }
+        let place = known.values_view()[i]
+        let have: Option<Index> = if place == NO_INDEX { .None } else { .Some(g.nodes.indexes.all[place.to_u64()].clone()) }
+        let want: Option<Index> = if find_index(mut opened, key.view_of())? is .Some(at) { .Some(opened.nodes.indexes.all[at].clone()) } else { .None }
+        if have != want { wrong.push("another index ${shown_key(key.view_of())} is in memory\n") }
+    }
+    if g.nodes.indexes.has_id is .Some(has) { same_field(mut wrong, "whether a property is called id", has, has_id_prop(mut opened)?) }
+    for i in 0..g.labels.by_name.len() {
+        let name = text_of(g.labels.by_name.keys_view()[i])?
+        same_field(mut wrong, "nodes with $name", g.labels.by_name.values_view()[i].nodes, count_labelled(mut opened, name)?)
+    }
+}
+
+priv fn same_nodes(have: Nodes, move want: Nodes, mut wrong: str) {
+    // Rows in memory are copies of those in the store, and `work` and `edits` only keep their room for the next write.
+    let Nodes { count, changed, pages, held_ids, links, indexes, id_key: _, memory: _, limit: _, work: _, edits: _ } = move want
+    same_field(mut wrong, "how many nodes", have.count, count)
+    same_field(mut wrong, "how many nodes changed", have.changed, changed)
+    same_field(mut wrong, "how many lists of ids", have.held_ids.len(), held_ids.len())
+    same_field(mut wrong, "how many pages", have.pages.len(), pages.len())
+    let number: u64 = 0
+    for page in move pages {
+        if number == have.pages.len() { break }
+        let p: view Page = have.pages[number]
+        // Where its blocks are in memory is only so because somebody asked for them.
+        let Page { cut, stale, gone, lost, changed, changes, held: _ } = move page
+        same_field(mut wrong, "the cut of page $number", p.cut, cut)
+        same_field(mut wrong, "what is stale in page $number", p.stale, stale)
+        same_field(mut wrong, "which nodes of page $number are gone", trimmed(p.gone), trimmed(gone))
+        same_field(mut wrong, "how many nodes of page $number are gone", p.lost, lost)
+        same_field(mut wrong, "which nodes of page $number changed", trimmed(p.changed), trimmed(changed))
+        same_field(mut wrong, "how many nodes of page $number changed", p.changes, changes)
+        number += 1
+    }
+    same_links(have.links, move links, mut wrong)
+    same_indexes(have.indexes, move indexes, mut wrong)
+}
+
+/// How pages are cut for their links, and which lists changed. Where a table or a page is in its list may differ, because the places of
+/// those that went away are used again.
+priv fn link_lines(tables: Vec<(u64, LinkTable)>, pages: Vec<LinkPage>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (table, t) in tables {
+        out.push("table $table")
+        for i in 0..t.chunks.len() { if !t.chunks[i].cuts.is_empty() { out.push("chunk $i of table $table is cut ${std.text.show(t.chunks[i].cuts)}") } }
+    }
+    for p in pages { if p.changes > 0 { out.push("${p.changes} lists changed in page ${p.page} of table ${p.table}: ${std.text.show(trimmed(p.changed))}") } }
+    sorted_lines(move out)
+}
+
+priv fn same_links(have: LinkPages, move want: LinkPages, mut wrong: str) {
+    let LinkPages { places, tables, pages, free_tables: _, free: _, records, changed } = move want
+    same_field(mut wrong, "how many records about pages with links", have.records, records)
+    same_field(mut wrong, "how many lists changed", have.changed, changed)
+    let here = [(table, have.tables[have.places.lookup(table).unwrap_or(0).to_u64()].clone()) for table in have.places.keys_view()]
+    let there = [(table, tables[places.lookup(table).unwrap_or(0).to_u64()].clone()) for table in places.keys_view()]
+    same_field(mut wrong, "the links", link_lines(here, have.pages), link_lines(there, pages))
+    // Nothing is left behind of those that went away, and nobody lost the place of another.
+    let noted: u64 = 0
+    for table in have.places.keys_view() {
+        let chunks: view Vec<LinkChunk> = have.tables[have.places.lookup(table).unwrap_or(0).to_u64()].chunks
+        for i in 0..chunks.len() {
+            for place in chunks[i].places {
+                if place == 0 { continue }
+                noted += 1
+                let p: view LinkPage = have.pages[place.to_u64()]
+                if p.table != table || p.changes == 0 && !p.held.any({ held => held > 0 }) { wrong.push("place $place is about no page of table $table\n") }
+                if p.changes == 0 && !trimmed(p.changed).is_empty() { wrong.push("lists of page ${p.page} of table $table are marked, but none changed\n") }
+            }
+        }
+    }
+    if noted + have.free.len() + 1 != have.pages.len() { wrong.push("$noted pages with links and ${have.free.len()} free places, of ${have.pages.len()}\n") }
+    if have.places.len() + have.free_tables.len() != have.tables.len() { wrong.push("${have.places.len()} tables and ${have.free_tables.len()} free places, of ${have.tables.len()}\n") }
+}
+
+priv fn waiting_lines(x: Indexes) -> Vec<str> {
+    let out: Vec<str> = []
+    x.waiting.for_each { key, put => out.push("${shown_key(waited_index(x, key))} waits for ${shown_key(key.entry)}: $put") }
+    sorted_lines(move out)
+}
+
+priv fn same_indexes(have: Indexes, move want: Indexes, mut wrong: str) {
+    same_field(mut wrong, "what waits", waiting_lines(have), waiting_lines(want))
+    // Those that somebody asked about were compared, and their rows are copies. An index keeps its number when nothing waits for
+    // it anymore, so there can be more of them, and another number for the same one.
+    let Indexes { all: _, places: _, held: _, near: _, near_index: _, times: _, waiting: _, numbers, waiting_bytes, counts: _, has_id: _, options, unfinished } = move want
+    same_field(mut wrong, "how many bytes wait", have.waiting_bytes, waiting_bytes)
+    for index in numbers.keys_view() { if !have.numbers.contains(index) { wrong.push("${shown_key(index.view_of())} has no number\n") } }
+    same_field(mut wrong, "the options", have.options, options)
+    same_field(mut wrong, "which indexes aren't finished", sorted_lines([shown_key(key) for key in have.unfinished]), sorted_lines([shown_key(key) for key in unfinished]))
+}
