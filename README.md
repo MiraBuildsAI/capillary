@@ -87,6 +87,28 @@ g.save_json("copy.jsonl")?
 
 `load_nodes`, `load_links`, `save_nodes` and `save_links` do the same with CSV. [load.blood](load.blood) describes the columns.
 
+Loading uses several cores. So a program that loads provides `std.tasks.PoolTasks` next to `std.sys.Host`, and its functions say that they need `std.tasks.Tasks`:
+
+```blood
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { load()?; 0 } catch {
+            capillary.LoadError { line, cause, .. } => { std.sys.Stdio.eprintln("line $line: ${std.text.show(cause)}"); 1 }
+            e => { std.sys.Stdio.eprintln(std.text.show(e)); 1 }
+        }
+    }
+}
+
+fn load() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { capillary.Error, capillary.LoadError } {
+    let g = capillary.Graph.open("people.graph")?
+    defer g.close_quiet()
+    let loaded = g.load_json("people.jsonl")?
+    std.sys.Stdio.eprintln("${loaded.nodes} things and ${loaded.links} links")
+}
+```
+
+In the program's `package.blood`, capillary needs `caps: [.Fs, .Random, .Scheduler]`. Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
+
 ## What it does
 
 - Things have any number of labels and properties. You can find them by either, with nothing to set up.
@@ -105,7 +127,7 @@ g.save_json("copy.jsonl")?
 - Closing a graph after many changes takes a few milliseconds more, so that opening it is quick the next time.
 - What changed is put back in order bit by bit, by the writes that come later. `Graph.tidy` does all of that at once and frees what isn't used anymore. It writes the whole graph again, so it's for quiet times.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
-- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 256 MB if you don't say, and the program uses up to about 350 MB more than that. A file that needs more is loaded in parts, which takes longer: ten million links take almost twice as long with 256 MB as with 1 GB.
+- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 256 MB if you don't say, for all threads together. With one thread the program uses up to about 350 MB more than that, and with 16 threads up to 500 MB more. A file that needs more is loaded in parts, which takes longer: ten million links take almost twice as long with 256 MB as with 1 GB, and with 16 threads almost four times.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
 - Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
@@ -166,6 +188,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
     blood test
 
 `load_tests.blood` saves and loads random graphs with awkward names and values, and checks that they come back the same.
+
+`load/stretches_tests.blood` loads the same files with 1, 2, 3 and 8 threads. The graph has to be the same, byte for byte, and a wrong line has to give the same error.
 
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `storage/check_tests.blood` goes through everything in the store and checks every rule of the layout.
 
