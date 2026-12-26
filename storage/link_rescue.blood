@@ -37,7 +37,7 @@ priv struct OldLinks {
     priv sides: Sides = Sides { seed: 0, sums: [], shift: 0 }
     priv marked: Vec<u64> = []
     priv is_second: bool = false
-    /// The long lists of which not all pieces are there, or too many: the table and the node.
+    /// The long lists of which a piece may be missing: the table and the node.
     priv broken: Set<(u64, u32)> = Set.new()
     /// Pages that were read to look for a link, with their tables, and how many bytes they have.
     priv pages: Map<(u64, u64), ListPage> = Map.new()
@@ -74,8 +74,7 @@ priv fn old_kinds(mut r: Repair) -> Vec<OldKind> needs { std.sys.Fs } fails { Er
         if r.s.has_gaps || !newest_of(mut r.old, mut r.s, r.key.view_of())?.is_sure { kind.links = .None }
     }
     // Numbers are never used again, so some of them may have been of kinds that nobody needs anymore.
-    let names = everything_in('k')
-    if hole_in(r.s, names.from.view_of(), names.to.view_of()) > 0 && !(r.nodes.is_known && kinds.len() == r.nodes.next_kind - 1) {
+    if may_hide_kinds(mut r)? && !(r.nodes.is_known && kinds.len() == r.nodes.next_kind - 1) {
         r.links.before = .None
         add_note(mut r.unsure, .Graph, "It can't be read which kinds of link there were, so more of them may be missing.")
     }
@@ -87,7 +86,6 @@ priv fn old_kinds(mut r: Repair) -> Vec<OldKind> needs { std.sys.Fs } fails { Er
             next = number.to_u64() + 1
         }
     }
-    unnamed.sort()
     let n: u64 = 0
     for number in unnamed {
         n += 1
@@ -95,6 +93,17 @@ priv fn old_kinds(mut r: Repair) -> Vec<OldKind> needs { std.sys.Fs } fails { Er
         kinds.push(OldKind { number, name: "unknown kind $n", is_made_up: true })
     }
     kinds
+}
+
+/// Whether there may have been a kind of link in something that can't be read.
+priv fn may_hide_kinds(mut r: Repair) -> bool needs { std.sys.Fs } fails { Error } {
+    let names = everything_in('k')
+    for hole in holes_in(r.s, names.from.view_of(), names.to.view_of()) {
+        // When only one record is wrong, a newer one may say what became of that kind.
+        let is_one = hole.to == right_after(hole.from)
+        if !is_one || !newest_of(mut r.old, mut r.s, hole.from)?.is_sure { return true }
+    }
+    false
 }
 
 /// So many links share a sum, on average.
@@ -106,9 +115,6 @@ priv fn rescue_kind(mut r: Repair, kind: OldKind) needs { std.sys.Fs, std.tasks.
     r.links.new_kind = .None
     r.links.kept = 0
     r.links.maybe = 0
-    r.links.broken.clear()
-    r.links.pages.clear()
-    r.links.held = 0
     r.links.marked.clear()
     let bits: u64 = 6
     while bits < 20 && LINKS_PER_SUM << bits < (kind.links ?? 1 << 20) { bits += 1 }
@@ -146,7 +152,7 @@ priv fn count_kind(mut r: Repair, kind: OldKind) {
     }
     let missing = std.u64.saturating_sub(links, kept)
     let most = std.u64.saturating_sub(links, kept - r.links.maybe)
-    if most > missing { add_note(mut r.lost, move about, "Up to $most links of this kind may be missing.") } else if missing > 0 { add_note(mut r.lost, move about, if missing == 1 { "One link of this kind is missing." } else { "$missing links of this kind are missing." }) }
+    if most > missing { add_note(mut r.lost, move about, if most == 1 { "One link of this kind may be missing." } else { "Up to $most links of this kind may be missing." }) } else if missing > 0 { add_note(mut r.lost, move about, if missing == 1 { "One link of this kind is missing." } else { "$missing links of this kind are missing." }) }
 }
 
 /// Reads all lists of a page.
@@ -163,31 +169,28 @@ priv fn go_through_old_list(mut r: Repair, p: ListPage, number: u32) needs { std
         long = long_at(row.list, h.slot)
         if long is .None && (!p.long.contains(number) || newest_piece(mut r, p.table, number)? <= h.trust.at) { return take_row(mut r, p, number, row, list_span(row.bytes.view_of(), row.list, h.slot)?, h.trust, .None)? }
     } else if h.trust.is_sure { return }
-    // The pieces of a list that isn't long anymore are older than that.
-    let is_whole = r.links.is_second && !r.links.broken.contains((p.table, number))
     let range = pieces_from(p.table, number, number)
-    let (pieces, links): (u64, u64) = (0, 0)
-    // An older version of a piece can have as many links as the newest one, so counting them isn't enough.
-    let (are_sure, has_last) = (true, false)
+    let links: u64 = 0
     let piece = next_old_piece(mut r, mut range)?
     while piece is .Some(this) {
         let next = next_old_piece(mut r, mut range)?
         // When a piece got small, it went into the one after it.
-        let is_over: bool = if next is .Some(after) { after.at > this.at && after.row.list.links > 0 && first_link(after) <= this.high } else { false }
+        let is_over: bool = if next is .Some(after) { after.at > this.at && starts_by(after, this.high) } else { false }
         if !is_over {
-            pieces += 1
             links += this.row.list.links
-            has_last = this.high == LAST_LINK
-            are_sure = are_sure && this.at >= hole_between(mut r, p.table, number, this.high, this.high, true)
-            take_row(mut r, p, number, this.row, whole_span(this.row.list), if is_whole { Trust { is_sure: h.trust.is_sure, at: std.num.max(h.trust.at, this.at) } } else { Trust { is_sure: true, at: this.at } }, if is_whole { .None } else { .Some(this.high) })?
+            take_row(mut r, p, number, this.row, whole_span(this.row.list), Trust { is_sure: true, at: this.at }, .Some(this.high))?
         }
         piece = move next
     }
-    let is_right: bool = if long is .Some(long) { are_sure && has_last && pieces == long.pieces && links == long.links } else { false }
-    if !is_right { let _ = r.links.broken.insert((p.table, number)) }
+    let is_whole: bool = if long is .Some(long) { links == long.links } else { false }
+    if !is_whole { let _ = r.links.broken.insert((p.table, number)) }
 }
 
-priv fn first_link(p: OldPiece) -> LinkAt { LinkAt { other: other_at(p.row.bytes.view_of(), p.row.list, 0).to_u32(), number: link_number(p.row.bytes.view_of(), p.row.list, p.row.block, 0) } }
+/// Whether the first link of a piece isn't after this one.
+priv fn starts_by(p: OldPiece, at: LinkAt) -> bool {
+    let bytes = p.row.bytes.view_of()
+    p.row.list.links > 0 && LinkAt { other: other_at(bytes, p.row.list, 0).to_u32(), number: link_number(bytes, p.row.list, p.row.block, 0) } <= at
+}
 
 /// Notes the links in one part of a row. With `high`, it's a piece with links up to that one, and there may be others.
 priv fn take_row(mut r: Repair, p: ListPage, number: u32, row: HeldRow, span: ListSpan, trust: Trust, high: Option<LinkAt>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -325,12 +328,13 @@ priv const PAGE_ROOM: u64 = 512
 priv fn trust_in_page(mut r: Repair, p: ListPage, number: u32, at: LinkAt) -> Trust needs { std.sys.Fs } fails { Error } {
     let h = find_head(mut r, p, number)
     let is_long: bool = h.place != NOWHERE && long_at(row_of_head(p, h).list, h.slot) is .Some(_)
-    if !is_long && (!p.long.contains(number) || newest_piece(mut r, p.table, number)? <= h.trust.at) || is_long && !r.links.broken.contains((p.table, number)) { return h.trust }
-    // The piece that would have it.
+    if !is_long && (!p.long.contains(number) || newest_piece(mut r, p.table, number)? <= h.trust.at) { return h.trust }
+    // The piece that would have it. When that isn't there, the next one doesn't know about it.
     let range = pieces_from(p.table, number, number)
     set_piece_key(mut range.from, p.table, NodeRef { number }, at)
-    let .Some(piece) = next_old_piece(mut r, mut range)? else { return Trust { is_sure: h.trust.is_sure && hole_between(mut r, p.table, number, at, LAST_LINK, true) == 0, at: h.trust.at } }
-    Trust { is_sure: h.trust.is_sure && hole_between(mut r, p.table, number, at, piece.high, false) == 0 && hole_between(mut r, p.table, number, piece.high, piece.high, true) <= piece.at, at: piece.at }
+    let .Some(piece) = next_old_piece(mut r, mut range)? else { return Trust { at: h.trust.at } }
+    let is_its_piece = starts_by(piece, at) || !r.links.broken.contains((p.table, number))
+    Trust { is_sure: is_its_piece && hole_between(mut r, p.table, number, at, piece.high, false) == 0 && hole_between(mut r, p.table, number, piece.high, piece.high, true) <= piece.at, at: piece.at }
 }
 
 /// In which part of the report a link belongs.
@@ -373,12 +377,12 @@ priv fn put_link(mut r: Repair, l: LinkRef, raw: [u8], is_far: bool) needs { std
                 tell_link(mut r, l, .Lost, NO_PROPERTIES)?
                 o.trust.is_sure = true
             }
-        } else { is_right = fill_old_values(mut r, .Link(l), raw, 0, mut o)? }
-        for (name, _) in o.gaps { tell_link(mut r, l, .Lost, "Its property ${quoted(std.text.from_utf8_lossy(name))} can't be read.")? }
-        if !o.trust.is_sure && o.gaps.is_empty() { tell_link(mut r, l, .Maybe, "One of its long properties may have changed after the version that can be read.")? }
+        } else { is_right = could_read(try fill_old_values(mut r, .Link(l), raw, 0, mut o))? }
+        for gap in o.gaps { tell_link(mut r, l, .Lost, "Its property ${quoted(std.text.from_utf8_lossy(gap.name))} can't be read.")? }
+        if !o.trust.is_sure { tell_link(mut r, l, .Maybe, "One of its long properties may have changed after the version that can be read.")? }
     }
     let props: [u8] = if is_far { o.record.view_of() } else { raw }
-    if is_right && (props.len == 0 || are_stored_props(props)) { return add_new_link(mut r, from, to, l.number, props)? }
+    if is_right && are_stored_props(props) { return add_new_link(mut r, from, to, l.number, props)? }
     tell_link(mut r, l, .Lost, NO_PROPERTIES)?
     add_new_link(mut r, from, to, l.number, b"")?
 }

@@ -51,7 +51,7 @@ priv fn mend_nodes(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { 
     let missing = std.num.max(r.nodes.missing, std.u64.saturating_sub(r.nodes.count ?? 0, kept))
     // Of those that may have been removed, nobody knows how many still counted.
     let most = std.num.max(missing, std.u64.saturating_sub(r.nodes.count ?? 0, kept - std.num.min(r.nodes.maybe, kept)))
-    if most > missing { add_note(mut r.lost, .Graph, "Up to $most nodes may be missing, and nobody knows which ones.") } else if missing > 0 { add_note(mut r.lost, .Graph, if missing == 1 { "One node is missing, and nobody knows which one." } else { "$missing nodes are missing, and nobody knows which ones." }) }
+    if most > missing { add_note(mut r.lost, .Graph, if most == 1 { "One node may be missing, and nobody knows which one." } else { "Up to $most nodes may be missing, and nobody knows which ones." }) } else if missing > 0 { add_note(mut r.lost, .Graph, if missing == 1 { "One node is missing, and nobody knows which one." } else { "$missing nodes are missing, and nobody knows which ones." }) }
 }
 
 /// Notes everything that the records with this tag say about wanted nodes.
@@ -62,6 +62,8 @@ priv fn collect_facts(mut r: Repair, tag: u8) needs { std.sys.Fs } fails { Error
         if scan(r.old, mut range, FEW_ROWS, { k, v => rows.push((k.to_vec(), v.to_vec())); .Ok(true) })? == 0 { return }
         for (key, record) in rows {
             let trust = newest_of(mut r.old, mut r.s, key)?
+            // Nobody keeps an index up to date that isn't finished.
+            if tag != 'h' { trust.is_sure = trust.is_sure && r.knows_options && !r.old.nodes.indexes.unfinished.any({ index => std.bytes.starts_with(key, index) }) }
             let body = unsealed(key, record, "index")?
             match tag {
                 'h' => {
@@ -129,7 +131,7 @@ priv fn write_facts(mut r: Repair) needs { std.sys.Fs } fails { Error } {
 
 /// What the indexes know about one node.
 priv struct Facts {
-    priv id: Option<(Vec<u8>, Trust)> = .None
+    priv id: Option<Vec<u8>> = .None
     priv labels: Map<Vec<u8>, Claim> = Map.new()
     /// The best one for each value of each property. The values are in their sorted form.
     priv values: Map<(Vec<u8>, Vec<u8>), Claim> = Map.new()
@@ -140,37 +142,35 @@ priv fn facts_about(r: Repair, number: u64) -> Facts needs { std.sys.Fs } fails 
     let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
     set_number_key(mut range.from, FACT, number.to_u32())
     set_number_key(mut range.to, FACT, number.to_u32() + 1)
-    // Several records can say something about the same entry. They come one after the other.
+    // Several records can say something about the same entry. They come one after the other, and the newest one last.
     let last = std.bytes.Bytes.new()
-    let best = Claim { trust: Trust {}, has_it: false }
+    let newest = Claim { trust: Trust {}, has_it: false }
     each_record(r.old, move range, { k, v =>
         let known = Claim { trust: Trust { is_sure: v[1] == 1, at: std.bytes.load_u64_be(k, k.len - 8) }, has_it: v[0] == 1 }
         let entry = k[5..k.len - 8]
-        if std.bytes.eq(last, entry) {
-            if known.trust > best.trust { best = known }
-        } else {
-            note_claim(mut f, last.view_of(), best)
+        if !std.bytes.eq(last, entry) {
+            note_claim(mut f, last.view_of(), newest)
             last.clear()
             last.push_bytes(entry)
-            best = known
         }
+        newest = known
         .Ok(())
     })?
-    note_claim(mut f, last.view_of(), best)
+    note_claim(mut f, last.view_of(), newest)
     f
 }
 
-/// Notes the best claim about one entry.
+/// Notes what is known about one entry.
 priv fn note_claim(mut f: Facts, entry: [u8], known: Claim) {
     if entry.len == 0 { return }
     if entry[0] == 'h' {
-        if !(f.id is .Some((_, trust)) && trust > known.trust) { f.id = .Some((entry[1..].to_vec(), known.trust)) }
+        f.id = .Some(entry[1..].to_vec())
         return
     }
     let end = index_end(entry)
     match entry[0] {
         LABEL => f.labels.insert(entry[1..end - 1].to_vec(), known)
-        PROPERTY => f.values.insert((entry[1..end - 1].to_vec(), entry[end..].to_vec()), known)
+        PROPERTY => keep_better(mut f.values, (entry[1..end - 1].to_vec(), entry[end..].to_vec()), known)
         _ => {
             // Two properties together. When they aren't there together anymore, one of them can still be.
             if !known.has_it { return }
@@ -207,6 +207,8 @@ priv struct Mending {
     priv trust: Trust = Trust {}
     /// Whether something came from an index that wasn't in that, or was taken out because of one.
     priv is_changed: bool = false
+    /// Whether something came from a part of an index that may have changed later.
+    priv is_doubtful: bool = false
 }
 
 /// Puts one node together and keeps it for later, because another one can turn out to have the same id.
@@ -216,7 +218,7 @@ priv fn mend_node(mut r: Repair, p: OldPage, number: u64) needs { std.sys.Fs } f
     let f = facts_about(r, number)?
     let is_there = !o.record.is_empty()
     if !is_there {
-        let .Some((id, _)) = f.id else {
+        let .Some(id) = f.id else {
             // When its page doesn't say so either, there may never have been one, or it's gone.
             if p.trust.is_sure { r.nodes.missing += 1 }
             return
@@ -242,6 +244,7 @@ priv fn mend_node(mut r: Repair, p: OldPage, number: u64) needs { std.sys.Fs } f
     if !is_there || o.is_bare { add_note(mut r.lost, about.clone(), "It can't be read. Its labels and what the indexes know are back, and other properties are lost.") } else if !o.trust.is_sure {
         add_note(mut r.unsure, about.clone(), if m.is_changed { "Only an older version of it can be read. What the indexes know about later changes is in it too." } else { "It may have changed after the version that can be read." })
     }
+    if m.is_doubtful && (o.is_bare || !is_there || o.trust.is_sure) { add_note(mut r.unsure, about.clone(), "What is back from the indexes may have changed after that.") }
     if presence is .Maybe {
         r.nodes.maybe += 1
         add_note(mut r.unsure, move about, "It may have been removed.")
@@ -252,13 +255,12 @@ priv fn mend_node(mut r: Repair, p: OldPage, number: u64) needs { std.sys.Fs } f
 /// Keeps a node that was put together, unless another one with this id is sure. Of two that aren't, the one with the higher
 /// number is newer.
 priv fn keep_mended(mut r: Repair, number: u64, id: str, record: [u8]) needs { std.sys.Fs } fails { Error } {
-    let two = "There was another node with this id. Only the newer one is there now."
-    if has_new_node(mut r, id)? { return add_note(mut r.unsure, .Node { id: id.clone() }, two) }
+    if has_new_node(mut r, id)? { return add_note(mut r.unsure, .Node { id: id.clone() }, "There was another node with this id that isn't sure. It was left out.") }
     let value = std.bytes.Bytes.new()
     start_key(mut r.key, MENDED_ID)
     r.key.push_str(id)
     if fetch(mut r.old, r.key, mut value)? {
-        add_note(mut r.unsure, .Node { id: id.clone() }, two)
+        add_note(mut r.unsure, .Node { id: id.clone() }, "There was another node with this id. Only the newer one is there now.")
         clear_bit(mut r.nodes.late.bits, std.bytes.load_u64_le(value, 0))
     }
     value.clear()
@@ -287,15 +289,19 @@ priv fn mend_labels(mut r: Repair, o: OldNode, f: Facts, mut m: Mending) fails {
         if !known.has_it || known.trust <= m.trust || had.contains(label) { continue }
         push_sized(mut m.labels, label)
         m.is_changed = true
+        if !known.trust.is_sure { m.is_doubtful = true }
     }
 }
 
 /// Adds the properties that the node had last.
 priv fn mend_props(mut r: Repair, o: OldNode, f: Facts, mut m: Mending) fails { Error } {
     let props = node_props(o.record.view_of())?
-    let had: Vec<Vec<u8>> = []
+    let start = o.record.len() - props.len
+    let had = [gap.name.clone() for gap in o.gaps]
+    let filled: u64 = 0
     let at: u64 = 0
     while at < props.len {
+        fill_gaps(mut r, o, f, mut m, mut filled, start + at)?
         let from = at
         let name = read_sized(props, mut at)?.to_vec()
         let head = at
@@ -305,7 +311,7 @@ priv fn mend_props(mut r: Repair, o: OldNode, f: Facts, mut m: Mending) fails { 
         let is_kept: bool = m.trust.is_sure
         if !is_kept {
             if best_value(f, name) is .Some((value, trust)) && trust > m.trust && !std.bytes.eq(value, sorted) {
-                add_known(mut r, mut m, name, value, .None)?
+                add_known(mut r, mut m, name, value, trust, .None)?
                 had.push(move name)
                 continue
             }
@@ -314,24 +320,31 @@ priv fn mend_props(mut r: Repair, o: OldNode, f: Facts, mut m: Mending) fails { 
         if is_kept { m.props.push_bytes(props[from..at]) } else { m.is_changed = true }
         had.push(move name)
     }
-    for (name, len) in o.gaps {
-        // Without a newer value, only one of the same length can be the right one.
-        let best = best_value(f, name)
-        if best is .Some((value, trust)) { add_known(mut r, mut m, name, value, if trust > m.trust && !m.trust.is_sure { .None } else { .Some(len) })? } else { lose_prop(mut r, m, name) }
-        had.push(name.clone())
-    }
+    fill_gaps(mut r, o, f, mut m, mut filled, o.record.len())?
     if m.trust.is_sure { return }
     let names: Vec<Vec<u8>> = []
     for key in f.values.keys_view() { if !had.contains(key.0) && !names.contains(key.0) { names.push(key.0.clone()) } }
-    for name in names { if best_value(f, name) is .Some((value, trust)) && trust > m.trust { add_known(mut r, mut m, name, value, .None)? } }
+    for name in names { if best_value(f, name) is .Some((value, trust)) && trust > m.trust { add_known(mut r, mut m, name, value, trust, .None)? } }
+}
+
+/// Adds the properties up to this place of which only the names could be read. `filled` is how many are done.
+priv fn fill_gaps(mut r: Repair, o: OldNode, f: Facts, mut m: Mending, mut filled: u64, to: u64) fails { Error } {
+    while filled < o.gaps.len() && o.gaps[filled].at <= to {
+        let gap = o.gaps[filled].clone()
+        // Without a newer value, only one of the same length can be the right one.
+        let best = best_value(f, gap.name)
+        if best is .Some((value, trust)) { add_known(mut r, mut m, gap.name, value, trust, if trust > m.trust && !m.trust.is_sure { .None } else { .Some(gap.len) })? } else { lose_prop(mut r, m, gap.name) }
+        filled += 1
+    }
 }
 
 /// Adds a property with a value from an index, if all of that is there. `len` says how long it was, when that's known.
-priv fn add_known(mut r: Repair, mut m: Mending, name: [u8], sorted: [u8], len: Option<u64>) fails { Error } {
+priv fn add_known(mut r: Repair, mut m: Mending, name: [u8], sorted: [u8], trust: Trust, len: Option<u64>) fails { Error } {
     let (stored, at, is_vague) = (std.bytes.Bytes.new(), 0u64, false)
-    let is_right = (try read_sorted(sorted, mut at, mut stored, mut is_vague)).is_ok() && at == sorted.len && is_stored_value(stored.view_of()) && (len ?? stored.len()) == stored.len()
+    let is_right = (try read_sorted(sorted, mut at, mut stored, mut is_vague)).is_ok() && is_stored_value(stored.view_of()) && (len ?? stored.len()) == stored.len()
     if !is_right { return lose_prop(mut r, m, name) }
     m.is_changed = true
+    if !trust.is_sure { m.is_doubtful = true }
     push_sized(mut m.props, name)
     m.props.push_bytes(stored.view_of())
     if is_vague { add_note(mut r.unsure, .Node { id: m.id.clone() }, "A number in its property ${quoted(text_of(name)?)} may have been a decimal one.") }
@@ -347,7 +360,7 @@ priv fn is_whole_index(mut r: Repair, tag: u8, name: [u8]) -> bool fails { Error
     for letter in name { key.push(letter) }
     key.push(0)
     if r.whole.lookup(key) is .Some(known) { return known }
-    let is_used = !r.old.nodes.indexes.unfinished.contains(key) && (tag == LABEL || !is_off(r.old, text_of(name)?))
+    let is_used = tag == LABEL || !is_off(r.old, text_of(name)?)
     let end = key_after(key)
     let (from, to) = (key.clone(), end.clone())
     from[0] -= 32

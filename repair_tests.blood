@@ -8,6 +8,8 @@ priv struct Past {
     /// Every version of each node and of each link, and the names that say which link it is.
     priv nodes: Map<str, Vec<Node>> = Map.new()
     priv links: Map<str, Vec<Link>> = Map.new()
+    /// The indexes that it had last.
+    priv options: IndexOptions = IndexOptions {}
 }
 
 priv fn link_name(l: Link) -> str { "${l.from}\0${l.kind}\0${l.to}\0${l.number}" }
@@ -24,27 +26,33 @@ priv fn note_past(mut p: Past, m: Model) {
     p.last = m.clone()
 }
 
-/// Makes a graph with random changes, and leaves its files as they are when the program is killed.
-priv fn leave_graph(mut t: std.Tape, dir: str, sizes: Sizes) -> Past needs { std.sys.Fs, std.sys.Random } fails { Error } {
+/// Makes a graph with random changes, and leaves its files as they are when the program is killed. With `layers`, most
+/// changes get a table of their own, so that many older versions are left.
+priv fn leave_graph(mut t: std.Tape, dir: str, sizes: Sizes, layers: bool = false) -> Past needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let config = store_config(sizes)
-    if t.pick(3) > 0 { config.memtable_bytes = 2000 + t.pick(8000) }
+    if layers {
+        config.auto_compact = false
+        config.block_size = 512
+    } else if t.pick(3) > 0 { config.memtable_bytes = 2000 + t.pick(8000) }
     let g = open_graph(dir, config, sizes)?
     let past = Past {}
-    let done = try leave_changes(mut t, mut g, mut past)
+    let done = try leave_changes(mut t, mut g, mut past, layers)
     let Graph { db, .. } = move g
     kv.KvDb.close_quiet(move db)
     done?
     past
 }
 
-priv fn leave_changes(mut t: std.Tape, mut g: Graph, mut past: Past) needs { std.sys.Fs } fails { Error } {
+priv fn leave_changes(mut t: std.Tape, mut g: Graph, mut past: Past, layers: bool) needs { std.sys.Fs } fails { Error } {
     let m = empty_model()
     for _ in 0..1 + t.pick(12) {
         if t.pick(8) == 0 { g.set_indexes(draw_options(mut t, ["p", "q"]))? }
         let changes = draw_changes(mut t)
         if (try g.apply_all(changes)).is_ok() { let _ = edit_model(mut m, changes) }
         note_past(mut past, m)
+        past.options = g.indexes()
         if t.pick(8) == 0 { g.tidy()? }
+        if layers && t.pick(4) > 0 { try { g.db.flush()? } catch { e => fail .Storage { cause: e } } }
     }
 }
 
@@ -58,6 +66,7 @@ priv fn judge(mut g: Graph, r: Repaired, past: Past, is_cut: bool) -> str needs 
     if r.nodes != now.nodes.len() { return "${r.nodes} nodes, and not ${now.nodes.len()}" }
     // Then nobody can know what is missing.
     let is_vague = is_cut || r.damage.any({ f => f.what.contains("changes") || f.what.contains("last ones are missing") || f.what.contains("Nothing says which tables") })
+    if g.indexes() != past.options && !is_vague && !r.lost.any({ f => f.what.contains("which properties have an index") }) && !r.unsure.any({ f => f.what.contains("Which properties have an index") }) { return "nobody said that other properties have an index" }
     for n in now.nodes.values_view() {
         let old = past.nodes.lookup(n.id) ?? []
         if old.is_empty() { return "${n.id} was never there" }
@@ -71,7 +80,7 @@ priv fn judge(mut g: Graph, r: Repaired, past: Past, is_cut: bool) -> str needs 
     for id in past.last.nodes.keys_view() { if !now.nodes.contains(id) { gone += 1 } }
     let said: u64 = 0
     for f in r.lost {
-        if f.what == "One node is missing, and nobody knows which one." { said = 1 }
+        if f.what.starts_with("One node ") { said = 1 }
         let words = f.what.split(" ")
         if f.what.ends_with(" nodes are missing, and nobody knows which ones.") { said = std.num.parse_u64(words[0]) ?? 0 }
         if f.what.ends_with(" nodes may be missing, and nobody knows which ones.") { said = std.num.parse_u64(words[2]) ?? 0 }
@@ -85,14 +94,14 @@ priv fn judge_links(now: Model, r: Repaired, past: Past, is_vague: bool) -> str 
     if r.links != now.links.len() { return "${r.links} links, and not ${now.links.len()}" }
     for l in now.links {
         let about: About = .Link { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), number: l.number }
-        let is_lost = r.lost.any({ f => f.about == about })
-        let is_known = is_lost || r.unsure.any({ f => f.about == about })
+        let is_known = r.lost.any({ f => f.about == about }) || r.unsure.any({ f => f.about == about })
         let is_made_up = l.kind.starts_with("unknown kind")
         if is_made_up && !r.lost.any({ f => if f.about is .Kind { name } { name == l.kind } else { false } }) { return "nobody said that ${l.kind} is made up" }
         let old: Vec<Link> = []
         let names: Vec<str> = if is_made_up { kinds() } else { [l.kind.clone()] }
         for kind in names { old.append_cloned(past.links.lookup(link_name(Link { from: l.from.clone(), kind: kind.clone(), to: l.to.clone(), number: l.number })) ?? []) }
-        if !old.any({ o => o.props == l.props || is_lost && l.props.all({ p => o.props.contains(p) }) }) { return "${std.text.show(l)} was never there" }
+        // With long properties, each of them may be from another time.
+        if !old.any({ o => o.props == l.props }) && !(is_known && !old.is_empty() && l.props.all({ p => old.any({ o => o.props.contains(p) }) })) { return "${std.text.show(l)} was never there" }
         if past.last.links.contains(l) || is_known || is_made_up || is_vague { continue }
         return "nobody said that ${std.text.show(l)} may be wrong"
     }
