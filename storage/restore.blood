@@ -28,6 +28,8 @@ priv struct Before {
     priv kinds: std.SecureMap<str, LinkKind>
     /// The indexes that change, and what was known about each.
     priv indexes: std.SecureMap<Vec<u8>, Option<Index>>
+    /// The labels of those indexes that were in memory. Reading one again would take the next question longer than all of this.
+    priv labels: Vec<(Vec<u8>, Label)> = []
     /// The entries that waited and don't anymore, and those that started to wait since then and still do.
     priv stopped: Vec<(WaitingKey, bool)> = []
     priv started: std.BTreeMap<WaitingKey, bool> = std.BTreeMap.new()
@@ -53,7 +55,7 @@ priv fn all_before(g: Graph) -> Before {
 }
 
 /// Notes how everything is that this write is about to change in memory, unless an earlier one of the transaction did.
-priv fn note_before(n: Nodes, kinds: Kinds, s: Sizes, b: Builder, mut old: Before) {
+priv fn note_before(n: Nodes, kinds: Kinds, labels: Labels, s: Sizes, b: Builder, mut old: Before) {
     for new in b.pages {
         if new.number >= old.page_count { continue }
         if !old.pages.contains(new.number) { old.pages.insert(new.number, NewPage { number: new.number, page: n.pages[new.number].clone() }) }
@@ -70,11 +72,11 @@ priv fn note_before(n: Nodes, kinds: Kinds, s: Sizes, b: Builder, mut old: Befor
     }
     for (name, _) in b.new_kinds { if !old.kinds.contains(name) { old.kinds.insert(name.clone(), kinds.by_name.get_cloned(name) ?? LinkKind { number: 0, links: 0 }) } }
     for w in b.waiters {
-        note_index(n.indexes, mut old, waited_index(n.indexes, w.key))
+        note_index(n.indexes, labels, mut old, waited_index(n.indexes, w.key))
         if w.stops { note_stop(n.indexes, mut old, w.key) } else { old.started.insert(w.key.clone(), w.put) }
     }
     for new in b.indexes {
-        note_index(n.indexes, mut old, new.x.key)
+        note_index(n.indexes, labels, mut old, new.x.key)
         for key in new.done { note_stop(n.indexes, mut old, key) }
         for (key, put) in new.waits { old.started.insert(key.clone(), put) }
     }
@@ -85,8 +87,12 @@ priv fn also_parts(mut is_built: bool, mut parts: Vec<u64>, all: bool, some: [u6
     for part in some { if !parts.contains(part) { parts.push(part) } }
 }
 
-priv fn note_index(x: Indexes, mut old: Before, index: [u8]) {
+priv fn note_index(x: Indexes, labels: Labels, mut old: Before, index: [u8]) {
     if old.indexes.index_of_slice_opt(index) is .Some(_) { return }
+    if index[0] == LABEL {
+        let name = index[1..index.len - 1]
+        if labels.by_name.index_of_slice_opt(name) is .Some(i) { old.labels.push((name.to_vec(), labels.by_name.values_view()[i].clone())) }
+    }
     old.indexes.insert(index.to_vec(), if place_of_index(x, index) is .Some(place) { .Some(x.all[place].clone()) } else { .None })
 }
 
@@ -159,6 +165,8 @@ priv fn restore_indexes(mut g: Graph, move old: Before) {
         // The next question reads it again.
         let _ = g.nodes.indexes.places.remove(key)
     }
+    // Those that weren't in memory before are gone now.
+    for (name, label) in move std.mem.take(mut old.labels) { g.labels.by_name.insert(move name, move label) }
     count_words(mut g)
     if !is_other.contains(true) { return }
     for at in g.nodes.indexes.held.keys_view().to_vec() { if is_other[at >> 32] && g.nodes.indexes.held.lookup(at) is .Some(held) { drop_plain(mut g.nodes, held.to_u64()) } }
