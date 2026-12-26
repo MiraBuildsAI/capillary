@@ -9,6 +9,9 @@ namespace capillary
 pub linear struct Graph {
     /// The store, or none when it couldn't be opened again after a write that failed.
     priv db: Vec<kv.KvDb>
+    /// The store while a transaction goes on, and what is new in that.
+    priv held: Vec<kv.KvDb>
+    priv inside: Inside
     /// How to open it again, and the number that the next record had when it was closed for that.
     priv folder: str
     priv config: kv.Config
@@ -149,6 +152,10 @@ priv struct Sizes {
     priv few_sorted: u64 = 32
     /// Whether to start where a question ends, or `.None` to find out which end is less work.
     priv from_end: Option<bool> = .None
+    /// How many bytes the new records of a transaction may take. Older versions of them stay until all of it has more bytes than
+    /// the second number, and twice as many as were left the last time.
+    priv news: u64 = 256_000_000
+    priv few_news: u64 = 1_048_576
 }
 
 /// How to open a graph.
@@ -161,6 +168,8 @@ pub struct OpenOptions {
     ///
     /// The last changes are in memory besides, until there are enough of them for a file. That takes up to 50 MB, or
     /// about 10 when this is less than 16 MB.
+    ///
+    /// What `Graph.transaction` changes is in memory too, until its end. It may take as much as this says, or 16 MB when that's more.
     pub memory: u64 = 256_000_000
     /// Whether each change waits until it's on the disk.
     ///
@@ -185,7 +194,7 @@ pub struct OpenOptions {
 /// A graph that is there already also opens on a full disk. After a power cut it may need some room, because what is left of
 /// a change that wasn't finished goes into a file of its own, with `.torn-` in its name. It's safe to delete.
 pub fn Graph.open(dir: str, options: OpenOptions = OpenOptions {}) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
-    let sizes = Sizes { memory: options.memory }
+    let sizes = Sizes { memory: options.memory, news: std.num.max(options.memory, LEAST_NEWS) }
     let config = store_config(sizes)
     if !options.wait_for_disk { config.durability = .Async }
     open_graph(dir, config, sizes)?
@@ -209,7 +218,7 @@ priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { s
 /// A graph with the store in this folder, before anything in it was read.
 priv fn empty_graph(dir: str, config: kv.Config, sizes: Sizes, key: std.crypto.SipKey) -> Graph needs { std.sys.Fs } fails { Error } {
     let db = try { open_store(dir, config)? } catch { e => fail .Storage { cause: e } }
-    let g = Graph { db: Vec.new_linear<kv.KvDb>(), folder: dir.clone(), config, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
+    let g = Graph { db: Vec.new_linear<kv.KvDb>(), held: Vec.new_linear<kv.KvDb>(), inside: nothing_inside(key), folder: dir.clone(), config, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
     hold_store(mut g, move db)
     g
 }
@@ -224,6 +233,10 @@ priv fn empty_graph(dir: str, config: kv.Config, sizes: Sizes, key: std.crypto.S
 /// the last `Graph.sync` may be gone, and there's no graph left to try it again. So call `Graph.sync` first where that matters.
 /// After any other error, every change that was reported as saved is there.
 pub fn Graph.close(move g: Graph) needs { std.sys.Fs } fails { Error } {
+    if is_inside(g) {
+        drop_graph(move g)
+        fail .InTransaction { what: "close" }
+    }
     empty_log(mut g)
     let is_saved = is_untouched(g) || (try save_all(mut g)).is_ok()
     if is_saved { mark_end(mut g) }
@@ -240,8 +253,9 @@ pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } { let _ = (try g.cl
 
 /// Lets go of a graph whose store is closed.
 priv fn drop_graph(move g: Graph) needs { std.sys.Fs } {
-    let Graph { db, .. } = move g
+    let Graph { db, held, .. } = move g
     for store in move db { kv.KvDb.close_quiet(move store) }
+    for store in move held { kv.KvDb.close_quiet(move store) }
 }
 
 /// Waits until all changes up to now are on the disk. It takes as long as one change that waits, however many there were.
@@ -253,6 +267,7 @@ priv fn drop_graph(move g: Graph) needs { std.sys.Fs } {
 /// When it fails, the changes since the last time may not be on the disk. After `NotSaved` they're still in the graph, and it can
 /// be tried again, for example once the disk has room.
 pub fn Graph.sync(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    refuse_inside(g, "sync")?
     save_all(mut g)?
 }
 
@@ -370,6 +385,7 @@ priv fn write_all(mut g: Graph, changes: [Change]) needs { std.sys.Fs } fails { 
 /// can't break it. When it fails, everything is still there, and it can be tried again. It needs about as much room on the
 /// disk as the graph has, until it's done.
 pub fn Graph.tidy(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    refuse_inside(g, "tidy")?
     settle(mut g)?
     map_new_tables(mut g)
 }

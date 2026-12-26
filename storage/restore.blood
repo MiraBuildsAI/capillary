@@ -1,0 +1,166 @@
+/// Brings memory back to what it was, after a transaction that doesn't count.
+///
+/// Before a write in a transaction changes something that's always in memory, it's noted here how that was. Of everything else there
+/// are only copies in memory, so those that are others by now are dropped. All of it works without reading anything. So it can't
+/// fail, also when the disk does.
+namespace capillary
+
+/// What was in memory before a transaction, as far as something else is there now.
+priv struct Before {
+    priv next_node: u32 = 1
+    priv next_kind: u32 = 1
+    priv count: u64 = 0
+    priv changed: u64 = 0
+    priv id_lists: u64 = 0
+    priv page_count: u64 = 0
+    priv cut_records: u64 = 0
+    priv changed_lists: u64 = 0
+    priv settled: bool = false
+    /// Every write changes these, and there are never many.
+    priv among: Vec<Among> = []
+    /// The pages that change, by their numbers, and the lists of links, by their table and page. Each has what it was before, and which of
+    /// its rows are others since then. New pages aren't here.
+    priv pages: Map<u64, NewPage> = Map.new()
+    priv lists: Map<(u64, u64), NewLists> = Map.new()
+    /// The lists of ids that change.
+    priv ids: Set<u32> = Set.new()
+    /// The kinds that change. One that wasn't there has no links.
+    priv kinds: std.SecureMap<str, LinkKind>
+    /// The indexes that change, and what was known about each.
+    priv indexes: std.SecureMap<Vec<u8>, Option<Index>>
+    /// The entries that waited and don't anymore, and those that started to wait since then and still do.
+    priv stopped: Vec<(WaitingKey, bool)> = []
+    priv started: std.BTreeMap<WaitingKey, bool> = std.BTreeMap.new()
+}
+
+priv fn nothing_before(key: std.crypto.SipKey) -> Before { Before { kinds: std.SecureMap.with_key(key), indexes: std.SecureMap.with_key(key) } }
+
+/// Notes how everything is before a transaction starts.
+priv fn all_before(g: Graph) -> Before {
+    Before {
+        next_node: g.next_node
+        next_kind: g.next_kind
+        count: g.nodes.count
+        changed: g.nodes.changed
+        id_lists: g.nodes.held_ids.len()
+        page_count: g.nodes.pages.len()
+        cut_records: g.nodes.links.records
+        changed_lists: g.nodes.links.changed
+        settled: g.settled
+        among: g.among.clone()
+        ..nothing_before(g.key)
+    }
+}
+
+/// Notes how everything is that this write is about to change in memory, unless an earlier one of the transaction did.
+priv fn note_before(n: Nodes, kinds: Kinds, s: Sizes, b: Builder, mut old: Before) {
+    for new in b.pages {
+        if new.number >= old.page_count { continue }
+        if !old.pages.contains(new.number) { old.pages.insert(new.number, NewPage { number: new.number, page: n.pages[new.number].clone() }) }
+        old.pages.with_value_mut(old.pages.index_of_opt(new.number) ?? 0) { mut o => also_parts(mut o.is_built, mut o.parts, new.is_built, new.parts) }
+    }
+    for list in b.new_lists { let _ = old.ids.insert(list) }
+    for new in b.lists {
+        let key = (new.table, new.page)
+        if !old.lists.contains(key) {
+            let (cut, place) = find_lists(n.links, s, new.table, new.page)
+            old.lists.insert(key, NewLists { table: new.table, page: new.page, cut, changed: n.links.pages[place].changed.clone(), changes: n.links.pages[place].changes })
+        }
+        old.lists.with_value_mut(old.lists.index_of_opt(key) ?? 0) { mut o => also_parts(mut o.is_built, mut o.parts, new.is_built, new.parts) }
+    }
+    for (name, _) in b.new_kinds { if !old.kinds.contains(name) { old.kinds.insert(name.clone(), kinds.by_name.get_cloned(name) ?? LinkKind { number: 0, links: 0 }) } }
+    for w in b.waiters {
+        note_index(n.indexes, mut old, waited_index(n.indexes, w.key))
+        if w.stops { note_stop(n.indexes, mut old, w.key) } else { old.started.insert(w.key.clone(), w.put) }
+    }
+    for new in b.indexes {
+        note_index(n.indexes, mut old, new.x.key)
+        for key in new.done { note_stop(n.indexes, mut old, key) }
+        for (key, put) in new.waits { old.started.insert(key.clone(), put) }
+    }
+}
+
+priv fn also_parts(mut is_built: bool, mut parts: Vec<u64>, all: bool, some: [u64]) {
+    if all { is_built = true }
+    for part in some { if !parts.contains(part) { parts.push(part) } }
+}
+
+priv fn note_index(x: Indexes, mut old: Before, index: [u8]) {
+    if old.indexes.index_of_slice_opt(index) is .Some(_) { return }
+    old.indexes.insert(index.to_vec(), if place_of_index(x, index) is .Some(place) { .Some(x.all[place].clone()) } else { .None })
+}
+
+/// Notes that an entry doesn't wait anymore. When it only started to in this transaction, that's as before.
+priv fn note_stop(x: Indexes, mut old: Before, key: WaitingKey) {
+    if old.started.remove(key) is .Some(_) { return }
+    if x.waiting.get_cloned(key) is .Some(put) { old.stopped.push((key.clone(), put)) }
+}
+
+/// Where an index is in memory, unless nobody asked for it or it has no entries.
+priv fn place_of_index(x: Indexes, index: [u8]) -> Option<u64> {
+    let i = x.places.index_of_slice_opt(index)?
+    let place = x.places.values_view()[i]
+    if place == NO_INDEX { .None } else { .Some(place.to_u64()) }
+}
+
+priv fn restore(mut g: Graph, move old: Before) {
+    g.settled = old.settled
+    g.among = std.mem.take(mut old.among)
+    g.next_node = old.next_node
+    g.next_kind = old.next_kind
+    g.nodes.count = old.count
+    g.nodes.changed = old.changed
+    // The two rows that don't stay can be any.
+    g.nodes.memory.rows[0].of = .Nothing
+    g.nodes.memory.plain[0].of = .Nothing
+    restore_pages(mut g.nodes, g.sizes, old)
+    // It's the same as after a write that makes them what they were.
+    change_links(mut g.nodes, g.sizes, [new.clone() for new in old.lists.values_view()], old.cut_records, old.changed_lists)
+    restore_kinds(mut g.kinds, old.kinds)
+    restore_indexes(mut g, move old)
+}
+
+priv fn restore_pages(mut n: Nodes, s: Sizes, old: Before) {
+    for list in old.ids.items_view() { drop_ids(mut n, list) }
+    n.held_ids.truncate(old.id_lists)
+    for _ in n.held_ids.len()..old.id_lists { n.held_ids.push(0) }
+    for number in old.page_count..n.pages.len() { drop_blocks(mut n, s, number) }
+    n.pages.truncate(old.page_count)
+    for new in old.pages.values_view() {
+        drop_parts(mut n, s, new)
+        n.pages[new.number] = Page { held: std.mem.take(mut n.pages[new.number].held), ..new.page.clone() }
+    }
+}
+
+priv fn restore_kinds(mut kinds: Kinds, old: std.SecureMap<str, LinkKind>) {
+    // First all of them go, because one can have the number that another one had.
+    for name in old.keys_view() { if kinds.by_name.get_view_str(name) is .Some(kind) { set_kind(mut kinds, name, LinkKind { number: kind.number, links: 0 }) } }
+    for i in 0..old.len() { if old.values_view()[i].links > 0 { set_kind(mut kinds, old.keys_view()[i], old.values_view()[i]) } }
+}
+
+/// The rows of these indexes that are in memory all go. Even one that nobody wrote can be wrong: when a leaf went away, the one before
+/// it was for its entries from then on, and got those in memory that waited.
+priv fn restore_indexes(mut g: Graph, move old: Before) {
+    for key in old.started.keys_cloned() { stop_waiting(mut g.nodes, key) }
+    for (key, put) in move std.mem.take(mut old.stopped) { start_waiting(mut g.nodes, move key, put) }
+    g.nodes.indexes.has_id = .None
+    g.nodes.indexes.near_index = std.u64.MAX
+    let is_other = [false for _ in g.nodes.indexes.all]
+    for i in 0..old.indexes.len() {
+        let key: view Vec<u8> = old.indexes.keys_view()[i]
+        if key[0] == LABEL { let _ = g.labels.by_name.remove(key.view_of()[1..key.len() - 1].to_vec()) }
+        if place_of_index(g.nodes.indexes, key.view_of()) is .Some(place) {
+            is_other[place] = true
+            if old.indexes.values_view()[i] is .Some(x) {
+                g.nodes.indexes.all[place] = x.clone()
+                continue
+            }
+        }
+        // The next question reads it again.
+        let _ = g.nodes.indexes.places.remove(key)
+    }
+    count_words(mut g)
+    if !is_other.contains(true) { return }
+    for at in g.nodes.indexes.held.keys_view().to_vec() { if is_other[at >> 32] && g.nodes.indexes.held.lookup(at) is .Some(held) { drop_plain(mut g.nodes, held.to_u64()) } }
+    for at in g.nodes.indexes.counts.keys_view().to_vec() { if is_other[at >> 32] { let _ = g.nodes.indexes.counts.remove(at) } }
+}

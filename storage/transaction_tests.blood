@@ -1,0 +1,432 @@
+/// Checks transactions against the slow model, with questions in between.
+namespace capillary
+
+/// Why a transaction in a test doesn't count.
+@derive(Copy, Eq, Show)
+priv enum Halt { Stop }
+
+test "a transaction counts as a whole or not at all" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        let seen = g.transaction() { mut t =>
+            t.put("b", "T")?
+            t.connect("a", "k", "b")?
+            t.labelled("T")?.len()
+        }?
+        assert seen == 2
+        let stopped = try {
+            g.transaction() { mut t =>
+                t.put("c", "T")?
+                t.apply(.Remove { id: "a" })?
+                if t.labelled("T")? == ["b", "c"] { fail Halt.Stop }
+            }?
+            false
+        } catch {
+            Halt.Stop => true
+            e => fail e
+        }
+        assert stopped
+        // Texts work like everywhere else, and what the first one wrote is there for the second.
+        let left = g.transaction() { mut t =>
+            let _ = t.write("CREATE (:T {id: 'd'})")?
+            let _ = t.write("MATCH (n:T {id: 'd'}) DELETE n")?
+            t.read("MATCH (n:T) RETURN count(*)")?.rows[0][0].clone()
+        }?
+        assert left == .Some(.Int(2))
+        assert g.labelled("T")? == ["a", "b"]
+        assert g.targets("a", "k")? == ["b"]
+        assert faults_in(mut g)? == ""
+    }
+}
+
+/// What a graph that is in the middle of a transaction gets wrong. The check itself can't run there.
+priv fn trouble_inside(mut g: Graph, m: Model) -> str needs { std.sys.Fs } fails { Error } {
+    let wrong = broken_in(mut g)?
+    if !wrong.is_empty() { return wrong }
+    let got = picture_of(mut g)?
+    let want = picture(m)
+    if got != want { return "the graph holds\n$got\nand not\n$want" }
+    if agrees(mut g, m)? { "" } else { "an answer is wrong" }
+}
+
+/// Several lists of changes with everything looked at in between. Fails at its end when it shouldn't count.
+priv fn random_changes(mut t: std.Tape, mut g: Graph, mut m: Model, counts: bool, mut said: str) needs { std.sys.Fs } fails { Error, Halt } {
+    for _ in 0..t.pick(5) {
+        let changes = draw_changes(mut t)
+        let refused: Option<Error> = (try g.apply_all(changes)).err()
+        if refused is .Some(e) && !(e is .NoSuchNode { .. }) { fail e.clone() }
+        if edit_model(mut m, changes) != (refused is .None) { said = "refused ${std.text.show(changes)}" }
+        if t.pick(3) == 0 { continue }
+        let wrong = trouble_inside(mut g, m)?
+        if !wrong.is_empty() {
+            said = "$wrong\ninside after ${std.text.show(changes)}"
+            return
+        }
+    }
+    if !counts { fail Halt.Stop }
+}
+
+priv fn random_transactions(mut t: std.Tape, mut m: Model, sizes: Sizes, config: kv.Config) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_graph("/g", config, sizes)?
+    defer g.close_quiet()
+    let wrong = trouble(mut g, m)?
+    if !wrong.is_empty() { return "after opening: $wrong" }
+    for _ in 0..12 {
+        if t.pick(4) == 0 {
+            // A usual change in between.
+            let changes = draw_changes(mut t)
+            if edit_model(mut m, changes) != (try g.apply_all(changes)).is_ok() { return "refused ${std.text.show(changes)}" }
+        }
+        let next = m.clone()
+        let counts = t.bool()
+        let said = ""
+        let ended = try {
+            g.transaction() { mut inside => random_changes(mut t, mut inside, mut next, counts, mut said)? }?
+            true
+        } catch {
+            Halt.Stop => false
+            e => return "it failed: ${std.text.show(e)}"
+        }
+        if !said.is_empty() { return said }
+        if ended != counts { return "it should have ended the other way" }
+        if counts { m = move next }
+        wrong = trouble(mut g, m)?
+        if !wrong.is_empty() { return "$wrong\nafter a transaction that ${if counts { "counts" } else { "doesn't count" }}" }
+        if t.pick(4) > 0 { continue }
+        let pages = 1 + t.pick(3)
+        while put_back(mut g, pages)? && t.bool() {}
+        wrong = trouble(mut g, m)?
+        if !wrong.is_empty() { return "$wrong\nafter putting changes back" }
+    }
+    ""
+}
+
+test "random transactions match a simple model, inside and afterwards" {
+    let proof = verify.check(name: "random_transactions", seed: 20261226, trials: 100, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let m = Model { nodes: Map.new(), links: [] }
+            let sizes = tiny_sizes(mut t)
+            sizes.few_news = choose(mut t, [0u64, 500, 1_048_576])
+            let config = store_config(sizes)
+            if t.pick(4) == 0 { config.memtable_bytes = 2000 }
+            is_fine(try random_transactions(mut t, mut m, sizes, config)) && is_fine(try random_transactions(mut t, mut m, sizes, config))
+        }
+    }
+    proof.assert_ok()
+}
+
+/// Random questions about a graph while a transaction goes on, and after it.
+priv fn ask_something(mut t: std.Tape, mut g: Graph, o: Oracle, p: Palette) -> str needs { std.sys.Fs } fails { Error } {
+    for _ in 0..3 {
+        let q = draw_page(mut t, p)
+        let wrong = check_rows(mut t, mut g, o, q)? ?? check_ids(mut t, mut g, o, p, q)? ?? ""
+        if !wrong.is_empty() { return "$wrong\n${std.json.encode(q)}\n${std.text.show(o.m)}" }
+    }
+    check_path(mut t, mut g, o)? ?? ""
+}
+
+priv fn questions_inside(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let p = draw_palette(mut t)
+    let sizes = if t.pick(4) > 0 { tiny_sizes(mut t) } else { Sizes {} }
+    sizes.few_news = choose(mut t, [0u64, 500, 1_048_576])
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    let o = Oracle { m: Model { nodes: Map.new(), links: [] }, steps: p.steps.clone() }
+    if t.bool() { g.set_indexes(draw_options(mut t, ["p", "n", "pp"]))? }
+    if !edit(mut t, p, mut g, mut o.m)? { return "edit" }
+    for _ in 0..4 {
+        let said = ask_something(mut t, mut g, o, p)?
+        if !said.is_empty() { return "before: $said" }
+        let before = o.m.clone()
+        let counts = t.pick(3) == 0
+        let ended = try {
+            g.transaction() { mut inside =>
+                for _ in 0..2 {
+                    if !edit(mut t, p, mut inside, mut o.m)? { said = "edit" }
+                    if said.is_empty() { said = ask_something(mut t, mut inside, o, p)? }
+                    if said.is_empty() { said = broken_in(mut inside)? }
+                }
+                if !counts { fail Halt.Stop }
+            }?
+            true
+        } catch {
+            Halt.Stop => false
+            e => return "it failed: ${std.text.show(e)}"
+        }
+        if !said.is_empty() { return "inside: $said" }
+        if ended != counts { return "it should have ended the other way" }
+        if !counts { o.m = move before }
+        said = faults_in(mut g)?
+        if said.is_empty() { said = ask_something(mut t, mut g, o, p)? }
+        if !said.is_empty() { return "after one that ${if counts { "counts" } else { "doesn't count" }}: $said" }
+    }
+    ""
+}
+
+test "random questions get the right answers inside a transaction and afterwards" {
+    let proof = verify.check(name: "questions_inside", seed: 20261226, trials: 300, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } { is_fine(try questions_inside(mut t)) }
+    }
+    proof.assert_ok()
+}
+
+/// Files that can't be mapped until they can have two names, so that each read of `kv` is a step that can fail.
+pub layer Fs.Unmapped: std.sys.Fs needs { std.sys.Fs, Breaker } {
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { if Breaker.has_links() { std.sys.Fs.mmap_ro_fd(fd)? } else { fail std.sys.io(.Invalid, "") } }
+    fn mmap_ro_os(_path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    ..
+}
+
+/// Edits of a star that can all come after each other. The last one removes the node that those before need.
+priv fn several_edits() -> Vec<Vec<Change>> { [edits()[0].clone(), edits()[1].clone(), edits()[2].clone(), edits()[4].clone(), edits()[3].clone()] }
+
+priv fn drop_it(move g: Graph, why: str) -> Option<str> needs { std.sys.Fs } {
+    g.close_quiet()
+    .Some(why.clone())
+}
+
+/// What is wrong when the disk fails at one step of a transaction, or at every step from there on. `.None` when it has fewer steps
+/// than that.
+priv fn fault_in_transaction(at: u64, stays: bool, counts: bool, sizes: Sizes) -> Option<str> needs { std.sys.Fs, std.sys.Random, Breaker } fails { Error } {
+    let m = empty_model()
+    let _ = edit_model(mut m, star())
+    let before = picture(m)
+    let nodes = m.nodes.len()
+    Breaker.allow_links(true)
+    let all = several_edits()
+    for changes in all { if !edit_model(mut m, changes) { return .Some("the model refuses ${std.text.show(changes)}") } }
+    let after = picture(m)
+    seed_star(sizes)?
+    let g = open_sized("/g", sizes)?
+    // So that it has to read from files.
+    Breaker.allow_links(false)
+    let _ = (try g.tidy()).is_ok()
+    Breaker.allow_links(true)
+    Breaker.set(at, stays)
+    let error: Option<Error> = try {
+        g.transaction() { mut t =>
+            for changes in all { t.apply_all(changes)? }
+            if !counts { fail Error.OutOfNumbers { what: "stop" } }
+        }?
+        .None
+    } catch { e => .Some(e) }
+    let was_hit = Breaker.was_hit()
+    // This comes from memory alone, so it also works while the disk fails.
+    let counted = (try g.rows(Query.everything().show([.count()]))).ok()
+    Breaker.set(0, false)
+    let want = if error is .None { after } else { before }
+    if g.in_doubt != (error is .Some(.MaybeSaved { .. })) { return drop_it(move g, "it's in doubt after ${std.text.show(error)}") }
+    if error is .None { nodes = m.nodes.len() }
+    if counted != .Some([[.Some(.Int(nodes.to_i64()))]]) { return drop_it(move g, "it counts ${std.text.show(counted)} and not $nodes nodes after ${std.text.show(error)}") }
+    if !was_hit || error is .Some(.MaybeSaved { .. }) {
+        g.close_quiet()
+        return if was_hit { .Some("") } else { .None }
+    }
+    defer g.close_quiet()
+    let wrong = faults_in(mut g)?
+    if !wrong.is_empty() { return .Some("${std.text.show(error)}: $wrong") }
+    if picture_of(mut g)? != want { return .Some("${std.text.show(error)}: it isn't as it should be") }
+    // The same graph goes on.
+    g.transaction() { mut t => t.put("one more", "T")? }?
+    if g.node("one more")? is .None { return .Some("it doesn't go on") }
+    .Some(faults_in(mut g)?)
+}
+
+test "a disk that fails at any step of a transaction leaves all of it or nothing" (seed: u64) {
+    let steps: u64 = 0
+    for way in 0..4 {
+        // Every fourth step, so that two of the seeds try each of them, with other sizes.
+        let at = 1 + seed % 4
+        loop {
+            let said: Option<str> = provide { std.sys.MemFs, Breaker.Memory, Fs.Unmapped, Fs.Breaking, std.sys.Random.Fixed } { fault_in_transaction(at, way % 2 == 1, way < 2, Sizes { memory: [0u64, 3000, 100_000][(seed + way) % 3], ..few_links(seed) }) catch { e => .Some(std.text.show(e)) } }
+            let .Some(wrong) = said else { break }
+            if wrong != "" { dbg((way, at, wrong.clone())) }
+            assert wrong == ""
+            at += 4
+        }
+        steps += at
+    }
+    assert steps > 1000
+}
+
+test "a transaction that gets too big refuses a change, and what was there before can stay" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", Sizes { news: 6_000, few_news: 1_000 })?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        let long = "x".repeat(2_000)
+        let kept = g.transaction() { mut t =>
+            // The same node again and again only takes the room of one.
+            for i in 0..50 { t.apply(.Put(Node { id: "b", labels: ["T"], props: [Prop { name: "p", value: .Text("$i$long") }] }))? }
+            let n: u64 = 0
+            while (try t.apply(.Put(Node { id: "n$n", labels: ["T"], props: [Prop { name: "p", value: .Text("$n$long") }] }))).is_ok() { n += 1 }
+            assert broken_in(mut t)? == ""
+            assert t.node("n$n")? is .None
+            n
+        }?
+        assert kept > 0 && kept < 4
+        assert g.labelled("T")?.len() == kept + 2
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "old versions make room before a change is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Without the limit, they would stay until there's a megabyte of them.
+        let g = open_sized("/g", Sizes { news: 20_000 })?
+        defer g.close_quiet()
+        let long = "x".repeat(2_000)
+        g.transaction() { mut t => for i in 0..50 { t.apply(.Put(Node { id: "a", props: [Prop { name: "p", value: .Text("$i$long") }] }))? } }?
+        assert g.node("a")? == .Some(Node { id: "a", props: [Prop { name: "p", value: .Text("49$long") }] })
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "an undone transaction also forgets whether some node has a property called id" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.apply(.Put(Node { id: "a", props: [Prop { name: "id", value: .Text("another") }] }))?
+        let ended = try {
+            g.transaction() { mut t =>
+                t.apply(.Remove { id: "a" })?
+                if has_id_prop(mut t)? { fail Error.OutOfNumbers { what: "it's still there" } }
+                fail Halt.Stop
+            }?
+            false
+        } catch {
+            Halt.Stop => true
+            e => fail e
+        }
+        assert ended
+        assert has_id_prop(mut g)?
+    }
+}
+
+test "some things can't be done inside a transaction" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        g.transaction() { mut t =>
+            t.put("b", "T")?
+            assert (try t.tidy()).err() is .Some(.InTransaction { .. })
+            assert (try t.sync()).err() is .Some(.InTransaction { .. })
+            assert (try t.back_up("/b")).err() is .Some(.InTransaction { .. })
+            assert (try t.check()).err() is .Some(.InTransaction { .. })
+            assert (try t.set_indexes(IndexOptions { without: ["p"] })).err() is .Some(.InTransaction { .. })
+            assert (try t.load_json("/rows")).err() is .Some(LoadError { cause: .InTransaction { .. }, .. })
+            assert (try t.transaction() { mut again => again.put("c", "T")? }).err() is .Some(.InTransaction { .. })
+        }?
+        assert g.labelled("T")? == ["a", "b"]
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "a transaction that changes nothing writes nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        let before = g.db[0].stats().next_seq
+        let n = g.transaction() { mut t => t.labelled("T")?.len() }?
+        assert n == 1
+        g.transaction() { mut t => t.put("a", "T")? }?
+        assert g.db[0].stats().next_seq == before
+        g.transaction() { mut t =>
+            t.put("b", "T")?
+            t.apply(.Remove { id: "b" })?
+        }?
+        // Only the counters are others, because the number of `b` isn't used again.
+        assert g.db[0].stats().next_seq > before
+        g.tidy()?
+        assert g.settled
+        let ended = try {
+            g.transaction() { mut t =>
+                t.put("c", "T")?
+                fail Halt.Stop
+            }?
+            false
+        } catch {
+            Halt.Stop => true
+            e => fail e
+        }
+        // Records can still be read where they are.
+        assert ended && g.settled
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "leaves that a transaction made reach further don't keep what waited for them" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", Sizes { index_bytes: 120, small_index: 0, index_waits: 4 })?
+        defer g.close_quiet()
+        g.apply_all([.Put(Node { id: "n$i", props: [Prop { name: "p", value: .Text("v${100 + i}") }] }) for i in 0..60])?
+        for left in 1..60 {
+            let ended = try {
+                g.transaction() { mut t =>
+                    t.apply_all([.Remove { id: "n$i" } for i in left..60])?
+                    for i in 0..60 { let _ = t.find("p", .Text("v${100 + i}"))? }
+                    t.apply(.Put(Node { id: "new", props: [Prop { name: "p", value: .Text("v${100 + left} and more") }] }))?
+                    for i in 0..60 { let _ = t.find("p", .Text("v${100 + i}"))? }
+                    fail Halt.Stop
+                }?
+                false
+            } catch {
+                Halt.Stop => true
+                e => fail e
+            }
+            assert ended
+            let wrong = "${broken_in(mut g)?}${faults_in(mut g)?}"
+            if wrong != "" { dbg((left, wrong.clone())) }
+            assert wrong == ""
+        }
+    }
+}
+
+test "a graph that changed places with another one inside a transaction doesn't lose changes without a word" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = Graph.open("/a")?
+        defer a.close_quiet()
+        a.put("before", "T")?
+        let b = Graph.open("/b")?
+        let error = (try a.transaction() { mut t =>
+            t.put("inside", "T")?
+            std.mem.swap(mut t, mut b)
+        }).err()
+        assert error is .Some(.InTransaction { .. })
+        // Now `b` is the graph in `/a`, and its transaction never ended.
+        assert (try b.labelled("T")).ok() == .Some(["before", "inside"])
+        assert (try b.close()).err() == .Some(.InTransaction { what: "close" })
+        // The other one never was in a transaction, and goes on.
+        assert a.labelled("T")? == [] && faults_in(mut a)? == ""
+        let again = Graph.open("/a")?
+        defer again.close_quiet()
+        assert again.labelled("T")? == ["before"] && faults_in(mut again)? == ""
+    }
+}
+
+test "a transaction may take as much memory as the graph, and at least 16 MB" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let long = "x".repeat(1_000_000)
+        for (memory, fits) in [(0u64, 14u64), (3_000_000, 14), (20_000_000, 18)] {
+            let g = Graph.open("/g$memory", OpenOptions { memory })?
+            defer g.close_quiet()
+            let kept = g.transaction() { mut t =>
+                let n: u64 = 0
+                loop {
+                    match (try t.apply(.Put(Node { id: "n$n", props: [Prop { name: "about", value: .Text("$n$long") }] }))) {
+                        .Ok(_) => n += 1
+                        .Err(.TooBig { .. }) => break
+                        .Err(e) => fail e
+                    }
+                }
+                n
+            }?
+            assert kept >= fits && kept < fits + 3
+            assert g.node("n${kept - 1}")? is .Some(_) && g.node("n$kept")? is .None
+        }
+    }
+}

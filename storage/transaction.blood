@@ -1,0 +1,240 @@
+/// Several changes that only count together, with questions between them that see those before.
+///
+/// While that goes on, the new records are only in memory, and everything that reads looks there first. The store gets all
+/// of them in one write at the end. So nothing that isn't final is ever on the disk, and neither a crash nor a repair has
+/// to undo anything.
+///
+/// The store is in `Graph.held` then and not in `Graph.db`. Everything that uses it has to look whether it's there anyway,
+/// because there's none either when it couldn't be opened again. So this costs nothing as long as nobody uses it.
+namespace capillary
+
+/// A transaction that isn't over yet.
+priv struct Inside {
+    /// The new records, and those that are gone now. The newest version of each counts.
+    priv news: kv.MemTable = kv.MemTable.new()
+    /// The number of the last one, and how many bytes there were after the older ones were left out the last time.
+    priv last: u64 = 0
+    priv least: u64 = 0
+    priv before: Before
+}
+
+priv fn nothing_inside(key: std.crypto.SipKey) -> Inside { Inside { before: nothing_before(key) } }
+
+/// Whatever the memory for a graph is, a transaction may take this much.
+priv const LEAST_NEWS: u64 = 16_000_000
+
+/// Runs `body` with this graph, and keeps all of its changes or none. They're undone when it fails with any error, also with one of
+/// yours. So a program can ask something in the middle, and then decide that nothing of this should have happened. The error
+/// goes on to whoever called this.
+///
+/// ```text
+/// g.transaction() { mut t =>
+///     let .Some(sara) = t.node("sara")? else { fail Trouble.NobodyThere }
+///     t.apply(.Remove { id: "sara" })?
+///     t.put("sara (left)", "Memory")?
+/// }?
+/// ```
+///
+/// Questions and changes work as usual in here, also as text, and see all changes before them. When a change is refused and `body`
+/// catches that error, the rest still counts. Nothing gets to the disk before the end, and then all of it does in one write. So a
+/// crash leaves all of it or nothing, and it waits for the disk only once. For a list that is ready, `Graph.apply_all`
+/// is faster than one call for each change, here as well.
+///
+/// Everything that changes is in memory until the end. It may take as much as `OpenOptions.memory` says, or 16 MB when that's more,
+/// and a change that would need more than that fails with `TooBig`. At the end, writing takes several times as much for a moment. More
+/// than that can only be loaded from a file.
+///
+/// These fail with `InTransaction` in here: `Graph.sync`, `Graph.tidy`, `Graph.set_indexes`, `Graph.check`, `Graph.back_up`, loading a
+/// file, and another transaction. Saving to a file works, and the file has everything that changed so far.
+///
+/// `NotSaved` and `MaybeSaved` at the end mean the same as with `Graph.apply`, for all of it together.
+pub fn Graph.transaction<T>(mut g: Graph, body: (mut Graph) -> T fails E) -> T needs { std.sys.Fs } fails { Error, E } {
+    go_inside(mut g)?
+    let value = {
+        errdefer undo_all(mut g)
+        body(mut g)?
+    }
+    // Somebody can put another graph in the place of this one.
+    if !is_inside(g) { fail .InTransaction { what: "another graph in its place" } }
+    keep_all(mut g)?
+    value
+}
+
+priv fn is_inside(g: Graph) -> bool { !g.held.is_empty() }
+
+/// For everything that needs the store itself.
+priv fn refuse_inside(g: Graph, what: str) fails { Error } { if is_inside(g) { fail .InTransaction { what: what.clone() } } }
+
+priv fn go_inside(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    refuse_inside(g, "another transaction")?
+    ready_to_write(mut g)?
+    let db = match (try g.db.pop_linear()) {
+        .Ok(db) => move db
+        .Err(_) => fail no_store()
+    }
+    g.held.push_linear(move db)
+    g.inside.before = all_before(g)
+}
+
+/// Gives the store back to the graph.
+priv fn leave_inside(mut g: Graph) {
+    if (try g.held.pop_linear()) is .Ok(db) { g.db.push_linear(move db) }
+    g.inside = nothing_inside(g.key)
+}
+
+/// Keeps what a change would write, and notes what is in memory before that. Refuses it when it takes too much memory.
+@cold
+priv fn keep_inside(mut g: Graph, b: Builder) needs { std.sys.Fs } fails { Error } {
+    let bytes = b.batch.view_of()
+    // Every record takes some room besides.
+    let more = bytes.len + b.batch.len().to_u64() * 48
+    let size = g.inside.news.byte_size() + more
+    // Close to the limit that's done more often, but never for only a few old versions.
+    let is_full = size > g.sizes.news && size - g.inside.least > g.sizes.news / 16
+    if is_full || size > std.num.max(g.sizes.few_news, 2 * g.inside.least) { leave_out_old(mut g)? }
+    if g.inside.news.byte_size() + more > g.sizes.news { fail .TooBig { bytes: g.inside.news.byte_size() + more } }
+    let at: u64 = 0
+    while at < bytes.len {
+        let key = at + 9
+        let value = key + std.bytes.load_u32_le(bytes, at + 1).to_u64()
+        let end = value + std.bytes.load_u32_le(bytes, at + 5).to_u64()
+        g.inside.last += 1
+        let last = g.inside.last
+        g.inside.news.put(bytes[key..value], last, if bytes[at] == PUT_ENTRY { .Put } else { .Delete }, bytes[value..end])
+        at = end
+    }
+    note_before(g.nodes, g.kinds, g.sizes, b, mut g.inside.before)
+    g.settled = false
+}
+
+/// Leaves out what is newer by now, and what is gone and never was in the store.
+priv fn leave_out_old(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let old = std.mem.replace(mut g.inside.news, kv.MemTable.new())
+    let kept = kv.MemTable.new()
+    let copied = try each_newest(mut g.held[0], old, { key, kind, value => kept.put(key, 1, kind, value) })
+    if copied is .Err(e) {
+        g.inside.news = move old
+        fail .Storage { cause: e }
+    }
+    g.inside.news = move kept
+    g.inside.last = 1
+    g.inside.least = g.inside.news.byte_size()
+}
+
+/// Visits the newest version of each new record, except of those that are gone and never were in the store.
+priv fn each_newest(mut db: kv.KvDb, news: kv.MemTable, visit: ([u8], kv.ValueKind, [u8]) -> ()) needs { std.sys.Fs } fails { kv.Error } {
+    let it = kv.MemIter.new()
+    it.seek_first(news)?
+    while it.valid() {
+        let key = news.iter_key(it)
+        if it.kind() == .Put || db.contains(key)? { visit(key, it.kind(), news.iter_val(it)) }
+        it.next(news)?
+        while it.valid() && std.bytes.eq(news.iter_key(it), key) { it.next(news)? }
+    }
+}
+
+/// Reads one record like [[fetch]].
+@cold
+priv fn fetch_inside(mut g: Graph, key: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    if g.held.is_empty() { fail no_store() }
+    try {
+        match g.inside.news.get_into(key, kv.MAX_SEQ, mut out)? {
+            .Missing => g.held[0].get_into(key, mut out)?
+            .Deleted { .. } => false
+            _ => true
+        }
+    } catch { e => fail .Storage { cause: e } }
+}
+
+/// How far a scan is.
+priv struct Visits {
+    priv most: u64
+    priv n: u64 = 0
+    priv is_over: bool = false
+    /// Where to go on, when it's over before the end.
+    priv next: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv wrong: Option<Error> = .None
+}
+
+priv fn visit_one(mut s: Visits, key: [u8], value: [u8], visit: ([u8], [u8]) -> Result<bool, Error>) {
+    s.n += 1
+    match visit(key, value) {
+        .Ok(more) => s.is_over = !more || s.n == s.most
+        .Err(e) => {
+            s.wrong = .Some(e)
+            s.is_over = true
+        }
+    }
+    if s.is_over {
+        s.next.push_bytes(key)
+        s.next.push_byte(0)
+    }
+}
+
+/// Visits the new record that `it` is at, unless it's gone, and goes on to the next key.
+priv fn visit_new(mut s: Visits, news: kv.MemTable, mut it: kv.MemIter, visit: ([u8], [u8]) -> Result<bool, Error>) fails { kv.Error } {
+    let key = news.iter_key(it)
+    if it.kind() == .Put { visit_one(mut s, key, news.iter_val(it), visit) }
+    it.next(news)?
+    while it.valid() && std.bytes.eq(news.iter_key(it), key) { it.next(news)? }
+}
+
+/// Visits up to `most` records like [[scan]] and [[sweep]], in the store and among the new ones.
+@cold
+priv fn scan_inside(g: Graph, mut r: Range, to: [u8], most: u64, visit: ([u8], [u8]) -> Result<bool, Error>) -> u64 needs { std.sys.Fs } fails { Error } {
+    if g.held.is_empty() { fail no_store() }
+    let s = Visits { most }
+    let news: view kv.MemTable = g.inside.news
+    try {
+        let it = kv.MemIter.new()
+        it.seek(news, r.from.view_of())?
+        let failed: Option<kv.Error> = .None
+        let _ = g.held[0].scan_each_while(.Some(r.from.view_of()), .Some(to), { k, v =>
+            let step = try {
+                while !s.is_over && it.valid() && std.bytes.cmp(news.iter_key(it), k) is .Less { visit_new(mut s, news, mut it, visit)? }
+                if !s.is_over { if it.valid() && std.bytes.eq(news.iter_key(it), k) { visit_new(mut s, news, mut it, visit)? } else { visit_one(mut s, k, v, visit) } }
+            }
+            if step is .Err(e) { failed = .Some(e) }
+            !s.is_over && failed is .None
+        })?
+        if failed is .Some(e) { fail e }
+        while !s.is_over && it.valid() && std.bytes.cmp(news.iter_key(it), to) is .Less { visit_new(mut s, news, mut it, visit)? }
+    } catch { e => fail .Storage { cause: e } }
+    if s.wrong is .Some(e) { fail e }
+    r.from.clear()
+    r.from.push_bytes(if s.next.is_empty() { to } else { s.next.view_of() })
+    s.n
+}
+
+/// Writes all of it, or nothing.
+priv fn keep_all(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let news = std.mem.replace(mut g.inside.news, kv.MemTable.new())
+    let batch = kv.WriteBatch.with_capacity(news.byte_size())
+    let copied = try each_newest(mut g.held[0], news, { key, kind, value => if kind == .Put { batch.put(key, value) } else { batch.delete(key) } })
+    // The store needs the room now.
+    news = kv.MemTable.new()
+    let before = std.mem.replace(mut g.inside.before, nothing_before(g.key))
+    leave_inside(mut g)
+    if copied is .Err(e) {
+        restore(mut g, move before)
+        fail .Storage { cause: e }
+    }
+    if batch.is_empty() {
+        g.settled = before.settled
+        return
+    }
+    if (try put_batch(mut g, batch)) is .Err(e) {
+        restore(mut g, move before)
+        fail e
+    }
+    map_new_tables(mut g)
+}
+
+/// Forgets all of it, so that the graph is as before.
+@cold
+priv fn undo_all(mut g: Graph) {
+    if !is_inside(g) { return }
+    let before = std.mem.replace(mut g.inside.before, nothing_before(g.key))
+    leave_inside(mut g)
+    restore(mut g, move before)
+}

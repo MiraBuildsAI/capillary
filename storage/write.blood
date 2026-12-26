@@ -456,14 +456,15 @@ priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> 
 /// Writes the batch. Only when that worked does anything in memory change.
 priv fn commit(mut g: Graph, move b: Builder) needs { std.sys.Fs } fails { Error } {
     if b.batch.len() == 0 { return }
-    put_batch(mut g, b.batch)?
+    let is_final = g.held.is_empty()
+    if is_final { put_batch(mut g, b.batch)? } else { keep_inside(mut g, b)? }
     for (name, kind) in b.new_kinds { set_kind(mut g.kinds, name, kind) }
     change_labels(mut g, b.indexes, b.waiters)
     change_among(mut g, b.entries.among)
     g.next_node = b.next_node
     g.next_kind = b.next_kind
     change_pages(mut g.nodes, g.sizes, move b)
-    map_new_tables(mut g)
+    if is_final { map_new_tables(mut g) }
 }
 
 /// Brings the pages in memory up to date, and drops every row that is another one now.
@@ -478,7 +479,7 @@ priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     for _ in n.held_ids.len()..b.id_lists { n.held_ids.push(0) }
     for new in move b.pages {
         for _ in n.pages.len()..=new.number { n.pages.push(Page {}) }
-        if new.is_built { drop_blocks(mut n, s, new.number) } else { for part in new.parts { drop_block(mut n, s, new.number, part) } }
+        drop_parts(mut n, s, new)
         new.page.held = std.mem.take(mut n.pages[new.number].held)
         n.pages[new.number] = std.mem.replace(mut new.page, Page {})
     }
@@ -490,6 +491,10 @@ priv fn change_pages(mut n: Nodes, s: Sizes, move b: Builder) {
     b.entries.among.clear()
     n.edits = move b.entries
 }
+
+/// Drops the blocks of a page that are others now.
+@inline
+priv fn drop_parts(mut n: Nodes, s: Sizes, new: NewPage) { if new.is_built { drop_blocks(mut n, s, new.number) } else { for part in new.parts { drop_block(mut n, s, new.number, part) } } }
 
 /// Puts nodes and lists that changed back into the rows of their pages, and leaves out nodes that were removed. It
 /// writes the rows of at most `most` pages, all of them or none, and fewer when that gets too long. Returns whether there
