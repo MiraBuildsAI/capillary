@@ -1,0 +1,512 @@
+/// Damages the files of a store and looks at what [[salvage_files]] gets out of them. Every record has to be one that was there
+/// once, and each one that it's sure of has to be the newest.
+namespace capillary
+
+/// Everything in a store, without the ages.
+priv fn stored_records(g: Graph) -> Map<Vec<u8>, Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let out: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let _ = try { g.db.scan_each(.None, .None, { k, v => if k[0] != AGE { out.insert(k.to_vec(), v.to_vec()) } })? } catch { e => fail .Storage { cause: e } }
+    out
+}
+
+/// Makes random changes, and leaves tables of several sorts and mostly a log.
+priv fn leave_files(mut t: std.Tape, dir: str, sizes: Sizes, mut m: Model) -> Map<Vec<u8>, Vec<u8>> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let config = store_config(sizes)
+    config.memtable_bytes = 2000 + t.pick(8000)
+    let g = open_graph(dir, config, sizes)?
+    for _ in 0..1 + t.pick(8) { change_both(mut t, mut g, mut m) catch { e => {
+        g.close_quiet()
+        fail e
+    } } }
+    let all = try stored_records(g)
+    // Without what closing does with the log.
+    let Graph { db, .. } = move g
+    kv.KvDb.close_quiet(move db)
+    all?
+}
+
+/// Every version of every record that is in the files, with the length of the key before both.
+priv fn all_versions(dir: str) -> Set<Vec<u8>> needs { std.sys.Fs } fails { Error } { try { read_versions(dir)? } catch { std.sys.IoError { path, kind } => fail .File { path, kind } } }
+
+priv fn read_versions(dir: str) -> Set<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Set<Vec<u8>> = Set.new()
+    let (file, keys, frames) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let entries: Vec<FileEntry> = []
+    for name in names_like(dir, "sst-")? {
+        let _ = read_broken("$dir/$name", mut file)?
+        let w = block_walk("$dir/$name", file.view_of())
+        while read_next_block(mut w, file.view_of(), mut keys, mut entries) { for e in entries { let _ = out.insert(version_of(keys.view_range(e.key.from, e.key.to), file.view_range(e.value.from, e.value.to))) } }
+    }
+    for name in names_like(dir, "wal-")? {
+        let _ = read_broken("$dir/$name", mut file)?
+        let _ = without_marks(file.view_of(), mut frames)
+        let at: u64 = 0
+        while next_frame(frames.view_of(), at, 0) is .Some(frame) {
+            read_frame(frames.view_of(), frame, mut entries)
+            for e in entries { let _ = out.insert(version_of(frames.view_range(e.key.from, e.key.to), frames.view_range(e.value.from, e.value.to))) }
+            at = frame.end
+        }
+    }
+    out
+}
+
+priv fn version_of(key: [u8], value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(key.len)
+    out.push_bytes(key)
+    out.push_bytes(value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What came out of a folder.
+priv struct Salvaged {
+    priv records: Map<Vec<u8>, Vec<u8>> = Map.new()
+    /// How many of them aren't as they were.
+    priv doubts: u64 = 0
+    /// How many are sure although an older version of them may be missing.
+    priv newer: u64 = 0
+    priv damage: Vec<str> = []
+    /// What is wrong with one that it's sure of.
+    priv wrong: str = ""
+    /// One that was never there.
+    priv made_up: str = ""
+}
+
+/// Salvages a folder in which these records were, of these versions.
+priv fn salvage_from(dir: str, sizes: Sizes, want: Map<Vec<u8>, Vec<u8>>, versions: Set<Vec<u8>>) -> Salvaged needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let out = Salvaged {}
+    let g = salvage_store("/room/work", sizes)?
+    defer g.close_quiet()
+    let s = new_salvage(g, 100)
+    salvage_files(mut g, mut s, dir, "/room")?
+    out.damage = [f.to_str() for f in s.damage]
+    let found = stored_records(g)?
+    for key in found.keys_view() { if hole_at(mut s, key) > 0 && trust_in(mut g, mut s, key)?.is_sure { out.newer += 1 } }
+    for key in want.keys_view() {
+        if want.get_view(key) == found.get_view(key) { continue }
+        out.doubts += 1
+        if trust_in(mut g, mut s, key)?.is_sure { out.wrong = "${std.text.show(key)} is sure, but ${if found.contains(key) { "it's an older one" } else { "it's missing" }}" }
+    }
+    for key in found.keys_view() {
+        if found.get_view(key) is .Some(value) && !versions.contains(version_of(key, value.view_of())) { out.made_up = "${std.text.show(key)} was never like that" }
+        if want.contains(key) { continue }
+        out.doubts += 1
+        if trust_in(mut g, mut s, key)?.is_sure { out.wrong = "${std.text.show(key)} is sure, but it was deleted" }
+    }
+    out.records = move found
+    out
+}
+
+test "everything in files that aren't damaged is found, and it's sure" {
+    let proof = verify.check(name: "salvage_whole", seed: 71000000, trials: 60, shrink_replays: 100) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let want = leave_files(mut t, "/g", sizes, mut empty_model())?
+                let out = salvage_from("/g", sizes, want, all_versions("/g")?)?
+                if out.wrong.is_empty() && (out.doubts > 0 || !out.damage.is_empty()) { "${out.doubts} doubts, ${out.damage}" } else { out.wrong }
+            })
+        }
+    }
+    proof.assert_ok()
+}
+
+/// What was done to some files.
+@derive(Copy)
+priv struct Hurt {
+    /// How many files were changed.
+    priv files: u64 = 0
+    /// Whether one was cut off just after a change. Then a log looks whole.
+    priv is_cut: bool = false
+}
+
+/// Changes some bytes in files whose names start like this, cuts one off or deletes it.
+priv fn hurt_files(mut t: std.Tape, dir: str, start: str) -> Hurt needs { std.sys.Fs } fails { Error } { try { change_bytes(mut t, dir, start)? } catch { std.sys.IoError { path, kind } => fail .File { path, kind } } }
+
+priv fn change_bytes(mut t: std.Tape, dir: str, start: str) -> Hurt needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = names_like(dir, start)?
+    let hurt = Hurt {}
+    if names.is_empty() { return hurt }
+    for _ in 0..=t.pick(3) {
+        let path = "$dir/${names[t.pick(names.len())]}"
+        if !std.sys.Fs.exists(path)? { continue }
+        let bytes = std.sys.Fs.read(path)?
+        if bytes.is_empty() { continue }
+        hurt.files += 1
+        match t.pick(12) {
+            0 => {
+                std.sys.Fs.remove(path)?
+                continue
+            }
+            1 => {
+                bytes.truncate(t.pick(bytes.len()))
+                if log_end(bytes) is .Some(_) { hurt.is_cut = true }
+            }
+            // The end says where the index is.
+            2 => bytes[bytes.len() - 1 - t.pick(std.num.min(100, bytes.len()))] = 0
+            3 => {
+                let at = t.pick(bytes.len())
+                for i in at..std.num.min(at + t.pick(6000), bytes.len()) { bytes[i] = 0 }
+            }
+            _ => {
+                let at = t.pick(bytes.len())
+                bytes[at] = bytes[at] ^ (1u8 << t.pick(8).to_u8())
+            }
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    hurt
+}
+
+test "nothing is sure that a damaged table could have said otherwise" {
+    let (hurt, all, newer): (u64, u64, u64) = (0, 0, 0)
+    let proof = verify.check(name: "salvage_tables", seed: 72000000, trials: 200, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let want = leave_files(mut t, "/g", sizes, mut empty_model())?
+                let versions = all_versions("/g")?
+                if hurt_files(mut t, "/g", "sst-")?.files == 0 { return true }
+                // Without a list of files nobody knows about a table that is missing.
+                if t.pick(4) == 0 { let _ = hurt_files(mut t, "/g", "MANIFEST-")? }
+                let out = salvage_from("/g", sizes, want, versions)?
+                all += 1
+                if out.doubts > 0 { hurt += 1 }
+                newer += out.newer
+                if !out.made_up.is_empty() { return is_fine(.Ok(out.made_up)) }
+                if out.wrong.is_empty() && out.doubts > 0 && out.damage.is_empty() { "${out.doubts} doubts, and nobody said so" } else { out.wrong }
+            })
+        }
+    }
+    proof.assert_ok()
+    assert hurt > 60
+    assert all > 120
+    assert newer > 1000
+}
+
+test "a damaged log gives what `kv` finds in it, or more when that refuses it" {
+    let (hurt, refused): (u64, u64) = (0, 0)
+    let proof = verify.check(name: "salvage_logs", seed: 73000000, trials: 200, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let want = leave_files(mut t, "/g", sizes, mut empty_model())?
+                let versions = all_versions("/g")?
+                let done = hurt_files(mut t, "/g", "wal-")?
+                let out = salvage_from("/g", sizes, want, versions)?
+                if out.doubts > 0 { hurt += 1 }
+                if !out.made_up.is_empty() { return is_fine(.Ok(out.made_up)) }
+                if out.doubts > 0 && out.damage.is_empty() && !done.is_cut { return is_fine(.Ok("${out.doubts} doubts, and nobody said so")) }
+                // This changes the folder, so it comes last.
+                let db: Result<kv.KvDb, kv.Error> = try kv.KvDb.open_mapped("/g", store_config(sizes))
+                match db {
+                    .Err(_) => {
+                        refused += 1
+                        if out.damage.is_empty() { "It doesn't open, and nobody said so" } else { "" }
+                    }
+                    .Ok(db) => {
+                        let other: Map<Vec<u8>, Vec<u8>> = Map.new()
+                        let scanned = try db.scan_each(.None, .None, { k, v => other.insert(k.to_vec(), v.to_vec()) })
+                        kv.KvDb.close_quiet(move db)
+                        if scanned.is_err() || other != out.records { "`kv` finds ${other.len()} records, and this ${out.records.len()}, or others" } else { "" }
+                    }
+                }
+            })
+        }
+    }
+    proof.assert_ok()
+    assert hurt > 60
+    assert refused > 10
+}
+
+/// A place in a file that the disk can't read, and whether that file was the last one to be opened.
+@derive(Copy)
+priv struct BadPlace { priv from: u64 = 0, priv to: u64 = 0, priv is_open: bool = false }
+
+pub shareable service BadSpot {
+    fn set(path: str, from: u64, to: u64)
+    fn is_file(path: str) -> bool
+    fn note_open(path: str)
+    /// Whether these bytes of the file that was opened last can be read.
+    fn can_read(from: u64, to: u64) -> bool
+}
+
+pub layer BadSpot.Memory: BadSpot {
+    let place: std.sync.Shared<std.sync.Mutex<BadPlace>> = std.sync.Shared.new_mutex(BadPlace {})
+    let file: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+    fn set(path: str, from: u64, to: u64) {
+        file.with_mutex { f => f = path.clone() }
+        place.with_mutex { p => p = BadPlace { from, to } }
+    }
+    fn is_file(path: str) -> bool { file.with_mutex { f => f == path } }
+    fn note_open(path: str) {
+        let is_open = file.with_mutex { f => f == path }
+        place.with_mutex { p => p.is_open = is_open }
+    }
+    fn can_read(from: u64, to: u64) -> bool { place.with_mutex { p => !p.is_open || to <= p.from || from >= p.to } }
+}
+
+/// A disk that can't read a part of one file. Like a real one, it gives nothing back when that is in what it's asked for.
+pub layer Fs.Worn: std.sys.Fs needs { std.sys.Fs, BadSpot } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        BadSpot.note_open(path)
+        std.sys.Fs.open(path, how)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        BadSpot.note_open(path)
+        let bytes = std.sys.Fs.read(path)?
+        if !BadSpot.can_read(0, bytes.len()) { fail std.sys.io(.Other { code: std.os.EIO }, path) }
+        bytes
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if !BadSpot.can_read(at, at + len) { fail std.sys.io(.Other { code: std.os.EIO }, "") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "what the disk can't read is like something that is damaged" {
+    let (hurt, said): (u64, u64) = (0, 0)
+    let proof = verify.check(name: "salvage_worn", seed: 75000000, trials: 120, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, BadSpot.Memory } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let want = leave_files(mut t, "/g", sizes, mut empty_model())?
+                let versions = all_versions("/g")?
+                let files = files_of("/g")?
+                let name = files.keys_view()[t.pick(files.len())].clone()
+                let len = if files.get_view(name) is .Some(bytes) { bytes.len() } else { 0 }
+                if len == 0 { return true }
+                let from = t.pick(len)
+                BadSpot.set("/g/$name", from, from + 1 + t.pick(5000))
+                let out = provide { Fs.Worn } { salvage_from("/g", sizes, want, versions)? }
+                if out.doubts > 0 { hurt += 1 }
+                if !out.damage.is_empty() { said += 1 }
+                if !out.made_up.is_empty() { return is_fine(.Ok(out.made_up)) }
+                if (is_table(name) || is_log(name)) && !out.damage.any({ d => d.contains(name) && d.contains(DISK_FAILED) }) { return is_fine(.Ok("$name can't be read, and nobody said so")) }
+                if out.doubts > 0 && !out.damage.any({ d => d.contains(name) }) { "${out.doubts} doubts, and nobody said why" } else if name.starts_with("wal-") { "" } else { out.wrong }
+            })
+        }
+    }
+    proof.assert_ok()
+    assert hurt > 30
+    assert said > 60
+}
+
+/// The names of all files in a folder and what is in them.
+priv fn files_of(dir: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    try { for name in names_like(dir, "")? { out.insert(name.clone(), std.sys.Fs.read("$dir/$name")?) } } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+    out
+}
+
+/// Puts files back that aren't in a folder any more, and whose names start like this.
+priv fn put_missing(dir: str, files: Map<str, Vec<u8>>, start: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        for name in files.keys_view() {
+            if !name.starts_with(start) || std.sys.Fs.exists("$dir/$name")? { continue }
+            if files.get_view(name) is .Some(bytes) { std.sys.Fs.write("$dir/$name", bytes)? }
+        }
+    } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+}
+
+test "without a list of files everything is found, and maybe something that was removed" {
+    let (lost, back): (u64, u64) = (0, 0)
+    let proof = verify.check(name: "salvage_lists", seed: 74000000, trials: 120, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let m = empty_model()
+                let first = leave_files(mut t, "/g", sizes, mut m)?
+                let old = files_of("/g")?
+                // Goes on in the same folder, and then an old table or list may still be there.
+                let is_later = t.pick(2) == 0
+                let want = if is_later { leave_files(mut t, "/g", sizes, mut m)? } else { first }
+                let has_old = is_later && t.pick(2) == 0
+                if is_later {
+                    // An old list without its tables is no help.
+                    put_missing("/g", old, "MANIFEST-")?
+                    if has_old {
+                        put_missing("/g", old, "wal-")?
+                        put_missing("/g", old, "sst-")?
+                    }
+                }
+                let versions = all_versions("/g")?
+                let start = if t.pick(3) == 0 { "MANIFEST-" } else { "CURRENT" }
+                let _ = hurt_files(mut t, "/g", start)?
+                let out = salvage_from("/g", sizes, want, versions)?
+                if !out.damage.is_empty() { lost += 1 }
+                if out.doubts > 0 { back += 1 }
+                if !out.made_up.is_empty() { return is_fine(.Ok(out.made_up)) }
+                if out.doubts > 0 && (!has_old || out.damage.is_empty()) || out.damage.any({ d => d.contains("are missing") }) { "${out.doubts} doubts, ${out.damage}" } else { out.wrong }
+            })
+        }
+    }
+    proof.assert_ok()
+    assert lost > 60
+    assert back > 0
+}
+
+/// The key of a long text that belongs to a node.
+priv fn text_key(node: u32) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.new()
+    set_long_key(mut key, b"text", NodeRef { number: node })
+    key
+}
+
+/// Writes texts of 5,000 bytes, each of which gets a block of its own. `1a` gives node 1 one with this letter, `!` after that
+/// leaves its seal out, and `.` makes a table of what is in the log.
+priv fn write_texts(dir: str, steps: str) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = salvage_store(dir, small_sizes())?
+    let done: Result<(), Error> = try { for step in steps.split(" ") { write_text(mut g, step)? } }
+    // Without closing it, which would change its files.
+    let Graph { db, .. } = move g
+    kv.KvDb.close_quiet(move db)
+    done?
+}
+
+priv fn write_text(mut g: Graph, step: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if step == "." { return g.db.flush()? }
+        let (key, body) = (text_key((step.byte(0) - '0').to_u32()), std.bytes.Bytes.new())
+        let letter: str = step[1..2].clone()
+        push_value(mut body, .Text(letter.repeat(5000)))
+        if step.len() == 2 { seal(key.view_of(), mut body) }
+        g.db.put(key.view_of(), body.view_of())?
+    } catch { e => fail .Storage { cause: e } }
+}
+
+/// Changes one byte in the block of this number of a table.
+priv fn hurt_block(path: str, block: u64) needs { std.sys.Fs } fails { Error } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        let at: u64 = 0
+        for _ in 0..block { if table_block(bytes, at) is .Some(b) { at = b.end } }
+        bytes[at + 100] = bytes[at + 100] ^ 1
+        std.sys.Fs.write(path, bytes)?
+    } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), kind } }
+}
+
+/// The first letter of the text of each of these nodes, or `-`, and a `?` after each that isn't sure. Then what is damaged.
+priv fn texts_in(dir: str, nodes: u32) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    try { std.sys.Fs.remove_tree("/room")? } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+    let g = salvage_store("/room/work", small_sizes())?
+    defer g.close_quiet()
+    let s = new_salvage(g, 100)
+    salvage_files(mut g, mut s, dir, "/room")?
+    let (out, value) = ("", std.bytes.Bytes.new())
+    for node in 1..=nodes {
+        let key = text_key(node)
+        if fetch_sealed(mut g, key, "text", mut value)? { out.push(text_of(value.view_of()[value.len() - 1..])?) } else { out.push("-") }
+        if !trust_in(mut g, mut s, key.view_of())?.is_sure { out.push("?") }
+    }
+    for f in s.damage { out.push(" | ${f.to_str()}") }
+    out
+}
+
+test "a damaged part of a table makes only what is near it unsure" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_texts("/g", "1a 2a 3a 4a 5a .")?
+        let table = "/g/${names_like("/g", "sst-")?[0]}"
+        let whole = std.sys.Fs.read(table)?
+        assert texts_in("/g", 5)? == "aaaaa"
+        hurt_block(table, 2)?
+        // The fourth one could have a newer version there. The fifth is the newest of all.
+        assert texts_in("/g", 5)? == "aa-?a?a | file sst-00000004.sst: A part of it can't be read."
+        // Without its index too, there may be something after the last block.
+        let bytes = std.sys.Fs.read(table)?
+        bytes.truncate(bytes.len() - 100)
+        std.sys.Fs.write(table, bytes)?
+        assert texts_in("/g", 5)? == "aa-?a?a | file sst-00000004.sst: 2 parts of it can't be read."
+        // When everything is there, nothing is missing.
+        whole.truncate(whole.len() - 100)
+        std.sys.Fs.write(table, whole)?
+        assert texts_in("/g", 5)? == "aaaaa | file sst-00000004.sst: Its index can't be read, but everything else can."
+    }
+}
+
+test "a record isn't sure when a newer version of it can't be read" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // The newest version comes first, and there are up to four in one block here.
+        write_texts("/g", "1a 2a 2b 2c 2d 2e 2f 3a .")?
+        hurt_block("/g/${names_like("/g", "sst-")?[0]}", 1)?
+        assert texts_in("/g", 3)? == "ab?a | file sst-00000004.sst: A part of it can't be read."
+        // What the store itself takes for right can still be wrong.
+        write_texts("/h", "1a 2a! 1b! 3a! 3b")?
+        assert texts_in("/h", 3)? == "a?-?b"
+        // A change that was never finished. It's too short to say anything.
+        let log = "/h/${names_like("/h", "wal-")?[0]}"
+        std.sys.Fs.write(log, after_zeros(0, std.sys.Fs.read(log)?, 3))?
+        assert texts_in("/h", 3)?.ends_with("b | file ${file_name(log)}: Its end can't be read. Either that change was never finished, or the last ones are missing.")
+    }
+}
+
+test "a gap between tables and logs is noticed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_texts("/g", "1a .")?
+        let first = files_of("/g")?
+        write_texts("/g", "2a 3a . 4a")?
+        // The newest table is gone, and nothing says that it was there.
+        let tables = names_like("/g", "sst-")?
+        std.sys.Fs.remove("/g/${tables[1]}")?
+        std.sys.Fs.remove("/g/CURRENT")?
+        for name in names_like("/g", "MANIFEST-")? { std.sys.Fs.remove("/g/$name")? }
+        let found = texts_in("/g", 4)?
+        assert found.starts_with("a?-?-?a? | ")
+        assert found.ends_with("Some changes before the ones in it may be missing.")
+        // The log starts anywhere when nobody knows how far the tables go.
+        write_texts("/h", "1a . 2a")?
+        std.sys.Fs.remove("/h/CURRENT")?
+        for name in names_like("/h", "MANIFEST-")? { std.sys.Fs.remove("/h/$name")? }
+        for name in ["/h/${names_like("/h", "sst-")?[0]}", "/h/${names_like("/h", "wal-")?[0]}"] {
+            let bytes = std.sys.Fs.read(name)?
+            if is_table(name[3..]) { bytes.truncate(bytes.len() - 100) } else { bytes[20] = 255 }
+            std.sys.Fs.write(name, bytes)?
+        }
+        assert texts_in("/h", 2)?.starts_with("a?a? | ")
+        // An older list of files, with a newer log.
+        for name in names_like("/g", "sst-")? { std.sys.Fs.remove("/g/$name")? }
+        let log = names_like("/g", "wal-")?[0]
+        let bytes = std.sys.Fs.read("/g/$log")?
+        std.sys.Fs.remove("/g/$log")?
+        put_missing("/g", first, "")?
+        std.sys.Fs.write("/g/${names_like("/g", "wal-")?[0]}", bytes)?
+        assert texts_in("/g", 4)?.ends_with("Some changes before the ones in it are missing.")
+    }
+}
+
+test "holes are found as if someone looked at each of them" {
+    let proof = verify.check(name: "salvage_holes", seed: 76000000, trials: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            is_fine(try {
+                let g = salvage_store("/room", small_sizes())?
+                defer g.close_quiet()
+                let s = new_salvage(g, 0)
+                if t.pick(2) == 0 { s.most_holes = 1 + t.pick(5) }
+                let all: Vec<KeyHole> = []
+                for _ in 0..t.pick(4) {
+                    for _ in 0..t.pick(12) {
+                        let from = t.pick(40)
+                        let hole = KeyHole { from: [from.to_u8()], to: [(from + 1 + t.pick(4)).to_u8()], at: 1 + t.pick(1000) }
+                        all.push(hole.clone())
+                        s.found.push(move hole)
+                    }
+                    end_file(mut s)
+                }
+                let is_exact = s.most_holes > 100
+                if !is_exact && s.holes.any({ holes => holes.len() > s.most_holes + 1 }) { return is_fine(.Ok("too many")) }
+                for from: u64 in 0..46 {
+                    for to in from + 1..46 {
+                        let newest: u64 = 0
+                        for hole in all { if hole.from[0].to_u64() < to && hole.to[0].to_u64() > from { newest = std.num.max(newest, hole.at) } }
+                        let found = hole_in(s, [from.to_u8()], [to.to_u8()])
+                        // Holes that touch each other are one, and each of them has the highest number then.
+                        if found < newest || newest == 0 && found > 0 && is_exact { return is_fine(.Ok("$from to $to: $found, not $newest")) }
+                    }
+                }
+                ""
+            })
+        }
+    }
+    proof.assert_ok()
+}

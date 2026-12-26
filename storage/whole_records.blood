@@ -1,0 +1,120 @@
+/// Says whether a single record can be what it should be, whatever others say. The repair uses only those that can, so
+/// that nothing it reads later can surprise it.
+namespace capillary
+
+/// Room for reading a record.
+priv struct RecordCheck {
+    priv strips: StripCheck
+    priv row: HeldRow = HeldRow {}
+    priv ends: Vec<NodeRef> = []
+}
+
+/// Whether a record with this key can have this in it, without its seal. `size` is how many numbers a page stands for.
+priv fn is_whole_record(key: [u8], body: [u8], size: u64, mut c: RecordCheck) -> bool { (try check_whole(key, body, size, mut c)).is_ok() }
+
+priv fn check_whole(key: [u8], body: [u8], size: u64, mut c: RecordCheck) fails { Error } {
+    let is_right: bool = match key[0] {
+        'v' => key.len == 1
+        'z' => key.len == 1 && body.len == 16
+        'c' => key.len == 1 && counters_in(body)?.len() == 9
+        's' => key.len == 1 && options_in(body)?.0.without.len() <= body.len
+        'k' => is_kind_record(key, body)?
+        'e' => is_number_key(key, 0, LAST_NUMBER) && page_from(body, size, size)?.lost.to_u64() <= size
+        'b' => is_number_key(key, 1, LAST_NUMBER) && {
+            read_block(body, mut c.row.block)?
+            c.row.block.slots <= size && is_whole_block(body, c.row.block, mut c.strips)
+        }
+        'n' | 'r' => is_number_key(key, 1, LAST_NUMBER) && is_stored_node(body)
+        'x' => key.len > 6 && key[key.len - 5] == 0 && is_stored_value(body)
+        'h' => is_number_key(key, 0, LAST_NUMBER) && is_whole_id_list(body)?
+        LABEL | PROPERTY | PAIR => is_whole_index_row(key, body)?
+        'L' | 'P' | 'M' => key.len >= index_key_len(key) + 4 && body.len == 1 && body[0] <= 1
+        'g' => cuts_key(key)?.0 > 0 && body.len > 0 && body.all({ code => code <= 64 })
+        'o' | 'i' => own_key(key)?.1.number > 0 && are_whole_lists(body, size, mut c)?
+        'O' | 'I' => own_key(key)?.1.number > 0 && are_whole_lists(body, 1, mut c)?
+        'j' => is_whole_piece(key, body, mut c)?
+        'y' => key.len >= 21 && (if key.len == 21 { are_stored_props(body) } else { is_stored_value(body) })
+        _ => false
+    }
+    if !is_right { fail damaged("record") }
+}
+
+priv fn is_number_key(key: [u8], least: u32, below: u32) -> bool {
+    if key.len != 5 { return false }
+    let number = std.bytes.load_u32_be(key, 1)
+    number >= least && number < below
+}
+
+/// The counters of a graph, as [[read_memory]] says.
+priv fn counters_in(body: [u8]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < body.len { out.push(read_count(body, mut at)?) }
+    if out.len() == 9 && (out[0] == 0 || out[0] > LAST_NUMBER.to_u64() || out[1] == 0 || out[1] > LAST_NUMBER.to_u64() || out[2] >= out[0]) { fail damaged("counters") }
+    out
+}
+
+/// This one has no seal, so whatever changed in it goes unnoticed when it still makes sense.
+priv fn is_kind_record(key: [u8], body: [u8]) -> bool fails { Error } {
+    let at: u64 = 0
+    let number = read_count(body, mut at)?
+    let links = read_count(body, mut at)?
+    let _ = stored_name(key[1..])?
+    at == body.len && number > 0 && number < LAST_NUMBER.to_u64() && links > 0
+}
+
+priv fn is_whole_id_list(body: [u8]) -> bool fails { Error } {
+    let l = read_ids(body)?
+    for i in 0..l.count {
+        let number = std.bytes.load_u32_le(body, l.numbers + 4 * i)
+        if number == 0 || number == LAST_NUMBER || !can_name(text_of(id_in(body, l, i)?)?) { return false }
+    }
+    true
+}
+
+priv fn is_whole_index_row(key: [u8], body: [u8]) -> bool fails { Error } {
+    let end = index_end(key)
+    // The first row of an index has no number in its key.
+    if end < 3 || end != key.len && end + 4 != key.len { return false }
+    if key[0] == LABEL { let _ = stored_name(key[1..end - 1])? } else { let _ = names_in(key[..end])? }
+    let leaf: [u8] = if end == key.len { body[body.len - read_index(key, body)?.bytes..] } else { body }
+    if leaf.len == 0 { return end == key.len }
+    if leaf[0] == BRANCH { return read_branch_rows(leaf)?.rows.len() > 0 }
+    let e = Entries {}
+    read_whole_leaf(leaf, mut e)?
+    e.nodes.len() > 0
+}
+
+/// Whether all links in a row belong to one of its lists, and are in order there.
+priv fn are_whole_lists(body: [u8], size: u64, mut c: RecordCheck) -> bool fails { Error } {
+    c.row.bytes.clear()
+    c.row.bytes.push_bytes(body)
+    if !is_whole_row(mut c.strips, mut c.row, size) { return false }
+    for slot in 0..c.row.list.slots {
+        let span = list_span(body, c.row.list, slot)?
+        if span.to > span.from { let _ = last_link(body, c.row, span, LinkAt { other: 0, number: 0 }, mut c.ends)? }
+    }
+    true
+}
+
+/// The last link of a list. Fails when they aren't in order or don't come after `low`.
+priv fn last_link(body: [u8], row: HeldRow, span: ListSpan, low: LinkAt, mut ends: Vec<NodeRef>) -> LinkAt fails { Error } {
+    ends.clear()
+    read_others(body, row.list, span, LAST_NUMBER - 1, mut ends)?
+    let last = low
+    for i in 0..ends.len() {
+        let at = LinkAt { other: ends[i].number, number: link_number(body, row.list, row.block, span.from + i) }
+        if at <= last { fail damaged("links") }
+        last = at
+    }
+    last
+}
+
+priv fn is_whole_piece(key: [u8], body: [u8], mut c: RecordCheck) -> bool fails { Error } {
+    let high = piece_end(key)?
+    if key[1] > 1 || std.bytes.load_u32_be(key, 2) == 0 || std.bytes.load_u32_be(key, 6) == 0 { return false }
+    c.row.bytes.clear()
+    c.row.bytes.push_bytes(body)
+    if !is_whole_row(mut c.strips, mut c.row, 1) || !c.row.list.long.is_empty() { return false }
+    c.row.list.links == 0 && high == LAST_LINK || last_link(body, c.row, whole_span(c.row.list), LinkAt { other: 0, number: 0 }, mut c.ends)? <= high
+}

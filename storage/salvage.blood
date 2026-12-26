@@ -1,0 +1,328 @@
+/// Collects everything that can still be read from the files of a damaged graph. [[repair]] makes a new graph from it.
+///
+/// It all goes into a store of its own, with the newest version of each record under the same key as before, so that
+/// whatever reads a graph can read this too. Under a `!` and the key is how old that is.
+///
+/// `kv` gives a number to each change, and keeps it next to the record. Where a part of a file can't be read, there is a
+/// hole: any key in it may have had a newer version there. A record is sure when no hole with a higher number is around its
+/// key. Most things are stored in two places, and when those don't agree, a sure one counts more, and then a newer one.
+///
+/// When a part of the log can't be read, nobody knows which keys were in it. Then both places are equally old, and
+/// the numbers still tell which of the rest is newer. When nothing says which tables there were, there may be a missing one
+/// that nobody knows of. So nothing is sure then.
+namespace capillary
+
+/// The first byte of a key with the age of a record. After that comes the key of the record.
+priv const AGE: u8 = '!'
+
+/// The first bytes of the keys of all records that a graph can have.
+priv const RECORD_TAGS: str = "vzcbsenrxhlpmLPMkgoiOIjy"
+
+/// Keys from one up to another of which a version can't be read. The number of its change is at most `at`.
+priv struct KeyHole { priv from: Vec<u8>, priv to: Vec<u8>, priv at: u64 }
+
+/// How much to believe a record, or that there's none.
+@derive(Copy, Eq, Ord)
+priv struct Trust { priv is_sure: bool = false, priv at: u64 = 0 }
+
+priv struct Salvage {
+    /// At most this many things go into each list of the report.
+    priv most: u64
+    /// The holes of each file, in order. None of them touches another one of the same file.
+    priv holes: Vec<Vec<KeyHole>> = []
+    /// Those of the file that is being read.
+    priv found: Vec<KeyHole> = []
+    /// More holes than this in one file become fewer, longer ones.
+    priv most_holes: u64 = 65_536
+    /// What is wrong with the files.
+    priv damage: Vec<Fault> = []
+    /// Whether anything said which tables there have to be.
+    priv has_list: bool = true
+    // Room for one block or frame, and for one key.
+    priv entries: Vec<FileEntry> = []
+    priv keys: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv batch: kv.WriteBatch = kv.WriteBatch.new()
+    priv check: RecordCheck
+}
+
+/// No change has a higher number.
+priv const LAST_CHANGE: u64 = kv.MAX_SEQ
+
+/// An empty store for what can be read. It's a [[Graph]] only so that everything that reads one works with it.
+priv fn salvage_store(dir: str, sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail .NoRandomBytes }
+    let db = try { kv.KvDb.open_mapped(dir, store_config(sizes))? } catch { e => fail .Storage { cause: e } }
+    Graph { db: move db, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
+}
+
+priv fn new_salvage(g: Graph, most: u64) -> Salvage { Salvage { most, check: RecordCheck { strips: StripCheck { key: g.key } } } }
+
+priv fn note_damage(mut s: Salvage, name: str, what: str) { if s.damage.len() < s.most { s.damage.push(Fault { about: .File { name: name.clone() }, what: what.clone() }) } }
+
+/// What is known about a table without reading it.
+priv struct TableFacts {
+    priv name: str
+    /// How many entries it has, its lowest and its highest key, and the number of its newest change.
+    priv entries: Option<u64> = .None
+    priv low: Vec<u8> = []
+    priv high: Option<Vec<u8>> = .None
+    priv newest: u64 = LAST_CHANGE
+    /// Whether there may be several versions of a key in it.
+    priv has_old: bool = true
+}
+
+/// Reads all files of the store in this folder. `room` is a folder for a few files that are needed for that.
+priv fn salvage_files(mut g: Graph, mut s: Salvage, dir: str, room: str) needs { std.sys.Fs } fails { Error } {
+    let names = try { [entry.name.clone() for entry in std.sys.Fs.list(dir)?] } catch { std.sys.IoError { kind, .. } => fail .File { path: dir.clone(), kind } }
+    names.sort()
+    if !names.any({ name => name == "CURRENT" || is_log(name) || is_table(name) }) { fail .File { path: dir.clone(), kind: .NotFound } }
+    let tables: Vec<TableFacts> = []
+    // The first log that has something that isn't in a table, and the number of the first change in it.
+    let log = ""
+    let next: u64 = 0
+    let state = find_state(mut s, dir, names, room)
+    if state is .None { s.has_list = false }
+    if state is .Some(state) {
+        for level in 0..state.levels.len() {
+            for t in state.levels[level] { tables.push(TableFacts { name: table_name(t.id), entries: .Some(t.entries), low: t.min_key.clone(), high: .Some(t.max_key.clone()), newest: t.max_seq, has_old: level == 0 }) }
+        }
+        log = log_name(state.wal_id)
+        next = state.flushed_seq + 1
+        if !names.contains(log) { note_damage(mut s, log, "It's missing, so the last changes are too.") }
+    } else if !names.any({ name => is_log(name) }) { note_damage(mut s, "wal-*.log", "There's no log, so the last changes may be missing.") }
+    // What was written after an older list, or everything when there's none.
+    let first = if state is .Some(state) { table_name(state.next_file_id) } else { "" }
+    for name in names {
+        if !is_table(name) || name < first { continue }
+        let newest = newest_in(std.path.join(dir, name))
+        if newest != LAST_CHANGE { next = std.num.max(next, newest + 1) }
+        tables.push(TableFacts { name: name.clone(), newest })
+        s.has_list = false
+    }
+    if !s.has_list { note_damage(mut s, "CURRENT", "Nothing says which tables belong to the graph, so all of them were read. When one is missing, nobody knows. Some things that were removed may be back.") }
+    for t in tables { salvage_table(mut g, mut s, dir, t)? }
+    for name in names { if is_log(name) && name >= log { next = salvage_log(mut g, mut s, dir, name, next)? } }
+    try { g.db.flush()? } catch { e => fail .Storage { cause: e } }
+    map_new_tables(mut g)
+}
+
+priv fn is_log(name: str) -> bool { name.starts_with("wal-") && name.ends_with(".log") }
+priv fn is_table(name: str) -> bool { name.starts_with("sst-") && name.ends_with(".sst") }
+
+priv fn newest_in(path: str) -> u64 needs { std.sys.Fs } {
+    let newest: Result<u64, kv.Error> = try {
+        let table = kv.SstReader.open_pread(path, .Fast)?
+        let newest = table.meta().max_seq
+        kv.SstReader.close(move table)?
+        newest
+    }
+    newest.ok() ?? LAST_CHANGE
+}
+
+/// Finds out which files belong to the graph. When what says that can't be read, an older list of files is as good, as long
+/// as all of its files are there.
+priv fn find_state(mut s: Salvage, dir: str, names: [str], room: str) -> Option<kv.ManifestState> needs { std.sys.Fs } {
+    if stored_state(dir) is .Some(state) { return .Some(state) }
+    note_damage(mut s, "CURRENT", "It can't be read, or the list of files that it leads to can't.")
+    let i = names.len
+    while i > 0 {
+        i -= 1
+        if !names[i].starts_with("MANIFEST-") { continue }
+        let id: Option<u64> = try std.num.parse_u64_radix(names[i][9..], 16)
+        let .Some(number) = id else { continue }
+        // `kv` only reads the one that `CURRENT` leads to.
+        let state = try {
+            write_new(std.path.join(room, "CURRENT"), current_for(number.to_u32()))?
+            write_new(std.path.join(room, names[i]), std.sys.Fs.read(std.path.join(dir, names[i]))?)?
+            stored_state(room)
+        } catch { std.sys.IoError { .. } => .None }
+        let .Some(found) = state else { continue }
+        if found.levels.any({ level => level.any({ t => !names.any({ name => name == table_name(t.id) }) }) }) || !names.any({ name => name == log_name(found.wal_id) }) { continue }
+        return .Some(found)
+    }
+    .None
+}
+
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    write_file(path, bytes)?
+}
+
+/// Reads a table, and notes a hole wherever a block of it can't be read.
+priv fn salvage_table(mut g: Graph, mut s: Salvage, dir: str, t: TableFacts) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, t.name)
+    let file = std.bytes.Bytes.new()
+    let whole = try read_broken(path, mut file)
+    let is_there = whole.is_ok()
+    if whole == .Ok(false) { note_damage(mut s, t.name, DISK_FAILED) }
+    let w = if is_there { block_walk(path, file.view_of()) } else { BlockWalk { index: .None, is_lost: true } }
+    let (keys, entries) = (std.mem.take(mut s.keys), std.mem.take(mut s.entries))
+    let low = t.low.clone()
+    let found: u64 = 0
+    let holes: Vec<KeyHole> = []
+    while is_there && read_next_block(mut w, file.view_of(), mut keys, mut entries) {
+        if entries.is_empty() { continue }
+        let first = entries[0].key
+        if w.is_lost {
+            let to = keys.view_range(first.from, first.to).to_vec()
+            // The part before can have a newer version of this one.
+            if t.has_old { to.push(0) }
+            holes.push(KeyHole { from: move low, to: move to, at: t.newest })
+        }
+        for e in entries { keep_entry(mut g, mut s, keys.view_range(e.key.from, e.key.to), file.view_range(e.value.from, e.value.to), e)? }
+        found += entries.len()
+        let last = entries[entries.len() - 1].key
+        low = keys.view_range(last.from, last.to).to_vec()
+        low.push(0)
+    }
+    s.keys = move keys
+    s.entries = move entries
+    if w.is_lost {
+        // No key of a graph starts with this byte.
+        let end: Vec<u8> = [255]
+        if t.high is .Some(high) {
+            end = high.clone()
+            end.push(0)
+        }
+        holes.push(KeyHole { from: move low, to: move end, at: t.newest })
+    }
+    // Without the index, nobody knows where the last block ends. But when all entries are there, nothing is missing.
+    if t.entries == .Some(found) { holes.clear() }
+    s.found.append_move(move holes)
+    end_file(mut s)
+    if !is_there { note_damage(mut s, t.name, "It's missing, or it can't be read.") } else if t.entries is .Some(entries) && found < entries {
+        note_damage(mut s, t.name, if w.lost == 1 { "A part of it can't be read." } else { "${w.lost} parts of it can't be read." })
+    } else if w.index is .None { note_damage(mut s, t.name, if t.entries is .None { "Its index can't be read, so maybe something is missing." } else { "Its index can't be read, but everything else can." }) }
+}
+
+priv const DISK_FAILED: str = "The disk can't read all of it."
+
+/// Reads a log. `next` is the number of the first change that isn't anywhere else, or 0 when that isn't known. Returns the same
+/// for the log after this one.
+priv fn salvage_log(mut g: Graph, mut s: Salvage, dir: str, name: str, next: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let file = std.bytes.Bytes.new()
+    let whole = try read_broken(std.path.join(dir, name), mut file)
+    if whole.is_err() {
+        note_damage(mut s, name, "It can't be read, so the last changes are missing.")
+        return 0
+    }
+    if whole == .Ok(false) { note_damage(mut s, name, DISK_FAILED) }
+    let frames = std.bytes.Bytes.new()
+    if !without_marks(file.view_of(), mut frames) { note_damage(mut s, name, "A mark in it is wrong. That alone doesn't matter, because each change has a sum of its own.") }
+    let start = log_start(file.view_of())
+    // Without its first number, the log starts with whatever comes first.
+    let want = start ?? next
+    // What was removed and merged away has no number in any table. So without a list this isn't certain.
+    if start is .Some(first) && next > 0 && first > next { note_damage(mut s, name, "Some changes before the ones in it ${if s.has_list { "are" } else { "may be" }} missing.") }
+    let entries = std.mem.take(mut s.entries)
+    let missing: u64 = 0
+    let at: u64 = 0
+    while next_frame(frames.view_of(), at, want) is .Some(frame) {
+        if want > 0 { missing += frame.base_seq - want }
+        read_frame(frames.view_of(), frame, mut entries)
+        for e in entries { keep_entry(mut g, mut s, frames.view_range(e.key.from, e.key.to), frames.view_range(e.value.from, e.value.to), e)? }
+        want = frame.base_seq + frame.op_count.to_u64()
+        at = frame.end
+    }
+    s.entries = move entries
+    end_file(mut s)
+    if missing > 0 { note_damage(mut s, name, "Some changes in it can't be read, but others after them can.") }
+    if start is .None { note_damage(mut s, name, "Its start can't be read, so some changes may be missing.") }
+    if at < frames.len() { note_damage(mut s, name, "Its end can't be read. Either that change was never finished, or the last ones are missing.") }
+    std.num.max(next, want)
+}
+
+/// Keeps an entry, unless a newer one with the same key came by.
+priv fn keep_entry(mut g: Graph, mut s: Salvage, key: [u8], value: [u8], e: FileEntry) needs { std.sys.Fs } fails { Error } {
+    if key.len == 0 || std.bytes.find_byte(RECORD_TAGS, 0, RECORD_TAGS.len(), key[0]) == RECORD_TAGS.len() { return }
+    if e.is_put && !is_kept_record(g, mut s, key, value) {
+        let to = key.to_vec()
+        to.push(0)
+        s.found.push(KeyHole { from: key.to_vec(), to, at: e.at })
+        return
+    }
+    let (at, was_put) = age_of(mut g, mut s, key)?
+    if at >= e.at { return }
+    s.batch.clear()
+    let age = std.bytes.Bytes.with_capacity(9)
+    age.push_u64_le(e.at)
+    age.push_byte(if e.is_put { 1 } else { 0 })
+    s.batch.put(s.key.view_of(), age.view_of())
+    if e.is_put { s.batch.put(key, value) } else if was_put { s.batch.delete(key) }
+    try { g.db.write_batch_with(s.batch, .Async)? } catch { cause => fail .Storage { cause } }
+}
+
+/// Whether a record is as it was written, as far as its seal and its layout can tell. Two sorts have no seal.
+priv fn is_kept_record(g: Graph, mut s: Salvage, key: [u8], value: [u8]) -> bool {
+    let body = if key[0] == 'v' || key[0] == 'k' { value } else {
+        let inside = try unsealed(key, value, "")
+        let .Ok(inside) = inside else { return false }
+        inside
+    }
+    is_whole_record(key, body, page_size(g.sizes), mut s.check)
+}
+
+/// The number of the change that wrote the newest version of a record that can be read, and whether that put something there.
+/// It's 0 when there's none. Leaves the key for that in `s.key`.
+priv fn age_of(mut g: Graph, mut s: Salvage, key: [u8]) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+    s.key.clear()
+    s.key.push_byte(AGE)
+    s.key.push_bytes(key)
+    let age = std.bytes.Bytes.with_capacity(9)
+    if !fetch(mut g, s.key, mut age)? { return (0, false) }
+    (std.bytes.load_u64_le(age, 0), age.view_of()[8] == 1)
+}
+
+/// Puts the holes of a file in order when all of it was read.
+priv fn end_file(mut s: Salvage) {
+    let found = std.mem.take(mut s.found)
+    if found.is_empty() { return }
+    found.sort_by { a, b => std.bytes.cmp(a.from, b.from) }
+    let all: Vec<KeyHole> = []
+    let step = found.len() / s.most_holes + 1
+    for i in 0..found.len() {
+        let hole = found[i].clone()
+        let last = all.len()
+        if last > 0 && (i % step != 0 || !(std.bytes.cmp(all[last - 1].to, hole.from) is .Less)) {
+            if std.bytes.cmp(all[last - 1].to, hole.to) is .Less { all[last - 1].to = move hole.to }
+            all[last - 1].at = std.num.max(all[last - 1].at, hole.at)
+            continue
+        }
+        all.push(move hole)
+    }
+    s.holes.push(move all)
+}
+
+/// The number of the newest change from one key up to another that can't be read, or 0.
+priv fn hole_in(s: Salvage, from: [u8], to: [u8]) -> u64 {
+    let newest: u64 = 0
+    for holes in s.holes {
+        // The first one that ends after `from`.
+        let (low, high) = (0u64, holes.len())
+        while low < high {
+            let middle = (low + high) / 2
+            if std.bytes.cmp(from, holes[middle].to) is .Less { high = middle } else { low = middle + 1 }
+        }
+        while low < holes.len() && std.bytes.cmp(holes[low].from, to) is .Less {
+            newest = std.num.max(newest, holes[low].at)
+            low += 1
+        }
+    }
+    newest
+}
+
+priv fn hole_at(mut s: Salvage, key: [u8]) -> u64 {
+    if s.holes.is_empty() { return 0 }
+    s.key.clear()
+    s.key.push_bytes(key)
+    s.key.push_byte(0)
+    hole_in(s, key, s.key.view_of())
+}
+
+/// How much to believe the record with this key, or that there's none.
+priv fn trust_in(mut g: Graph, mut s: Salvage, key: [u8]) -> Trust needs { std.sys.Fs } fails { Error } {
+    let (at, _) = age_of(mut g, mut s, key)?
+    let hole = hole_at(mut s, key)
+    Trust { is_sure: s.has_list && at >= hole, at }
+}

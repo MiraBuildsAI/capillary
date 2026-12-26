@@ -1,0 +1,257 @@
+/// Reads the files of a damaged store: everything in them that still can be. [[Salvage]] says what becomes of it.
+///
+/// A table has its entries in blocks, and each block has a sum of its own. An index at the end of the file says where they
+/// are. A log has frames, one for each write, also with a sum. Both say how long they are. So after a damaged one
+/// the next one can be found, and that's also how it goes on without the index.
+///
+/// The layout is that of `kv` 0.0.22, in `sst/block.blood` and `wal.blood`.
+namespace capillary
+
+/// An entry of a table or a log, and where its key and its value are.
+@derive(Copy)
+priv struct FileEntry {
+    priv key: Span
+    priv value: Span
+    /// The number of the change that wrote it. A higher one is newer.
+    priv at: u64
+    /// Whether that put the value there, or deleted what was there.
+    priv is_put: bool
+}
+
+priv const PUT_ENTRY: u8 = 1
+
+/// What comes before the entries of a block, and after them.
+priv const BLOCK_HEAD: u64 = 16
+priv const BLOCK_TAIL: u64 = 9
+
+// What a block says about its entries.
+priv const SAME_KEYS: u64 = 1
+priv const SAME_VALUES: u64 = 2
+priv const WIDE_ENDS: u64 = 8
+priv const BLOCK_FLAGS: u64 = 15
+
+/// The four bytes after what all keys in a block start with are together at its start.
+priv const KEY_TAG: u64 = 4
+
+/// What a block says before its entries.
+@derive(Copy)
+priv struct TableBlock {
+    priv count: u64
+    priv flags: u64
+    /// How many bytes all keys start with, how many more they have when that's the same for all, and the length of the
+    /// values when that is.
+    priv common: u64
+    priv rest: u64
+    priv value: u64
+    /// Where the entries end, or how long they are.
+    priv ends: u64
+    priv entries: u64
+    /// Where the block ends, with its sum.
+    priv end: u64
+}
+
+/// The head of the block that starts here, or `.None` when there can't be one.
+priv fn table_block(bytes: [u8], at: u64) -> Option<TableBlock> {
+    if at > bytes.len || bytes.len - at < BLOCK_HEAD + BLOCK_TAIL { return .None }
+    let b = TableBlock {
+        count: std.bytes.load_u32_le(bytes, at).to_u64()
+        flags: std.bytes.load_u16_le(bytes, at + 4).to_u64()
+        common: std.bytes.load_u16_le(bytes, at + 6).to_u64()
+        rest: std.bytes.load_u16_le(bytes, at + 8).to_u64()
+        value: std.bytes.load_u32_le(bytes, at + 12).to_u64()
+        ends: 0
+        entries: 0
+        end: 0
+    }
+    let left = bytes.len - at
+    if b.count == 0 || b.count > left || b.flags > BLOCK_FLAGS || std.bytes.load_u16_le(bytes, at + 10) != 0 { return .None }
+    b.ends = at + BLOCK_HEAD + b.common + b.count * KEY_TAG
+    let len: u64 = 0
+    if b.flags & (SAME_KEYS | SAME_VALUES) == SAME_KEYS | SAME_VALUES {
+        b.entries = b.ends
+        len = b.count.saturating_mul(8 + b.rest.saturating_sub(KEY_TAG) + b.value)
+    } else {
+        b.entries = b.ends + b.count * end_bytes_of(b)
+        if b.entries > bytes.len { return .None }
+        len = entry_end(bytes, b, b.count - 1)
+    }
+    b.end = b.entries.saturating_add(len).saturating_add(BLOCK_TAIL)
+    if b.end > bytes.len { .None } else { .Some(b) }
+}
+
+priv fn end_bytes_of(b: TableBlock) -> u64 { if b.flags & WIDE_ENDS != 0 { 4 } else { 2 } }
+
+priv fn entry_end(bytes: [u8], b: TableBlock, i: u64) -> u64 { packed_number(bytes, b.ends, end_bytes_of(b), i) }
+
+/// Whether a block is as it was written. One that `kv` packed counts as damaged, but [[store_config]] sees to it that
+/// there are none.
+priv fn is_right_block(bytes: [u8], at: u64, b: TableBlock) -> bool { bytes[b.end - BLOCK_TAIL] == 0 && std.hash.xxh64(bytes[at..b.end - 8], 0) == std.bytes.load_u64_le(bytes, b.end - 8) }
+
+/// Finds the entries of the block that starts here. Their keys go into `keys`, because they aren't in one piece there.
+/// Returns false when they can't be right.
+priv fn read_table_block(bytes: [u8], at: u64, b: TableBlock, mut keys: std.bytes.Bytes, mut into: Vec<FileEntry>) -> bool {
+    keys.clear()
+    into.clear()
+    let is_even = b.flags & (SAME_KEYS | SAME_VALUES) == SAME_KEYS | SAME_VALUES
+    let last = b.end - BLOCK_TAIL
+    let from = b.entries
+    for i in 0..b.count {
+        let to = if is_even { from + (last - b.entries) / b.count } else { b.entries + entry_end(bytes, b, i) }
+        let (rest, head) = (b.rest, from)
+        if !is_even {
+            if from + 2 > last { return false }
+            rest = std.bytes.load_u16_le(bytes, from).to_u64()
+            head += 2
+        }
+        let tail = rest.saturating_sub(KEY_TAG)
+        if to > last || head + 8 + tail > to { return false }
+        // The number is turned around there, so that newer entries come first.
+        let trailer = std.bytes.load_u64_le(bytes, head)
+        let start = keys.len()
+        keys.push_bytes(bytes[at + BLOCK_HEAD..at + BLOCK_HEAD + b.common])
+        let tag = b.ends - b.count * KEY_TAG + i * KEY_TAG
+        for k in 0..std.num.min(rest, KEY_TAG) { keys.push_byte(bytes[tag + KEY_TAG - 1 - k]) }
+        keys.push_bytes(bytes[head + 8..head + 8 + tail])
+        into.push(FileEntry { key: Span { from: start, to: keys.len() }, value: Span { from: head + 8 + tail, to }, at: trailer >> 8 ^ kv.MAX_SEQ, is_put: trailer & 255 == PUT_ENTRY.to_u64() })
+        from = to
+    }
+    from == last
+}
+
+/// Goes through the blocks of a table, one after the other.
+@derive(Copy)
+priv struct BlockWalk {
+    /// Where the index starts and how many blocks it has, when it can be read.
+    priv index: Option<(u64, u64)>
+    /// The next block, by its place in the index or in the file.
+    priv next: u64 = 0
+    /// Whether something before the last block couldn't be read, and how many blocks that were, when anyone can know.
+    priv is_lost: bool = false
+    priv lost: u64 = 0
+}
+
+/// How many bytes come before the rows of an index, and how many a row takes.
+priv const INDEX_HEAD: u64 = 1024
+priv const INDEX_ROW: u64 = 24
+
+/// Gets ready to read a table, of which `bytes` is what [[read_broken]] got. The index has a sum too, which `kv` checks when
+/// it opens a table.
+priv fn block_walk(path: str, bytes: [u8]) -> BlockWalk needs { std.sys.Fs } {
+    let index: Result<(u64, u64), kv.Error> = try {
+        let table = kv.SstReader.open_pread(path, .Fast)?
+        let meta = table.meta()
+        kv.SstReader.close(move table)?
+        (meta.index_off + INDEX_HEAD, meta.block_count.to_u64())
+    }
+    let .Ok((rows, count)) = index else { return BlockWalk { index: .None } }
+    // `kv` read that itself, and the disk may have given it more than `bytes`.
+    let next: u64 = 0
+    for i in 0..count {
+        let at = block_start(bytes, rows, i)
+        if at < next || at >= bytes.len { return BlockWalk { index: .None } }
+        next = at + BLOCK_HEAD + BLOCK_TAIL
+    }
+    BlockWalk { index: .Some((rows, count)) }
+}
+
+/// Where a block is, as the index says.
+priv fn block_start(bytes: [u8], rows: u64, i: u64) -> u64 { std.bytes.load_u64_le(bytes, rows + i * INDEX_ROW + 8) }
+
+/// Reads the next block that can be read, or returns false at the end.
+priv fn read_next_block(mut w: BlockWalk, bytes: [u8], mut keys: std.bytes.Bytes, mut into: Vec<FileEntry>) -> bool {
+    w.is_lost = false
+    loop {
+        let at = w.next
+        let after = at + 1
+        if w.index is .Some((rows, count)) {
+            if w.next == count { return false }
+            w.next = after
+            at = block_start(bytes, rows, after - 1)
+        } else if at >= bytes.len { return false }
+        if table_block(bytes, at) is .Some(b) {
+            let is_right = is_right_block(bytes, at, b) && read_table_block(bytes, at, b, mut keys, mut into)
+            // Something in a value can look like a block. So when this one is damaged but seems to know how long it is, the
+            // next one is right behind it.
+            let has_next = w.index is .None && table_block(bytes, b.end) is .Some(next) && is_right_block(bytes, b.end, next)
+            if w.index is .None && (is_right || has_next) { w.next = b.end }
+            if is_right { return true }
+        }
+        if !w.is_lost || w.index is .Some(_) { w.lost += 1 }
+        w.is_lost = true
+        if w.next == at && w.index is .None { w.next = after }
+    }
+}
+
+/// What a frame of a log starts with, up to its body, and the sum after that.
+priv const FRAME_HEAD: u64 = 32
+priv const FRAME_TAIL: u64 = 8
+
+/// The next frame of a log from here on whose first change has at least the number `next`, or `.None`.
+priv fn next_frame(frames: [u8], from: u64, next: u64) -> Option<kv.WalFrame> {
+    let at = from
+    // Something in a value can look like a frame too. So one that is damaged is left out as a whole when what it says about
+    // itself leads to the one after it.
+    if frames.len > from && frames.len - from >= FRAME_HEAD && std.bytes.load_u64_le(frames, from + 16) == next {
+        let end = std.bytes.load_u64_le(frames, from + 8).saturating_add(from + FRAME_HEAD + FRAME_TAIL)
+        let count = std.bytes.load_u32_le(frames, from + 24).to_u64()
+        if end < frames.len && kv.internal.wal_frame_at(frames, from) is .None && starts_at(frames, end) == .Some(next + count) { at = end }
+    }
+    while at < frames.len {
+        if starts_at(frames, at) is .Some(first) { if first >= next { return kv.internal.wal_frame_at(frames, at) } }
+        at += 1
+    }
+    .None
+}
+
+/// The number of the first change in the frame at a place, or `.None` when there's no right one.
+priv fn starts_at(frames: [u8], at: u64) -> Option<u64> { if kv.internal.wal_frame_at(frames, at) is .Some(frame) { .Some(frame.base_seq) } else { .None } }
+
+/// Finds the entries of a frame.
+priv fn read_frame(frames: [u8], frame: kv.WalFrame, mut into: Vec<FileEntry>) {
+    into.clear()
+    let at = frame.body_off
+    for i in 0..frame.op_count.to_u64() {
+        // `kv` checked that all of them are inside the frame.
+        let key = at + 9
+        let value = key + std.bytes.load_u32_le(frames, at + 1).to_u64()
+        let end = value + std.bytes.load_u32_le(frames, at + 5).to_u64()
+        into.push(FileEntry { key: Span { from: key, to: value }, value: Span { from: value, to: end }, at: frame.base_seq + i, is_put: frames[at] == PUT_ENTRY })
+        at = end
+    }
+}
+
+/// How much of a file is read together, and how much less when that fails.
+priv const FILE_PIECE: u64 = 1_048_576
+priv const SMALL_PIECE: u64 = 4_096
+
+/// Reads a file, and says whether the disk gave all of it back. Where it didn't there are zeros. Fails when the file can't
+/// be opened.
+///
+/// It isn't mapped, because the system ends a program that looks at a mapped place which the disk can't read.
+priv fn read_broken(path: str, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let len = std.sys.Fs.stat_fd(file)?.len
+    into.reserve(len)
+    let is_whole = true
+    while into.len() < len {
+        let at = into.len()
+        let whole = try std.sys.Fs.read_at(file, at, std.num.min(FILE_PIECE, len - at), mut into)
+        if whole is .Ok(n) {
+            if n == 0 { break }
+            continue
+        }
+        into.truncate(at)
+        let end = std.num.min(at + FILE_PIECE, len)
+        while into.len() < end {
+            let from = into.len()
+            let want = std.num.min(SMALL_PIECE, end - from)
+            let part = try std.sys.Fs.read_at(file, from, want, mut into)
+            if part is .Ok(n) && n > 0 { continue }
+            into.resize(from + want, 0)
+            is_whole = false
+        }
+    }
+    is_whole
+}
