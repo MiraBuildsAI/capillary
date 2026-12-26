@@ -32,11 +32,42 @@ priv fn change_until_cut(mut t: std.Tape, mut g: Graph, mut k: History, how: Ope
         if (try std.sim.Disk.run(.CutState)) is .Ok(.Cut { hit, .. }) && hit { return "" }
         let last = k.models.len() - 1
         let m = copy_model(k.models[last])
-        match t.pick(12) {
+        match t.pick(15) {
             0 => if (try g.sync()).is_ok() { keep_state(mut k, last) }
             1 => if (try g.tidy()).is_ok() { keep_state(mut k, last) }
             2 => { let _ = (try g.set_indexes(draw_options(mut t, ["p", "q"]))).is_ok() }
             3 => { let _ = (try put_back(mut g, 1 + t.pick(3))).is_ok() }
+            12 | 13 | 14 => {
+                let counts = t.pick(3) > 0
+                let said = ""
+                let error: Option<Error> = try {
+                    g.transaction() { mut inside =>
+                        for _ in 0..=t.pick(3) {
+                            let changes = draw_changes(mut t)
+                            if t.bool() { changes = [draw_long_change(mut t)] }
+                            let refused = (try inside.apply_all(changes)).err()
+                            if refused is .Some(e) && !(e is .NoSuchNode { .. }) { fail e.clone() }
+                            if edit_model(mut m, changes) != (refused is .None) { said = "a transaction took or refused ${std.text.show(changes)}" }
+                        }
+                        if !counts { fail Error.OutOfNumbers { what: "stop" } }
+                    }?
+                    .None
+                } catch { e => .Some(e) }
+                if !said.is_empty() { return said }
+                match error {
+                    .None => {
+                        add_state(mut k, m)
+                        if how.waits { keep_state(mut k, last + 1) }
+                    }
+                    .Some(.MaybeSaved { .. }) => {
+                        add_state(mut k, m)
+                        return ""
+                    }
+                    .Some(.OutOfNumbers { .. }) => if counts { return "a transaction stopped by itself" }
+                    .Some(.NotSaved { .. } | .Storage { .. }) => {}
+                    .Some(e) => return std.text.show(e)
+                }
+            }
             n => {
                 let changes = draw_changes(mut t)
                 if n < 7 { changes = [draw_long_change(mut t)] }
@@ -144,10 +175,11 @@ test "waiting for the disk also counts for a change that another program was kil
 }
 
 /// Opens the graph and stops everything for good at this step of a change, or of only waiting when it has no bytes.
-priv fn stop_in_change(waits: bool, id: str, bytes: u64, at: u64) needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error } {
+priv fn stop_in_change(waits: bool, id: str, bytes: u64, at: u64, inside: bool = false) needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error } {
     let g = Graph.open("/g", OpenOptions { wait_for_disk: waits })?
     let _ = try std.sim.Disk.run(.Cut { at, before: false })
-    if bytes == 0 { let _ = (try g.sync()).is_ok() } else { let _ = (try g.apply(.Put(Node { id: id.clone(), labels: ["T"], props: [Prop { name: "p", value: .Text("y".repeat(bytes)) }] }))).is_ok() }
+    let change: Change = .Put(Node { id: id.clone(), labels: ["T"], props: [Prop { name: "p", value: .Text("y".repeat(bytes)) }] })
+    let _ = if bytes == 0 { (try g.sync()).is_ok() } else if inside { (try g.transaction() { mut t => t.apply(change)? }).is_ok() } else { (try g.apply(change)).is_ok() }
     let _ = try std.sim.Disk.run(.Cut { at: 1, before: true })
     g.close_quiet()
 }
@@ -162,10 +194,10 @@ test "after a killed program, a power cut in the first change of the next one le
                         defer g.close_quiet()
                         g.put("a", "T")?
                     }
-                    stop_in_change(first_waits, "b", bytes, 1 + i % 2)?
+                    stop_in_change(first_waits, "b", bytes, 1 + i % 2, i / 8 % 2 == 1)?
                     // The first program is gone, but the power stays on.
                     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
-                    stop_in_change(waits, "c", next_bytes, 1 + i / 2 % 2)?
+                    stop_in_change(waits, "c", next_bytes, 1 + i / 2 % 2, i / 4 % 2 == 1)?
                     let _ = std.sim.Disk.run(.CutCrash { seed: i })?
                     let g = Graph.open("/g")?
                     defer g.close_quiet()
