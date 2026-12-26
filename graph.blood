@@ -7,7 +7,14 @@ namespace capillary
 
 /// An open graph. One program can hold a folder open at a time.
 pub linear struct Graph {
-    priv db: kv.KvDb
+    /// The store, or none when it couldn't be opened again after a write that failed.
+    priv db: Vec<kv.KvDb>
+    /// How to open it again, and the number that the next record had when it was closed for that.
+    priv folder: str
+    priv config: kv.Config
+    priv next_record: u64 = 0
+    /// Nobody knows what is in the store, because a write failed in a way that leaves that open.
+    priv in_doubt: bool = false
     priv nodes: Nodes
     priv kinds: Kinds
     priv labels: Labels
@@ -159,6 +166,9 @@ pub struct OpenOptions {
 /// Random bytes keep people who choose ids or values from making them all land in one place, where looking for one would
 /// take long. `std.sys.Host` has them. A program that keeps a graph in memory with `std.sys.MemFs` also has to provide
 /// `std.sys.Random.Live`, or `std.sys.Random.Fixed` in a test that should do the same each time.
+///
+/// A graph that is there already also opens on a full disk. After a power cut it may need some room, because what is left of
+/// a change that wasn't finished goes into a file of its own, with `.torn-` in its name. It's safe to delete.
 pub fn Graph.open(dir: str, options: OpenOptions = OpenOptions {}) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let sizes = Sizes { memory: options.memory }
     open_graph(dir, store_config(sizes), sizes)?
@@ -166,13 +176,8 @@ pub fn Graph.open(dir: str, options: OpenOptions = OpenOptions {}) -> Graph need
 
 priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let key = try { std.crypto.SipKey.random()? } catch { _ => fail .NoRandomBytes }
-    // Mapped files make looking up one record several times faster. They never change once written.
-    let db = try { kv.KvDb.open_mapped(dir, config)? } catch { e => fail .Storage { cause: e } }
-    let g = Graph { db: move db, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
-    let stats = g.db.stats()
-    g.log = stats.wal_id
-    g.settled = stats.mem_entries == 0
-    g.first_record = stats.next_seq
+    let g = empty_graph(dir, config, sizes, key)?
+    g.first_record = g.db[0].stats().next_seq
     try {
         check_version(mut g)?
         read_memory(mut g)?
@@ -183,6 +188,14 @@ priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { s
     g
 }
 
+/// A graph with the store in this folder, before anything in it was read.
+priv fn empty_graph(dir: str, config: kv.Config, sizes: Sizes, key: std.crypto.SipKey) -> Graph needs { std.sys.Fs } fails { Error } {
+    let db = try { open_store(dir, config)? } catch { e => fail .Storage { cause: e } }
+    let g = Graph { db: Vec.new_linear<kv.KvDb>(), folder: dir.clone(), config, sizes: sizes.clone(), nodes: no_nodes(key, sizes.memory), kinds: no_kinds(key), labels: no_labels(key), key }
+    hold_store(mut g, move db)
+    g
+}
+
 /// Closes the graph and says when that fails.
 ///
 /// The last changes are only in a log, and opening a graph reads all of that. When there are many of them, closing writes
@@ -190,15 +203,18 @@ priv fn open_graph(dir: str, config: kv.Config, sizes: Sizes) -> Graph needs { s
 /// a few tenths of a second once every few megabytes. Nothing is lost when it doesn't work or never happens.
 pub fn Graph.close(move g: Graph) needs { std.sys.Fs } fails { Error } {
     empty_log(mut g)
-    let Graph { db, .. } = move g
-    try { kv.KvDb.close(move db)? } catch { e => fail .Storage { cause: e } }
+    let closed = try close_store(mut g)
+    drop_graph(move g)
+    if closed is .Err(e) { fail .Storage { cause: e } }
 }
 
 /// Closes the graph and ignores a failure. For `defer`.
-pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } {
-    empty_log(mut g)
+pub fn Graph.close_quiet(move g: Graph) needs { std.sys.Fs } { let _ = (try g.close()).is_ok() }
+
+/// Lets go of a graph whose store is closed.
+priv fn drop_graph(move g: Graph) needs { std.sys.Fs } {
     let Graph { db, .. } = move g
-    kv.KvDb.close_quiet(move db)
+    for store in move db { kv.KvDb.close_quiet(move store) }
 }
 
 /// The node with this id, or `.None`.
@@ -285,13 +301,25 @@ priv fn other_ends(mut g: Graph, id: str, kind: str, back: bool) -> Vec<str> nee
 }
 
 /// Writes one change, completely or not at all. Removing something that isn't there does nothing.
+///
+/// Every error except `MaybeSaved` means that nothing changed, in the graph and on the disk. After `NotSaved` the same change
+/// can be tried again, for example once the disk has room. After `MaybeSaved` nobody knows whether the change is on the
+/// disk before the graph is opened again.
 pub fn Graph.apply(mut g: Graph, change: Change) needs { std.sys.Fs } fails { Error } { g.apply_all([change.clone()])? }
 
 /// Writes many changes at once: all of them, or none if one is refused. Later changes see earlier
 /// ones, so a list can add two nodes and then link them.
 ///
-/// Every write waits for the disk, so one call with many changes is much faster than many calls.
+/// Every write waits for the disk, so one call with many changes is much faster than many calls. Errors mean the same as with
+/// `Graph.apply`, for the list as a whole.
 pub fn Graph.apply_all(mut g: Graph, changes: [Change]) needs { std.sys.Fs } fails { Error } {
+    need_store(mut g)?
+    write_all(mut g, changes)?
+}
+
+/// The part of [[Graph.apply_all]] that the compiler makes one fast piece of.
+@inline(never)
+priv fn write_all(mut g: Graph, changes: [Change]) needs { std.sys.Fs } fails { Error } {
     let p = nothing_pending(g)
     for change in changes { stage(mut g, mut p, change)? }
     write(mut g, p)?
@@ -300,7 +328,8 @@ pub fn Graph.apply_all(mut g: Graph, changes: [Change]) needs { std.sys.Fs } fai
 /// Puts the files in order, which makes reading a bit faster and frees what isn't used anymore. What changes is written
 /// next to the rest first, and this puts it back in its place. Later writes do that too, a little each time, so a graph
 /// doesn't need this. It writes everything again, so it's for quiet times. Nothing in the graph changes, and a crash
-/// can't break it.
+/// can't break it. When it fails, everything is still there, and it can be tried again. It needs about as much room on the
+/// disk as the graph has, until it's done.
 pub fn Graph.tidy(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     settle(mut g)?
     map_new_tables(mut g)

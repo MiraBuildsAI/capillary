@@ -145,8 +145,9 @@ priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u6
 /// Writes what `kv` has in memory into a file, when the next write would do that first anyway. The memory is free then while
 /// that write is put together.
 priv fn flush_early(mut g: Graph) needs { std.sys.Fs } fails { Error } {
-    if g.db.stats().mem_bytes < kv.DEFAULT_MEMTABLE_BYTES { return }
-    try { g.db.flush()? } catch { e => fail .Storage { cause: e } }
+    ready_to_write(mut g)?
+    if g.db[0].stats().mem_bytes < kv.DEFAULT_MEMTABLE_BYTES { return }
+    try { g.db[0].flush()? } catch { e => fail write_error(mut g, e) }
     map_new_tables(mut g)
 }
 
@@ -451,7 +452,7 @@ priv fn changed_kinds(b: Builder, g: Graph, p: Pending) -> Vec<(str, LinkKind)> 
 /// Writes the batch. Only when that worked does anything in memory change.
 priv fn commit(mut g: Graph, move b: Builder) needs { std.sys.Fs } fails { Error } {
     if b.batch.len() == 0 { return }
-    try { g.db.write_batch(b.batch)? } catch { e => fail .Storage { cause: e } }
+    put_batch(mut g, b.batch)?
     for (name, kind) in b.new_kinds { set_kind(mut g.kinds, name, kind) }
     change_labels(mut g, b.indexes, b.waiters)
     change_among(mut g, b.entries.among)
@@ -525,9 +526,9 @@ priv fn put_nodes_back(mut g: Graph, mut b: Builder, p: Pending, most: u64) -> b
 /// Looking something up in a mapped file is several times faster, but `kv` doesn't map the files it
 /// makes until it's told to. It starts a new log each time it makes one.
 priv fn map_new_tables(mut g: Graph) needs { std.sys.Fs } {
-    let stats = g.db.stats()
+    let stats = g.db[0].stats()
     // The write itself worked. Without the map everything still works, only slower.
-    if stats.wal_id != g.log && (try g.db.remap_tables()).is_ok() { g.log = stats.wal_id }
+    if stats.wal_id != g.log && (try g.db[0].remap_tables()).is_ok() { g.log = stats.wal_id }
     g.settled = stats.mem_entries == 0 && stats.wal_id == g.log
 }
 
@@ -536,12 +537,16 @@ priv fn map_new_tables(mut g: Graph) needs { std.sys.Fs } {
 /// ends would leave a file behind. `kv` merges its files once there are four, and that takes longer than the rest, so the
 /// log has to be longer the more files there are.
 priv fn empty_log(mut g: Graph) needs { std.sys.Fs } {
-    let stats = g.db.stats()
+    if g.db.is_empty() { return }
+    let stats = g.db[0].stats()
     let limit = g.sizes.log_bytes << (2 * std.num.min(stats.level_counts[0], 3)).to_u64()
-    if stats.next_seq == g.first_record || stats.mem_bytes <= limit { return }
+    if is_untouched(g) || stats.mem_bytes <= limit { return }
     // The log still has everything when this fails.
-    let _ = (try g.db.flush()).is_ok()
+    let _ = (try g.db[0].flush()).is_ok()
 }
+
+/// Whether nothing was written since the graph was opened.
+priv fn is_untouched(g: Graph) -> bool { !g.db.is_empty() && g.db[0].stats().next_seq == g.first_record }
 
 /// Puts all changes back and merges everything in the store into one sorted run, after `written` bytes were added
 /// to it. Only when that's a good part of the store, because this writes all of it again.
@@ -558,16 +563,17 @@ priv const PAGES_AT_ONCE: u64 = 256
 
 priv fn stored_bytes(g: Graph) -> u64 {
     let sum: u64 = 0
-    for bytes in g.db.stats().level_bytes { sum += bytes }
+    for bytes in g.db[0].stats().level_bytes { sum += bytes }
     sum
 }
 
 /// Puts all changes back and merges the store. What doesn't fit in the first level goes into the second one at once.
 /// Otherwise `kv` moves it there with the next change, one file after the other, and that takes long.
 priv fn settle(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    ready_to_write(mut g)?
     while put_back(mut g, PAGES_AT_ONCE)? {}
-    let level: u8 = if stored_bytes(g) + g.db.stats().mem_bytes > g.sizes.first_level { 2 } else { 1 }
-    try { g.db.compact_to_level(level)? } catch { e => fail .Storage { cause: e } }
+    let level: u8 = if stored_bytes(g) + g.db[0].stats().mem_bytes > g.sizes.first_level { 2 } else { 1 }
+    try { g.db[0].compact_to_level(level)? } catch { e => fail write_error(mut g, e) }
     // This makes a new file even when the log stays the same.
     g.log = NO_LOG
 }

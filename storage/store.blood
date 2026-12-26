@@ -1,0 +1,84 @@
+/// The key/value store under a graph: how it's opened, and what a write that fails means.
+///
+/// After a write that failed, `kv` takes no other ones, also when it's sure that nothing of that one is left. Opening it again
+/// is the only way on, so the next write does that first. Everything in memory stays, because the store has the same in
+/// it as before.
+namespace capillary
+
+/// Opens the store in this folder, and makes a new one when there's none.
+priv fn open_store(dir: str, config: kv.Config) -> kv.KvDb needs { std.sys.Fs } fails { kv.Error } {
+    // Mapped files make looking up one record several times faster. They never change once written.
+    kv.KvDb.open_mapped(dir, config)?
+}
+
+/// Lets the graph use this store.
+priv fn hold_store(mut g: Graph, move db: kv.KvDb) {
+    let stats = db.stats()
+    g.log = stats.wal_id
+    g.settled = stats.mem_entries == 0
+    g.db.push_linear(move db)
+}
+
+/// Closes the store. The graph has none after this.
+priv fn close_store(mut g: Graph) needs { std.sys.Fs } fails { kv.Error } { if (try g.db.pop_linear()) is .Ok(db) { kv.KvDb.close(move db)? } }
+
+/// Opens the store again when it doesn't take any writes. Fails when that doesn't work, or when it isn't clear what is in it.
+priv fn ready_to_write(mut g: Graph) needs { std.sys.Fs } fails { Error } { if g.db.is_empty() || g.db[0].is_poisoned() { open_again(mut g)? } }
+
+/// Opens the store again when there's none. For everything that reads before it writes.
+priv fn need_store(mut g: Graph) needs { std.sys.Fs } fails { Error } { if g.db.is_empty() { open_again(mut g)? } }
+
+@cold
+priv fn open_again(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    if g.in_doubt { fail .MaybeSaved { cause: .Poisoned } }
+    if !g.db.is_empty() {
+        // Without a store there are no answers either. So it stays as it is while the disk is full.
+        if !disk_has_room(g.folder) { fail .NotSaved { cause: .Io } }
+        g.next_record = g.db[0].stats().next_seq
+        // Whatever goes wrong here, all of it was on the disk before.
+        let _ = (try close_store(mut g)).is_ok()
+    }
+    let opened = try open_store(g.folder, g.config)
+    match move opened {
+        .Ok(db) => hold_store(mut g, move db)
+        .Err(e) => fail .NotSaved { cause: e }
+    }
+    if g.db[0].stats().next_seq == g.next_record { return }
+    // Another program was faster and changed something, so what is in memory doesn't fit anymore.
+    g.in_doubt = true
+    let _ = (try close_store(mut g)).is_ok()
+    fail .MaybeSaved { cause: .Poisoned }
+}
+
+/// So much has to fit on the disk before the store is opened again.
+priv const ROOM: u64 = 131_072
+
+/// Whether there's some room on the disk.
+priv fn disk_has_room(dir: str) -> bool needs { std.sys.Fs } {
+    // `kv` deletes a file with this name when it opens a store, so it can't stay for long.
+    let path = std.path.join(dir, "CURRENT.tmp")
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+    let is_written = (try write_file(path, Vec.filled<u8>(ROOM, 1))).is_ok()
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+    is_written
+}
+
+/// Writes all of this or nothing.
+priv fn put_batch(mut g: Graph, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Error } {
+    ready_to_write(mut g)?
+    try { g.db[0].write_batch(batch)? } catch { e => fail write_error(mut g, e) }
+}
+
+/// What it means that the store refused a write.
+priv fn write_error(mut g: Graph, e: kv.Error) -> Error {
+    if e != .CommitUnknown { return .NotSaved { cause: e } }
+    g.in_doubt = true
+    .MaybeSaved { cause: e }
+}
+
+/// Adds the record that says which version made the graph.
+priv fn add_version(mut batch: kv.WriteBatch) {
+    let value = std.bytes.Bytes.new()
+    push_count(mut value, VERSION)
+    batch.put(b"v", value.view_of())
+}

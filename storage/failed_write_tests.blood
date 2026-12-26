@@ -1,0 +1,275 @@
+/// Lets every step of every kind of write fail, and goes on with the same graph. It has to know what is on the disk, and it has to
+/// take changes again as soon as the disk does.
+namespace capillary
+
+/// Something that writes.
+@derive(Copy, Eq, Show)
+priv enum Job {
+    Edit { number: u64 }
+    /// A change that takes many sectors of the disk.
+    Long
+    Tidy
+    Load
+    Indexes
+}
+
+priv fn all_jobs() -> Vec<Job> {
+    let out: Vec<Job> = [.Tidy, .Load, .Indexes, .Long]
+    for number in 0..edits().len() { out.push(.Edit { number }) }
+    out
+}
+
+/// The changes of a job that writes everything together.
+priv fn changes_of(job: Job) -> Option<Vec<Change>> {
+    match job {
+        .Edit { number } => .Some(edits()[number].clone())
+        .Long => .Some([.Put(Node { id: "long", labels: ["Person"], props: [Prop { name: "text", value: .Text("x".repeat(70_000)) }] })])
+        _ => .None
+    }
+}
+
+priv fn job_options() -> IndexOptions { IndexOptions { without: ["since"], pairs: [("n", "long")] } }
+
+priv fn run_job(mut g: Graph, job: Job) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    match job {
+        .Edit { .. } | .Long => g.apply_all(changes_of(job) ?? [])?
+        .Tidy => g.tidy()?
+        .Load => { let _ = load_file(mut g, "/rows", .Json, LoadOptions { memory: 400 }, 64) catch { LoadError { cause, .. } => fail cause } }
+        .Indexes => g.set_indexes(job_options())?
+    }
+}
+
+/// What is in the star after a job.
+priv fn picture_after(job: Job) -> str {
+    let m = empty_model()
+    let _ = edit_model(mut m, star())
+    if changes_of(job) is .Some(changes) { let _ = edit_model(mut m, changes) }
+    if job == .Load { let _ = edit_model(mut m, rows()) }
+    picture(m)
+}
+
+/// How a graph is opened: whether `kv` starts a new file after every few changes.
+@derive(Copy)
+priv struct Opening {
+    priv flushes: bool = false
+}
+
+priv fn config_for(sizes: Sizes, how: Opening) -> kv.Config {
+    let config = store_config(sizes)
+    if how.flushes { config.memtable_bytes = 2000 }
+    config
+}
+
+/// What is wrong with a graph that has to refuse every change, and nothing when it does so and stays as it is.
+priv fn takes_something(mut g: Graph, held: str) -> str needs { std.sys.Fs } fails { Error } {
+    let tries: Vec<(str, Option<Error>)> = [
+        ("put", (try g.put("other", "T")).err())
+        ("tidy", (try g.tidy()).err())
+        ("indexes", (try g.set_indexes(IndexOptions { without: ["x"] })).err())
+        ("backup", (try g.back_up("/b")).err())
+    ]
+    for (what, error) in tries {
+        if !(error is .Some(.MaybeSaved { .. })) { return "$what: ${std.text.show(error)}" }
+    }
+    if picture_of(mut g)? == held { faults_in(mut g)? } else { "it changed" }
+}
+
+/// Opens the graph and makes some changes, so that there's something to lose.
+priv fn open_changed(sizes: Sizes, how: Opening) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_graph("/g", config_for(sizes, how), sizes)?
+    try { change_some(mut g, how)? } catch { e => {
+        g.close_quiet()
+        fail e
+    } }
+    g
+}
+
+/// Makes so many changes that the next write starts a new file.
+priv fn change_some(mut g: Graph, how: Opening) needs { std.sys.Fs } fails { Error } {
+    while how.flushes && g.db[0].stats().mem_bytes < 2000 {
+        g.apply(.Put(Node { id: "p5" }))?
+        g.apply(star()[6])?
+    }
+}
+
+/// Lets a step of a job fail, or all from then on, and does the job again when the disk works. Returns what is wrong and what is in
+/// the graph then, or nothing when there's no such step.
+priv fn fail_job(job: Job, at: u64, stays: bool, how: Opening) -> Option<(str, str, bool)> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, Breaker } fails { Error } {
+    let sizes = few_links(at)
+    let g = open_changed(sizes, how)?
+    defer g.close_quiet()
+    let before = picture_of(mut g)?
+    Breaker.set(at, stays)
+    let error = (try run_job(mut g, job)).err()
+    let was_hit = Breaker.was_hit()
+    Breaker.set(0, false)
+    if !was_hit { return .None }
+    let after = picture_after(job)
+    let now = picture_of(mut g)?
+    let wrong = faults_in(mut g)?
+    if !wrong.is_empty() { return .Some(("after ${std.text.show(error)}: $wrong", now, false)) }
+    match error {
+        .None => return .Some((if now == after { "" } else { "it says that it's done" }, now, false))
+        // The rest is about a write that failed, and this is a read before it.
+        .Some(.NotSaved { .. } | .Storage { cause: .Io } | .Damaged { .. } | .File { .. }) => if changes_of(job).is_some() && now != before { return .Some(("something changed", now, false)) }
+        .Some(.MaybeSaved { .. }) => return .Some((if g.in_doubt { takes_something(mut g, now)? } else { "it isn't in doubt" }, now, true))
+        .Some(e) => return .Some((std.text.show(e), now, false))
+    }
+    run_job(mut g, job)?
+    now = picture_of(mut g)?
+    if now != after || g.indexes() != (if job == .Indexes { job_options() } else { IndexOptions {} }) { return .Some(("doing it again left something out", now, false)) }
+    .Some((faults_in(mut g)?, now, false))
+}
+
+/// The same, and then the graph is opened again. It has to hold what it held before, unless that wasn't clear.
+priv fn fault_in_job(job: Job, at: u64, stays: bool, how: Opening) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, Breaker } fails { Error, std.sys.IoError } {
+    seed_star(few_links(at))?
+    std.sys.write_text("/rows", rows_as_file())?
+    let (wrong, held, in_doubt) = (fail_job(job, at, stays, how)?)?
+    if !wrong.is_empty() { return .Some(wrong) }
+    let left = left_behind(few_links(at))?
+    if left == held || in_doubt && (left == picture_after(job) || !changes_of(job).is_some() && !left.starts_with("$")) { return .Some("") }
+    .Some("it held\n$held\nand now\n$left")
+}
+
+/// How many steps a job has at least.
+priv fn least_steps(job: Job, how: Opening) -> u64 {
+    if job == .Tidy { return 15 }
+    let is_single = changes_of(job).is_some()
+    if how.flushes { return 9 }
+    if is_single { 2 } else { 9 }
+}
+
+test "whichever step of a write fails, the graph knows what it has, and goes on when the disk does" {
+    for flushes in [false, true] {
+        let how = Opening { flushes }
+        for job in all_jobs() {
+            for stays in [false, true] {
+                let steps: u64 = 0
+                for at in 1..2000 {
+                    let said = provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(WIDTHS[at % 4]) } { fault_in_job(job, at, stays, how)? }
+                    let .Some(wrong) = said else { break }
+                    assert wrong == ""
+                    steps += 1
+                }
+                assert steps >= least_steps(job, how)
+            }
+        }
+    }
+}
+
+/// Lets a write to the log fail, so that the store takes no more until it's opened again. Starting a new file comes first, and when
+/// that fails nothing happens to the log.
+priv fn break_store(mut g: Graph) needs { std.sys.Fs, std.tasks.Tasks, Breaker } {
+    let at: u64 = 1
+    while !g.db[0].is_poisoned() {
+        Breaker.set(at, false)
+        let error = (try run_job(mut g, .Long)).err()
+        Breaker.set(0, false)
+        assert error is .Some(.NotSaved { .. })
+        at += 1
+    }
+}
+
+/// Something that writes, but has nothing to write in the end. It also has to open the store again.
+priv fn write_nothing(mut g: Graph, turn: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    match turn % 6 {
+        0 => g.back_up("/b")?
+        1 => g.tidy()?
+        2 => g.set_indexes(IndexOptions { without: ["x"] })?
+        3 => {
+            let _ = try { g.write("MATCH (n {id: 'nobody'}) DELETE n")? } catch {
+                TextError { .. } => fail .NoRandomBytes
+                e => fail e
+            }
+        }
+        4 => { let _ = g.load_json("/same") catch { LoadError { cause, .. } => fail cause } }
+        _ => {}
+    }
+}
+
+/// Lets a change fail, and then a step of opening the store again. Returns what is wrong, or nothing when there's no such step.
+priv fn fail_opening_again(at: u64, stays: bool, how: Opening) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, Breaker } fails { Error, std.sys.IoError } {
+    let sizes = few_links(at)
+    // Everything has to be read from the store each time.
+    sizes.memory = 0
+    seed_star(sizes)?
+    let same = std.bytes.Bytes.new()
+    if star()[1] is .Put(n) { json_node(mut same, n) }
+    std.sys.Fs.write("/same", same.into_vec())?
+    let g = open_changed(sizes, how)?
+    defer g.close_quiet()
+    let held = picture_of(mut g)?
+    break_store(mut g)
+    Breaker.set(at, stays)
+    let second = (try g.apply_all(edits()[0])).err()
+    let was_hit = Breaker.was_hit()
+    Breaker.set(0, false)
+    if !was_hit { return .None }
+    // The rest of the change can still be read from files that aren't open anymore, and then there's no error at all.
+    if second is .Some(e) && !(e is .NotSaved { .. } | .MaybeSaved { .. }) { return .Some(std.text.show(second)) }
+    let now = try picture_of(mut g)
+    let is_known = match now {
+        .Ok(p) => if second is .None { p != held } else { p == held }
+        .Err(e) => e is .Storage { cause: .Poisoned }
+    }
+    // When the disk takes nothing at all, there's no reason to close what can still be read.
+    if !is_known || stays && at == 1 && now is .Err(_) { return .Some("after ${std.text.show(second)} it has ${std.text.show(now)}") }
+    if second is .Some(.MaybeSaved { .. }) { return .Some("") }
+    let last = (try write_nothing(mut g, at)).err()
+    if last is .None { last = (try g.apply_all(edits()[0])).err() }
+    if last is .Some(_) { return .Some("after ${std.text.show(second)} it still says ${std.text.show(last)}") }
+    if picture_of(mut g)? != picture_after(.Edit { number: 0 }) { return .Some("something is missing") }
+    .Some(faults_in(mut g)?)
+}
+
+test "whichever step of opening the store again fails, a later write does it" {
+    for flushes in [false, true] {
+        for stays in [false, true] {
+            let steps: u64 = 0
+            for at in 1..500 {
+                let said = provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(1) } {
+                    let said = fail_opening_again(at, stays, Opening { flushes })?
+                    if said is .Some(s) && s == "" {
+                        let left = left_behind(few_links(at))?
+                        assert left == picture_after(.Edit { number: 0 }) || left == picture_after(.Tidy)
+                    }
+                    said
+                }
+                let .Some(wrong) = said else { break }
+                assert wrong == ""
+                steps += 1
+            }
+            assert steps > 10
+        }
+    }
+}
+
+test "when another program changes the graph while the store is closed, nothing is written over it" {
+    provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(1) } {
+        let sizes = few_links()
+        seed_star(sizes)?
+        let g = open_changed(sizes, Opening {})?
+        defer g.close_quiet()
+        break_store(mut g)
+        // It closes the store, and then can't open it.
+        let at: u64 = 1
+        while !g.db.is_empty() {
+            Breaker.set(at, true)
+            assert (try g.put("mine", "T")).is_err()
+            Breaker.set(0, false)
+            at += 1
+        }
+        assert (try g.node("hub")) is .Err(.Storage { cause: .Poisoned })
+        assert (try g.check()) is .Err(.Storage { cause: .Poisoned }) && (try g.save_json("/saved")) is .Err(.Storage { cause: .Poisoned })
+        let other = open_sized("/g", sizes)?
+        let written = try other.put("other", "T")
+        other.close()?
+        assert written.is_ok()
+        for _ in 0..2 { assert (try g.put("mine", "T")) is .Err(.MaybeSaved { .. }) }
+        assert (try g.node("hub")) is .Err(.Storage { cause: .Poisoned })
+        let again = open_sized("/g", sizes)?
+        defer again.close_quiet()
+        assert again.node("other")?.is_some() && again.node("mine")?.is_none() && faults_in(mut again)? == ""
+    }
+}

@@ -61,7 +61,7 @@ priv fn open_star(sizes: Sizes) -> (Graph, str) needs { std.sys.Fs, std.sys.Rand
     seed_star(sizes)?
     let g = open_sized("/g", sizes)?
     errdefer g.close_quiet()
-    try { g.db.flush()? } catch { e => fail .Storage { cause: e } }
+    try { g.db[0].flush()? } catch { e => fail .Storage { cause: e } }
     g.apply_all(edits()[0])?
     let held = picture_of(mut g)?
     (move g, held)
@@ -196,31 +196,27 @@ test "a backup never replaces anything" {
     }
 }
 
-test "after a write that failed there is no backup until the graph is opened again" {
+test "after a write that failed there is a backup, unless nobody knows what is on the disk" {
     let sizes = few_links()
     // The first step writes the change into the log, and the second waits for the disk. Then the log is cut again.
     for (at, stays) in [(1u64, false), (1, true), (2, false), (2, true)] {
         provide { std.sys.MemFs, Breaker.Memory, Fs.Breaking, std.sys.Random.Fixed } {
-            let before = {
-                let (g, held) = open_star(sizes)?
-                defer g.close_quiet()
-                Breaker.set(at, stays)
-                let written = try g.put("refused", "T")
-                Breaker.set(0, false)
-                assert written.is_err()
-                assert why_not(mut g, "/b") == .Some(.Storage { cause: .Poisoned })
-                assert names_like("/", "")? == ["g"]
-                // The log can have the change now, but nobody was told so, and it's no damage.
-                assert said_of(mut g)? == ""
-                held
-            }
-            let g = open_sized("/g", sizes)?
+            let (g, before) = open_star(sizes)?
             defer g.close_quiet()
-            // When the disk did nothing at all anymore, nobody knows whether the change is there.
-            let held = picture_of(mut g)?
-            assert held == before || stays
-            g.back_up("/b")?
-            assert wrong_backup("/b", sizes, held)? == ""
+            Breaker.set(at, stays)
+            let written = try g.put("refused", "T")
+            Breaker.set(0, false)
+            // When the disk did nothing at all anymore, the change can be there.
+            if stays {
+                assert written.err() is .Some(.MaybeSaved { .. })
+                assert why_not(mut g, "/b") is .Some(.MaybeSaved { cause: .Poisoned })
+                assert names_like("/", "")? == ["g"]
+                assert said_of(mut g)? == ""
+            } else {
+                assert written.err() is .Some(.NotSaved { .. })
+                g.back_up("/b")?
+                assert wrong_backup("/b", sizes, before)? == "" && said_of(mut g)? == ""
+            }
         }
     }
 }

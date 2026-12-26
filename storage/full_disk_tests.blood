@@ -1,0 +1,137 @@
+/// Fills the disk at every place of every kind of write. Nothing may get lost, and all of it works again once there's room.
+namespace capillary
+
+/// How many bytes all files in a folder have together.
+priv fn bytes_in(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        let is = std.sys.Fs.stat(path)?
+        sum += if is.kind is .Dir { bytes_in(path)? } else { is.len }
+    }
+    sum
+}
+
+/// Leaves room for so many more bytes, or for any number.
+priv fn leave_room(room: Option<u64>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let space: u64 = if room is .Some(n) { bytes_in("/")? + n } else { 0 }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space })
+}
+
+/// What a graph says on a full disk is always that nothing was saved, because the log can be cut without room.
+priv fn says_full(e: Error) -> bool { e is .NotSaved { cause: .Io } }
+
+/// Does a job while there's only so much room. Returns what is wrong, and whether it was enough.
+priv fn fill_job(job: Job, room: u64, how: Opening) -> (str, bool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { Error, std.sys.IoError } {
+    let sizes = few_links(room)
+    seed_star(sizes)?
+    std.sys.write_text("/rows", rows_as_file())?
+    let after = picture_after(job)
+    let is_enough: bool = false
+    {
+        let g = open_changed(sizes, how)?
+        defer g.close_quiet()
+        let held = picture_of(mut g)?
+        leave_room(.Some(room))?
+        if (try run_job(mut g, job)).err() is .Some(e) {
+            if !says_full(e) { return (std.text.show(e), false) }
+            let now = picture_of(mut g)?
+            if changes_of(job).is_some() && now != held { return ("something changed", false) }
+            // It stays full for a while.
+            leave_room(.Some(0))?
+            let tries: Vec<Option<Error>> = [(try g.apply(.Put(Node { id: "p0", labels: ["No"] }))).err(), (try g.tidy()).err(), (try g.back_up("/b")).err()]
+            for e in tries { if !(e is .Some(.NotSaved { .. } | .File { .. })) { return ("on a full disk: ${std.text.show(e)}", false) } }
+            if picture_of(mut g)? != now { return ("something changed on a full disk", false) }
+            let wrong = faults_in(mut g)?
+            if !wrong.is_empty() { return ("on a full disk: $wrong", false) }
+            leave_room(.None)?
+            run_job(mut g, job)?
+            g.back_up("/b")?
+            if picture_of(mut g)? != after { return ("doing it again left something out", false) }
+        } else {
+            let now = picture_of(mut g)?
+            if now != after { return ("it's done, but it has\n$now", false) }
+            leave_room(.None)?
+            is_enough = true
+        }
+    }
+    let left = left_behind(sizes)?
+    (if left == after { "" } else { left }, is_enough)
+}
+
+test "a full disk at any place loses nothing, and all goes on once there's room" {
+    for flushes in [false, true] {
+        let how = Opening { flushes }
+        for job in all_jobs() {
+            let tries: u64 = 0
+            let step: u64 = if job == .Long { 1_499 } else { 97 }
+            for i in 0..5000 {
+                let (wrong, is_enough) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(WIDTHS[i % 4]) } { fill_job(job, i * step, how)? }
+                assert wrong == ""
+                if is_enough { break }
+                tries += 1
+            }
+            assert tries > 0
+        }
+    }
+}
+
+/// Closes a graph with changes while there's only so much room, and opens it before and after there's more. Returns what is wrong.
+priv fn close_full(room: u64, how: Opening) -> str needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error, std.sys.IoError } {
+    let sizes = few_links(room)
+    seed_star(sizes)?
+    let g = open_changed(sizes, how)?
+    let m = empty_model()
+    let _ = edit_model(mut m, star())
+    for changes in edits() {
+        // Some of them only work when the star is as it was.
+        if (try g.apply_all(changes)).is_ok() { let _ = edit_model(mut m, changes) }
+    }
+    let is_full = (try leave_room(.Some(room))).is_ok()
+    let closed = (try g.close()).err()
+    if !is_full || !(closed is .None | .Some(.Storage { .. })) { return "closing said ${std.text.show(closed)}" }
+    leave_room(.Some(0))?
+    let early = try left_behind(sizes)
+    if early != .Ok(picture(m)) && !(early is .Err(.Storage { cause: .Io })) { return "on a full disk: ${std.text.show(early)}" }
+    leave_room(.None)?
+    let left = left_behind(sizes)?
+    if left == picture(m) { "" } else { left }
+}
+
+test "a graph that was closed on a full disk has everything" {
+    for flushes in [false, true] {
+        for i in 0..200 {
+            let wrong = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { close_full(i * 97, Opening { flushes })? }
+            assert wrong == ""
+        }
+    }
+}
+
+/// Repairs while there's only so much room. Returns what is wrong, and whether it was enough.
+priv fn repair_full(room: u64, files: Map<str, Vec<u8>>, held: str, sizes: Sizes) -> (str, bool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { Error, std.sys.IoError } {
+    put_files(files)?
+    leave_room(.Some(room))?
+    let done = try repair_with("/g", "/new", RepairOptions {}, sizes)
+    let left = names_like("/", ".new.blood-tmp-")?
+    leave_room(.None)?
+    if !left.is_empty() || files_of("/g")? != files { return ("it left something behind", false) }
+    if done is .Err(e) {
+        if !(e is .File { .. } | .NotSaved { .. } | .Storage { .. }) || std.sys.Fs.exists("/new")? { return (std.text.show(e), false) }
+        let _ = repair_with("/g", "/new", RepairOptions {}, sizes)?
+    }
+    let now = repaired_picture("/new", sizes)?
+    (if now == held { "" } else { now }, done is .Ok(_))
+}
+
+test "a repair on a full disk leaves nothing behind, and works once there's room" {
+    let sizes = few_links(3)
+    let (files, held) = provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { leave_hurt(sizes)? }
+    let tries: u64 = 0
+    for i in 0..3000 {
+        let (wrong, is_enough) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(WIDTHS[i % 4]) } { repair_full(i * 97, files, held, sizes)? }
+        assert wrong == ""
+        if is_enough { break }
+        tries += 1
+    }
+    assert tries > 10
+}
