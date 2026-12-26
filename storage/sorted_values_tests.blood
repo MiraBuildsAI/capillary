@@ -1,0 +1,34 @@
+/// Turns values into their sorted form and back.
+namespace capillary
+
+/// What comes back from the sorted form of a value, and whether it could be another number.
+priv fn sorted_and_back(value: Value) -> (Value, bool) fails { Error } {
+    let (stored, vague, at) = (std.bytes.Bytes.new(), false, 0u64)
+    let sorted = sorted_value(value)?
+    // What follows doesn't matter.
+    let len = sorted.len()
+    sorted.push_byte(77)
+    read_sorted(sorted.view_of(), mut at, mut stored, mut vague)?
+    if at != len { fail damaged("value") }
+    (value_of(stored.view_of())?, vague)
+}
+
+test "a value comes back from its sorted form" {
+    let same: Vec<Value> = [.Text(""), .Text("a\0b\0\0c"), .Text("\0"), .Bool(true), .Bool(false), .Float(0.5), .Float(-1.25), .Float(1.0e300), .Float(-1.0e300), .Float(9.3e18), .Float(TWO_63), .Date(Date { year: 2019, month: 5, day: 1 }), .DateTime(DateTime { micros: -5 }), .List([]), .List([.Text("a\0"), .Text(""), .Float(0.5), .Bool(false)])]
+    for value in same { assert sorted_and_back(value)? == (value.clone(), false) }
+    // 2^53 is the first one after which an `f64` skips some.
+    for n in [0i64, 1, -1, 1 << 53, (1 << 53) + 1, (1 << 53) + 3, 0 - (1 << 53) - 1, std.i64.MAX, std.i64.MAX - 1, std.i64.MAX - 511, std.i64.MAX - 512, std.i64.MAX - 513, std.i64.MIN, std.i64.MIN + 1, std.i64.MIN + 513] { assert sorted_and_back(.Int(n))?.0 == .Int(n) }
+    assert sorted_and_back(.Int(5))?.1
+    assert sorted_and_back(.Float(5.0))? == (.Int(5), true)
+    assert sorted_and_back(.List([.Float(5.0), .Text("x")]))? == (.List([.Int(5), .Text("x")]), true)
+}
+
+test "a sorted value that was cut doesn't come back" {
+    for value in [Value.Text("abc\0def"), .Int(7), .Float(0.5), .Bool(true), .Date(Date { year: 2019, month: 5, day: 1 }), .DateTime(DateTime { micros: 5 }), .List([.Text("a"), .Int(2)])] {
+        let sorted = sorted_value(value)?
+        for len in 0..sorted.len() {
+            let (stored, vague, at) = (std.bytes.Bytes.new(), false, 0u64)
+            assert (try read_sorted(sorted.view_of()[..len], mut at, mut stored, mut vague)).is_err()
+        }
+    }
+}

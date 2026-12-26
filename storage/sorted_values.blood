@@ -1,0 +1,71 @@
+/// Turns a sorted value back into a stored one. Only the repair needs this, for what is left in an index.
+namespace capillary
+
+/// Reads the sorted value that starts at `at` and adds its stored form. Fails when it isn't complete, as when it was too long
+/// for the index.
+///
+/// A whole number looks like the decimal one with the same value there. It becomes the whole one, and `is_vague` says that
+/// this happened.
+priv fn read_sorted(src: [u8], mut at: u64, mut out: std.bytes.Bytes, mut is_vague: bool) fails { Error } {
+    if at >= src.len { fail damaged("value") }
+    match src[at] {
+        TEXT => push_text(mut out, unescaped(src, mut at)?.view_of())
+        NUMBER => push_number(mut out, cut(src, at, at + 11)?, mut at, mut is_vague)?
+        LIST => {
+            at += 1
+            let items = std.bytes.Bytes.new()
+            let n: u64 = 0
+            while at < src.len && src[at] != 0 {
+                if src[at] == LIST { fail damaged("value") }
+                read_sorted(src, mut at, mut items, mut is_vague)?
+                n += 1
+            }
+            let _ = cut(src, at, at + 1)?
+            at += 1
+            out.push_byte(LIST)
+            push_count(mut out, n)
+            out.push_bytes(items.view_of())
+        }
+        _ => {
+            // The other types look the same in both forms.
+            let from = at
+            skip_value(src, mut at)?
+            out.push_bytes(src[from..at])
+        }
+    }
+}
+
+/// The text of the sorted value that starts at `at`, which moves past it.
+priv fn unescaped(src: [u8], mut at: u64) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    at += 1
+    loop {
+        let zero = std.bytes.find_byte(src, at, src.len, 0)
+        out.push_bytes(src[at..zero])
+        let next = cut(src, zero, zero + 2)?[1]
+        at = zero + 2
+        if next == 1 { return out }
+        if next != 255 { fail damaged("value") }
+        out.push_byte(0)
+    }
+}
+
+/// Adds the stored form of a sorted number, which has eleven bytes.
+priv fn push_number(mut out: std.bytes.Bytes, sorted: [u8], mut at: u64, mut is_vague: bool) fails { Error } {
+    at += sorted.len
+    let bits = std.bytes.load_u64_be(sorted, 1)
+    let x = std.f64.from_bits(if bits >> 63 == 1 { bits & ~(1 << 63) } else { ~bits })
+    let off = std.bytes.load_u16_be(sorted, 9).to_i64() - 32_768
+    // Both ends of what an `i64` can be are special: the lowest one is an `f64` too, and the highest one isn't.
+    if x.floor() == x && off.abs() <= 512 && (x > 0.0 - TWO_63 || x == 0.0 - TWO_63 && off >= 0) && (x < TWO_63 || x == TWO_63 && off < 0) {
+        let n = if x == TWO_63 { std.i64.MAX + (off + 1) } else { x.to_i64() + off }
+        let again = std.bytes.Bytes.new()
+        push_sorted_int(mut again, n)
+        if std.bytes.eq(again.view_of(), sorted) {
+            is_vague = is_vague || off == 0
+            return push_value(mut out, .Int(n))
+        }
+    }
+    if !x.is_finite() || off != 0 { fail damaged("value") }
+    push_value(mut out, .Float(x))
+}
