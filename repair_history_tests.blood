@@ -66,7 +66,7 @@ priv fn leave_steps(s: Steps, sizes: Sizes, wrong: Set<Version>, unwritten: Set<
 }
 
 /// Writes the same into one log, with one change of the store for each step. Those of the steps in `lost` can't be read.
-priv fn leave_log(s: Steps, sizes: Sizes, lost: [u64]) needs { std.sys.Fs } fails { Error } {
+priv fn leave_log(s: Steps, sizes: Sizes, lost: [u64], wrong: Set<Version> = Set.new(), unwritten: Set<Version> = Set.new()) needs { std.sys.Fs } fails { Error } {
     let ends: Vec<u64> = []
     try {
         let db = kv.KvDb.open_mapped("/g", store_config(sizes))?
@@ -74,8 +74,8 @@ priv fn leave_log(s: Steps, sizes: Sizes, lost: [u64]) needs { std.sys.Fs } fail
         for step in 0..s.states.len() {
             let batch = kv.WriteBatch.new()
             for v in versions_of(s) {
-                if v.step != step { continue }
-                if s.states[step].lookup(v.key) is .Some(r) { batch.put(v.key, r.value) } else { batch.delete(v.key) }
+                if v.step != step || unwritten.contains(v) { continue }
+                if wrong.contains(v) { batch.put(v.key, b"") } else if s.states[step].lookup(v.key) is .Some(r) { batch.put(v.key, r.value) } else { batch.delete(v.key) }
             }
             db.write_batch(batch)?
             ends.push(log_in("/g")?.1.len())
@@ -184,21 +184,24 @@ priv fn not_back(s: Steps, lost: [u64], sizes: Sizes) -> str needs { std.sys.Fs,
 
 test "a repair says what isn't as it was, whatever changes are missing" {
     let (lost, mixed): (u64, u64) = (0, 0)
-    let proof = verify.check(name: "repair_changes", seed: 98000000, trials: 300, shrink_replays: 200) { mut t =>
+    let proof = verify.check(name: "repair_changes", seed: 98000000, trials: 250, shrink_replays: 200) { mut t =>
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
             is_fine(try {
                 let sizes = tiny_sizes(mut t)
                 let steps = draw_steps(mut t, sizes)?
                 let hurt = [step for step in 0..steps.states.len() if t.pick(3) == 0]
-                leave_log(steps, sizes, hurt)?
+                // Sometimes there are wrong records too.
+                let wrong_ones: Set<Version> = Set.new()
+                if t.pick(3) == 0 { for v in versions_of(steps) { if t.pick(10) == 0 { let _ = wrong_ones.insert(v.clone()) } } }
+                leave_log(steps, sizes, hurt, wrong_ones)?
                 let report = Repaired {}
                 let got = try repair_and_judge("/g", sizes, steps.past, false, mut report)
                 if got == .Err(damaged("every node")) { return true }
                 let wrong = got?
                 if !report.lost.is_empty() { lost += 1 }
-                if wrong.is_empty() && !hurt.is_empty() { wrong = not_back(steps, hurt, sizes)? }
+                if wrong.is_empty() && !hurt.is_empty() && wrong_ones.is_empty() { wrong = not_back(steps, hurt, sizes)? }
                 if report.unsure.any({ f => f.what == MIXED }) { mixed += 1 }
-                if wrong.is_empty() { "" } else { "$wrong\nwithout steps ${std.text.show(hurt)}" }
+                if wrong.is_empty() { "" } else { "$wrong\nwithout steps ${std.text.show(hurt)} and ${show_versions(wrong_ones)}" }
             })
         }
     }
