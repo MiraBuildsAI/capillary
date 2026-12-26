@@ -107,7 +107,14 @@ fn load() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } f
 }
 ```
 
-In the program's `package.blood`, capillary needs `caps: [.Fs, .Random, .Scheduler]`. Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
+In the program's `package.blood`, capillary and the `kv` that it uses need these rights:
+
+```blood
+grants: [Grant { via: ["capillary", "kv"], caps: [.Fs] }]
+deps: [Dep { name: "capillary", source: .Git { url: "https://github.com/MiraBuildsAI/capillary", rev: "THE COMMIT YOU WANT" }, caps: [.Fs, .Random, .Scheduler] }]
+```
+
+Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
 
 ## What it does
 
