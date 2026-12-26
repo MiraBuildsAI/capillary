@@ -68,6 +68,7 @@ priv fn repair_with(from: str, to: str, options: RepairOptions, sizes: Sizes) ->
 }
 
 priv fn repair_locked(from: str, to: str, options: RepairOptions, sizes: Sizes) -> Repaired needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    check_apart(from, to)?
     let folder = new_folder(to, from)?
     let done = try repair_into(from, folder.path, options, sizes)
     let report = match done {
@@ -81,19 +82,26 @@ priv fn repair_locked(from: str, to: str, options: RepairOptions, sizes: Sizes) 
     report
 }
 
-/// Keeps others from opening the graph in this folder for as long as the file is open. Nothing in the folder changes, so
-/// without a file for that, there's nothing to do.
+/// Fails when the new graph would be inside of the damaged one, where nothing may change.
+priv fn check_apart(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    let old = try { std.sys.Fs.resolve(from)? } catch { std.sys.IoError { kind, .. } => fail .File { path: from.clone(), kind } }
+    let new = try { std.sys.Fs.resolve(to)? } catch { std.sys.IoError { kind, .. } => fail .File { path: to.clone(), kind } }
+    if new.len() > old.len() && new.starts_with(old) && (old.ends_with("/") || new.byte(old.len()) == '/') { fail .File { path: to.clone(), kind: .Invalid } }
+}
+
+/// Keeps others from opening the graph in this folder for as long as the file is open. Nothing in the folder changes. When
+/// there's no such file, or the disk can't read it, nobody else can open the graph with it either.
 priv fn lock_folder(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
     let path = std.path.join(dir, "LOCK")
     try {
-        if !std.sys.Fs.exists(path)? { return .None }
         let file = std.sys.Fs.open(path, .Read)?
         errdefer std.sys.Fs.close_quiet(move file)
         std.sys.Fs.lock(file, std.os.FlockMode.ExclusiveNonBlocking)?
         .Some(move file)
-    } catch { std.sys.IoError { kind, .. } => {
-        if kind is .WouldBlock { fail .Storage { cause: .Locked } }
-        fail .File { path, kind }
+    } catch { std.sys.IoError { kind, .. } => match kind {
+        .WouldBlock => fail .Storage { cause: .Locked }
+        .Denied => fail .File { path, kind }
+        _ => .None
     } }
 }
 
