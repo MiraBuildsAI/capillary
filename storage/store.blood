@@ -75,6 +75,7 @@ priv fn disk_has_room(dir: str) -> bool needs { std.sys.Fs } {
 /// Writes all of this or nothing.
 priv fn put_batch(mut g: Graph, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Error } {
     ready_to_write(mut g)?
+    if g.has_found { save_found(mut g)? }
     try { g.db[0].write_batch(batch)? } catch { e => fail write_error(mut g, e) }
     if g.config.durability == .Async { keep_unsaved(mut g, batch) }
 }
@@ -139,6 +140,7 @@ priv fn has_unsaved(g: Graph) -> bool {
 
 /// Waits until everything is on the disk, when some of it isn't.
 priv fn save_all(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    if g.has_found { save_found(mut g)? }
     if !has_unsaved(g) { return }
     ready_to_write(mut g)?
     // `kv` can't only wait. But a write that waits takes everything before it along, because all of that is in the same
@@ -154,17 +156,18 @@ priv fn save_all(mut g: Graph) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Waits until what was in the log when the graph was opened is on the disk too. A program that was killed while its last change
-/// waited can have left that where a power cut still takes it. Every later change that waits takes it along.
+/// waited can have left that where a power cut still takes it. The next change would come behind a hole then, and
+/// [[cut_log]] can't tell that from damage. So this comes before the first change.
+@cold
 priv fn save_found(mut g: Graph) needs { std.sys.Fs } fails { Error } {
-    let next = if g.db.is_empty() { g.next_record } else { g.db[0].stats().next_seq }
-    if g.config.durability == .Async || next != g.first_record || g.on_disk == next { return }
     ready_to_write(mut g)?
     try {
         let log = std.sys.Fs.open(g.db[0].active_wal_path(), .ReadWrite)?
         defer std.sys.Fs.close_quiet(move log)
         std.sys.Fs.sync(log, .Stable)?
     } catch { std.sys.IoError { .. } => fail .NotSaved { cause: .Io } }
-    g.on_disk = next
+    g.has_found = false
+    g.on_disk = g.first_record
 }
 
 /// Writes something after the last write that waited. Then nobody can think later that this one was never confirmed, and take

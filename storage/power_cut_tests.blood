@@ -142,3 +142,36 @@ test "waiting for the disk also counts for a change that another program was kil
     }
     assert seen > 0
 }
+
+/// Opens the graph and stops everything for good at this step of a change, or of only waiting when it has no bytes.
+priv fn stop_in_change(waits: bool, id: str, bytes: u64, at: u64) needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error } {
+    let g = Graph.open("/g", OpenOptions { wait_for_disk: waits })?
+    let _ = try std.sim.Disk.run(.Cut { at, before: false })
+    if bytes == 0 { let _ = (try g.sync()).is_ok() } else { let _ = (try g.apply(.Put(Node { id: id.clone(), labels: ["T"], props: [Prop { name: "p", value: .Text("y".repeat(bytes)) }] }))).is_ok() }
+    let _ = try std.sim.Disk.run(.Cut { at: 1, before: true })
+    g.close_quiet()
+}
+
+test "after a killed program, a power cut in the first change of the next one leaves a graph that opens" {
+    for (first_waits, waits) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (bytes, next_bytes) in [(100u64, 100u64), (90_000, 90_000), (3_000, 0)] {
+            for i in 0..80 {
+                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+                    {
+                        let g = Graph.open("/g")?
+                        defer g.close_quiet()
+                        g.put("a", "T")?
+                    }
+                    stop_in_change(first_waits, "b", bytes, 1 + i % 2)?
+                    // The first program is gone, but the power stays on.
+                    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                    stop_in_change(waits, "c", next_bytes, 1 + i / 2 % 2)?
+                    let _ = std.sim.Disk.run(.CutCrash { seed: i })?
+                    let g = Graph.open("/g")?
+                    defer g.close_quiet()
+                    assert g.node("a")?.is_some() && faults_in(mut g)? == ""
+                }
+            }
+        }
+    }
+}
