@@ -280,7 +280,36 @@ test "old versions make room before a change is refused" {
         let long = "x".repeat(2_000)
         g.transaction() { mut t => for i in 0..50 { t.apply(.Put(Node { id: "a", props: [Prop { name: "p", value: .Text("$i$long") }] }))? } }?
         assert g.node("a")? == .Some(Node { id: "a", props: [Prop { name: "p", value: .Text("49$long") }] })
-        assert faults_in(mut g)? == ""
+        // A record that came and went in the same transaction takes no room for long. Each of these texts has one.
+        g.transaction() { mut t => for i in 0..600 {
+            t.apply(.Put(Node { id: "n$i", labels: ["T"], props: [Prop { name: "p", value: .Text("$i$long") }] }))?
+            t.apply(.Remove { id: "n$i" })?
+        } }?
+        assert g.labelled("T")? == [] && faults_in(mut g)? == ""
+    }
+}
+
+test "records are only copied as long as a transaction goes on" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.put("a", "T")?
+        g.tidy()?
+        assert is_in_place(g)
+        for writes in [false, true] {
+            let ended = try {
+                g.transaction() { mut t =>
+                    if writes { t.put("b", "T")? }
+                    if is_in_place(t) { fail Error.OutOfNumbers { what: "it reads where the records are" } }
+                    if writes { fail Halt.Stop }
+                }?
+                true
+            } catch {
+                Halt.Stop => false
+                e => fail e
+            }
+            assert ended != writes && is_in_place(g)
+        }
     }
 }
 
@@ -312,13 +341,13 @@ test "some things can't be done inside a transaction" {
         g.put("a", "T")?
         g.transaction() { mut t =>
             t.put("b", "T")?
-            assert (try t.tidy()).err() is .Some(.InTransaction { .. })
-            assert (try t.sync()).err() is .Some(.InTransaction { .. })
-            assert (try t.back_up("/b")).err() is .Some(.InTransaction { .. })
-            assert (try t.check()).err() is .Some(.InTransaction { .. })
-            assert (try t.set_indexes(IndexOptions { without: ["p"] })).err() is .Some(.InTransaction { .. })
+            assert (try t.tidy()).err() == .Some(.InTransaction { what: "tidy" })
+            assert (try t.sync()).err() == .Some(.InTransaction { what: "sync" })
+            assert (try t.back_up("/b")).err() == .Some(.InTransaction { what: "back_up" })
+            assert (try t.check()).err() == .Some(.InTransaction { what: "check" })
+            assert (try t.set_indexes(IndexOptions { without: ["p"] })).err() == .Some(.InTransaction { what: "set_indexes" })
             assert (try t.load_json("/rows")).err() is .Some(LoadError { cause: .InTransaction { .. }, .. })
-            assert (try t.transaction() { mut again => again.put("c", "T")? }).err() is .Some(.InTransaction { .. })
+            assert (try t.transaction() { mut again => again.put("c", "T")? }).err() == .Some(.InTransaction { what: "another transaction" })
         }?
         assert g.labelled("T")? == ["a", "b"]
         assert faults_in(mut g)? == ""

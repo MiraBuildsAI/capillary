@@ -148,3 +148,32 @@ test "a number that was given out in an undone transaction is another node after
         }
     }
 }
+
+test "everything is back after an undone transaction that removed all of it" {
+    for (sizes, starts_again) in [(few_links(), false), (few_links(), true), (Sizes {}, false), (Sizes {}, true)] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let g = open_graph("/g", config_for(sizes, Opening {}), sizes)?
+            defer g.close_quiet()
+            for i in 0..12 { g.apply(.Put(Node { id: "n$i", labels: ["T"], props: [Prop { name: "p", value: .Int((i % 5).to_i64()) }] }))? }
+            for i in 0..12 { g.connect("n$i", "k${i % 3}", "n${i * 5 % 12}")? }
+            assert ask_about_label(mut g)?.0 == 12
+            let before = picture_of(mut g)?
+            let ended = try {
+                g.transaction() { mut t =>
+                    for i in 0..12 { t.apply(.Remove { id: "n$i" })? }
+                    assert t.ask(Query.everything())?.is_empty() && ask_about_label(mut t)?.0 == 0
+                    if starts_again { t.apply_all([.Put(Node { id: "n3", labels: ["U"] }), .Put(Node { id: "x" }), .Connect(Link { from: "x", kind: "other", to: "n3" })])? }
+                    fail Halt.Stop
+                }?
+                false
+            } catch {
+                Halt.Stop => true
+                e => fail e
+            }
+            assert ended && faults_in(mut g)? == ""
+            assert picture_of(mut g)? == before && ask_about_label(mut g)?.0 == 12
+            g.put("n12", "T")?
+            assert faults_in(mut g)? == "" && g.ask(Query.everything().labelled("T"))?.len() == 13
+        }
+    }
+}
