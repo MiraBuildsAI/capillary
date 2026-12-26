@@ -1,0 +1,1629 @@
+/// Repairs small graphs that have lost a few records, one test for each rule, and compares all that comes out of it.
+namespace capillary
+
+/// Something that happens to a graph. After each one its records go into a table of their own.
+priv enum Event {
+    Do(Vec<Change>)
+    Indexes(IndexOptions)
+    Tidy
+    /// The program is killed while it drops the index of this property, before or after all of that is gone.
+    Dropping(str)
+    Unfinished(str)
+}
+
+priv fn live_through(events: [Event], sizes: Sizes) -> Steps needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let (s, m) = (Steps {}, empty_model())
+    try { if std.sys.Fs.exists("/h")? { std.sys.Fs.remove_tree("/h")? } } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+    let g = open_sized("/h", sizes)?
+    defer g.close_quiet()
+    for event in events {
+        match event {
+            .Do(changes) => {
+                g.apply_all(changes)?
+                let _ = edit_model(mut m, changes)
+            }
+            .Indexes(options) => g.set_indexes(options)?
+            .Tidy => g.tidy()?
+            .Dropping(name) => drop_partly(mut g, name)?
+            .Unfinished(name) => {
+                drop_partly(mut g, name)?
+                let _ = clear_index(mut g, whole_index(PROPERTY, name).key.view_of())?
+            }
+        }
+        note_past(mut s.past, m)
+        s.past.options = g.indexes()
+        note_step(mut s, g)?
+    }
+    s
+}
+
+/// Only the first step of dropping the index of a property.
+priv fn drop_partly(mut g: Graph, name: str) needs { std.sys.Fs } fails { Error } {
+    let options = g.indexes()
+    options.without.push(name.clone())
+    let _ = put_options(mut g, options, [whole_index(PROPERTY, name).key.view_of().to_vec()])?
+}
+
+/// The key of a record in words: its tag, and the names and numbers that say what it's about.
+priv fn key_words(key: [u8]) -> str {
+    let tag = std.text.from_utf8_lossy(key[..1])
+    let names = std.text.from_utf8_lossy(key[1..]).split("\0")
+    let places: [u64] = if key[0] == 'g' || key[0] == 'j' { [2, 6] } else { [1, 5, 9] }
+    let numbers = [std.bytes.load_u32_be(key, at) for at in places if at + 4 <= key.len]
+    match key[0] {
+        'b' | 'n' | 'r' | 'e' | 'h' => "$tag ${numbers[0]}"
+        'o' | 'i' | 'O' | 'I' => "$tag ${numbers[0]} ${numbers[1]}"
+        'y' => "y ${numbers[0]} ${numbers[1]} ${numbers[2]}"
+        'g' => "g ${key[1]} ${numbers[0]} ${numbers[1]}"
+        // A piece of a list is called by the node that its last link leads to.
+        'j' => "j ${key[1]} ${numbers[0]} ${numbers[1]} ${if key[10] == 255 { "end" } else { "${std.bytes.load_u32_be(key, 10)}" }}"
+        'k' => "k ${names[0]}"
+        'm' | 'M' => "$tag ${names[0]} ${names[1]}"
+        'l' | 'p' | 'x' | 'L' | 'P' => if key.len < names[0].len() + 6 { "$tag ${names[0]}" } else { "$tag ${names[0]} ${std.bytes.load_u32_be(key, key.len - 4)}" }
+        _ => tag
+    }
+}
+
+priv fn prop_words(props: [Prop]) -> str { std.text.join([" ${p.name}=${value_words(p.value)}" for p in props], "") }
+
+priv fn value_words(v: Value) -> str {
+    match v {
+        .Text(text) => if text.len() > 200 { "${text.len()} letters" } else { text.clone() }
+        .Int(i) => "$i"
+        _ => std.text.show(v)
+    }
+}
+
+/// Repairs a graph with this past of which some versions of records can't be read. Those in `lost` are like `n 1` for all
+/// versions of the record with that key, or like `n 1 @2` for the one from step 2. With `no` before that, nobody ever wrote it. It can
+/// also be `the list of files`.
+///
+/// Returns what is in the new graph and wasn't in the old one last, what isn't there anymore, and the report. When everything is
+/// back and nobody has to know anything, that's nothing.
+priv fn repair_without(s: Steps, lost: str, sizes: Sizes) -> Vec<str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let names = [name.clone() for name in lost.split(", ") if !name.is_empty() && name != "the list of files"]
+    let has_no_list = lost.contains("the list of files")
+    let (wrong, unwritten): (Set<Version>, Set<Version>) = (Set.new(), Set.new())
+    let found: Set<str> = Set.new()
+    for v in versions_of(s) {
+        let key = key_words(v.key)
+        for name in [key.clone(), "$key @${v.step}"] {
+            if names.contains(name) {
+                let _ = wrong.insert(v.clone())
+                let _ = found.insert(name.clone())
+            }
+            if names.contains("no $name") {
+                let _ = unwritten.insert(v.clone())
+                let _ = found.insert("no $name")
+            }
+        }
+    }
+    for name in names { if !found.contains(name) { return ["there's no $name, only ${std.text.join(["${key_words(v.key)} @${v.step}" for v in versions_of(s)], ", ")}"] } }
+    start_again(Map.new())?
+    leave_steps(s, sizes, wrong, unwritten)?
+    if has_no_list { try { for start in ["CURRENT", "MANIFEST-"] { for name in names_like("/g", start)? { std.sys.Fs.remove("/g/$name")? } } } catch { std.sys.IoError { path, kind } => fail .File { path, kind } } }
+    let done = try repair_with("/g", "/new", RepairOptions {}, sizes)
+    if done == .Err(damaged("every node")) { return ["nothing is left"] }
+    let r = done?
+    let g = open_sized("/new", sizes)?
+    defer g.close_quiet()
+    let broken = faults_in(mut g)?
+    if !broken.is_empty() { return [broken] }
+    let now = empty_model()
+    each_node(mut g) { n => now.nodes.insert(n.id.clone(), n.clone()); .Ok(()) }?
+    each_link(mut g) { l => now.links.push(l.clone()); .Ok(()) }?
+    let (before, after) = (model_words(s.past.last), model_words(now))
+    let lines = ["- $line" for line in before if !after.contains(line)]
+    for line in after { if !before.contains(line) { lines.push("+ $line") } }
+    if r.nodes_before != .Some(s.past.last.nodes.len()) { lines.push("nodes before: ${number_words(r.nodes_before)}") }
+    if r.links_before != .Some(s.past.last.links.len()) { lines.push("links before: ${number_words(r.links_before)}") }
+    push_notes(mut lines, "lost", r.lost)
+    push_notes(mut lines, "back", r.back)
+    push_notes(mut lines, "unsure", r.unsure)
+    lines
+}
+
+priv fn number_words(n: Option<u64>) -> str { if n is .Some(known) { "$known" } else { "unknown" } }
+
+/// Everything in a graph, one thing in each line.
+priv fn model_words(m: Model) -> Vec<str> {
+    let lines = ["${n.id} ${std.text.join(n.labels, " ")}${prop_words(n.props)}" for n in m.nodes.values_view()]
+    for l in m.links { lines.push("${link_words(l.from, l.kind, l.to, l.number)}${prop_words(l.props)}") }
+    lines.sort()
+    lines
+}
+
+priv fn link_words(from: str, kind: str, to: str, number: u64) -> str { "$from-$kind-$to${if number > 0 { "/$number" } else { "" }}" }
+
+/// Adds a line for each sentence, with all that it's said about.
+priv fn push_notes(mut lines: Vec<str>, name: str, faults: [Fault]) {
+    let said: Map<str, Vec<str>> = Map.new()
+    for f in faults {
+        let i = said.ensure_default(f.what.clone())
+        said.push_at(i, match f.about {
+            .Node { id } => id.clone()
+            .Link { from, kind, to, number } => link_words(from, kind, to, number)
+            .Kind { name: kind } => kind.clone()
+            _ => "graph"
+        })
+    }
+    said.for_each { what, who => lines.push("$name: ${std.text.join(who, " ")}: $what") }
+}
+
+/// So small that most things have a record of their own at some time. When one of eight nodes changes, that gets a record of
+/// its own, and when two of them do, there's a new block.
+priv fn exact_sizes() -> Sizes {
+    let sizes = small_sizes()
+    sizes.block_bytes = 1000
+    sizes
+}
+
+priv fn put_person(id: str, props: Vec<Prop>) -> Change { .Put(Node { id: id.clone(), labels: ["T"], props: props.clone() }) }
+priv fn a_number(name: str, value: i64) -> Prop { Prop { name: name.clone(), value: .Int(value) } }
+priv fn a_text(name: str, value: str) -> Prop { Prop { name: name.clone(), value: .Text(value.clone()) } }
+
+/// The people from `a` to `h`, who fill a page.
+priv fn eight_people() -> Event { .Do([put_person(id, [a_number("p", 1), a_text("w", id)]) for id in ["a", "b", "c", "d", "e", "f", "g", "h"]]) }
+
+/// The same, but changes to an index wait in records of their own.
+priv fn waiting_sizes() -> Sizes {
+    let sizes = exact_sizes()
+    sizes.small_index = 0
+    sizes.index_waits = 100
+    sizes
+}
+
+priv fn tie(from: str, to: str, since: i64) -> Change { .Connect(Link { from: from.clone(), kind: "k", to: to.clone(), props: [a_number("since", since)], number: 0 }) }
+priv fn untie(from: str, to: str) -> Change { .Disconnect { from: from.clone(), kind: "k", to: to.clone(), number: 0 } }
+
+priv fn like(from: str, to: str) -> Change { .Connect(Link { from: from.clone(), kind: "likes", to: to.clone(), props: [], number: 0 }) }
+priv fn tie_texts(from: str, to: str, texts: Vec<str>) -> Change { .Connect(Link { from: from.clone(), kind: "k", to: to.clone(), props: [a_text("n$i", texts[i]) for i in 0..texts.len()], number: 0 }) }
+
+/// Links from `a` to each of these.
+priv fn ties(to: [str], since: i64) -> Event { .Do([tie("a", id, since) for id in to]) }
+
+/// Pages of nodes are cut into parts when they get longer.
+priv fn cut_sizes() -> Sizes {
+    let sizes = small_sizes()
+    sizes.long_value = 256
+    sizes.big_node = 1000
+    sizes.block_bytes = 300
+    sizes.back = 1
+    sizes
+}
+
+/// Pages of lists are cut into parts when they get longer.
+priv fn row_sizes() -> Sizes {
+    let sizes = exact_sizes()
+    sizes.list_bytes = 100
+    sizes.long_list = 200
+    sizes
+}
+
+/// A piece of a long list that gets small goes into the next one.
+priv fn piece_sizes() -> Sizes {
+    let sizes = exact_sizes()
+    sizes.piece = 8
+    sizes.piece_bytes = 1000
+    sizes
+}
+
+priv fn letters() -> Vec<str> { "a b c d e f g h i j k l m n o p q r s t u".split(" ") }
+
+priv fn long_ones(ids: [str], n: u64) -> Event { .Do([put_person(id, [a_text("w", id.repeat(n))]) for id in ids]) }
+
+test "the newest version of a node that can be read counts, and the indexes know the rest" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("a", [a_number("p", 2)])])
+            .Do([put_person("a", [a_number("p", 3)])])
+            .Do([put_person("a", [a_number("p", 4)]), put_person("b", []), put_person("c", [])])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "b 1 @0, n 1 @1", sizes)? == []
+        assert repair_without(s, "b 1 @3", sizes)? == [
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a b c: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: d e f g h: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1 @3, n 1 @3", sizes)? == [
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a b c: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: d e f g h: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1 @3, p p @3", sizes)? == [
+            "- a T p=4"
+            "- b T"
+            "- c T"
+            "+ a T p=3"
+            "+ b T p=1"
+            "+ c T p=1"
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a b c: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: d e f g h: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1 @3, p w", sizes)? == [
+            "- a T p=4"
+            "- b T"
+            "- c T"
+            "+ a T p=4 w=a"
+            "+ b T w=b"
+            "+ c T w=c"
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a b c: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: d e f g h: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1", sizes)? == [
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "b 1, p p", sizes)? == [
+            "- a T p=4"
+            "- d T p=1 w=d"
+            "- e T p=1 w=e"
+            "- f T p=1 w=f"
+            "- g T p=1 w=g"
+            "- h T p=1 w=h"
+            "+ a T"
+            "+ d T w=d"
+            "+ e T w=e"
+            "+ f T w=f"
+            "+ g T w=g"
+            "+ h T w=h"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+        ]
+        assert repair_without(s, "b 1, h 1", sizes)? == [
+            "- a T p=4"
+            "- c T"
+            "- d T p=1 w=d"
+            "- e T p=1 w=e"
+            "- f T p=1 w=f"
+            "- g T p=1 w=g"
+            "- h T p=1 w=h"
+            "lost: graph: 7 nodes are missing, and nobody knows which ones."
+            "lost: b: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+        ]
+        assert repair_without(s, "b 1, h 0, h 1, h 2", sizes)? == ["nothing is left"]
+    }
+}
+
+test "a node that has a record of its own is in no block that is newer" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("a", [a_number("p", 2)])])
+            .Do([put_person("a", [a_number("p", 4)]), put_person("b", []), put_person("c", [])])
+        ], sizes)?
+        // Somebody forgot to remove it. While all files are known, it counts like in the graph itself.
+        assert repair_without(s, "no n 1 @2", sizes)? == [
+            "- a T p=4"
+            "+ a T p=2"
+        ]
+        // It's from a table that doesn't belong to the graph anymore.
+        assert repair_without(s, "no n 1 @2, the list of files", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+        ]
+    }
+}
+
+test "nodes that were removed stay away" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([.Remove { id: "a" }])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "e 0", sizes)? == []
+        assert repair_without(s, "e 0, c", sizes)? == [
+            "+ a T p=1 w=a"
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+            "unsure: a: It may have been removed."
+        ]
+        assert repair_without(s, "e 0, h 1", sizes)? == [
+            "+ a T p=1 w=a"
+            "lost: graph: Up to 6 nodes may be missing, and nobody knows which ones."
+            "unsure: a c d e f g h: It may have been removed."
+        ]
+        assert repair_without(s, "e 0, h 1 @1", sizes)? == [
+            "+ a T p=1 w=a"
+            "lost: graph: Up to 6 nodes may be missing, and nobody knows which ones."
+            "unsure: a c d e f g h: It may have been removed."
+        ]
+        assert repair_without(s, "e 0, h 1, c", sizes)? == [
+            "+ a T p=1 w=a"
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+            "unsure: a c d e f g h: It may have been removed."
+        ]
+        assert repair_without(s, "no e 0, the list of files", sizes)? == [
+            "+ a T p=1 w=a"
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: a: It may have been removed."
+        ]
+    }
+}
+
+test "a node that only an old list of ids knows" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([.Remove { id: "a" }])
+            .Do([put_person("a", [])])
+        ], sizes)?
+        assert repair_without(s, "b 1, e 0", sizes)? == [
+            "lost: b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "b 1, e 0, c", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "lost: b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+            "unsure: b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "b 1, no h 1 @1", sizes)? == [
+            "lost: b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+    }
+}
+
+test "an id that only an old list has" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([.Remove { id: id.clone() } for id in ["a", "b", "c", "d", "e", "f", "g", "h"]])
+            .Do([put_person("a", []), put_person("x", [])])
+        ], sizes)?
+        assert repair_without(s, "b 1, e 0", sizes)? == []
+        // Somebody forgot to remove two of the old lists.
+        assert repair_without(s, "no h 1 @1, no h 2 @1, b 1, e 0", sizes)? == []
+        assert repair_without(s, "no h 1 @1, no h 2 @1, b 1, e 0, the list of files", sizes)? == [
+            "+ b "
+            "+ c "
+            "+ d "
+            "+ e "
+            "+ f "
+            "+ g "
+            "+ h "
+            "nodes before: unknown"
+            "links before: unknown"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: There was another node with this id that isn't sure. It was left out."
+        ]
+        assert repair_without(s, "no h 1 @1, no h 2 @1, no b 1 @1, e 0, the list of files", sizes)? == [
+            "- a T"
+            "+ a T p=1 w=a"
+            "+ b T p=1 w=b"
+            "+ c T p=1 w=c"
+            "+ d T p=1 w=d"
+            "+ e T p=1 w=e"
+            "+ f T p=1 w=f"
+            "+ g T p=1 w=g"
+            "+ h T p=1 w=h"
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: a: There was another node with this id that isn't sure. It was left out."
+        ]
+    }
+}
+
+test "a node that was removed and made again is there once" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([.Remove { id: "a" }])
+            .Do([put_person("a", [])])
+        ], sizes)?
+        assert repair_without(s, "e 0", sizes)? == []
+        assert repair_without(s, "e 0, c", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "e 0, h 1", sizes)? == [
+            "lost: graph: Up to 7 nodes may be missing, and nobody knows which ones."
+            "unsure: a c d e f g h: It may have been removed."
+            "unsure: a: There was another node with this id that isn't sure. It was left out."
+        ]
+        assert repair_without(s, "no e 0", sizes)? == [
+            "- a T"
+            "+ a T p=1 w=a"
+            "unsure: a: There was another node with this id that isn't sure. It was left out."
+        ]
+        assert repair_without(s, "e 0, h 1, b 9", sizes)? == [
+            "- a T"
+            "+ a T p=1 w=a"
+            "lost: graph: Up to 7 nodes may be missing, and nobody knows which ones."
+            "unsure: a c d e f g h: It may have been removed."
+        ]
+    }
+}
+
+test "without the counters the highest number is in what is left" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+        ], sizes)?
+        assert repair_without(s, "c", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "c, b 9", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "lost: i j: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "c, h 0, h 1, h 2, h 3", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "c, b 9, h 0, h 1, h 2, h 3", sizes)? == [
+            "- i T"
+            "- j T"
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "c, b 1, h 0, h 1, h 2, h 3", sizes)? == [
+            "- a T p=1 w=a"
+            "- b T p=1 w=b"
+            "- c T p=1 w=c"
+            "- d T p=1 w=d"
+            "- e T p=1 w=e"
+            "- f T p=1 w=f"
+            "- g T p=1 w=g"
+            "- h T p=1 w=h"
+            "nodes before: unknown"
+            "links before: unknown"
+            "lost: graph: 8 nodes are missing, and nobody knows which ones."
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+    }
+}
+
+test "pages that are cut in another way" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = cut_sizes()
+        let s = live_through([
+            long_ones(["a", "b", "c", "d", "e", "f", "g", "h"], 30)
+            long_ones(["a", "b", "c", "d"], 31)
+            long_ones(["a", "b", "c", "d", "e", "f", "g", "h"], 90)
+        ], sizes)?
+        assert repair_without(s, "e 0", sizes)? == []
+        assert repair_without(s, "e 0 @2", sizes)? == []
+        assert repair_without(s, "b 5 @2, b 7 @2", sizes)? == [
+            "lost: g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: e f: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "e 0, b 5 @2, b 7 @2", sizes)? == [
+            "unsure: a b c d: It may have changed after the version that can be read."
+            "unsure: e f g h: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+    }
+}
+
+test "all parts of a page are written together" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = cut_sizes()
+        let s = live_through([
+            long_ones(["a", "b", "c", "d", "e", "f", "g", "h"], 30)
+            long_ones(["a", "b", "c", "d"], 31)
+        ], sizes)?
+        assert repair_without(s, "e 0", sizes)? == []
+        assert repair_without(s, "b 1 @1, e 0", sizes)? == [
+            "unsure: a b c d: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "b 1 @1", sizes)? == [
+            "unsure: a b c d: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+    }
+}
+
+test "without an index for a property its last value is gone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Indexes(IndexOptions { without: ["w"] })
+            .Indexes(IndexOptions { without: ["p", "w"] })
+            .Do([put_person("a", [a_number("p", 3)])])
+        ], sizes)?
+        assert repair_without(s, "s", sizes)? == [
+            "lost: graph: It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that."
+        ]
+        assert repair_without(s, "s @2", sizes)? == [
+            "unsure: graph: Which properties have an index may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "n 1", sizes)? == [
+            "- a T p=3"
+            "+ a T p=1 w=a"
+            "unsure: a: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "n 1, s", sizes)? == [
+            "- a T p=3"
+            "+ a T p=1 w=a"
+            "lost: graph: It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that."
+            "unsure: a: It may have changed after the version that can be read."
+        ]
+        // The index of `p` is empty, but when it still counted can't be read.
+        assert repair_without(s, "n 1, s @2", sizes)? == [
+            "- a T p=3"
+            "+ a T p=1 w=a"
+            "unsure: graph: Which properties have an index may have changed after the version that can be read."
+            "unsure: a: It may have changed after the version that can be read."
+        ]
+    }
+}
+
+test "an index that isn't finished doesn't say what is gone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Unfinished("p")
+            .Do([put_person("a", [])])
+        ], sizes)?
+        assert repair_without(s, "n 1", sizes)? == [
+            "- a T"
+            "+ a T p=1"
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+    }
+}
+
+test "an index that isn't finished isn't up to date" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Dropping("p")
+            .Do([put_person("a", [a_number("p", 2), a_text("w", "z")])])
+        ], sizes)?
+        assert repair_without(s, "n 1", sizes)? == [
+            "- a T p=2 w=z"
+            "+ a T p=1 w=z"
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1, b 1", sizes)? == [
+            "- a T p=2 w=z"
+            "+ a T p=1 w=z"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+            "unsure: a b c d e f g h: What is back from the indexes may have changed after that."
+        ]
+        assert repair_without(s, "n 1, b 1, s", sizes)? == [
+            "- a T p=2 w=z"
+            "+ a T p=1 w=z"
+            "lost: graph: It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that."
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+            "unsure: a b c d e f g h: What is back from the indexes may have changed after that."
+        ]
+    }
+}
+
+test "a long value that can't be read is back from the index" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            .Do([put_person("a", [a_text("q", "a text that is long"), a_text("p", "another long one")]), put_person("b", [a_number("o", 1), a_text("q", "a text that is long"), a_text("r", "a third long text"), a_number("t", 1), a_text("s", "and the fourth of them")])])
+            .Do([put_person("a", [a_text("q", "a text that is longer"), a_text("p", "another big one.")])])
+        ], sizes)?
+        assert repair_without(s, "x q 1", sizes)? == ["back: a: Its property \"q\" is back from the index."]
+        // The older one has another length.
+        assert repair_without(s, "x q 1 @1", sizes)? == ["back: a: Its property \"q\" is back from the index."]
+        // The older one has the same length, so it could be that one.
+        assert repair_without(s, "x p 1 @1", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "x p 1 @1, p p @1", sizes)? == [
+            "- a T q=a text that is longer p=another big one."
+            "+ a T q=a text that is longer p=another long one"
+            "unsure: a: It may have changed after the version that can be read."
+        ]
+        // It has the right length, but there may be a newer one with that.
+        assert repair_without(s, "x p 1, p p @1", sizes)? == [
+            "- a T q=a text that is longer p=another big one."
+            "+ a T q=a text that is longer p=another long one"
+            "back: a: Its property \"p\" is back from the index."
+            "unsure: a: What is back from the indexes may have changed after that."
+        ]
+        assert repair_without(s, "x r 2, x s 2", sizes)? == [
+            "back: b: Its property \"r\" is back from the index."
+            "back: b: Its property \"s\" is back from the index."
+        ]
+        assert repair_without(s, "x q 2, x r 2, p q", sizes)? == [
+            "- b T o=1 q=a text that is long r=a third long text t=1 s=and the fourth of them"
+            "+ b T o=1 r=a third long text t=1 s=and the fourth of them"
+            "lost: b: Its property \"q\" can't be read."
+            "back: b: Its property \"r\" is back from the index."
+        ]
+        assert repair_without(s, "b 1", sizes)? == [
+            "- a T q=a text that is longer p=another big one."
+            "- b T o=1 q=a text that is long r=a third long text t=1 s=and the fourth of them"
+            "+ a T p=another big one. q=a text that is longer"
+            "+ b T o=1 q=a text that is long r=a third long text s=and the fourth of them t=1"
+            "lost: a b: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: b: A number in its property \"o\" may have been a decimal one."
+            "unsure: b: A number in its property \"t\" may have been a decimal one."
+        ]
+        // The index has a newer one, which can have any length.
+        assert repair_without(s, "b 1 @1, x q 1", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: b: It may have changed after the version that can be read."
+        ]
+    }
+}
+
+test "a big node has a record of its own, and the block still has its id" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            .Do([put_person("a", [a_number("p", 1), a_text("q", "one"), a_text("r", "two"), a_text("s", "three"), a_text("t", "four"), a_text("u", "five"), a_text("v", "six")]), put_person("b", [])])
+            .Do([put_person("a", [a_number("p", 2), a_text("q", "one"), a_text("r", "two"), a_text("s", "three"), a_text("t", "four"), a_text("u", "five"), a_text("v", "seven")])])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "r 1 @1", sizes)? == [
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "r 1", sizes)? == [
+            "lost: a: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "no r 1", sizes)? == [
+            "lost: a: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "r 1, p p @1, p v @1", sizes)? == [
+            "- a T p=2 q=one r=two s=three t=four u=five v=seven"
+            "+ a T p=1 q=one r=two s=three t=four u=five v=six"
+            "lost: a: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: What is back from the indexes may have changed after that."
+        ]
+        assert repair_without(s, "r 1, h 0", sizes)? == [
+            "lost: a: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "r 1, b 1", sizes)? == [
+            "lost: a b: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+        ]
+    }
+}
+
+test "a node that would be too big with what the indexes know" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("a", [a_text("q", "x".repeat(4_194_250)), a_number("w", 1)])])
+            .Do([put_person("a", [a_text("r", "a text"), a_text("s", "another text"), a_text("t", "and a third one"), a_text("u", "and one more, that is longer")])])
+        ], sizes)?
+        assert repair_without(s, "n 1 @2", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @2, p q @2", sizes)? == [
+            "- a T r=a text s=another text t=and a third one u=and one more, that is longer"
+            "+ a T q=4194250 letters w=1"
+            "unsure: a: It may have changed after the version that can be read."
+        ]
+    }
+}
+
+test "labels of an older version, and what their indexes say" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            .Do([.Put(Node { id: "a", labels: ["T", "U"], props: [] }), .Put(Node { id: "b", labels: ["T"], props: [] })])
+            .Do([.Put(Node { id: "a", labels: ["U", "V"], props: [] })])
+            .Do([.Put(Node { id: "a", labels: ["V", "W"], props: [] })])
+        ], sizes)?
+        assert repair_without(s, "b 1 @2", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: b: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1 @2, l T", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: b: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1 @2, l W, l U @2", sizes)? == [
+            "- a V W"
+            "+ a U V"
+            "unsure: a b: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1 @2, b 1 @1", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: b: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1 @2, b 1 @1, l U", sizes)? == [
+            "- a V W"
+            "+ a U V W"
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: b: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1", sizes)? == [
+            "lost: a b: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+        ]
+        assert repair_without(s, "b 1, l U @2", sizes)? == [
+            "- a V W"
+            "+ a U V W"
+            "lost: a b: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: What is back from the indexes may have changed after that."
+        ]
+    }
+}
+
+test "changes that wait for an index say what a node had last" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = waiting_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("a", [a_number("p", 3)])])
+            .Do([put_person("a", [a_number("p", 2)])])
+            .Do([put_person("a", [a_number("p", 0)])])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "n 1", sizes)? == [
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1, b 1", sizes)? == [
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "n 1, b 1, p p", sizes)? == [
+            "- b T p=1 w=b"
+            "- c T p=1 w=c"
+            "- d T p=1 w=d"
+            "- e T p=1 w=e"
+            "- f T p=1 w=f"
+            "- g T p=1 w=g"
+            "- h T p=1 w=h"
+            "+ b T w=b"
+            "+ c T w=c"
+            "+ d T w=d"
+            "+ e T w=e"
+            "+ f T w=f"
+            "+ g T w=g"
+            "+ h T w=h"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "n 1, P p 1 @3", sizes)? == [
+            "- a T p=0"
+            "+ a T p=2"
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1, P p 1 @3, P p 1 @2", sizes)? == [
+            "- a T p=0"
+            "+ a T p=3"
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1, b 1, P p 1 @3", sizes)? == [
+            "- a T p=0"
+            "+ a T p=2"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: What is back from the indexes may have changed after that."
+        ]
+        assert repair_without(s, "n 1, P p 1", sizes)? == [
+            "- a T p=0"
+            "+ a T p=1"
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1, b 1, P p 1", sizes)? == [
+            "- a T p=0"
+            "+ a T p=1"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: What is back from the indexes may have changed after that."
+        ]
+    }
+}
+
+test "what an index knows about an older version doesn't count" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = waiting_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("a", [a_number("p", 2)])])
+            .Do([put_person("a", [])])
+            .Do([put_person("a", [a_number("p", 4)])])
+            .Do([put_person("a", [a_number("p", 4), a_text("w", "z")])])
+        ], sizes)?
+        assert repair_without(s, "n 1 @4", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @4, P p 1 @3", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @4, n 1 @3, P p 1 @2", sizes)? == [
+            "unsure: a: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @4, P p 1 @3, P p 1 @2", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @4, P p 1", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @4, n 1 @3, P p 1 @3, P p 1 @2", sizes)? == [
+            "- a T p=4 w=z"
+            "+ a T w=z"
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+    }
+}
+
+test "labels that a node lost or got again, and what waits for their indexes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = waiting_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([.Put(Node { id: "a", labels: ["U"], props: [] })])
+            .Do([.Put(Node { id: "a", labels: ["T"], props: [] })])
+            .Do([.Put(Node { id: "a", labels: ["T"], props: [a_text("w", "z")] })])
+        ], sizes)?
+        assert repair_without(s, "n 1 @3", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        // It got `T` again, and the index only has the time before that.
+        assert repair_without(s, "n 1 @3, L T 1 @2", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @3, L T 1", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        // It lost `U` again.
+        assert repair_without(s, "n 1 @3, l U @2", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @3, n 1 @2", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @3, n 1 @2, L T 1 @2", sizes)? == [
+            "- a T w=z"
+            "+ a  w=z"
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+    }
+}
+
+test "a label that only waits for its index" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = waiting_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([.Put(Node { id: "b", labels: ["U"], props: [] })])
+            .Do([.Put(Node { id: "a", labels: ["U"], props: [] })])
+            .Do([.Put(Node { id: "a", labels: ["U"], props: [a_text("w", "z")] })])
+        ], sizes)?
+        assert repair_without(s, "n 1 @3", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @3, L U 1", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1 @3, b 1 @2", sizes)? == [
+            "unsure: a b: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: c d e f g h: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "n 1 @3, b 1 @2, L U 1", sizes)? == [
+            "- a U w=z"
+            "+ a  w=z"
+            "unsure: a b: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: c d e f g h: It may have changed after the version that can be read."
+        ]
+    }
+}
+
+test "an index over two properties knows both" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = waiting_sizes()
+        let s = live_through([
+            eight_people()
+            .Indexes(IndexOptions { without: ["p", "w"], pairs: [("p", "w")] })
+            .Do([put_person("a", [a_number("p", 1), a_text("w", "z")])])
+            .Do([put_person("a", [a_number("p", 1), a_text("w", "y")])])
+            .Do([put_person("b", [a_number("p", 5)]), put_person("c", [a_text("w", "c")])])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "b 1", sizes)? == [
+            "- c T w=c"
+            "+ c T"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "b 1 @4", sizes)? == [
+            "- b T p=5"
+            "- c T w=c"
+            "+ b T p=5 w=b"
+            "+ c T p=1 w=c"
+            "unsure: a b: Only an older version of it can be read. What the indexes know about later changes is in it too."
+            "unsure: b: A number in its property \"p\" may have been a decimal one."
+            "unsure: c d e f g h: It may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "b 1, m p w", sizes)? == [
+            "- c T w=c"
+            "- d T p=1 w=d"
+            "- e T p=1 w=e"
+            "- f T p=1 w=f"
+            "- g T p=1 w=g"
+            "- h T p=1 w=h"
+            "+ c T"
+            "+ d T"
+            "+ e T"
+            "+ f T"
+            "+ g T"
+            "+ h T"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "b 1, M p w @4", sizes)? == [
+            "- b T p=5"
+            "- c T w=c"
+            "+ b T p=1 w=b"
+            "+ c T p=1 w=c"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+            "unsure: b c: What is back from the indexes may have changed after that."
+        ]
+        assert repair_without(s, "b 1, M p w @4, M p w @3", sizes)? == [
+            "- a T p=1 w=y"
+            "- b T p=5"
+            "- c T w=c"
+            "+ a T p=1 w=z"
+            "+ b T p=1 w=b"
+            "+ c T p=1 w=c"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+            "unsure: a b c: What is back from the indexes may have changed after that."
+        ]
+    }
+}
+
+test "an index over two properties can be newer than the one over one of them" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Indexes(IndexOptions { pairs: [("p", "w")] })
+            .Do([put_person("a", [a_number("p", 2), a_text("w", "z")])])
+            .Do([put_person("a", [a_number("p", 1), a_text("w", "z")])])
+        ], sizes)?
+        assert repair_without(s, "n 1", sizes)? == [
+            "unsure: a: Only an older version of it can be read. What the indexes know about later changes is in it too."
+        ]
+        assert repair_without(s, "n 1, b 1", sizes)? == [
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "n 1, b 1, p p", sizes)? == [
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "n 1, b 1, p p @3", sizes)? == [
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "n 1, b 1, p p @3, p w @2", sizes)? == [
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "n 1, b 1, M p w @3", sizes)? == [
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+        ]
+        assert repair_without(s, "n 1, b 1, M p w @3, p p @3", sizes)? == [
+            "- a T p=1 w=z"
+            "+ a T p=2 w=z"
+            "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
+            "unsure: a: What is back from the indexes may have changed after that."
+        ]
+    }
+}
+
+test "one of the two copies of a link is enough" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie("a", "b", 1), tie("a", "c", 1), tie("b", "c", 1), tie("d", "e", 1)])
+            .Do([tie("a", "b", 2)])
+            .Do([untie("a", "c")])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "O 1 1", sizes)? == ["back: a-k-b: One of its two copies is older, so the other one counts."]
+        assert repair_without(s, "I 1 2", sizes)? == []
+        assert repair_without(s, "O 1 1, I 1 2", sizes)? == [
+            "lost: k: One link of this kind may be missing."
+            "unsure: a-k-b: It may have changed or been removed after the version that can be read."
+        ]
+        assert repair_without(s, "O 1 1 @2, I 1 2 @2", sizes)? == []
+        assert repair_without(s, "o 1 1", sizes)? == ["back: b-k-c d-k-e: Only one of its two copies can be read."]
+        assert repair_without(s, "i 1 1", sizes)? == ["back: a-k-b b-k-c d-k-e: Only one of its two copies can be read."]
+        assert repair_without(s, "o 1 1, O 1 1", sizes)? == ["back: a-k-b b-k-c d-k-e: Only one of its two copies can be read."]
+        assert repair_without(s, "i 1 1, I 1 2", sizes)? == ["back: a-k-b b-k-c d-k-e: Only one of its two copies can be read."]
+        assert repair_without(s, "o 1 1, O 1 1, i 1 1, I 1 2", sizes)? == [
+            "- a-k-b since=2"
+            "- b-k-c since=1"
+            "- d-k-e since=1"
+            "lost: k: 3 links of this kind are missing."
+        ]
+        assert repair_without(s, "g 0 1 0", sizes)? == []
+        assert repair_without(s, "g 0 1 0, g 1 1 0", sizes)? == []
+        assert repair_without(s, "g 0 1 0, o 1 1", sizes)? == ["back: b-k-c d-k-e: Only one of its two copies can be read."]
+        assert repair_without(s, "k k", sizes)? == [
+            "- a-k-b since=2"
+            "- b-k-c since=1"
+            "- d-k-e since=1"
+            "+ a-unknown kind 1-b since=2"
+            "+ b-unknown kind 1-c since=1"
+            "+ d-unknown kind 1-e since=1"
+            "links before: unknown"
+            "lost: unknown kind 1: The name of this kind of link can't be read, so this one is made up. It stands for 3 links."
+            "unsure: graph: It can't be read which kinds of link there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "k k @1", sizes)? == []
+        assert repair_without(s, "c, k k @1", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "k k @3", sizes)? == [
+            "links before: unknown"
+            "unsure: k: It can't be read how many links of this kind there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "c, k k", sizes)? == [
+            "- a-k-b since=2"
+            "- b-k-c since=1"
+            "- d-k-e since=1"
+            "+ a-unknown kind 1-b since=2"
+            "+ b-unknown kind 1-c since=1"
+            "+ d-unknown kind 1-e since=1"
+            "nodes before: unknown"
+            "links before: unknown"
+            "lost: unknown kind 1: The name of this kind of link can't be read, so this one is made up. It stands for 3 links."
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+            "unsure: graph: It can't be read which kinds of link there were, so more of them may be missing."
+        ]
+        assert repair_without(s, "c", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "unsure: graph: It can't be read how many nodes and links there were, so more of them may be missing."
+        ]
+    }
+}
+
+test "a link that one end doesn't have anymore was removed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie("a", "b", 1), tie("a", "c", 1), tie("a", "d", 1), tie("e", "f", 1)])
+            .Do([untie("a", "c")])
+            .Do([tie("a", "d", 2)])
+        ], sizes)?
+        assert repair_without(s, "I 1 3", sizes)? == []
+        assert repair_without(s, "O 1 1", sizes)? == ["back: a-k-d: One of its two copies is older, so the other one counts."]
+        assert repair_without(s, "O 1 1, I 1 3", sizes)? == [
+            "lost: a-k-c: Only the older one of its two copies has it, so it was left out."
+            "back: a-k-d: One of its two copies is older, so the other one counts."
+        ]
+        assert repair_without(s, "O 1 1 @3, I 1 3", sizes)? == ["back: a-k-d: One of its two copies is older, so the other one counts."]
+        assert repair_without(s, "i 1 1, I 1 3", sizes)? == ["back: a-k-b a-k-d e-k-f: Only one of its two copies can be read."]
+    }
+}
+
+test "a list that shares a row with others again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie("a", "b", 1), tie("b", "c", 1), tie("c", "d", 1), tie("d", "e", 1)])
+            .Do([tie("a", "b", 2)])
+            .Do([tie("a", "b", 3), tie("b", "c", 3), tie("c", "d", 3), tie("d", "e", 3)])
+        ], sizes)?
+        assert repair_without(s, "g 0 1 0", sizes)? == []
+        assert repair_without(s, "O 1 1 @3", sizes)? == []
+        assert repair_without(s, "O 1 1", sizes)? == []
+        // Somebody forgot to remove the list that has a row of its own. While all files are known, it counts like in the graph itself.
+        assert repair_without(s, "no O 1 1 @3", sizes)? == ["back: a-k-b: One of its two copies is older, so the other one counts."]
+        assert repair_without(s, "no O 1 1 @3, the list of files", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+        ]
+    }
+}
+
+test "the links of a node that is gone are gone too" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie("a", "b", 1), tie("b", "c", 1), tie("c", "d", 1)])
+        ], sizes)?
+        assert repair_without(s, "b 1, h 1", sizes)? == [
+            "- a T p=1 w=a"
+            "- a-k-b since=1"
+            "- b-k-c since=1"
+            "- c T p=1 w=c"
+            "- c-k-d since=1"
+            "- d T p=1 w=d"
+            "- e T p=1 w=e"
+            "- f T p=1 w=f"
+            "- g T p=1 w=g"
+            "- h T p=1 w=h"
+            "lost: graph: 7 nodes are missing, and nobody knows which ones."
+            "lost: k: 3 links of this kind are missing."
+            "lost: b: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
+            "unsure: b: A number in its property \"p\" may have been a decimal one."
+        ]
+    }
+}
+
+test "a long list whose pieces are not all there" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([untie("a", "g")])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "j 0 1 1 7", sizes)? == ["back: a-k-e a-k-f: Only one of its two copies can be read."]
+        assert repair_without(s, "j 0 1 1 7 @3", sizes)? == []
+        assert repair_without(s, "j 0 1 1 7 @3, i 1 1, I 1 7", sizes)? == [
+            "+ a-k-g since=1"
+            "lost: k: Up to 2 links of this kind may be missing."
+            "back: a-k-b a-k-c a-k-d a-k-h: Only one of its two copies can be read."
+            "unsure: a-k-e a-k-f a-k-g: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+        assert repair_without(s, "j 0 1 1 7, i 1 1, I 1 7", sizes)? == [
+            "- a-k-e since=1"
+            "- a-k-f since=1"
+            "lost: k: 2 links of this kind are missing."
+            "back: a-k-b a-k-c a-k-d a-k-h: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "j 0 1 1 end", sizes)? == ["back: a-k-h a-k-i a-k-j: Only one of its two copies can be read."]
+        assert repair_without(s, "j 0 1 1 end, i 1 9", sizes)? == [
+            "- a-k-i since=1"
+            "- a-k-j since=1"
+            "lost: k: 2 links of this kind are missing."
+            "back: a-k-h: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "j 0 1 1 4, j 0 1 1 7, j 0 1 1 end", sizes)? == [
+            "back: a-k-b a-k-c a-k-d a-k-e a-k-f a-k-h a-k-i a-k-j: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "o 1 1, O 1 1", sizes)? == []
+        assert repair_without(s, "o 1 1, O 1 1, i 1 1, i 1 9, I 1 7", sizes)? == [
+            "back: a-k-b a-k-c a-k-d a-k-e a-k-f a-k-h a-k-i a-k-j: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "O 1 1 @3", sizes)? == []
+        assert repair_without(s, "i 1 1, i 1 9, I 1 7", sizes)? == [
+            "back: a-k-b a-k-c a-k-d a-k-e a-k-f a-k-h a-k-i a-k-j: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "no j 0 1 1 7 @3", sizes)? == []
+    }
+}
+
+test "pieces of a long list that became fewer" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([untie("a", "d"), untie("a", "c")])
+            .Do([untie("a", "b"), tie("a", "j", 2)])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4 @3", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4 @4", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4 @3, j 0 1 1 4 @4", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4 @4, i 1 1, I 1 2", sizes)? == [
+            "+ a-k-b since=1"
+            "back: a-k-e a-k-f a-k-g a-k-h: Only one of its two copies can be read."
+            "unsure: a-k-b: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+        assert repair_without(s, "j 0 1 1 7", sizes)? == ["back: a-k-e a-k-f a-k-g: Only one of its two copies can be read."]
+    }
+}
+
+test "a piece that went into the next one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = piece_sizes()
+        let s = live_through([
+            .Do([put_person(id, []) for id in letters()])
+            ties(letters()[1..], 1)
+            .Do([untie("a", id) for id in ["b", "c", "d", "e", "f", "g", "h"]])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "i 1 1 @2", sizes)? == []
+        // Somebody forgot to remove the old one.
+        assert repair_without(s, "no j 0 1 1 9 @2", sizes)? == []
+        assert repair_without(s, "no j 0 1 1 9 @2, i 1 1 @2, g 1 1 0 @2", sizes)? == []
+    }
+}
+
+test "a list that got long later" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c"], 1)
+            ties(["d", "e", "f", "g", "h", "i", "j"], 1)
+        ], sizes)?
+        assert repair_without(s, "O 1 1 @3", sizes)? == []
+        assert repair_without(s, "O 1 1 @3, i 1 1, i 1 9", sizes)? == [
+            "back: a-k-b a-k-c a-k-d a-k-e a-k-f a-k-g a-k-h a-k-i a-k-j: Only one of its two copies can be read."
+        ]
+    }
+}
+
+test "a piece that is missing without a trace" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([tie("a", "h", 2), tie("a", "e", 2)])
+        ], sizes)?
+        assert repair_without(s, "no j 0 1 1 7", sizes)? == ["back: a-k-e a-k-f a-k-g: Only one of its two copies can be read."]
+        assert repair_without(s, "no j 0 1 1 7, the list of files", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "back: a-k-e a-k-f a-k-g: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "no j 0 1 1 7 @3", sizes)? == ["back: a-k-e: One of its two copies is older, so the other one counts."]
+        assert repair_without(s, "no j 0 1 1 7 @3, the list of files", sizes)? == [
+            "nodes before: unknown"
+            "links before: unknown"
+            "back: a-k-e: One of its two copies is older, so the other one counts."
+        ]
+    }
+}
+
+test "the last piece got empty" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([untie("a", "h"), untie("a", "i"), untie("a", "j")])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "i 1 9", sizes)? == []
+        assert repair_without(s, "i 1 9, O 1 1", sizes)? == []
+        assert repair_without(s, "j 0 1 1 7, i 1 1", sizes)? == [
+            "- a-k-e since=1"
+            "- a-k-f since=1"
+            "- a-k-g since=1"
+            "lost: k: 3 links of this kind are missing."
+            "back: a-k-b a-k-c a-k-d: Only one of its two copies can be read."
+        ]
+    }
+}
+
+test "a list of which an older version counts as many pieces as are left" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            .Do([put_person(id, []) for id in letters()])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([tie("a", "h", 2), tie("a", "k", 1), tie("a", "l", 1), tie("a", "m", 1)])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "j 0 1 1 7", sizes)? == ["back: a-k-e a-k-f a-k-g: Only one of its two copies can be read."]
+        assert repair_without(s, "j 0 1 1 7, O 1 1 @2", sizes)? == ["back: a-k-e a-k-f a-k-g: Only one of its two copies can be read."]
+        assert repair_without(s, "j 0 1 1 end @2", sizes)? == ["back: a-k-k a-k-l a-k-m: Only one of its two copies can be read."]
+    }
+}
+
+test "the first link of a piece was removed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([untie("a", "e")])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "I 1 5", sizes)? == []
+        assert repair_without(s, "I 1 5, j 0 1 1 7 @3", sizes)? == [
+            "+ a-k-e since=1"
+            "unsure: a-k-e: It may have changed or been removed after the version that can be read."
+        ]
+    }
+}
+
+test "a link that a list got after the version that can be read" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "h", "i", "j"], 1)
+            .Do([tie("a", "g", 1)])
+            .Do([tie("b", "g", 1)])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "j 0 1 1 8 @3, I 1 7 @4", sizes)? == [
+            "lost: k: One link of this kind may be missing."
+            "back: b-k-g: Only one of its two copies can be read."
+            "unsure: a-k-g: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+    }
+}
+
+test "a long list that is short now, and then empty" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([untie("a", id) for id in ["b", "c", "d", "e", "f", "g", "h"]])
+            .Do([untie("a", "i"), untie("a", "j"), tie("j", "i", 1)])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "O 1 1 @3", sizes)? == []
+        assert repair_without(s, "O 1 1 @4", sizes)? == []
+        assert repair_without(s, "O 1 1", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4, j 0 1 1 7, j 0 1 1 end", sizes)? == []
+        assert repair_without(s, "j 0 1 1 end @3", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4 @3", sizes)? == []
+        assert repair_without(s, "j 0 1 1 4 @3, i 1 1", sizes)? == []
+        assert repair_without(s, "j 0 1 1 end @4", sizes)? == []
+        assert repair_without(s, "j 0 1 1 end @4, i 1 9", sizes)? == ["back: j-k-i: Only one of its two copies can be read."]
+        assert repair_without(s, "g 0 1 0", sizes)? == []
+        assert repair_without(s, "g 0 1 0, O 1 1, j 0 1 1 end @4", sizes)? == []
+        assert repair_without(s, "g 0 1 0 @4", sizes)? == []
+        assert repair_without(s, "O 1 1 @4, j 0 1 1 end @4, i 1 9", sizes)? == [
+            "+ a-k-i since=1"
+            "+ a-k-j since=1"
+            "back: j-k-i: Only one of its two copies can be read."
+            "unsure: a-k-i a-k-j: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+        assert repair_without(s, "O 1 1 @4, j 0 1 1 end @4, i 1 9, g 0 1 0 @4", sizes)? == [
+            "+ a-k-i since=1"
+            "+ a-k-j since=1"
+            "back: j-k-i: Only one of its two copies can be read."
+            "unsure: a-k-i a-k-j: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+        // Somebody forgot to remove two of its pieces, but the page has no lists anymore.
+        assert repair_without(s, "no j 0 1 1 4 @3, no j 0 1 1 7 @3", sizes)? == []
+    }
+}
+
+test "two kinds of link, and only one with doubts" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie("a", "b", 1), like("a", "b"), like("b", "c")])
+            .Do([tie("a", "b", 2)])
+            .Do([like("a", "d")])
+        ], sizes)?
+        assert repair_without(s, "O 1 1, I 1 2", sizes)? == [
+            "- a-k-b since=2"
+            "+ a-k-b since=1"
+            "lost: k: One link of this kind may be missing."
+            "unsure: a-k-b: It may have changed or been removed after the version that can be read."
+        ]
+        assert repair_without(s, "O 1 1, I 1 2, O 2 1 @3, i 2 1", sizes)? == [
+            "- a-k-b since=2"
+            "+ a-k-b since=1"
+            "lost: k likes: One link of this kind may be missing."
+            "back: a-likes-d b-likes-c: Only one of its two copies can be read."
+            "unsure: a-k-b: It may have changed or been removed after the version that can be read."
+            "unsure: a-likes-b: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+        assert repair_without(s, "k k, k likes", sizes)? == [
+            "- a-k-b since=2"
+            "- a-likes-b"
+            "- a-likes-d"
+            "- b-likes-c"
+            "+ a-unknown kind 1-b since=2"
+            "+ a-unknown kind 2-b"
+            "+ a-unknown kind 2-d"
+            "+ b-unknown kind 2-c"
+            "links before: unknown"
+            "lost: unknown kind 1: The name of this kind of link can't be read, so this one is made up. It stands for one link."
+            "lost: unknown kind 2: The name of this kind of link can't be read, so this one is made up. It stands for 3 links."
+            "unsure: graph: It can't be read which kinds of link there were, so more of them may be missing."
+        ]
+    }
+}
+
+test "a page of lists that was cut and is in one row again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = row_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie(from, to, 1) for (from, to) in [("a", "b"), ("a", "c"), ("b", "c"), ("b", "d"), ("c", "d"), ("c", "e"), ("d", "e"), ("d", "f"), ("e", "f"), ("e", "g"), ("f", "g"), ("f", "h"), ("g", "h"), ("g", "a"), ("h", "a"), ("h", "b")]])
+            .Do([untie("a", "b"), untie("a", "c"), untie("b", "c"), untie("b", "d"), untie("c", "d"), untie("c", "e"), untie("d", "e"), untie("d", "f"), tie("e", "f", 2)])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "g 0 1 0", sizes)? == []
+        assert repair_without(s, "g 0 1 0, o 1 1 @2", sizes)? == [
+            "back: e-k-f e-k-g f-k-g f-k-h g-k-a g-k-h h-k-a h-k-b: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "g 0 1 0 @2", sizes)? == []
+        // Somebody forgot to remove the second row.
+        assert repair_without(s, "no o 1 5 @2", sizes)? == []
+        assert repair_without(s, "no o 1 5 @2, g 0 1 0", sizes)? == []
+        assert repair_without(s, "no o 1 5 @2, o 1 1 @2", sizes)? == [
+            "back: e-k-f e-k-g f-k-g f-k-h g-k-a g-k-h h-k-a h-k-b: Only one of its two copies can be read."
+        ]
+    }
+}
+
+test "a page of lists whose second half got empty" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = row_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie(from, to, 1) for (from, to) in [("a", "b"), ("a", "c"), ("b", "c"), ("b", "d"), ("c", "d"), ("c", "e"), ("d", "e"), ("d", "f"), ("e", "f"), ("e", "g"), ("f", "g"), ("f", "h"), ("g", "h"), ("g", "a"), ("h", "a"), ("h", "b")]])
+            .Do([untie(from, to) for (from, to) in [("e", "f"), ("e", "g"), ("f", "g"), ("f", "h"), ("g", "h"), ("g", "a"), ("h", "a"), ("h", "b")]])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "g 0 1 0", sizes)? == []
+        assert repair_without(s, "o 1 5 @1", sizes)? == []
+        assert repair_without(s, "g 0 1 0, o 1 5", sizes)? == []
+        assert repair_without(s, "g 0 1 0, o 1 5, i 1 5 @2", sizes)? == [
+            "+ e-k-f since=1"
+            "+ e-k-g since=1"
+            "+ f-k-g since=1"
+            "+ f-k-h since=1"
+            "+ g-k-h since=1"
+            "lost: k: Up to 3 links of this kind may be missing."
+            "unsure: c-k-e d-k-e d-k-f: It may have changed or been removed after the version that can be read."
+            "unsure: e-k-f e-k-g f-k-g f-k-h g-k-h: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+        // Somebody forgot to remove the second row.
+        assert repair_without(s, "no o 1 5 @2", sizes)? == []
+        assert repair_without(s, "no o 1 5 @2, i 1 5 @2", sizes)? == []
+    }
+}
+
+test "long properties of links" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie_texts("a", "b", ["a long text at first", "short"]), tie_texts("b", "c", ["another text that is long", "and one more that is long too"])])
+            .Do([tie_texts("a", "b", ["a long text at last!", "short"]), tie_texts("b", "c", ["another text that is long", "and one more that is long now"])])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "y 1 1 2", sizes)? == [
+            "- a-k-b n0=a long text at last! n1=short"
+            "+ a-k-b n1=short"
+            "lost: a-k-b: Its property \"n0\" can't be read."
+        ]
+        assert repair_without(s, "y 1 1 2 @2", sizes)? == [
+            "- a-k-b n0=a long text at last! n1=short"
+            "+ a-k-b n0=a long text at first n1=short"
+            "unsure: a-k-b: One of its long properties may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "y 1 2 3", sizes)? == [
+            "- b-k-c n0=another text that is long n1=and one more that is long now"
+            "+ b-k-c"
+            "lost: b-k-c: Its property \"n0\" can't be read."
+            "lost: b-k-c: Its property \"n1\" can't be read."
+        ]
+        assert repair_without(s, "y 1 2 3 @2", sizes)? == [
+            "- b-k-c n0=another text that is long n1=and one more that is long now"
+            "+ b-k-c n0=another text that is long n1=and one more that is long too"
+            "unsure: b-k-c: One of its long properties may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "y 1 2 3 @2, i 1 1", sizes)? == [
+            "- b-k-c n0=another text that is long n1=and one more that is long now"
+            "+ b-k-c n0=another text that is long n1=and one more that is long too"
+            "back: a-k-b b-k-c: Only one of its two copies can be read."
+            "unsure: b-k-c: One of its long properties may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "no y 1 2 3 @2", sizes)? == [
+            "- b-k-c n0=another text that is long n1=and one more that is long now"
+            "+ b-k-c n0=another text that is long n1=and one more that is long too"
+        ]
+    }
+}
+
+test "many properties of a link have a record together" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie_texts("a", "b", ["one", "two", "three", "four", "five", "six"]), tie_texts("b", "c", ["one"])])
+            .Do([tie_texts("a", "b", ["one", "two", "three", "four", "five", "seven"])])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "y 1 1 2", sizes)? == [
+            "- a-k-b n0=one n1=two n2=three n3=four n4=five n5=seven"
+            "+ a-k-b"
+            "lost: a-k-b: Its properties can't be read."
+        ]
+        assert repair_without(s, "y 1 1 2 @2", sizes)? == [
+            "- a-k-b n0=one n1=two n2=three n3=four n4=five n5=seven"
+            "+ a-k-b n0=one n1=two n2=three n3=four n4=five n5=six"
+            "unsure: a-k-b: One of its long properties may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "y 1 1 2 @1", sizes)? == []
+    }
+}
+
+test "a page without lists anymore" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            ties(["b", "c", "d", "e", "f", "g", "h", "i", "j"], 1)
+            .Do([untie("a", id) for id in ["b", "c", "d", "e", "f", "g", "h"]])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        // The record about the page says that none of its nodes is at the end of a link.
+        assert repair_without(s, "i 1 1 @3, j 0 1 1 4 @3, j 0 1 1 7 @3", sizes)? == []
+        assert repair_without(s, "i 1 1 @3, j 0 1 1 4 @3, j 0 1 1 7 @3, g 1 1 0 @3", sizes)? == [
+            "+ a-k-b since=1"
+            "+ a-k-c since=1"
+            "+ a-k-d since=1"
+            "+ a-k-e since=1"
+            "+ a-k-f since=1"
+            "+ a-k-g since=1"
+            "lost: a-k-h: Only the older one of its two copies has it, so it was left out."
+            "unsure: a-k-b a-k-c a-k-d a-k-e a-k-f a-k-g: It may have changed or been removed after the version that can be read."
+        ]
+        assert repair_without(s, "i 1 1 @3, O 1 1 @3, g 1 1 0 @3", sizes)? == [
+            "lost: a-k-b a-k-c a-k-d a-k-e a-k-f a-k-g a-k-h: Only the older one of its two copies has it, so it was left out."
+        ]
+        assert repair_without(s, "O 1 1, o 1 1, g 1 1 0 @3", sizes)? == []
+    }
+}
+
+test "a page without lists anymore, of which one was long" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", []), tie("a", "i", 1)])
+            .Do([tie(from, to, 1) for (from, to) in [("b", "a"), ("c", "a"), ("d", "a"), ("e", "a"), ("f", "a"), ("g", "a"), ("h", "a"), ("i", "a"), ("j", "a"), ("i", "b"), ("i", "c"), ("i", "d"), ("i", "e"), ("i", "f"), ("i", "g"), ("i", "h")]])
+            .Do([untie(from, to) for (from, to) in [("b", "a"), ("c", "a"), ("d", "a"), ("e", "a"), ("f", "a"), ("g", "a"), ("h", "a"), ("i", "a"), ("j", "a"), ("i", "b"), ("i", "c"), ("i", "d"), ("i", "e"), ("i", "f"), ("i", "g"), ("i", "h")]])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "o 1 1 @3", sizes)? == []
+        // Somebody forgot to remove two of the pieces.
+        assert repair_without(s, "no j 1 1 1 4 @3, no j 1 1 1 7 @3", sizes)? == []
+        assert repair_without(s, "no j 1 1 1 4 @3, no j 1 1 1 7 @3, o 1 1 @3", sizes)? == []
+    }
+}
