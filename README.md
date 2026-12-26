@@ -155,7 +155,9 @@ In the program's `package.blood`, capillary needs `caps: [.Fs, .Random, .Schedul
 
 | | |
 |---|---|
-| Load | 0.7 s, using 108 MB of memory |
+| Load with 16 threads | 0.11 s, using 160 MB of memory |
+| Load with 4 threads | 0.2 s, using 120 MB |
+| Load with one thread | 0.45 s, using 106 MB |
 | Size on disk | 12 MB |
 | Save | 0.26 s |
 | Open | 0.7 ms |
@@ -172,9 +174,9 @@ In the program's `package.blood`, capillary needs `caps: [.Fs, .Random, .Schedul
 | Add one link, and wait until the disk has it | 0.5 ms |
 | Remove a person with 100,000 links | 0.06 s |
 
-The fastest of ten runs on 2026-12-25, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other things. The middle run took up to twice as long. The first look at something can take twice as long as the next ones, because it has to be read from the files.
+The fastest of ten runs on 2026-12-25, and for loading on 2026-12-26, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other things. The middle run took up to twice as long. The first look at something can take twice as long as the next ones, because it has to be read from the files.
 
-A bigger graph, with a million people and ten million links, took 9 s to load with 1 GB of memory for that. It has 130 MB on disk and opens in 2 ms.
+A bigger graph, with a million people and ten million links, takes 1.6 s to load with 16 threads and 5.3 s with one, with 1 GB of memory for that. It has 130 MB on disk and opens in 2 ms.
 
 `speed` makes such a graph, loads it, and times that and these questions. To run it yourself, use a real disk, because `/tmp` is often kept in memory:
 
