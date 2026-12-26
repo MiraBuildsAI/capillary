@@ -124,7 +124,7 @@ priv fn change_index(mut g: Graph, mut b: Builder, key: [u8], move edits: Edits,
     sort_out_leaves(mut g, mut w, all || is_over)?
     if !w.parts.is_empty() {
         let content = change_row(mut g, mut b, mut w, w.new.x.level, LeafAt { row: w.new.x.root }, 0, w.parts.len())?
-        put_root(mut b, g.sizes, mut w, move content)
+        put_root(mut b, g.sizes, mut w, move content)?
     }
     // Only now it's sure which leaves stay as they are.
     for (part, row, many) in std.mem.take(mut w.later) {
@@ -142,7 +142,7 @@ priv fn make_new_index(mut b: Builder, s: Sizes, key: [u8], move edits: Edits) f
     // Everything is added. But what a label gets is still needed after this.
     if key[0] == LABEL { merge_entries(Entries {}, w.edits, all_edits(w.edits), mut content.entries)? } else { std.mem.swap(mut content.entries, mut w.edits.entries) }
     w.new.x.stored = content.entries.nodes.len()
-    put_root(mut b, s, mut w, move content)
+    put_root(mut b, s, mut w, move content)?
     add_changed_index(mut b, mut w)?
 }
 
@@ -402,8 +402,9 @@ priv fn put_index_row(mut b: Builder, mut w: IndexWork, row: u32) {
     put_sealed(mut b, w.row.view_of())
 }
 
+/// The number of a new row. When there's none left, [[put_root]] refuses the whole write.
 priv fn new_index_row(mut w: IndexWork) -> u32 {
-    w.new.x.next += 1
+    if w.new.x.next < LAST_NUMBER { w.new.x.next += 1 }
     w.new.x.next - 1
 }
 
@@ -470,8 +471,8 @@ priv fn put_branches(mut b: Builder, s: Sizes, mut w: IndexWork, content: RowCon
 }
 
 /// Writes what the topmost row leads to, and then the first row of the index, or deletes that when nothing is left. The
-/// tree gets higher when it has to, and lower when it can.
-priv fn put_root(mut b: Builder, s: Sizes, mut w: IndexWork, move content: RowContent) {
+/// tree gets higher when it has to, and lower when it can. Fails when [[read_index]] wouldn't read it again.
+priv fn put_root(mut b: Builder, s: Sizes, mut w: IndexWork, move content: RowContent) fails { Error } {
     let level = w.new.x.level
     let row = w.new.x.root
     w.new.x.bytes = 0
@@ -497,6 +498,7 @@ priv fn put_root(mut b: Builder, s: Sizes, mut w: IndexWork, move content: RowCo
         level += 1
         row = 0
     }
+    if w.new.x.level > MOST_LEVELS || w.new.x.next == LAST_NUMBER { fail .OutOfNumbers { what: "index" } }
     w.new.changed.push(0)
     set_index_key(mut b.key, w.new.x.key, 0)
     if w.new.x.root == 0 && content.entries.nodes.is_empty() { return b.batch.delete(b.key.view_of()) }

@@ -281,3 +281,54 @@ test "branches that lose all but one of their rows come together" {
         assert faults_in(mut g)? == ""
     }
 }
+
+test "an index that nobody could read again isn't written" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", Sizes { index_bytes: 60 })?
+        defer g.close_quiet()
+        let key = std.bytes.of_str("pa\0")
+        let some = RowContent { rows: BranchRows { rows: [1, 2, 3, 4] } }
+        for i in 0..4 { add_record(mut some.rows.keys, std.bytes.of_str("$i${"x".repeat(100)}")) }
+        // Four rows that don't fit into one branch become two, and then there's one more above them. So it takes two numbers.
+        for (level, next) in [(MOST_LEVELS - 1, 9u32), (MOST_LEVELS, 9), (1, LAST_NUMBER - 3), (1, LAST_NUMBER - 2), (1, LAST_NUMBER - 1)] {
+            let b = builder_for(mut g, nothing_pending(g))
+            let w = index_work(0, Index { key: key.clone(), level, root: 5, next, stored: 9, nodes: 9 }, Edits {})?
+            let refused = (try put_root(mut b, g.sizes, mut w, some.clone())).err()
+            let is_fine = level < MOST_LEVELS && next < LAST_NUMBER - 2
+            assert refused == (if is_fine { .None } else { .Some(.OutOfNumbers { what: "index" }) })
+            if !is_fine { continue }
+            w.row.clear()
+            push_index(mut w.row, w.new.x)
+            assert read_index(key, w.row.view_of())? == w.new.x
+        }
+    }
+}
+
+test "when an index is refused, the graph is as before, and that index can be made again" {
+    let sizes = Sizes { index_bytes: 60 }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        {
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            g.apply_all([.Put(Node { id: "n$i", props: [prop("a", .Int(i.to_i64() * 1000))] }) for i in 0..100])?
+            let x = g.nodes.indexes.all[find_index(mut g, b"pa\0")? ?? 0].clone()
+            x.next = LAST_NUMBER - 1
+            let row = std.bytes.Bytes.new()
+            push_index(mut row, x)
+            g.db.put(b"pa\0", sealed_as(b"pa\0", row.view_of()))?
+        }
+        let g = open_sized("/g", sizes)?
+        defer g.close_quiet()
+        let before = picture_of(mut g)?
+        let more: Vec<Change> = [.Put(Node { id: "m$i", props: [prop("a", .Int(i.to_i64()))] }) for i in 0..100]
+        assert error_of(try g.apply_all(more)) == .Some(.OutOfNumbers { what: "index" })
+        assert faults_in(mut g)? == "" && picture_of(mut g)? == before
+        // A change that needs no other row still works.
+        g.apply(.Put(Node { id: "n5", props: [prop("a", .Int(4999))] }))?
+        assert g.find("a", .Int(4999))? == ["n5"]
+        g.set_indexes(IndexOptions { without: ["a"] })?
+        g.set_indexes(IndexOptions {})?
+        g.apply_all(more)?
+        assert faults_in(mut g)? == "" && g.find("a", .Int(7))? == ["m7"]
+    }
+}
