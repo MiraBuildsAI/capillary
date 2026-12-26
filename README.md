@@ -134,7 +134,7 @@ Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer co
 - Closing a graph after many changes takes a few milliseconds more, so that opening it is quick the next time.
 - What changed is put back in order bit by bit, by the writes that come later. `Graph.tidy` does all of that at once and frees what isn't used anymore. It writes the whole graph again, so it's for quiet times.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
-- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 256 MB if you don't say, for all threads together. With one thread the program uses up to about 350 MB more than that, and with 16 threads up to 500 MB more. A file that needs more is loaded in parts, which takes longer: ten million links take almost twice as long with 256 MB as with 1 GB, and with 16 threads almost four times.
+- You choose how much memory loading may use, with `LoadOptions { memory: 500_000_000 }`. It's 1 GB if you don't say, for all threads together, and a small file takes much less. With one thread the program uses up to about 350 MB more than that, and with 16 threads up to 500 MB more. A file that needs more is loaded in parts, which takes longer: ten million links take almost twice as long with 256 MB as with 1 GB, and with 16 threads almost four times.
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - One thing or link can hold up to 4 MB.
 - Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
@@ -162,9 +162,9 @@ Programs that never load don't need `.Scheduler` or `PoolTasks`. To use fewer co
 
 | | |
 |---|---|
-| Load with 16 threads | 0.11 s, using 160 MB of memory |
-| Load with 4 threads | 0.2 s, using 120 MB |
-| Load with one thread | 0.45 s, using 106 MB |
+| Load with 16 threads | 0.11 s, using 185 MB of memory |
+| Load with 4 threads | 0.2 s, using 150 MB |
+| Load with one thread | 0.45 s, using 130 MB |
 | Size on disk | 12 MB |
 | Save | 0.26 s |
 | Open | 0.7 ms |
