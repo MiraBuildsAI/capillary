@@ -167,26 +167,20 @@ priv fn salvage_table(mut g: Graph, mut s: Salvage, dir: str, t: TableFacts) nee
         if entries.is_empty() { continue }
         let first = entries[0].key
         if w.is_lost {
-            let to = keys.view_range(first.from, first.to).to_vec()
+            let key = keys.view_range(first.from, first.to)
             // The part before can have a newer version of this one.
-            if t.has_old { to.push(0) }
-            holes.push(KeyHole { from: move low, to: move to, at: t.newest })
+            holes.push(KeyHole { from: move low, to: if t.has_old { right_after(key) } else { key.to_vec() }, at: t.newest })
         }
         for e in entries { keep_entry(mut g, mut s, keys.view_range(e.key.from, e.key.to), file.view_range(e.value.from, e.value.to), e)? }
         found += entries.len()
         let last = entries[entries.len() - 1].key
-        low = keys.view_range(last.from, last.to).to_vec()
-        low.push(0)
+        low = right_after(keys.view_range(last.from, last.to))
     }
     s.keys = move keys
     s.entries = move entries
     if w.is_lost {
         // No key of a graph starts with this byte.
-        let end: Vec<u8> = [255]
-        if t.high is .Some(high) {
-            end = high.clone()
-            end.push(0)
-        }
+        let end: Vec<u8> = if t.high is .Some(high) { right_after(high) } else { [255] }
         holes.push(KeyHole { from: move low, to: move end, at: t.newest })
     }
     // Without the index, nobody knows where the last block ends. But when all entries are there, nothing is missing.
@@ -196,6 +190,13 @@ priv fn salvage_table(mut g: Graph, mut s: Salvage, dir: str, t: TableFacts) nee
     if !is_there { note_damage(mut s, t.name, "It's missing, or it can't be read.") } else if t.entries is .Some(entries) && found < entries {
         note_damage(mut s, t.name, if w.lost == 1 { "A part of it can't be read." } else { "${w.lost} parts of it can't be read." })
     } else if w.index is .None { note_damage(mut s, t.name, if t.entries is .None { "Its index can't be read, so maybe something is missing." } else { "Its index can't be read, but everything else can." }) }
+}
+
+/// The first key after this one.
+priv fn right_after(key: [u8]) -> Vec<u8> {
+    let out = key.to_vec()
+    out.push(0)
+    out
 }
 
 /// The same as [[read_broken]]. But a file that this program isn't allowed to read isn't damaged, so then this fails.
@@ -255,9 +256,7 @@ priv fn salvage_log(mut g: Graph, mut s: Salvage, dir: str, name: str, next: u64
 priv fn keep_entry(mut g: Graph, mut s: Salvage, key: [u8], value: [u8], e: FileEntry) needs { std.sys.Fs } fails { Error } {
     if key.len == 0 || std.bytes.find_byte(RECORD_TAGS, 0, RECORD_TAGS.len(), key[0]) == RECORD_TAGS.len() { return }
     if e.is_put && !is_kept_record(g, mut s, key, value) {
-        let to = key.to_vec()
-        to.push(0)
-        s.found.push(KeyHole { from: key.to_vec(), to, at: e.at })
+        s.found.push(KeyHole { from: key.to_vec(), to: right_after(key), at: e.at })
         s.wrong += 1
         return
     }
@@ -319,18 +318,36 @@ priv fn end_file(mut s: Salvage, name: str) {
 priv fn hole_in(s: Salvage, from: [u8], to: [u8]) -> u64 {
     let newest: u64 = 0
     for holes in s.holes {
-        // The first one that ends after `from`.
-        let (low, high) = (0u64, holes.len())
-        while low < high {
-            let middle = (low + high) / 2
-            if std.bytes.cmp(from, holes[middle].to) is .Less { high = middle } else { low = middle + 1 }
-        }
-        while low < holes.len() && std.bytes.cmp(holes[low].from, to) is .Less {
-            newest = std.num.max(newest, holes[low].at)
-            low += 1
+        let i = first_hole(holes, from)
+        while i < holes.len() && std.bytes.cmp(holes[i].from, to) is .Less {
+            newest = std.num.max(newest, holes[i].at)
+            i += 1
         }
     }
     newest
+}
+
+/// All holes from one key up to another.
+priv fn holes_in(s: Salvage, from: [u8], to: [u8]) -> Vec<KeyHole> {
+    let out: Vec<KeyHole> = []
+    for holes in s.holes {
+        let i = first_hole(holes, from)
+        while i < holes.len() && std.bytes.cmp(holes[i].from, to) is .Less {
+            out.push(holes[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// The place of the first hole that ends after this key.
+priv fn first_hole(holes: [KeyHole], key: [u8]) -> u64 {
+    let (low, high) = (0u64, holes.len)
+    while low < high {
+        let middle = (low + high) / 2
+        if std.bytes.cmp(key, holes[middle].to) is .Less { high = middle } else { low = middle + 1 }
+    }
+    low
 }
 
 priv fn hole_at(mut s: Salvage, key: [u8]) -> u64 {
