@@ -1,0 +1,88 @@
+/// Damages one part after the other of a graph with many older versions, and repairs it each time.
+namespace capillary
+
+/// Every record of the store in this folder.
+priv fn all_records(dir: str, sizes: Sizes) -> Vec<kv.Entry> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized(dir, sizes)?
+    defer g.close_quiet()
+    every_record(g)?
+}
+
+/// Every block of every table: the file, and one byte in the block.
+priv fn all_blocks(files: Map<str, Vec<u8>>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    files.for_each { name, bytes =>
+        if is_table(name) {
+            let at: u64 = 0
+            while table_block(bytes, at) is .Some(b) {
+                out.push((name.clone(), at + (b.end - at) / 2))
+                at = b.end
+            }
+        }
+    }
+    out
+}
+
+/// Makes the folder `/g` again as it was, and takes away the new graph.
+priv fn start_again(files: Map<str, Vec<u8>>) needs { std.sys.Fs } fails { Error } {
+    try { for dir in ["/g", "/new"] { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? } } } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+    put_files(files)?
+}
+
+/// Damages each block of the tables in turn, or writes something wrong into each record. Returns what was wrong with a repair,
+/// or nothing.
+priv fn sweep_graph(mut t: std.Tape, by_block: bool, mut done: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let sizes = tiny_sizes(mut t)
+    let past = leave_graph(mut t, "/g", sizes, true)?
+    let files = files_of("/g")?
+    let blocks = all_blocks(files)
+    let records = if by_block { [] } else { all_records("/g", sizes)? }
+    for i in 0..if by_block { blocks.len() } else { records.len() } {
+        start_again(files)?
+        let what: str = ""
+        if by_block {
+            let (name, at) = blocks[i].clone()
+            try {
+                let bytes = std.sys.Fs.read("/g/$name")?
+                bytes[at] = bytes[at] ^ 1
+                std.sys.Fs.write("/g/$name", bytes)?
+            } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+            what = "$name at $at"
+        } else {
+            let key = records[i].key.clone()
+            try {
+                let config = store_config(sizes)
+                config.auto_compact = false
+                let db = kv.KvDb.open_mapped("/g", config)?
+                defer kv.KvDb.close_quiet(move db)
+                db.put(key, b"")?
+            } catch { e => fail .Storage { cause: e } }
+            what = "${std.text.from_utf8_lossy(key[0..1])}${shown_key(key[1..])}"
+        }
+        let got = try repair_and_judge("/g", sizes, past, false, mut Repaired {})
+        done += 1
+        // All nodes may have been in there.
+        if got == .Err(damaged("every node")) { continue }
+        let wrong = got?
+        if !wrong.is_empty() { return "$wrong\nafter damage in $what" }
+    }
+    ""
+}
+
+test "each record of a graph can be damaged" {
+    let done: u64 = 0
+    let proof = verify.check(name: "sweep_records", seed: 92000000, trials: 6, shrink_replays: 20) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try sweep_graph(mut t, false, mut done)) }
+    }
+    proof.assert_ok()
+    assert done > 300
+}
+
+test "each block of a graph can be damaged" {
+    let done: u64 = 0
+    let proof = verify.check(name: "sweep_blocks", seed: 93000000, trials: 24, shrink_replays: 20) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try sweep_graph(mut t, true, mut done)) }
+    }
+    proof.assert_ok()
+    assert done > 300
+}
