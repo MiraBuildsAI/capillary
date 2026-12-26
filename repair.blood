@@ -6,8 +6,13 @@ namespace capillary
 pub struct RepairOptions {
     /// At most this many things are named in each list of the report. The rest is only counted.
     pub most: u64 = 100
-    /// About how many bytes of memory to use. What was read goes to the disk, so the graph can be much bigger than this.
-    pub memory: u64 = 256_000_000
+    /// About how many bytes of memory to use for what waits to be written, and for writing it. What was read before goes to
+    /// the disk, so the graph can be much bigger than this. Up to half as much stays in memory besides, the key/value store
+    /// needs up to 120 MB, each thread after the first up to 10 MB, and a million nodes up to 100 MB. A small graph only
+    /// takes what it needs.
+    ///
+    /// Less memory works too, but then a big graph takes up to twice as long.
+    pub memory: u64 = 1_000_000_000
 }
 
 /// What a repair did.
@@ -79,7 +84,10 @@ priv linear struct Repair {
 ///
 /// A graph of 180 MB with a million nodes and ten million links takes about 12 seconds, and up to 25 when it's damaged.
 /// While this runs, it needs two to four times as much room on the disk as the graph, and afterwards only the new
-/// one is left. It takes up to about 450 MB more memory than `RepairOptions` says, and less when that is small.
+/// one is left.
+///
+/// Writing the new graph uses all threads that `std.tasks.Tasks` offers, like loading does. A program provides
+/// `std.tasks.PoolTasks` for that, and `BLOOD_THREADS` sets how many there are. The graph is the same with any number.
 ///
 /// The new folder must not be there yet, and the one around it has to be. It gets its name once it's complete, so it's there
 /// as a whole or not at all, like a backup. If the program is killed before, a folder with `.blood-tmp-` in its name
@@ -146,6 +154,9 @@ priv fn repair_into(from: str, to: str, options: RepairOptions, sizes: Sizes) ->
             fail e
         }
     }
+    // Writing needs all of the memory. What each of the two reads again gets a quarter besides.
+    old.nodes.limit = sizes.memory / 4
+    new.nodes.limit = sizes.memory / 4
     let (s, p) = (new_salvage(old, options.most), nothing_pending(new))
     let (lost, back, unsure) = (Notes { most: options.most }, Notes { most: options.most }, Notes { most: options.most })
     let r = Repair { old: move old, s: move s, new: move new, p: move p, most: std.num.clamp(options.memory / 9 * 2, 1, MAX_WAITING), link_bytes: 16, lost: move lost, back: move back, unsure: move unsure }
