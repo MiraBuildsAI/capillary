@@ -222,3 +222,47 @@ priv fn has_newer_pieces(mut r: Repair, p: ListPage, number: u32, at: u64) -> bo
     while next_old_piece(mut r, mut range)? is .Some(piece) { if piece.at > at { return true } }
     false
 }
+
+/// Adds the links of a node's list from one up to another, as far as they can be read.
+priv fn find_in_old_list(mut r: Repair, table: u64, number: u32, low: LinkAt, high: LinkAt, mut into: Vec<LinkAt>) needs { std.sys.Fs } fails { Error } {
+    let p = old_page_with(mut r, table, number)?
+    let h = find_head(mut r, p, number)
+    let is_here: bool = h.place != NOWHERE && long_at(row_of_head(p, h).list, h.slot) is .None && !has_newer_pieces(mut r, p, number, h.trust.at)?
+    if is_here {
+        let row = row_of_head(p, h)
+        add_links_between(row, list_span(row.bytes.view_of(), row.list, h.slot)?, low, high, mut into)?
+    }
+    let has_pieces: bool = !is_here && p.long.contains(number)
+    keep_old_page(mut r, move p)
+    if !has_pieces { return }
+    let range = pieces_from(table, number, number)
+    set_piece_key(mut range.from, table, NodeRef { number }, low)
+    let piece = next_old_piece(mut r, mut range)?
+    while piece is .Some(this) {
+        let next = next_old_piece(mut r, mut range)?
+        if !is_replaced(this, next) { add_links_between(this.row, whole_span(this.row.list), low, high, mut into)? }
+        if !starts_by(this, high) { break }
+        piece = move next
+    }
+    into.sort()
+}
+
+/// Whether a piece got small and went into the one after it.
+priv fn is_replaced(p: OldPiece, next: Option<OldPiece>) -> bool { if next is .Some(after) { after.at > p.at && starts_by(after, p.high) } else { false } }
+
+/// Whether the first link of a piece isn't after this one.
+priv fn starts_by(p: OldPiece, at: LinkAt) -> bool {
+    let bytes = p.row.bytes.view_of()
+    p.row.list.links > 0 && LinkAt { other: other_at(bytes, p.row.list, 0).to_u32(), number: link_number(bytes, p.row.list, p.row.block, 0) } <= at
+}
+
+/// Adds the links from one up to another that are in this part of a row.
+priv fn add_links_between(row: HeldRow, span: ListSpan, low: LinkAt, high: LinkAt, mut into: Vec<LinkAt>) fails { Error } {
+    let ends: Vec<NodeRef> = []
+    let bytes = row.bytes.view_of()
+    read_others(bytes, row.list, span, LAST_NUMBER - 1, mut ends)?
+    for i in 0..ends.len() {
+        let at = LinkAt { other: ends[i].number, number: link_number(bytes, row.list, row.block, span.from + i) }
+        if at >= low && at <= high { into.push(at) }
+    }
+}

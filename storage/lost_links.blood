@@ -1,0 +1,120 @@
+/// Finds links that no list has anymore.
+///
+/// Long properties of a link are in records of their own, and so they can be there when both of its lists are lost. Such a
+/// record says that there was that link, and it's removed together with it.
+namespace capillary
+
+/// What the records with the long properties of a link say: that it was there, and with which of them.
+priv struct ValueClaim {
+    priv trust: Trust
+    priv props: Vec<u8>
+    /// Whether it had no others.
+    priv is_whole: bool
+}
+
+/// Puts the links of a kind into the new graph that only have such records.
+priv fn find_lost_links(mut r: Repair, kind: KindRef) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (out, back) = (table_of(kind, false), table_of(kind, true))
+    if knows_all(r.s) && !(has_list_holes(mut r, out) && has_list_holes(mut r, back)) { return }
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    start_kind_key(mut range.from, 'y', kind)
+    start_kind_key(mut range.to, 'y', KindRef { number: kind.number + 1 })
+    let last: Option<LinkRef> = .None
+    let known: Vec<LinkAt> = []
+    loop {
+        let links: Vec<LinkRef> = []
+        let n = scan(r.old, mut range, FEW_CLAIMS, { k, _ =>
+            if k.len >= LINK_KEY && last != .Some(link_in_key(k)) {
+                links.push(link_in_key(k))
+                last = .Some(link_in_key(k))
+            }
+            .Ok(true)
+        })?
+        if n == 0 { return }
+        let at: u64 = 0
+        while at < links.len() {
+            // All of them that start at one node are looked up together.
+            let from = links[at].from.number
+            let end = at + 1
+            while end < links.len() && links[end].from.number == from { end += 1 }
+            known.clear()
+            find_in_old_list(mut r, out, from, far_end(links[at], false), far_end(links[end - 1], false), mut known)?
+            let next: u64 = 0
+            for i in at..end {
+                let place = far_end(links[i], false)
+                while next < known.len() && known[next] < place { next += 1 }
+                if next == known.len() || known[next] != place { take_lost_link(mut r, links[i])? }
+            }
+            at = end
+        }
+    }
+}
+
+/// The length of a key with nothing but a link.
+priv const LINK_KEY: u64 = 21
+
+/// A link the way the list at one of its ends has it.
+priv fn far_end(l: LinkRef, back: bool) -> LinkAt { LinkAt { other: if back { l.from.number } else { l.to.number }, number: l.number } }
+
+/// Whether some lists of this kind and way can't be read.
+priv fn has_list_holes(mut r: Repair, table: u64) -> bool {
+    let to = std.bytes.Bytes.new()
+    set_links_key(mut r.key, table, 0)
+    set_links_key(mut to, table, LAST_NUMBER)
+    if hole_in(r.s, r.key.view_of(), to.view_of()) > 0 { return true }
+    set_own_key(mut r.key, table, NodeRef { number: 0 })
+    set_own_key(mut to, table, NodeRef { number: LAST_NUMBER })
+    if hole_in(r.s, r.key.view_of(), to.view_of()) > 0 { return true }
+    let pieces = pieces_from(table, 0, LAST_NUMBER)
+    hole_in(r.s, pieces.from.view_of(), pieces.to.view_of()) > 0
+}
+
+/// Looks at a link that isn't in the list of the node where it starts.
+priv fn take_lost_link(mut r: Repair, l: LinkRef) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (out, back) = (table_of(l.kind, false), table_of(l.kind, true))
+    let known: Vec<LinkAt> = []
+    find_in_old_list(mut r, back, l.to.number, far_end(l, true), far_end(l, true), mut known)?
+    if !known.is_empty() { return }
+    let .Some(v) = claim_of_values(mut r, l)? else { return }
+    let ours = trust_without(mut r, out, l.from.number, far_end(l, false))?
+    let theirs = trust_without(mut r, back, l.to.number, far_end(l, true))?
+    let absent = if theirs > ours { theirs } else { ours }
+    if absent > v.trust {
+        // Then it was removed later.
+        if !absent.is_sure { tell_link(mut r, l, .Lost, "Only its long properties are left, and they are older than its lists, so it was left out.")? }
+        return
+    }
+    if v.trust.is_sure { tell_link(mut r, l, .Back, "Neither of its two copies can be read, but its long properties can.")? } else { doubt_link(mut r, l, "Only its long properties can be read, and it may have changed or been removed after that.")? }
+    if !v.is_whole { tell_link(mut r, l, .Lost, "Only its long properties can be read. It may have had others.")? }
+    put_link(mut r, l, v.props, true, v.trust.at)?
+}
+
+/// Reads which long properties a link has. One record for all of them counts when it's the newest.
+priv fn claim_of_values(mut r: Repair, l: LinkRef) -> Option<ValueClaim> needs { std.sys.Fs } fails { Error } {
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    set_link_value_key(mut range.from, l, b"")
+    set_link_value_key(mut range.to, l, b"")
+    range.to.push_byte(255)
+    let keys: Vec<Vec<u8>> = []
+    let raw = std.bytes.Bytes.new()
+    each_record(r.old, move range, { k, v => try {
+        let value = unsealed(k, v, "value")?
+        if k.len > LINK_KEY {
+            push_sized(mut raw, k[LINK_KEY..])
+            raw.push_byte(LONG)
+            push_count(mut raw, value.len)
+        }
+        keys.push(k.to_vec())
+    } })?
+    let whole: Option<Trust> = .None
+    let named: Option<Trust> = .None
+    for key in keys {
+        let this = newest_of(mut r.old, mut r.s, key)?
+        if key.len() == LINK_KEY { whole = .Some(this) } else {
+            let before = named ?? this
+            named = .Some(Trust { is_sure: this.is_sure || before.is_sure, at: std.num.max(this.at, before.at) })
+        }
+    }
+    if whole is .Some(trust) && trust.at >= (named ?? trust).at { return .Some(ValueClaim { trust, props: [ALL_LONG], is_whole: true }) }
+    if named is .Some(trust) { .Some(ValueClaim { trust, props: std.bytes.Bytes.into_vec(move raw), is_whole: false }) } else { .None }
+}

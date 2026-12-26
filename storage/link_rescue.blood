@@ -13,6 +13,8 @@
 /// ```
 ///
 /// with 1 if properties are in records of their own, and the properties. There they're in the order of the links.
+///
+/// At the end, `lost_links.blood` looks for links that neither of the two has.
 namespace capillary
 
 priv const LINK_CLAIM: u8 = '~'
@@ -79,7 +81,7 @@ priv fn old_kinds(mut r: Repair) -> Vec<OldKind> needs { std.sys.Fs } fails { Er
         add_note(mut r.unsure, .Graph, "It can't be read which kinds of link there were, so more of them may be missing.")
     }
     let unnamed: Vec<u32> = []
-    for prefix in [b"o".to_vec(), b"i".to_vec(), b"O".to_vec(), b"I".to_vec(), [b"j"[0], 0], [b"j"[0], 1]] {
+    for prefix in [b"o".to_vec(), b"i".to_vec(), b"O".to_vec(), b"I".to_vec(), [b"j"[0], 0], [b"j"[0], 1], b"y".to_vec()] {
         let next: u64 = 1
         while next_number(r.old, prefix, next)? is .Some(number) {
             if !known.contains(number) && !unnamed.contains(number) { unnamed.push(number) }
@@ -134,6 +136,7 @@ priv fn rescue_kind(mut r: Repair, kind: OldKind) needs { std.sys.Fs, std.tasks.
     }
     write_facts(mut r)?
     decide_links(mut r)?
+    find_lost_links(mut r, KindRef { number: kind.number })?
     count_kind(mut r, kind)
 }
 
@@ -174,9 +177,7 @@ priv fn go_through_old_list(mut r: Repair, p: ListPage, number: u32) needs { std
     let piece = next_old_piece(mut r, mut range)?
     while piece is .Some(this) {
         let next = next_old_piece(mut r, mut range)?
-        // When a piece got small, it went into the one after it.
-        let is_over: bool = if next is .Some(after) { after.at > this.at && starts_by(after, this.high) } else { false }
-        if !is_over {
+        if !is_replaced(this, next) {
             links += this.row.list.links
             take_row(mut r, p, number, this.row, whole_span(this.row.list), Trust { is_sure: true, at: this.at }, .Some(this.high))?
         }
@@ -184,12 +185,6 @@ priv fn go_through_old_list(mut r: Repair, p: ListPage, number: u32) needs { std
     }
     let is_whole: bool = if long is .Some(long) { links == long.links } else { false }
     if !is_whole { let _ = r.links.broken.insert((p.table, number)) }
-}
-
-/// Whether the first link of a piece isn't after this one.
-priv fn starts_by(p: OldPiece, at: LinkAt) -> bool {
-    let bytes = p.row.bytes.view_of()
-    p.row.list.links > 0 && LinkAt { other: other_at(bytes, p.row.list, 0).to_u32(), number: link_number(bytes, p.row.list, p.row.block, 0) } <= at
 }
 
 /// Notes the links in one part of a row. With `high`, it's a piece with links up to that one, and there may be others.
@@ -305,22 +300,28 @@ priv fn can_be_right(c: LinkClaim) -> bool { c.is_far || are_stored_props(c.prop
 
 /// How much to believe that a link isn't in the list of this node, where it wasn't found.
 priv fn trust_without(mut r: Repair, table: u64, number: u32, at: LinkAt) -> Trust needs { std.sys.Fs } fails { Error } {
-    let place = (table, page_of(r.old.sizes, NodeRef { number }).0)
-    let p = if r.links.pages.remove(place) is .Some(known) { known } else {
-        let new = read_list_page(mut r, table, place.1)?
-        for row in new.rows { r.links.held += row.row.bytes.len() }
-        for row in new.own { r.links.held += row.row.bytes.len() }
-        r.links.held += PAGE_ROOM
-        if r.links.held > r.old.sizes.memory / 4 {
-            r.links.pages.clear()
-            r.links.held = 0
-        }
-        new
-    }
+    let p = old_page_with(mut r, table, number)?
     let trust = trust_in_page(mut r, p, number, at)?
-    r.links.pages.insert(place, move p)
+    keep_old_page(mut r, move p)
     trust
 }
+
+/// The page with the list of this node. It has to go back with [[keep_old_page]].
+priv fn old_page_with(mut r: Repair, table: u64, number: u32) -> ListPage needs { std.sys.Fs } fails { Error } {
+    let page = page_of(r.old.sizes, NodeRef { number }).0
+    if r.links.pages.remove((table, page)) is .Some(known) { return known }
+    let new = read_list_page(mut r, table, page)?
+    for row in new.rows { r.links.held += row.row.bytes.len() }
+    for row in new.own { r.links.held += row.row.bytes.len() }
+    r.links.held += PAGE_ROOM
+    if r.links.held > r.old.sizes.memory / 4 {
+        r.links.pages.clear()
+        r.links.held = 0
+    }
+    new
+}
+
+priv fn keep_old_page(mut r: Repair, move p: ListPage) { r.links.pages.insert((p.table, page_of(r.old.sizes, NodeRef { number: p.first }).0), move p) }
 
 /// About how many bytes a page takes in memory without its rows.
 priv const PAGE_ROOM: u64 = 512

@@ -75,8 +75,8 @@ priv fn value_words(v: Value) -> str {
 }
 
 /// Repairs a graph with this past of which some versions of records can't be read. Those in `lost` are like `n 1` for all
-/// versions of the record with that key, or like `n 1 @2` for the one from step 2. With `no` before that, nobody ever wrote it. It can
-/// also be `the list of files`. With `step 2`, all that the store has is in one log, and everything from that step is lost.
+/// versions of the record with that key, or like `n 1 @2` for the one from step 2. `y 1 1 2 n0 @2` is only about the long property
+/// `n0` of a link, and `y 1 1 2 all @2` about the record with all of them. With `no` before that, nobody ever wrote it. It can also be `the list of files`. With `step 2`, all that the store has is in one log, and everything from that step is lost.
 ///
 /// Returns what is in the new graph and wasn't in the old one last, what isn't there anymore, and the report. When everything is
 /// back and nobody has to know anything, that's nothing.
@@ -88,7 +88,8 @@ priv fn repair_without(s: Steps, lost: str, sizes: Sizes) -> Vec<str> needs { st
     let found: Set<str> = Set.new()
     for v in versions_of(s) {
         let key = key_words(v.key)
-        for name in [key.clone(), "$key @${v.step}"] {
+        let own = if v.key[0] == 'y' { "$key ${if v.key.len() == 21 { "all" } else { std.text.from_utf8_lossy(v.key.view_of()[21..]) }} @${v.step}" } else { "" }
+        for name in [key.clone(), "$key @${v.step}", own] {
             if names.contains(name) {
                 let _ = wrong.insert(v.clone())
                 let _ = found.insert(name.clone())
@@ -1727,6 +1728,216 @@ test "the head of a long list is missing, and a piece is newer" {
             "nodes before: unknown"
             "links before: unknown"
             "back: a-k-e a-k-f a-k-g a-k-i a-k-j: Only one of its two copies can be read."
+        ]
+    }
+}
+
+test "a link that no list has anymore" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie_texts("a", "b", ["one", "two", "three", "four", "five", "six"]), tie_texts("a", "c", ["a long text at first", "one"]), tie_texts("a", "d", ["a long text at first", "another long text"])])
+            .Do([tie_texts("a", "b", ["one", "two", "three", "four", "five", "seven"]), tie_texts("a", "d", ["a long text at last!", "another long text"])])
+        ], sizes)?
+        assert repair_without(s, "o 1 1, i 1 1", sizes)? == [
+            "- a-k-c n0=a long text at first n1=one"
+            "+ a-k-c n0=a long text at first"
+            "lost: a-k-c a-k-d: Only its long properties can be read. It may have had others."
+            "back: a-k-b a-k-c a-k-d: Neither of its two copies can be read, but its long properties can."
+        ]
+        assert repair_without(s, "step 1", sizes)? == [
+            "- a-k-b n0=one n1=two n2=three n3=four n4=five n5=seven"
+            "- a-k-c n0=a long text at first n1=one"
+            "- a-k-d n0=a long text at last! n1=another long text"
+            "+ a-unknown kind 1-b n0=one n1=two n2=three n3=four n4=five n5=seven"
+            "+ a-unknown kind 1-d n0=a long text at last! n1=another long text"
+            "nodes before: unknown"
+            "links before: unknown"
+            "lost: unknown kind 1: The name of this kind of link can't be read, so this one is made up. It stands for 2 links."
+            "lost: a-unknown kind 1-d: Only its long properties can be read. It may have had others."
+            "back: a-unknown kind 1-b a-unknown kind 1-d: Neither of its two copies can be read, but its long properties can."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1, y 1 1 2 @2, y 1 1 4 @2", sizes)? == [
+            "- a-k-b n0=one n1=two n2=three n3=four n4=five n5=seven"
+            "- a-k-c n0=a long text at first n1=one"
+            "- a-k-d n0=a long text at last! n1=another long text"
+            "+ a-k-b n0=one n1=two n2=three n3=four n4=five n5=six"
+            "+ a-k-c n0=a long text at first"
+            "+ a-k-d n0=a long text at first n1=another long text"
+            "lost: k: Up to 2 links of this kind may be missing."
+            "lost: a-k-c a-k-d: Only its long properties can be read. It may have had others."
+            "back: a-k-c: Neither of its two copies can be read, but its long properties can."
+            "unsure: a-k-b a-k-d: Only its long properties can be read, and it may have changed or been removed after that."
+            "unsure: a-k-b a-k-d: One of its long properties may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1, k k", sizes)? == [
+            "- a-k-b n0=one n1=two n2=three n3=four n4=five n5=seven"
+            "- a-k-c n0=a long text at first n1=one"
+            "- a-k-d n0=a long text at last! n1=another long text"
+            "+ a-unknown kind 1-b n0=one n1=two n2=three n3=four n4=five n5=seven"
+            "+ a-unknown kind 1-c n0=a long text at first"
+            "+ a-unknown kind 1-d n0=a long text at last! n1=another long text"
+            "links before: unknown"
+            "lost: unknown kind 1: The name of this kind of link can't be read, so this one is made up. It stands for 3 links."
+            "lost: a-unknown kind 1-c a-unknown kind 1-d: Only its long properties can be read. It may have had others."
+            "back: a-unknown kind 1-b a-unknown kind 1-c a-unknown kind 1-d: Neither of its two copies can be read, but its long properties can."
+            "unsure: graph: It can't be read which kinds of link there were, so more of them may be missing."
+        ]
+    }
+}
+
+test "a link that no list has anymore because it was removed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let texts: Vec<str> = ["a long text at first", "one"]
+        let s = live_through([
+            eight_people()
+            .Do([tie_texts("a", "b", texts), tie_texts("a", "c", texts)])
+            .Do([untie("a", "b")])
+            .Do([tie("a", "d", 1)])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == []
+        assert repair_without(s, "o 1 1 @1, i 1 1 @1, no y 1 1 2 @2", sizes)? == []
+        assert repair_without(s, "o 1 1, i 1 1, O 1 1 @3, i 1 1 @3, y 1 1 2 @2", sizes)? == [
+            "- a-k-d since=1"
+            "lost: k: Up to 2 links of this kind may be missing."
+            "lost: a-k-b: Only its long properties are left, and they are older than its lists, so it was left out."
+            "unsure: a-k-c: Only one of its two copies can be read, and it may have changed or been removed after that."
+        ]
+        // Only the list of `b` says so.
+        assert repair_without(s, "o 1 1, O 1 1, i 1 1 @1, y 1 1 2 @2", sizes)? == [
+            "back: a-k-c a-k-d: Only one of its two copies can be read."
+        ]
+    }
+}
+
+test "a link that only has long properties of different ages" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie_texts("a", "b", ["a long text at first", "another long text"]), tie_texts("a", "c", ["one", "two", "three", "four", "five", "six"])])
+            .Do([tie_texts("a", "b", ["a long text at last!"]), tie_texts("a", "c", ["a long text at last!", "another long text"])])
+        ], sizes)?
+        assert repair_without(s, "o 1 1, i 1 1, O 1 1", sizes)? == [
+            "lost: a-k-b a-k-c: Only its long properties can be read. It may have had others."
+            "back: a-k-b a-k-c: Neither of its two copies can be read, but its long properties can."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1, O 1 1, y 1 1 2 n1 @2", sizes)? == [
+            "- a-k-b n0=a long text at last!"
+            "+ a-k-b n0=a long text at last! n1=another long text"
+            "lost: a-k-b a-k-c: Only its long properties can be read. It may have had others."
+            "back: a-k-b a-k-c: Neither of its two copies can be read, but its long properties can."
+            "unsure: a-k-b: One of its long properties may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1, O 1 1, y 1 1 2 n0 @2", sizes)? == [
+            "- a-k-b n0=a long text at last!"
+            "+ a-k-b n0=a long text at first"
+            "lost: k: One link of this kind may be missing."
+            "lost: a-k-b a-k-c: Only its long properties can be read. It may have had others."
+            "back: a-k-c: Neither of its two copies can be read, but its long properties can."
+            "unsure: a-k-b: Only its long properties can be read, and it may have changed or been removed after that."
+            "unsure: a-k-b: One of its long properties may have changed after the version that can be read."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1, O 1 1, y 1 1 3 all @2", sizes)? == [
+            "lost: a-k-b a-k-c: Only its long properties can be read. It may have had others."
+            "back: a-k-b a-k-c: Neither of its two copies can be read, but its long properties can."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1, O 1 1, y 1 1 3 @2", sizes)? == [
+            "- a-k-c n0=a long text at last! n1=another long text"
+            "+ a-k-c n0=one n1=two n2=three n3=four n4=five n5=six"
+            "lost: k: One link of this kind may be missing."
+            "lost: a-k-b: Only its long properties can be read. It may have had others."
+            "back: a-k-b: Neither of its two copies can be read, but its long properties can."
+            "unsure: a-k-c: Only its long properties can be read, and it may have changed or been removed after that."
+            "unsure: a-k-c: One of its long properties may have changed after the version that can be read."
+        ]
+    }
+}
+
+test "a link that no list has anymore, although both nodes have others" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let s = live_through([
+            eight_people()
+            .Do([tie("a", "b", 1), tie("b", "c", 1)])
+            .Do([tie_texts("a", "c", ["a long text at first", "one"])])
+        ], sizes)?
+        assert repair_without(s, "O 1 1, I 1 3", sizes)? == [
+            "- a-k-c n0=a long text at first n1=one"
+            "+ a-k-c n0=a long text at first"
+            "lost: a-k-c: Only its long properties can be read. It may have had others."
+            "back: a-k-c: Neither of its two copies can be read, but its long properties can."
+        ]
+    }
+}
+
+test "links that no piece of a long list has anymore" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let texts: Vec<str> = ["a long text at first", "one"]
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", [])])
+            .Do([tie_texts("a", id, texts) for id in ["b", "c", "d", "e", "f", "g", "h", "i", "j"]])
+        ], sizes)?
+        assert repair_without(s, "j 0 1 1 7, i 1 1", sizes)? == [
+            "- a-k-e n0=a long text at first n1=one"
+            "- a-k-f n0=a long text at first n1=one"
+            "- a-k-g n0=a long text at first n1=one"
+            "+ a-k-e n0=a long text at first"
+            "+ a-k-f n0=a long text at first"
+            "+ a-k-g n0=a long text at first"
+            "lost: a-k-e a-k-f a-k-g: Only its long properties can be read. It may have had others."
+            "back: a-k-b a-k-c a-k-d a-k-h: Only one of its two copies can be read."
+            "back: a-k-e a-k-f a-k-g: Neither of its two copies can be read, but its long properties can."
+        ]
+        assert repair_without(s, "j 0 1 1 7, j 0 1 1 end, i 1 1, i 1 9", sizes)? == [
+            "- a-k-e n0=a long text at first n1=one"
+            "- a-k-f n0=a long text at first n1=one"
+            "- a-k-g n0=a long text at first n1=one"
+            "- a-k-h n0=a long text at first n1=one"
+            "- a-k-i n0=a long text at first n1=one"
+            "- a-k-j n0=a long text at first n1=one"
+            "+ a-k-e n0=a long text at first"
+            "+ a-k-f n0=a long text at first"
+            "+ a-k-g n0=a long text at first"
+            "+ a-k-h n0=a long text at first"
+            "+ a-k-i n0=a long text at first"
+            "+ a-k-j n0=a long text at first"
+            "lost: a-k-e a-k-f a-k-g a-k-h a-k-i a-k-j: Only its long properties can be read. It may have had others."
+            "back: a-k-b a-k-c a-k-d: Only one of its two copies can be read."
+            "back: a-k-e a-k-f a-k-g a-k-h a-k-i a-k-j: Neither of its two copies can be read, but its long properties can."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1", sizes)? == [
+            "back: a-k-b a-k-c a-k-d a-k-e a-k-f a-k-g a-k-h: Only one of its two copies can be read."
+        ]
+        assert repair_without(s, "o 1 1, i 1 1, j 0 1 1 4", sizes)? == [
+            "- a-k-b n0=a long text at first n1=one"
+            "- a-k-c n0=a long text at first n1=one"
+            "- a-k-d n0=a long text at first n1=one"
+            "+ a-k-b n0=a long text at first"
+            "+ a-k-c n0=a long text at first"
+            "+ a-k-d n0=a long text at first"
+            "lost: a-k-b a-k-c a-k-d: Only its long properties can be read. It may have had others."
+            "back: a-k-e a-k-f a-k-g a-k-h: Only one of its two copies can be read."
+            "back: a-k-b a-k-c a-k-d: Neither of its two copies can be read, but its long properties can."
+        ]
+    }
+}
+
+test "links of a long list that was a short one before" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        let texts: Vec<str> = ["a long text at first", "one"]
+        let s = live_through([
+            eight_people()
+            .Do([put_person("i", []), put_person("j", []), tie_texts("a", "b", texts)])
+            .Do([tie_texts("a", id, texts) for id in ["b", "c", "d", "e", "f", "g", "h", "i", "j"]])
+        ], sizes)?
+        assert repair_without(s, "O 1 1 @2, i 1 1 @2, i 1 9 @2", sizes)? == [
+            "back: a-k-c a-k-d a-k-e a-k-f a-k-g a-k-h a-k-i a-k-j: Only one of its two copies can be read."
         ]
     }
 }
