@@ -285,3 +285,35 @@ test "a repair gives the same graph with little memory and with a short report" 
     proof.assert_ok()
     assert short > 25
 }
+
+/// Repairs a graph with these files. The report and the new files have to be the same with any number of threads.
+priv fn repair_with_all_widths(files: Map<str, Vec<u8>>, sizes: Sizes) -> str needs { std.tasks.Tasks } fails { Error } {
+    let first: Option<(Map<str, Vec<u8>>, str)> = .None
+    for n in WIDTHS {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, Threads(n) } {
+            put_files(files)?
+            let done = try repair_with("/g", "/new", RepairOptions {}, sizes)
+            let now = (if done.is_ok() { files_of("/new")? } else { Map.new() }, std.text.show(done))
+            if first is .Some(before) && before != now { return "something else with $n threads" }
+            first = .Some(move now)
+        }
+    }
+    ""
+}
+
+test "any number of threads repairs to the same files" {
+    let proof = verify.check(name: "repair_widths", seed: 96000000, trials: 40, shrink_replays: 100) { mut t =>
+        provide { std.tasks.PoolTasks } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let files = provide { std.sys.MemFs, std.sys.Random.Fixed } {
+                    let _ = leave_graph(mut t, "/g", sizes)?
+                    let _ = hurt_files(mut t, "/g", "sst-")?
+                    files_of("/g")?
+                }
+                repair_with_all_widths(files, sizes)?
+            })
+        }
+    }
+    proof.assert_ok()
+}
