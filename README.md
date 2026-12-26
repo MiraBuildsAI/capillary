@@ -125,6 +125,15 @@ g.back_up("/mnt/other-disk/people", capillary.BackupOptions { copy: true })?
 
 The first one takes a few milliseconds, also for a big graph, because both share the files that are written already. That helps when somebody deletes the wrong thing, but not when the disk breaks. The second one shares nothing.
 
+When a graph is damaged and you have no backup, make a new graph from what can still be read:
+
+```blood
+let report = capillary.repair("people", "people-repaired")?
+for fault in report.lost { std.sys.Stdio.eprintln(fault.to_str()) }
+```
+
+The damaged folder stays as it is. The report says what is lost, what came back from a second place, and what may be older than it was. [repair.blood](repair.blood) says what can't come back.
+
 ## What it does
 
 - Things have any number of labels and properties. You can find them by either, with nothing to set up.
@@ -151,6 +160,7 @@ The first one takes a few milliseconds, also for a big graph, because both share
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 - A record that can't be right gives an error when it's read, and not a wrong answer. `Graph.check` goes through a whole graph and lists everything that is wrong with it, also what no question would notice, like a link that only one of its ends knows. It only reads. With ten million links it takes about 2 seconds, and little memory. When something is wrong it takes a few times as long.
+- `repair` makes a new graph from a damaged one, also when that doesn't open anymore. Each link is stored at both of its ends, and labels and indexed properties are in an index too, so most things come back when one place can't be read. It never makes anything up. What was only in one place and can't be read is lost, and the report says so. A graph with ten million links takes about 12 to 25 seconds, and two to four times its room on the disk while that goes on.
 
 ## What it doesn't do yet
 
@@ -215,6 +225,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 `storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, putting back, merging, loading, closing and changing with text, and checks that nothing is lost or left half done.
 
 `backup_tests.blood` changes a graph and its backups by turns and compares each with its own copy. It also lets every single step of a backup fail, and cuts the power there.
+
+`repair_tests.blood` damages the files of random graphs and repairs them. Whatever is in the new graph has to be from the old one, and the report has to name everything that isn't as it was. `repair_history_tests.blood` does the same with graphs of which older versions are left, and `repair_sweep_tests.blood` damages each record and each block in turn. `repair_exact_tests.blood` has small graphs that lost a few records, and says exactly what has to come out. `repair_disk_tests.blood` lets every step of a repair fail and cuts the power there, and `repair_rules_tests.blood` tries records that don't fit together or can't be true.
 
 `storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that only `Graph.check` notices.
 
