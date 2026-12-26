@@ -118,6 +118,7 @@ priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u6
     let has_nodes = !p.nodes.is_empty() || !p.rows.is_empty()
     let written: u64 = 0
     while has_nodes || !has_no_edits(links) {
+        flush_early(mut g)?
         let b = builder_for(mut g, p)
         // All of the room at once. If it grew from a small piece that a thread gave back, it would stay where that thread has its own.
         b.batch = kv.WriteBatch.with_capacity(std.num.min(most + most / 16, waiting_bytes(p) + edits_left(links) * link_bytes))
@@ -139,6 +140,14 @@ priv fn write_parts(mut g: Graph, move p: Pending, most: u64, mut link_bytes: u6
         saved = Loaded { nodes: saved.nodes + done.nodes, links: saved.links + done.links }
     }
     written
+}
+
+/// Writes what `kv` has in memory into a file, when the next write would do that first anyway. The memory is free then while
+/// that write is put together.
+priv fn flush_early(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    if g.db.stats().mem_bytes < kv.DEFAULT_MEMTABLE_BYTES { return }
+    try { g.db.flush()? } catch { e => fail .Storage { cause: e } }
+    map_new_tables(mut g)
 }
 
 /// How many links to put into a range, so that many ranges fit in `room` bytes.
