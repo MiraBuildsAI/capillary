@@ -85,6 +85,38 @@ test "a text that was read once can be used with other values" {
     }
 }
 
+/// The error in the README's example for a transaction.
+@derive(Copy)
+priv enum Trouble { NobodyLeft }
+
+test "the transaction in the README keeps everything or nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = office()?
+        defer g.close_quiet()
+        for is_last in [false, true] {
+            if is_last {
+                g.apply(.Disconnect { from: "mina", kind: "works_at", to: "acme" })?
+                g.connect("ali", "works_at", "acme")?
+                g.write("MATCH (p {id: 'ali'}) REMOVE p.left")?
+            }
+            let failed = try {
+                g.transaction() { mut t =>
+                    t.write("MATCH ({id: 'ali'})-[w:works_at]->({id: 'acme'}) DELETE w")?
+                    if t.sources("acme", "works_at")?.is_empty() { fail Trouble.NobodyLeft }
+                    t.write("MATCH (p {id: 'ali'}) SET p.left = date('2026-12-24')")?
+                }?
+                false
+            } catch {
+                Trouble.NobodyLeft => true
+                e => fail e
+            }
+            assert failed == is_last
+            assert g.sources("acme", "works_at")? == [if is_last { "ali" } else { "mina" }]
+            assert g.read("MATCH (p) WHERE p.left IS NOT NULL RETURN p.id")?.rows.len() == if is_last { 0 } else { 1 }
+        }
+    }
+}
+
 test "a parameter is never read as text" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = office()?

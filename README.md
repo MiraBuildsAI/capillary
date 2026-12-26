@@ -73,6 +73,23 @@ g.rows(people.clone().keep(.Is("city", .Text("Leeds"))).keep(.Has("age")).sort_d
 
 [query.blood](query.blood) lists every filter and column, and says how values of different types compare.
 
+Make several changes that only count together, with questions in between:
+
+```blood
+// Ali stops working at Acme, unless nobody else is left there.
+g.transaction() { mut t =>
+    t.write("MATCH ({id: 'ali'})-[w:works_at]->({id: 'acme'}) DELETE w")?
+    if t.sources("acme", "works_at")?.is_empty() { fail Trouble.NobodyLeft }
+    t.write("MATCH (p {id: 'ali'}) SET p.left = date('2026-12-24')")?
+}?
+```
+
+Questions in there see the changes before them. When the block fails, also with an error of your own like this one, everything is as it was before it. Nothing gets to the disk before the end, and then all of it does at once.
+
+`sync`, `tidy`, `set_indexes`, `check`, `back_up`, loading a file and a second transaction aren't allowed in there, and fail with `InTransaction`. What changed stays in memory until the end. It may take as much as `OpenOptions.memory` says (256 MB if you don't), and at least 16 MB. A change that needs more fails with `TooBig`.
+
+For a list of changes that is ready, use `g.apply_all(changes)`. It also makes all of them or none, and is faster.
+
 Load a whole graph from a file, or save it to one:
 
 ```blood
@@ -158,6 +175,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question will run.
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`. It's on the disk when the call returns, so nothing is lost when the program never gets to close the graph.
+- `Graph.transaction` does the same for changes with questions in between. A crash in the middle leaves nothing of it.
 - When the disk refuses a change, for example because it's full, the error says what that means. After `NotSaved` everything is as it was before that change. Questions go on, and changes work again as soon as the disk has room, without opening the graph again. After `MaybeSaved` nobody knows whether the change is on the disk, which only happens when the disk fails twice in a row. Then the graph takes no more changes until you open it again, and that shows it.
 - With `wait_for_disk: false`, a change takes about 10 to 80 µs and not 500 or more. After a power cut the newest changes can be gone then, and also when the program is killed. But no change is ever there in part, and none is missing while a later one is there. `Graph.sync`, `Graph.back_up` and `Graph.close` wait for all of them.
 - Closing a graph after many changes takes a few milliseconds more, so that opening it is quick the next time.
@@ -167,7 +185,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Saving replaces the old file only once the new one is complete. If the program is killed halfway, the old file is untouched and a `.blood-tmp-` file may be left beside it.
 - A backup is there as a whole or not at all, and never replaces anything. If the program is killed halfway, a folder with `.blood-tmp-` in its name may be left beside it. What changes in the graph later doesn't change the backup, and the other way around.
 - One thing or link can hold up to 4 MB.
-- Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB.
+- Things that a question looked at stay in memory while a graph is open, up to 256 MB. You choose how much with `Graph.open("people", OpenOptions { memory: 500_000_000 })`. A graph can be much bigger than that, and then it reads from the disk more often. Labels that questions ask about are kept too. They take a bit for each thing, and at most 64 MB, or twice that while a transaction changes them.
 - Walks of up to N links visit each thing once, so loops can't make them explode. A question with many separate steps gives a row for each way, which can be very many, so give it a limit.
 - A second program can't open the same folder and overwrite it.
 - A record that can't be right gives an error when it's read, and not a wrong answer. `Graph.check` goes through a whole graph and lists everything that is wrong with it, also what no question would notice, like a link that only one of its ends knows. It only reads. With ten million links it takes about 2 seconds, and little memory. When something is wrong it takes a few times as long.
@@ -238,6 +256,10 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 `storage/power_cut_tests.blood` makes random changes with and without waiting for the disk, cuts the power or kills the program at a random moment, and opens the graph again. `storage/cut_log_tests.blood` does that with parts of the log that didn't get to the disk, and with damage that can't come from a power cut.
 
 `storage/failed_write_tests.blood` lets each step of every kind of write fail and goes on with the same graph. `storage/full_disk_tests.blood` fills the disk at each place instead.
+
+`storage/transaction_tests.blood` makes random transactions with random questions inside, keeps or undoes them, and compares each answer with a simple copy of the graph. It also lets the disk fail while they go on. `storage/undo_tests.blood` goes on with one graph through many of them.
+
+`storage/same_memory_tests.blood` compares what a graph has in memory with a second one that reads the same store from the start. Every test that uses the second checker does this too.
 
 `backup_tests.blood` changes a graph and its backups by turns and compares each with its own copy. It also lets every single step of a backup fail, and cuts the power there.
 
