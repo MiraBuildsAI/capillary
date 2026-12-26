@@ -125,6 +125,15 @@ g.back_up("/mnt/other-disk/people", capillary.BackupOptions { copy: true })?
 
 The first one takes a few milliseconds, also for a big graph, because both share the files that are written already. That helps when somebody deletes the wrong thing, but not when the disk breaks. The second one shares nothing.
 
+A change waits until the disk has it, and that's most of its time. When it's fine to lose the last moments after a power cut, leave that out and say yourself when to wait:
+
+```blood
+let g = capillary.Graph.open("people", capillary.OpenOptions { wait_for_disk: false })?
+defer g.close_quiet()
+for i in 0..1000 { g.put("visitor $i", "Visitor")? }
+g.sync()?
+```
+
 When a graph is damaged and you have no backup, make a new graph from what can still be read:
 
 ```blood
@@ -149,6 +158,8 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question will run.
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`. It's on the disk when the call returns, so nothing is lost when the program never gets to close the graph.
+- When the disk refuses a change, for example because it's full, the error says what that means. After `NotSaved` everything is as it was before that change. Questions go on, and changes work again as soon as the disk has room, without opening the graph again. After `MaybeSaved` nobody knows whether the change is on the disk, which only happens when the disk fails twice in a row. Then the graph takes no more changes until you open it again, and that shows it.
+- With `wait_for_disk: false`, a change takes about 10 to 80 µs and not 500 or more. After a power cut the newest changes can be gone then, and also when the program is killed. But no change is ever there in part, and none is missing while a later one is there. `Graph.sync`, `Graph.back_up` and `Graph.close` wait for all of them.
 - Closing a graph after many changes takes a few milliseconds more, so that opening it is quick the next time.
 - What changed is put back in order bit by bit, by the writes that come later. `Graph.tidy` does all of that at once and frees what isn't used anymore. It writes the whole graph again, so it's for quiet times.
 - Loading reads a file in parts, so the file can be bigger than memory. If a line is wrong, it says which one and why. The parts before it stay saved, and loading the fixed file again is safe.
@@ -223,6 +234,10 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 `model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `Graph.check` has to find nothing, and `storage/check_tests.blood`, a second checker that is written another way, goes through everything in the store and checks every rule of the layout.
 
 `storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, putting back, merging, loading, closing and changing with text, and checks that nothing is lost or left half done.
+
+`storage/power_cut_tests.blood` makes random changes with and without waiting for the disk, cuts the power or kills the program at a random moment, and opens the graph again. `storage/cut_log_tests.blood` does that with parts of the log that didn't get to the disk, and with damage that can't come from a power cut.
+
+`storage/failed_write_tests.blood` lets each step of every kind of write fail and goes on with the same graph. `storage/full_disk_tests.blood` fills the disk at each place instead.
 
 `backup_tests.blood` changes a graph and its backups by turns and compares each with its own copy. It also lets every single step of a backup fail, and cuts the power there.
 
