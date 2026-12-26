@@ -153,6 +153,20 @@ priv fn save_all(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     map_new_tables(mut g)
 }
 
+/// Waits until what was in the log when the graph was opened is on the disk too. A program that was killed while its last change
+/// waited can have left that where a power cut still takes it. Every later change that waits takes it along.
+priv fn save_found(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let next = if g.db.is_empty() { g.next_record } else { g.db[0].stats().next_seq }
+    if g.config.durability == .Async || next != g.first_record || g.on_disk == next { return }
+    ready_to_write(mut g)?
+    try {
+        let log = std.sys.Fs.open(g.db[0].active_wal_path(), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move log)
+        std.sys.Fs.sync(log, .Stable)?
+    } catch { std.sys.IoError { .. } => fail .NotSaved { cause: .Io } }
+    g.on_disk = next
+}
+
 /// Writes something after the last write that waited. Then nobody can think later that this one was never confirmed, and take
 /// damage before it for the trace of a power cut. For when the graph is closed, because the store waits for the disk then.
 priv fn mark_end(mut g: Graph) needs { std.sys.Fs } {

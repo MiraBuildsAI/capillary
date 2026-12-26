@@ -108,3 +108,37 @@ test "after a power cut a graph has all that it waited for, and never half of a 
         proof.assert_ok()
     }
 }
+
+/// Changes a graph and stops everything for good at this step, or before anything else when it's 0. Returns what it found.
+priv fn change_and_stop(id: str, at: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error } {
+    let g = Graph.open("/g")?
+    defer g.close_quiet()
+    let found = g.labelled("T")?
+    if at == 0 { g.sync()? }
+    let _ = try std.sim.Disk.run(.Cut { at: std.num.max(at, 1), before: at == 0 })
+    let _ = (try g.put(id, "T")).is_ok()
+    found
+}
+
+test "waiting for the disk also counts for a change that another program was killed in" {
+    let seen: u64 = 0
+    for at in 1..=8 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            {
+                let g = Graph.open("/g")?
+                defer g.close_quiet()
+                g.put("a", "T")?
+            }
+            let _ = change_and_stop("b", at)?
+            // The first program is gone, but the power stays on.
+            let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+            let found = change_and_stop("c", 0)?
+            let _ = std.sim.Disk.run(.CutCrash { seed: at })?
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            assert g.labelled("T")? == found
+            seen += found.len() - 1
+        }
+    }
+    assert seen > 0
+}
