@@ -136,6 +136,89 @@ test "a repair needs a graph from this version, but not the record that says so"
     }
 }
 
+test "a record that can't be true is as good as lost" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let records: Map<Vec<u8>, Written> = Map.new()
+        {
+            let g = open_sized("/h", small_sizes())?
+            defer g.close_quiet()
+            g.apply(put_person("a", [a_text("name", "text a")]))?
+            g.apply(put_person("b", [a_text("name", "other")]))?
+            g.connect("a", "k", "b")?
+            for r in every_record(g)? {
+                let value = r.value.clone()
+                match r.key[0] {
+                    'b' => value = sealed_as(r.key, [])
+                    // More parts than a page has nodes.
+                    'g' => value = sealed_as(r.key, [60])
+                    PROPERTY => {
+                        // A name that isn't text.
+                        let at = std.bytes.find(value.view_of(), 0, value.len(), b"text a")
+                        if at < value.len() {
+                            value[at] = 255
+                            value = sealed_as(r.key, value.view_of()[..value.len() - SEAL])
+                        }
+                    }
+                    _ => {}
+                }
+                records.insert(r.key.clone(), Written { at: 1, value })
+            }
+        }
+        leave_steps(Steps { states: [move records] }, small_sizes(), Set.new())?
+        let r = repair_with("/g", "/new", RepairOptions {}, small_sizes())?
+        assert short_links("/new")? == ["a k b"]
+        let g = open_sized("/new", small_sizes())?
+        defer g.close_quiet()
+        assert faults_in(mut g)? == ""
+        assert r.damage == [Fault { about: .File { name: "wal-00000002.log" }, what: "3 records in it are wrong." }]
+        assert g.node("a")? == .Some(Node { id: "a", labels: ["T"], props: [] })
+        assert g.node("b")? == .Some(Node { id: "b", labels: ["T"], props: [a_text("name", "other")] })
+    }
+}
+
+test "whatever a record with the right sum says, the repair goes on" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let records: Map<Vec<u8>, Written> = Map.new()
+        {
+            let g = open_sized("/h", small_sizes())?
+            defer g.close_quiet()
+            g.apply_all([put_person("a", [a_number("n", 5), a_text("t", "a text that is long")]), put_person("b", [a_number("n", 7)]), .Put(Node { id: "c", labels: [], props: [] })])?
+            g.apply_all([tie_texts("a", "b", ["x", "a text that is long"]), tie_texts("a", "c", ["yy", "zz"]), tie("b", "c", 1)])?
+            for r in every_record(g)? { records.insert(r.key.clone(), Written { at: 1, value: r.value.clone() }) }
+        }
+        let (tried, cut): (u64, u64) = (0, 0)
+        for key in records.keys_view() {
+            if key[0] != 'b' && key[0] != 'o' && key[0] != 'i' { continue }
+            let right = records.get(key)?.value
+            for at in 0..right.len() - SEAL {
+                for other in [right[at] ^ 1, 255] {
+                    let body = right.view_of()[..right.len() - SEAL].to_vec()
+                    body[at] = other
+                    let now = records.clone()
+                    now.insert(key.clone(), Written { at: 1, value: sealed_as(key, body) })
+                    start_again(Map.new())?
+                    leave_steps(Steps { states: [move now] }, small_sizes(), Set.new())?
+                    let r = repair_with("/g", "/new", RepairOptions {}, small_sizes())?
+                    let g = open_sized("/new", small_sizes())?
+                    defer g.close_quiet()
+                    let wrong = faults_in(mut g)?
+                    // The other copy of a link still has its properties.
+                    if r.lost.any({ f => f.about == .Link { from: "b", kind: "k", to: "c", number: 0 } }) { wrong.push(std.text.show(r)) }
+                    // This is how long the second property of the first link is, and no number is like that. So nobody knows
+                    // what else is wrong.
+                    if key[0] == 'o' && right[at] == 21 && other == 255 {
+                        cut += 1
+                        if !r.lost.contains(Fault { about: .Link { from: "a", kind: "k", to: "b", number: 0 }, what: NO_PROPERTIES }) { wrong.push(std.text.show(r)) }
+                    }
+                    if !wrong.is_empty() { fail damaged("$wrong after byte $at of ${std.text.show(key)}") }
+                    tried += 1
+                }
+            }
+        }
+        assert tried > 200 && cut == 1
+    }
+}
+
 test "a repair of an empty graph gives an empty one" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
         open_sized("/g", small_sizes())?.close_quiet()
