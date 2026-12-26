@@ -8,7 +8,14 @@ namespace capillary
 /// Opens the store in this folder, and makes a new one when there's none.
 priv fn open_store(dir: str, config: kv.Config) -> kv.KvDb needs { std.sys.Fs } fails { kv.Error } {
     // Mapped files make looking up one record several times faster. They never change once written.
-    kv.KvDb.open_mapped(dir, config)?
+    let opened = try kv.KvDb.open_mapped(dir, config)
+    match move opened {
+        .Ok(db) => db
+        .Err(e) => {
+            if e != .Corrupt || !cut_log(dir) { fail e }
+            kv.KvDb.open_mapped(dir, config)?
+        }
+    }
 }
 
 /// Lets the graph use this store.
@@ -144,6 +151,15 @@ priv fn save_all(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     g.kept = []
     g.kept_bytes = 0
     map_new_tables(mut g)
+}
+
+/// Writes something after the last write that waited. Then nobody can think later that this one was never confirmed, and take
+/// damage before it for the trace of a power cut. For when the graph is closed, because the store waits for the disk then.
+priv fn mark_end(mut g: Graph) needs { std.sys.Fs } {
+    if g.config.durability != .Async || g.db.is_empty() || g.db[0].stats().mem_entries == 0 || is_untouched(g) { return }
+    let batch = kv.WriteBatch.new()
+    add_version(mut batch)
+    let _ = (try write_rarely(mut g.db[0], batch, .Async)).is_ok()
 }
 
 /// Adds the record that says which version made the graph.

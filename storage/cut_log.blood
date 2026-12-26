@@ -1,0 +1,114 @@
+/// Cuts off what a power cut left at the end of the log, when `kv` doesn't do that itself.
+///
+/// A change that isn't confirmed yet may be on the disk in part. `kv` expects that its end is missing then. But a disk can write
+/// the sectors of a file in any order, so there can also be a hole with more after it. `kv` takes that for damage and
+/// doesn't open the store.
+namespace capillary
+
+/// Cuts off the end of the log of a store that doesn't open, if that end is only what is left of changes that weren't confirmed.
+/// Returns whether it did. The part that was cut off goes into a file beside the log, as `kv` does it too.
+priv fn cut_log(dir: str) -> bool needs { std.sys.Fs } {
+    let locked = try lock_folder(dir)
+    match move locked {
+        .Ok(.Some(file)) => {
+            defer std.sys.Fs.close_quiet(move file)
+            let .Some(state) = stored_state(dir) else { return false }
+            (try cut_log_in(dir, std.path.join(dir, log_name(state.wal_id)))) == .Ok(true)
+        }
+        .Ok(.None) | .Err(_) => false
+    }
+}
+
+priv fn cut_log_in(dir: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.read(path)?
+    let .Some((from, next)) = unconfirmed_from(log) else { return false }
+    let kept = "$path.torn-$next"
+    if std.sys.Fs.exists(kept)? { std.sys.Fs.remove(kept)? }
+    write_file(kept, log.view_of()[from..])?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.truncate(file, from)?
+    std.sys.Fs.sync(file, .Stable)?
+    true
+}
+
+/// How `kv` starts a frame: with these six bytes, one that says which sum it has, and one that says whether the write waited
+/// for the disk. Then the length of its body and the numbers of its changes, and a sum of all that.
+priv const FRAME_START: str = "B2W2\u{3}\0"
+
+/// Where the unconfirmed changes at the end of a log begin, and the number of the first of them. Or nothing, when what is
+/// wrong with it can't come from a power cut.
+///
+/// A sector that didn't get to the disk is all zeros, and all others are as they were written. A write that waits for the disk
+/// takes all before it along, and nothing comes after it before it's confirmed. So when more follows after such a
+/// one, everything up to its end was confirmed, and a hole in there is damage.
+priv fn unconfirmed_from(log: [u8]) -> Option<(u64, u64)> {
+    let next = log_start(log)?
+    let frames = std.bytes.Bytes.new()
+    let _ = without_marks(log, mut frames)
+    let at: u64 = 0
+    while kv.internal.wal_frame_at(frames, at) is .Some(frame) {
+        if frame.base_seq != next || has_hole(log, at, frame.end) { break }
+        next += frame.op_count.to_u64()
+        at = frame.end
+    }
+    let end = frames.len()
+    if !has_hole(log, at, end) { return .None }
+    let last = end
+    while last > at && frames.view_of()[last - 1] == 0 { last -= 1 }
+    let first = next
+    let here = at
+    while here < last {
+        let .Some((is_waited, count, to)) = frame_head(frames, here, first) else {
+            // Its start is in a hole. Others may come after it.
+            here += 1
+            continue
+        }
+        // Everybody waited for what is before this one too, unless it's from `Graph.sync`.
+        if is_waited && (to < last || here > at && !is_sync(frames, here, count, to)) { return .None }
+        first = std.bytes.load_u64_le(frames, here + 16) + count
+        here = to
+    }
+    .Some((place_in_log(at), next))
+}
+
+/// Whether this frame only waits for those before it, as far as it can be read.
+priv fn is_sync(frames: [u8], at: u64, count: u64, to: u64) -> bool {
+    let batch = kv.WriteBatch.new()
+    add_version(mut batch)
+    let body = batch.view_of()
+    if count != 1 || to - at != FRAME_HEAD + body.len + FRAME_TAIL { return false }
+    for i in 0..std.num.min(body.len, frames.len - at - FRAME_HEAD) { if frames[at + FRAME_HEAD + i] != body[i] && frames[at + FRAME_HEAD + i] != 0 { return false } }
+    true
+}
+
+/// What the head of a frame says, when it's right and its first change has at least the number `next`: whether the write waited
+/// for the disk, how many changes there are, and where it ends.
+priv fn frame_head(frames: [u8], at: u64, next: u64) -> Option<(bool, u64, u64)> {
+    if frames.len - at < FRAME_HEAD || !std.bytes.starts_with(frames[at..], FRAME_START) { return .None }
+    let head = frames[at..at + FRAME_HEAD]
+    if std.hash.xxh64(head[..28], 0) & 0xffff_ffff != std.bytes.load_u32_le(head, 28).to_u64() || std.bytes.load_u64_le(head, 16) < next { return .None }
+    let to = std.bytes.load_u64_le(head, 8).saturating_add(at + FRAME_HEAD + FRAME_TAIL)
+    .Some((head[7] == 1, std.bytes.load_u32_le(head, 24).to_u64(), to))
+}
+
+/// Where a byte of the frames is in the log, when the one before it is there. Only a sector that has some bytes has a mark.
+priv fn place_in_log(at: u64) -> u64 {
+    if at <= SECTOR - LOG_HEADER { return LOG_HEADER + at }
+    let rest = at - (SECTOR - LOG_HEADER)
+    let part = rest % (SECTOR - 1)
+    SECTOR + rest / (SECTOR - 1) * SECTOR + (if part == 0 { 0 } else { part + 1 })
+}
+
+/// Whether a sector is missing in this part of the frames.
+priv fn has_hole(log: [u8], from: u64, to: u64) -> bool {
+    let at = place_in_log(from)
+    let end = std.num.min(place_in_log(to), log.len)
+    while at < end {
+        let next = (at / SECTOR + 1) * SECTOR
+        if !log[at..std.num.min(next, log.len)].any({ b => b != 0 }) { return true }
+        at = next
+    }
+    false
+}

@@ -1,0 +1,110 @@
+/// Cuts the power or kills the program at random moments, also when nobody waits for the disk.
+namespace capillary
+
+/// What the graph can have in it now, from the oldest to the newest. Everything up to the first one is on the disk for sure.
+priv struct History { priv states: Vec<str>, priv models: Vec<Model> }
+
+priv fn copy_model(m: Model) -> Model { Model { nodes: m.nodes.clone(), links: m.links.clone() } }
+
+priv fn add_state(mut k: History, m: Model) {
+    k.states.push(picture(m))
+    k.models.push(copy_model(m))
+}
+
+/// Leaves only this one of them, and those after it.
+priv fn keep_from(mut k: History, i: u64) { k = History { states: k.states.slice(i, k.states.len()), models: [copy_model(m) for m in k.models.view_of()[i..]] } }
+
+priv fn keep_state(mut k: History, i: u64) {
+    keep_from(mut k, i)
+    k.states.truncate(1)
+    k.models.truncate(1)
+}
+
+/// Some of these are longer than all that `kv` keeps in memory, and most of them take several sectors of the disk.
+priv fn draw_long_change(mut t: std.Tape) -> Change {
+    let bytes = choose(mut t, [300u64, 3_000, 20_000, 40_000, 70_000, 100_000])
+    .Put(Node { id: choose(mut t, ids()), labels: ["T"], props: [Prop { name: "p", value: .Text("y".repeat(bytes + t.pick(600))) }] })
+}
+
+/// Makes random changes until the disk stops. Returns what is wrong.
+priv fn change_until_cut(mut t: std.Tape, mut g: Graph, mut k: History, how: Opening) -> str needs { std.sys.Fs, std.sim.Disk } {
+    for _ in 0..25 {
+        if (try std.sim.Disk.run(.CutState)) is .Ok(.Cut { hit, .. }) && hit { return "" }
+        let last = k.models.len() - 1
+        let m = copy_model(k.models[last])
+        match t.pick(12) {
+            0 => if (try g.sync()).is_ok() { keep_state(mut k, last) }
+            1 => if (try g.tidy()).is_ok() { keep_state(mut k, last) }
+            2 => { let _ = (try g.set_indexes(draw_options(mut t, ["p", "q"]))).is_ok() }
+            3 => { let _ = (try put_back(mut g, 1 + t.pick(3))).is_ok() }
+            n => {
+                let changes = draw_changes(mut t)
+                if n < 7 { changes = [draw_long_change(mut t)] }
+                let error = (try g.apply_all(changes)).err()
+                let is_allowed = edit_model(mut m, changes)
+                match error {
+                    .None | .Some(.MaybeSaved { .. }) => {
+                        if !is_allowed { return "it took ${std.text.show(changes)}" }
+                        add_state(mut k, m)
+                        if how.waits && error is .None { keep_state(mut k, last + 1) }
+                    }
+                    .Some(.NotSaved { .. } | .Storage { .. }) => {}
+                    .Some(.NoSuchNode { .. }) => if is_allowed { return "it refused ${std.text.show(changes)}" }
+                    .Some(e) => return std.text.show(e)
+                }
+                if error is .Some(.MaybeSaved { .. }) { return "" }
+            }
+        }
+    }
+    ""
+}
+
+/// Opens the graph some times, and each time stops everything somewhere. Returns what is wrong.
+priv fn cut_life(mut t: std.Tape, how: Opening) -> str needs { std.sys.Fs, std.sys.Random, std.sim.Disk } {
+    let sizes = tiny_sizes(mut t)
+    let k = History { states: [], models: [] }
+    add_state(mut k, empty_model())
+    let is_cut: bool = true
+    for round in 0..4 {
+        let opened = try open_graph("/g", config_for(sizes, how), sizes)
+        let g = match move opened {
+            .Ok(g) => move g
+            .Err(e) => return "it doesn't open after $round times: ${std.text.show(e)}"
+        }
+        let before = try faults_in(mut g)
+        let found = try picture_of(mut g)
+        if !(before is .Ok(w) && w == "") || !(found is .Ok(p) && k.states.contains(p)) {
+            g.close_quiet()
+            return "after $round times ${std.text.show(before)}, and it has ${std.text.show(found)}\ninstead of one of these ${k.states.len()}:\n${std.text.join(k.states, "\nor\n")}"
+        }
+        if found is .Ok(p) {
+            while k.states[k.states.len() - 1] != p {
+                let _ = k.states.try_pop()
+                let _ = k.models.try_pop()
+            }
+            // What a killed program wrote can still be on its way to the disk.
+            if is_cut { keep_state(mut k, k.states.len() - 1) }
+        }
+        let _ = try std.sim.Disk.run(.Cut { at: 1 + t.pick(80), before: t.bool() })
+        let wrong = change_until_cut(mut t, mut g, mut k, how)
+        // Without this, closing would save the rest. A program that is killed can't do that.
+        if t.pick(4) > 0 { let _ = try std.sim.Disk.run(.Cut { at: 1, before: true }) }
+        // Nobody knows about the last change then, but those before it were taken.
+        let doubts: u64 = if g.in_doubt { 2 } else { 1 }
+        if (try g.close()).is_ok() { keep_from(mut k, k.states.len() - doubts) }
+        is_cut = t.pick(3) > 0
+        let _ = try std.sim.Disk.run(if is_cut { .CutCrash { seed: t.pick(1_000_000) } } else { .Cut { at: 0, before: false } })
+        if !wrong.is_empty() { return wrong }
+    }
+    ""
+}
+
+test "after a power cut a graph has all that it waited for, and never half of a change" {
+    for (waits, flushes) in [(true, false), (true, true), (false, false), (false, true)] {
+        let how = Opening { waits, flushes }
+        let proof = verify.check(name: "power_cut_$waits$flushes", seed: 20261226, trials: 60, shrink_replays: 200) { mut t =>
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { is_fine(.Ok(cut_life(mut t, how))) }
+        }
+        proof.assert_ok()
+    }
+}

@@ -1,0 +1,192 @@
+/// Loses parts of a log as a power cut does, and in ways in which it can't.
+namespace capillary
+
+/// Where a frame ends, once in the frames and once in the log, whether somebody waited for it, and the number that comes after it.
+@derive(Copy)
+priv struct LogEnd { priv end: u64, priv place: u64, priv is_waited: bool, priv next: u64 }
+
+/// Writes some batches into a new store. Unless each of them `waits`, some come from `Graph.sync`. Returns the path of the log, what is in it, and where each frame ends.
+priv fn draw_log(mut t: std.Tape, waits: bool) -> (str, Vec<u8>, Vec<LogEnd>) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open_mapped("/s", kv.Config {})?
+    let log = "/s/${log_name(db.stats().wal_id)}"
+    let ends: Vec<LogEnd> = []
+    let written = try {
+        for i in 0..1 + t.pick(7) {
+            let batch = kv.WriteBatch.new()
+            let is_waited = waits || t.pick(3) == 0
+            // Zeros look like a sector that is missing, except for its mark.
+            let text = if t.pick(4) == 0 { "\0" } else { "z" }
+            if is_waited && !waits { add_version(mut batch) } else { for k in 0..1 + t.pick(3) { batch.put(b"k$i.$k", text.repeat(choose(mut t, [0u64, 5, 100, 450, 700, 3_000, 40_000]) + t.pick(40))) } }
+            db.write_batch_with(batch, if is_waited { .Stable } else { .Async })?
+            ends.push(LogEnd { end: 0, place: 0, is_waited, next: db.stats().next_seq })
+        }
+    }
+    db.close()?
+    written?
+    let bytes = try { std.sys.Fs.read(log)? } catch { _ => fail .Io }
+    let frames = std.bytes.Bytes.new()
+    let _ = without_marks(bytes, mut frames)
+    let at: u64 = 0
+    for i in 0..ends.len() {
+        let .Some(frame) = kv.internal.wal_frame_at(frames, at) else { fail .Corrupt }
+        at = frame.end
+        ends[i].end = at
+        ends[i].place = place_in_log(at)
+    }
+    (log, bytes, ends)
+}
+
+/// The number of the last frame that is on the disk for sure when the last write was still going on, plus one.
+priv fn confirmed_in(ends: [LogEnd]) -> u64 {
+    let n: u64 = 0
+    for i in 0..ends.len - 1 { if ends[i].is_waited { n = i + 1 } }
+    n
+}
+
+/// Makes some sectors zero from this place on. Returns the place where the first one is that had something.
+priv fn lose_sectors(mut t: std.Tape, mut log: Vec<u8>, from: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    let at = from
+    let chance = 1 + t.pick(6)
+    while at < log.len() {
+        let next = std.num.min((at / SECTOR + 1) * SECTOR, log.len())
+        if t.pick(chance) == 0 {
+            if first is .None && log.view_of()[at..next].any({ b => b != 0 }) { first = .Some(at) }
+            for i in at..next { log[i] = 0 }
+        }
+        at = next
+    }
+    first
+}
+
+/// Opens the store and returns the number of its next change, or nothing when it doesn't open.
+priv fn next_in(dir: str) -> Option<u64> needs { std.sys.Fs } fails { kv.Error } {
+    let opened = try open_store(dir, kv.Config {})
+    match move opened {
+        .Ok(db) => {
+            let next = db.stats().next_seq
+            db.close()?
+            .Some(next)
+        }
+        .Err(e) => if e == .Corrupt { .None } else { fail e }
+    }
+}
+
+/// Loses some sectors of what wasn't confirmed. All whole frames before that have to stay, and nothing else.
+priv fn lose_unconfirmed(mut t: std.Tape, waits: bool) -> str needs { std.sys.Fs } fails { kv.Error } {
+    let (path, log, ends) = draw_log(mut t, waits)?
+    let sure = confirmed_in(ends)
+    let from: u64 = if sure == 0 { LOG_HEADER } else { ends[sure - 1].place }
+    let .Some(hole) = lose_sectors(mut t, mut log, from) else { return "" }
+    try { std.sys.Fs.write(path, log)? } catch { _ => fail .Io }
+    let want: u64 = 1
+    for e in ends { if e.place <= hole { want = e.next } }
+    let got = next_in("/s")?
+    if got == .Some(want) { "" } else { "it has ${std.text.show(got)} and not $want: ${std.text.show([(e.place, e.is_waited, e.next) for e in ends])}, lost from $hole" }
+}
+
+priv fn is_right(got: Result<str, kv.Error>) -> bool {
+    if got is .Ok(wrong) && wrong == "" { return true }
+    dbg(std.text.show(got))
+    false
+}
+
+test "whatever is missing at the end of a log, the store opens with all before it" {
+    for waits in [true, false] {
+        let proof = verify.check(name: "cut_log", seed: 20261226, trials: 1000, shrink_replays: 300) { mut t =>
+            provide { std.sys.MemFs } { is_right(try lose_unconfirmed(mut t, waits)) }
+        }
+        proof.assert_ok()
+    }
+}
+
+/// Breaks something that was confirmed. The store must not open then, and all files stay as they are.
+priv fn break_confirmed(mut t: std.Tape, waits: bool) -> str needs { std.sys.Fs } fails { kv.Error } {
+    let (path, log, ends) = draw_log(mut t, waits)?
+    let sure = confirmed_in(ends)
+    if sure == 0 { return "" }
+    let (last, end) = (if sure == 1 { LOG_HEADER } else { ends[sure - 2].place }, ends[sure - 1].place)
+    let at = LOG_HEADER + t.pick(end - LOG_HEADER)
+    let before = log[at]
+    let head = log.slice(last, last + FRAME_HEAD)
+    let next_head = log.slice(end, end + FRAME_HEAD)
+    if t.bool() {
+        for i in at / SECTOR * SECTOR..std.num.min((at / SECTOR + 1) * SECTOR, end) { if i >= LOG_HEADER { log[i] = 0 } }
+    } else { log[at] = (before.to_u64() ^ 1 << t.pick(8)).to_u8() }
+    // The end can be missing at the same time.
+    if t.bool() { let _ = lose_sectors(mut t, mut log, end) }
+    // Without its head nobody knows that somebody waited for the last one, unless the next one says so. And there has to be a next one.
+    let is_known = log.slice(last, last + FRAME_HEAD) == head || waits && log.slice(end, end + FRAME_HEAD) == next_head
+    if log[at] == before || !is_known || !log.view_of()[end..].any({ b => b != 0 }) { return "" }
+    try { std.sys.Fs.write(path, log)? } catch { _ => fail .Io }
+    let got = next_in("/s")?
+    let now = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
+    if got is .None && now == log { "" } else { "it has ${std.text.show(got)} with byte $at wrong: ${std.text.show([(e.place, e.is_waited, e.next) for e in ends])}" }
+}
+
+test "damage in what was confirmed isn't taken for a power cut" {
+    for waits in [true, false] {
+        let proof = verify.check(name: "damaged_log", seed: 20261227, trials: 1000, shrink_replays: 300) { mut t =>
+            provide { std.sys.MemFs } { is_right(try break_confirmed(mut t, waits)) }
+        }
+        proof.assert_ok()
+    }
+}
+
+test "a graph that was closed doesn't open without its changes when the disk loses some of them" {
+    for waits in [true, false] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let sizes = Sizes {}
+            {
+                let g = open_graph("/g", config_for(sizes, Opening { waits }), sizes)?
+                defer g.close_quiet()
+                for i in 0..4 { g.apply(.Put(Node { id: "n$i", props: [Prop { name: "p", value: .Text("z".repeat(900)) }] }))? }
+                if waits { g.put("last", "T")? }
+            }
+            let path = "/g/${names_like("/g", "wal-")?[0]}"
+            let log = std.sys.Fs.read(path)?
+            assert log.len() > 8 * SECTOR
+            // All but the last one, which could be from a change that nobody was told about.
+            for i in 0..log.len() / SECTOR - 1 {
+                let broken = log.clone()
+                for k in i * SECTOR..(i + 1) * SECTOR { broken[k] = 0 }
+                std.sys.Fs.write(path, broken)?
+                assert next_in("/g")? is .None
+            }
+            std.sys.Fs.write(path, log)?
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            assert g.node("n3")?.is_some() && faults_in(mut g)? == ""
+        }
+    }
+}
+
+test "a wrong bit is never taken for a power cut" {
+    let proof = verify.check(name: "wrong_bit", seed: 20261228, trials: 1000, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs } {
+            is_right(try {
+                let (_, log, _) = draw_log(mut t, t.bool())?
+                let at = LOG_HEADER + t.pick(log.len() - LOG_HEADER)
+                log[at] = (log[at].to_u64() ^ 1 << t.pick(8)).to_u8()
+                if log[at] == 0 || unconfirmed_from(log) is .None { "" } else { "byte $at" }
+            })
+        }
+    }
+    proof.assert_ok()
+}
+
+test "the end of a frame is where the log ends" {
+    for bytes in 0..1100 {
+        provide { std.sys.MemFs } {
+            let db = kv.KvDb.open_mapped("/s", kv.Config {})?
+            let path = "/s/${log_name(db.stats().wal_id)}"
+            let written = try db.put(b"k", "z".repeat(bytes))
+            db.close()?
+            assert written.is_ok()
+            let log = std.sys.Fs.read(path)?
+            let frames = std.bytes.Bytes.new()
+            let _ = without_marks(log, mut frames)
+            assert place_in_log(frames.len()) == log.len()
+        }
+    }
+}
