@@ -1,0 +1,204 @@
+/// Tries what a repair does with records that are fine alone but don't fit together, and what its report and its errors say.
+namespace capillary
+
+/// What is only in one of two pictures.
+priv fn changed_lines(before: str, now: str) -> str {
+    let (old, new) = (before.lines(), now.lines())
+    let gone = [line.clone() for line in old if !new.contains(line)]
+    let more = [line.clone() for line in new if !old.contains(line)]
+    "without ${std.text.join(gone, ", ")} and with ${std.text.join(more, ", ")}"
+}
+
+/// Repairs a graph of which a few records say something else. The new one has to be whole whatever they say, and the same when
+/// there's nothing wrong with the old one.
+priv fn repair_mixed(mut t: std.Tape, mut same: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let sizes = tiny_sizes(mut t)
+    let what = match t.pick(3) {
+        0 => make_damaged(mut t, sizes, false)?
+        1 => make_damaged(mut t, sizes, true)?
+        _ => mix_graph(mut t, sizes)?
+    }
+    let held: Option<str> = .None
+    let opened = try open_sized("/g", sizes)
+    if move opened is .Ok(g) {
+        defer g.close_quiet()
+        // The check can fail when it doesn't get far enough.
+        if (try g.check()) == .Ok([]) { held = .Some(picture_of(mut g)?) }
+    }
+    let done = try repair_with("/g", "/new", RepairOptions {}, sizes)
+    if done is .Err(e) && (e is .OtherVersion { .. } || e == damaged("every node")) && held is .None { return "" }
+    let r = done?
+    let now = repaired_picture("/new", sizes)?
+    if held is .Some(before) {
+        same += 1
+        if now != before || !r.damage.is_empty() || !r.lost.is_empty() || !r.back.is_empty() || !r.unsure.is_empty() { return "nothing was wrong, but now it's ${changed_lines(before, now)}\n${std.text.show(r)}\nafter $what" }
+        return ""
+    }
+    let g = open_sized("/new", sizes)?
+    defer g.close_quiet()
+    let wrong = faults_in(mut g)?
+    if wrong.is_empty() { "" } else { "$wrong\n${std.text.show(r)}\nafter $what" }
+}
+
+test "a repair of records that don't fit together gives a whole graph" {
+    let same: u64 = 0
+    let proof = verify.check(name: "repair_mixed", seed: 90000000, trials: 400, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } { is_fine(try repair_mixed(mut t, mut same)) }
+    }
+    proof.assert_ok()
+    assert same > 50
+}
+
+/// Makes a graph with links of these kinds, and lets somebody write something wrong into the records with these names.
+priv fn leave_unnamed(kinds: [str], hurt: [str]) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    {
+        let g = open_sized("/g", small_sizes())?
+        defer g.close_quiet()
+        for id in ["a", "b", "c"] { g.put(id, "T")? }
+        for i in 0..kinds.len {
+            g.connect("a", kinds[i], "b")?
+            if i > 0 { g.connect("b", kinds[i], "c")? }
+        }
+    }
+    for name in hurt { let _ = hurt_all("/g", small_sizes(), std.bytes.of_str("k$name"))? }
+}
+
+/// All links of a graph as short texts.
+priv fn short_links(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized(dir, small_sizes())?
+    defer g.close_quiet()
+    let out: Vec<str> = []
+    each_link(mut g) { l => out.push("${l.from} ${l.kind} ${l.to}"); .Ok(()) }?
+    out.sort()
+    out
+}
+
+test "links whose kind has lost its name get one that nobody uses" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        leave_unnamed(["knows", "unknown kind 1", "unknown kind 3", "likes", "owns"], ["knows", "likes", "owns"])?
+        let r = repair_with("/g", "/new", RepairOptions {}, small_sizes())?
+        assert short_links("/new")? == ["a unknown kind 1 b", "a unknown kind 2 b", "a unknown kind 3 b", "a unknown kind 4 b", "a unknown kind 5 b", "b unknown kind 1 c", "b unknown kind 3 c", "b unknown kind 4 c", "b unknown kind 5 c"]
+        let made_up = [f.to_str() for f in r.lost if f.what.contains("made up")]
+        assert made_up == [
+            "kind \"unknown kind 2\": The name of this kind of link can't be read, so this one is made up. It stands for one link."
+            "kind \"unknown kind 4\": The name of this kind of link can't be read, so this one is made up. It stands for 2 links."
+            "kind \"unknown kind 5\": The name of this kind of link can't be read, so this one is made up. It stands for 2 links."
+        ]
+        assert r.links == 9 && r.lost.len() == 3
+        // The names work like any others.
+        let g = open_sized("/new", small_sizes())?
+        defer g.close_quiet()
+        assert g.write("MATCH (a)-[:`unknown kind 4`]->(b) SET b:Known")?.len() == 2
+    }
+}
+
+/// What a repair says instead of making a graph.
+priv fn refused_repair(from: str, to: str) -> Option<Error> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } { (try repair_with(from, to, RepairOptions {}, small_sizes())).err() }
+
+test "a repair never replaces anything, and never writes into the damaged folder" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        leave_unnamed(["k"], [])?
+        std.sys.write_text("/file", "mine")?
+        std.sys.Fs.make_dir_all("/empty")?
+        std.sys.Fs.make_dir_all("/full/inside")?
+        std.sys.Fs.symlink("/file", "/link")?
+        std.sys.Fs.symlink("/g", "/way")?
+        let files = files_of("/g")?
+        for path in ["/file", "/empty", "/full", "/link", "/g", "/way", "/", "/full/"] { assert refused_repair("/g", path) == .Some(.File { path: path.clone(), kind: .Exists }) }
+        for path in ["/g/new", "/way/new", "/full/../g/new"] { assert refused_repair("/g", path) == .Some(.File { path: path.clone(), kind: .Invalid }) }
+        assert refused_repair("/g", "/nowhere/new") == .Some(.File { path: "/nowhere/new", kind: .NotFound })
+        assert refused_repair("/nowhere", "/new") is .Some(.File { kind: .NotFound, .. })
+        // Nothing in these can be from a graph.
+        assert refused_repair("/empty", "/new") == .Some(.File { path: "/empty", kind: .NotFound })
+        assert refused_repair("/full", "/new") == .Some(.File { path: "/full", kind: .NotFound })
+        assert files_of("/g")? == files && std.sys.Fs.read_text("/file")? == "mine"
+        assert names_like("/", "")? == ["empty", "file", "full", "g", "link", "way"]
+        // A name that only starts the same is another folder.
+        let _ = repair_with("/way", "/g2", RepairOptions {}, small_sizes())?
+        assert short_links("/g2")? == ["a k b"]
+    }
+}
+
+test "a repair needs a graph from this version, but not the record that says so" {
+    for (hurt, want) in [("", 0u64), ("v", 0), ("v 4", 4), ("no v", 1)] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+            leave_unnamed(["k"], [])?
+            {
+                let db = kv.KvDb.open_mapped("/g", store_config(small_sizes()))?
+                defer kv.KvDb.close_quiet(move db)
+                if hurt == "v" { db.put("v", b"")? }
+                if hurt == "v 4" { db.put("v", [4])? }
+                if hurt == "no v" { db.delete("v")? }
+            }
+            let got = refused_repair("/g", "/new")
+            if want == 0 { assert got is .None && short_links("/new")? == ["a k b"] } else { assert got == .Some(.OtherVersion { found: want, needed: VERSION }) && names_like("/", "")? == ["g"] }
+        }
+    }
+}
+
+test "a repair of an empty graph gives an empty one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        open_sized("/g", small_sizes())?.close_quiet()
+        assert repair_with("/g", "/new", RepairOptions {}, small_sizes())? == Repaired { nodes_before: .Some(0), links_before: .Some(0) }
+        assert repaired_picture("/new", small_sizes())? == ""
+    }
+}
+
+/// A disk with one file that this program isn't allowed to read.
+pub layer Fs.Denying: std.sys.Fs needs { std.sys.Fs, BadSpot } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if BadSpot.is_file(path) { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "a file that nobody lets us read isn't damaged" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4), BadSpot.Memory } {
+        filled_files("/g")?.close_quiet()
+        for start in ["sst-", "wal-", "LOCK"] {
+            let path = "/g/${names_like("/g", start)?[0]}"
+            BadSpot.set(path, 0, 0)
+            assert provide { Fs.Denying } { refused_repair("/g", "/new") } == .Some(.File { path, kind: .Denied })
+            assert names_like("/", "")? == ["g"]
+        }
+    }
+}
+
+/// How many times each sentence is in a part of a report, with those that are only counted.
+priv fn count_said(faults: [Fault]) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for f in faults {
+        let words = f.what.split(" ")
+        let is_more = f.about is .Graph && words.len() > 2 && words[1] == "more:"
+        let what = if is_more { f.what.replace("${words[0]} more: ", "") } else { f.what.clone() }
+        let n = if is_more { std.num.parse_u64(words[0]) ?? 0 } else { 1 }
+        out.insert(what.clone(), (out.lookup(what) ?? 0) + n)
+    }
+    out
+}
+
+test "a repair gives the same graph with little memory and with a short report" {
+    let short: u64 = 0
+    let proof = verify.check(name: "repair_little", seed: 91000000, trials: 120, shrink_replays: 100) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+            is_fine(try {
+                let sizes = tiny_sizes(mut t)
+                let _ = leave_graph(mut t, "/g", sizes)?
+                let _ = hurt_files(mut t, "/g", "sst-")?
+                let all = try repair_with("/g", "/all", RepairOptions { most: 10_000 }, sizes)
+                let (most, memory) = (t.pick(3), t.pick(3) * 1000)
+                sizes.memory = memory
+                let few = try repair_with("/g", "/few", RepairOptions { most, memory }, sizes)
+                if all is .Err(a) && few is .Err(b) { return is_fine(.Ok(if a == b { "" } else { "${std.text.show(a)} and ${std.text.show(b)}" })) }
+                let (a, b) = (all?, few?)
+                if repaired_picture("/all", sizes)? != repaired_picture("/few", sizes)? { return is_fine(.Ok("another graph\n${std.text.show(a)}\n${std.text.show(b)}")) }
+                if a.lost.len() > most || a.unsure.len() > most || a.back.len() > most { short += 1 }
+                let is_same = count_said(a.damage) == count_said(b.damage) && count_said(a.lost) == count_said(b.lost) && count_said(a.back) == count_said(b.back) && count_said(a.unsure) == count_said(b.unsure)
+                if is_same && (a.nodes, a.links, a.nodes_before, a.links_before) == (b.nodes, b.links, b.nodes_before, b.links_before) { "" } else { "${std.text.show(a)}\nand with room for $most\n${std.text.show(b)}" }
+            })
+        }
+    }
+    proof.assert_ok()
+    assert short > 25
+}
