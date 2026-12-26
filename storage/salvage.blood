@@ -38,6 +38,10 @@ priv struct Salvage {
     priv damage: Vec<Fault> = []
     /// Whether anything said which tables there have to be.
     priv has_list: bool = true
+    /// Whether changes are missing that others came after. Those may lean on something that isn't there.
+    priv has_gaps: bool = false
+    /// How many records of that file are wrong, although the file itself is right.
+    priv wrong: u64 = 0
     // Room for one block or frame, and for one key.
     priv entries: Vec<FileEntry> = []
     priv keys: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -190,7 +194,7 @@ priv fn salvage_table(mut g: Graph, mut s: Salvage, dir: str, t: TableFacts) nee
     // Without the index, nobody knows where the last block ends. But when all entries are there, nothing is missing.
     if t.entries == .Some(found) { holes.clear() }
     s.found.append_move(move holes)
-    end_file(mut s)
+    end_file(mut s, t.name)
     if !is_there { note_damage(mut s, t.name, "It's missing, or it can't be read.") } else if t.entries is .Some(entries) && found < entries {
         note_damage(mut s, t.name, if w.lost == 1 { "A part of it can't be read." } else { "${w.lost} parts of it can't be read." })
     } else if w.index is .None { note_damage(mut s, t.name, if t.entries is .None { "Its index can't be read, so maybe something is missing." } else { "Its index can't be read, but everything else can." }) }
@@ -214,7 +218,10 @@ priv fn salvage_log(mut g: Graph, mut s: Salvage, dir: str, name: str, next: u64
     // Without its first number, the log starts with whatever comes first.
     let want = start ?? next
     // What was removed and merged away has no number in any table. So without a list this isn't certain.
-    if start is .Some(first) && next > 0 && first > next { note_damage(mut s, name, "Some changes before the ones in it ${if s.has_list { "are" } else { "may be" }} missing.") }
+    if start is .Some(first) && next > 0 && first > next {
+        s.has_gaps = true
+        note_damage(mut s, name, "Some changes before the ones in it ${if s.has_list { "are" } else { "may be" }} missing.")
+    }
     let entries = std.mem.take(mut s.entries)
     let missing: u64 = 0
     let at: u64 = 0
@@ -226,9 +233,15 @@ priv fn salvage_log(mut g: Graph, mut s: Salvage, dir: str, name: str, next: u64
         at = frame.end
     }
     s.entries = move entries
-    end_file(mut s)
-    if missing > 0 { note_damage(mut s, name, "Some changes in it can't be read, but others after them can.") }
-    if start is .None { note_damage(mut s, name, "Its start can't be read, so some changes may be missing.") }
+    end_file(mut s, name)
+    if missing > 0 {
+        s.has_gaps = true
+        note_damage(mut s, name, "Some changes in it can't be read, but others after them can.")
+    }
+    if start is .None {
+        s.has_gaps = true
+        note_damage(mut s, name, "Its start can't be read, so some changes may be missing.")
+    }
     if at < frames.len() { note_damage(mut s, name, "Its end can't be read. Either that change was never finished, or the last ones are missing.") }
     std.num.max(next, want)
 }
@@ -240,6 +253,7 @@ priv fn keep_entry(mut g: Graph, mut s: Salvage, key: [u8], value: [u8], e: File
         let to = key.to_vec()
         to.push(0)
         s.found.push(KeyHole { from: key.to_vec(), to, at: e.at })
+        s.wrong += 1
         return
     }
     let (at, was_put) = age_of(mut g, mut s, key)?
@@ -275,7 +289,9 @@ priv fn age_of(mut g: Graph, mut s: Salvage, key: [u8]) -> (u64, bool) needs { s
 }
 
 /// Puts the holes of a file in order when all of it was read.
-priv fn end_file(mut s: Salvage) {
+priv fn end_file(mut s: Salvage, name: str) {
+    if s.wrong > 0 { note_damage(mut s, name, if s.wrong == 1 { "A record in it is wrong." } else { "${s.wrong} records in it are wrong." }) }
+    s.wrong = 0
     let found = std.mem.take(mut s.found)
     if found.is_empty() { return }
     found.sort_by { a, b => std.bytes.cmp(a.from, b.from) }
@@ -322,7 +338,12 @@ priv fn hole_at(mut s: Salvage, key: [u8]) -> u64 {
 
 /// How much to believe the record with this key, or that there's none.
 priv fn trust_in(mut g: Graph, mut s: Salvage, key: [u8]) -> Trust needs { std.sys.Fs } fails { Error } {
+    let t = newest_of(mut g, mut s, key)?
+    Trust { is_sure: s.has_list && t.is_sure, at: t.at }
+}
+
+/// The same as long as no table is missing that nobody knows of. Doubting everything because of that wouldn't help.
+priv fn newest_of(mut g: Graph, mut s: Salvage, key: [u8]) -> Trust needs { std.sys.Fs } fails { Error } {
     let (at, _) = age_of(mut g, mut s, key)?
-    let hole = hole_at(mut s, key)
-    Trust { is_sure: s.has_list && at >= hole, at }
+    Trust { is_sure: at >= hole_at(mut s, key), at }
 }
