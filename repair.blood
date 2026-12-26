@@ -1,0 +1,222 @@
+/// Makes a new graph from what can still be read of a damaged one.
+namespace capillary
+
+/// Choices for a repair.
+@derive(Copy, Eq, Show)
+pub struct RepairOptions {
+    /// At most this many things are named in each list of the report. The rest is only counted.
+    pub most: u64 = 100
+    /// About how many bytes of memory to use. What was read goes to the disk, so the graph can be much bigger than this.
+    pub memory: u64 = 256_000_000
+}
+
+/// What a repair did.
+@derive(Eq, Show)
+pub struct Repaired {
+    /// How many nodes and links are in the new graph.
+    pub nodes: u64 = 0
+    pub links: u64 = 0
+    /// How many there were in the damaged one, if that can still be read.
+    pub nodes_before: Option<u64> = .None
+    pub links_before: Option<u64> = .None
+    /// What is wrong with the files.
+    pub damage: Vec<Fault> = []
+    /// What isn't in the new graph, or not all of it.
+    pub lost: Vec<Fault> = []
+    /// What can't be read in one place, but was there in another one.
+    pub back: Vec<Fault> = []
+    /// What may have been different last, because something newer about it can't be read.
+    pub unsure: Vec<Fault> = []
+}
+
+/// Everything that a repair needs while it goes on.
+priv linear struct Repair {
+    /// What could be read, in the shape of a graph so that everything that reads one works with it.
+    priv old: Graph
+    priv s: Salvage
+    priv new: Graph
+    /// What waits for the new graph, how many bytes may wait, how many a link took the last time, and how many were written.
+    priv p: Pending
+    priv most: u64
+    priv link_bytes: u64
+    priv written: u64 = 0
+    priv nodes: OldNodes = OldNodes {}
+    priv links: OldLinks = OldLinks {}
+    /// Whether it's known which indexes there were, and which of those are whole.
+    priv knows_options: bool = false
+    priv whole: Map<Vec<u8>, bool> = Map.new()
+    // The parts of the report that aren't about files.
+    priv lost: Notes
+    priv back: Notes
+    priv unsure: Notes
+    // Room for a key, and for what is written into the old store.
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv batch: kv.WriteBatch = kv.WriteBatch.new()
+}
+
+/// Makes a new graph in the folder `to` from everything that can still be read of the damaged one in `from`.
+pub fn repair(from: str, to: str, options: RepairOptions = RepairOptions {}) -> Repaired needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } { repair_with(from, to, options, Sizes { memory: options.memory })? }
+
+priv fn repair_with(from: str, to: str, options: RepairOptions, sizes: Sizes) -> Repaired needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    match lock_folder(from)? {
+        .Some(file) => {
+            defer std.sys.Fs.close_quiet(move file)
+            repair_locked(from, to, options, sizes)?
+        }
+        .None => repair_locked(from, to, options, sizes)?
+    }
+}
+
+priv fn repair_locked(from: str, to: str, options: RepairOptions, sizes: Sizes) -> Repaired needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let folder = new_folder(to, from)?
+    let done = try repair_into(from, folder.path, options, sizes)
+    let report = match done {
+        .Ok(report) => report
+        .Err(e) => {
+            drop_folder(folder)
+            fail e
+        }
+    }
+    finish_folder(folder)?
+    report
+}
+
+/// Keeps others from opening the graph in this folder for as long as the file is open. Nothing in the folder changes, so
+/// without a file for that, there's nothing to do.
+priv fn lock_folder(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, "LOCK")
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        let file = std.sys.Fs.open(path, .Read)?
+        errdefer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.lock(file, std.os.FlockMode.ExclusiveNonBlocking)?
+        .Some(move file)
+    } catch { std.sys.IoError { kind, .. } => {
+        if kind is .WouldBlock { fail .Storage { cause: .Locked } }
+        fail .File { path, kind }
+    } }
+}
+
+/// Repairs into a folder that is empty. What was read goes into another one inside of it while this goes on.
+priv fn repair_into(from: str, to: str, options: RepairOptions, sizes: Sizes) -> Repaired needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let room = std.path.join(to, "work")
+    try { std.sys.Fs.make_dir_all(room)? } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+    let old = salvage_store(std.path.join(room, "old"), sizes)?
+    let new = match try open_graph(to, store_config(sizes), sizes) {
+        .Ok(new) => new
+        .Err(e) => {
+            old.close_quiet()
+            fail e
+        }
+    }
+    let (s, p) = (new_salvage(old, options.most), nothing_pending(new))
+    let (lost, back, unsure) = (Notes { most: options.most }, Notes { most: options.most }, Notes { most: options.most })
+    let r = Repair { old: move old, s: move s, new: move new, p: move p, most: std.num.clamp(options.memory / 9 * 2, 1, MAX_WAITING), link_bytes: 16, lost: move lost, back: move back, unsure: move unsure }
+    let done = try rescue_all(mut r, from, room)
+    let Repair { old, new, .. } = move r
+    old.close_quiet()
+    match done {
+        .Ok(report) => {
+            new.close()?
+            try { std.sys.Fs.remove_tree(room)? } catch { std.sys.IoError { path, kind } => fail .File { path, kind } }
+            report
+        }
+        .Err(e) => {
+            new.close_quiet()
+            fail e
+        }
+    }
+}
+
+/// Moves everything from the old graph to the new one.
+priv fn rescue_all(mut r: Repair, from: str, room: str) -> Repaired needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let report = Repaired {}
+    salvage_files(mut r.old, mut r.s, from, room)?
+    check_old_version(mut r)?
+    rescue_options(mut r)?
+    start_nodes(mut r)?
+    rescue_nodes(mut r)?
+    mend_nodes(mut r)?
+    write_new_ones(mut r)?
+    if r.new.nodes.count == 0 && r.nodes.count != .Some(0) { fail damaged("every node") }
+    rescue_links(mut r)?
+    write_new_ones(mut r)?
+    tidy(mut r.new, r.written)
+    report.nodes = r.new.nodes.count
+    for kind in r.new.kinds.by_name.values_view() { report.links += kind.links }
+    report.nodes_before = r.nodes.count
+    report.links_before = if r.nodes.is_known { r.links.before } else { .None }
+    report.damage = r.s.damage.clone()
+    report.lost = all_notes(r.lost)
+    report.back = all_notes(r.back)
+    report.unsure = all_notes(r.unsure)
+    report
+}
+
+/// Fails when another version of capillary made the graph. A folder that never said so has the first one.
+priv fn check_old_version(mut r: Repair) needs { std.sys.Fs } fails { Error } {
+    let row = std.bytes.Bytes.new()
+    start_key(mut r.key, 'v')
+    if fetch(mut r.old, r.key, mut row)? {
+        let at: u64 = 0
+        let found = read_count(row.view_of(), mut at)?
+        if found != VERSION { fail .OtherVersion { found, needed: VERSION } }
+        return
+    }
+    if scan(r.old, mut everything_in(AGE), 1, { _, _ => .Ok(false) })? == 0 { fail damaged("every node") }
+    if r.s.damage.is_empty() { fail .OtherVersion { found: 1, needed: VERSION } }
+}
+
+/// Gives the new graph the same indexes.
+priv fn rescue_options(mut r: Repair) needs { std.sys.Fs } fails { Error } {
+    let row = std.bytes.Bytes.new()
+    start_key(mut r.key, 's')
+    let trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
+    r.knows_options = trust.is_sure
+    if fetch_sealed(mut r.old, r.key, "index", mut row)? {
+        let (o, unfinished) = options_in(row.view_of())?
+        r.new.set_indexes(o)?
+        r.p = nothing_pending(r.new)
+        r.old.nodes.indexes.options = move o
+        r.old.nodes.indexes.unfinished = move unfinished
+        if !trust.is_sure { add_note(mut r.unsure, .Graph, "Which properties have an index may have changed after the version that can be read.") }
+    } else if !trust.is_sure { add_note(mut r.lost, .Graph, "It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that.") }
+}
+
+/// Puts a node into the new graph. Returns false when one with this id is there already.
+///
+/// The nodes there have the numbers 1, 2 and so on in the order in which they come here.
+priv fn put_record(mut r: Repair, record: [u8]) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let id = text_of(node_id(record)?)?
+    if has_new_node(mut r, id)? { return false }
+    let from = r.p.records.len()
+    r.p.records.push_bytes(record)
+    let number = take_number(mut r.p.next_node, "node")?
+    r.p.nodes.insert(move id, NodeEdit { stored: 0, number, from, to: r.p.records.len() })
+    r.p.puts += 1
+    if waiting_bytes(r.p) >= r.most { write_new_ones(mut r)? }
+    true
+}
+
+/// Puts a link into the new graph that isn't there yet, with its properties in their stored form.
+priv fn add_new_link(mut r: Repair, from: NodeRef, to: NodeRef, number: u64, props: [u8]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let kind = r.links.new_kind ?? need_kind(r.new, mut r.p, r.links.name)?
+    r.links.new_kind = .Some(kind)
+    r.p.links.push(edit_of(to, kind, from, r.p.props.len().to_u32()))
+    push_count(mut r.p.props, number)
+    push_count(mut r.p.props, props.len + 1)
+    r.p.props.push_bytes(props)
+    r.links.kept += 1
+    if waiting_bytes(r.p) >= r.most { write_new_ones(mut r)? }
+}
+
+/// Whether the new graph has a node with this id.
+priv fn has_new_node(mut r: Repair, id: str) -> bool needs { std.sys.Fs } fails { Error } { numbers_of(mut r.new, r.p, id)?.1 != 0 }
+
+/// Writes what waits for the new graph.
+priv fn write_new_ones(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let p = std.mem.replace(mut r.p, nothing_pending(r.new))
+    r.written += write_parts(mut r.new, move p, r.most, mut r.link_bytes, mut Loaded {})?
+    r.p = nothing_pending(r.new)
+    r.links.new_kind = .None
+}

@@ -1,0 +1,363 @@
+/// Finds the nodes of a damaged graph in what [[salvage_files]] got, and puts them into a new one.
+///
+/// What a node says is in one of two places: in a record of its own if it changed, or else in the block of its page. The newer
+/// one counts. An empty place in a block says nothing, because a block leaves out who had a record of its own back then.
+///
+/// The number of a node that was removed is never used again. So who is gone in any version of the record about its page is
+/// gone for good. When that record can't be read, or when something doesn't fit, the lists of ids say who is there: one
+/// that was written later than the node and leaves it out means that it was removed.
+///
+/// All nodes that are sure go into the new graph first, in the order of their numbers. The others need the indexes too,
+/// and come after them. [[mend_nodes]] does that.
+namespace capillary
+
+/// Some numbers, and how many of them come before each.
+priv struct Ranks {
+    priv bits: Vec<u64> = []
+    /// How many come before each word of the bits. It's only right after [[count_ranks]].
+    priv before: Vec<u32> = []
+    priv count: u32 = 0
+}
+
+priv fn count_ranks(mut r: Ranks) {
+    r.before.clear()
+    r.count = 0
+    for word in r.bits {
+        r.before.push(r.count)
+        r.count += word.popcount().to_u32()
+    }
+}
+
+/// How many numbers come before this one, or `.None` when it isn't there itself.
+@inline
+priv fn place_among(r: Ranks, i: u64) -> Option<u32> {
+    if !bit_in(r.bits, i) { return .None }
+    .Some(r.before[i / 64] + (r.bits[i / 64] & (1u64 << i % 64) - 1).popcount().to_u32())
+}
+
+/// What is known about the nodes of a damaged graph.
+priv struct OldNodes {
+    /// One more than the highest number that a node may have, and whether the graph itself said so.
+    priv next: u64 = 1
+    priv is_known: bool = false
+    /// The same for kinds of link.
+    priv next_kind: u64 = 1
+    /// How many nodes there were, if that's known.
+    priv count: Option<u64> = .None
+    /// How many lists of ids there are. When that isn't known, these are the ones to try. And whether the key for the hash of
+    /// ids is there, without which nobody can find anything in them.
+    priv lists: Vec<u64> = []
+    priv has_key: bool = false
+    /// Who is in the new graph: first those in `ready`, and after them those in `late`, both in the order of their numbers.
+    priv ready: Ranks = Ranks {}
+    priv late: Ranks = Ranks {}
+    /// Who needs a closer look, and whether that's anybody.
+    priv wanted: Vec<u64> = []
+    priv any_wanted: bool = false
+    /// How many there were for sure without anything left that says who.
+    priv missing: u64 = 0
+    /// How many are in the new graph that may have been removed.
+    priv maybe: u64 = 0
+}
+
+/// A block of nodes, or what is left of one that isn't used anymore.
+priv struct OldBlock { priv first: u64, priv at: u64, priv row: HeldRow, priv picks: Vec<bool> }
+
+/// What could be read about a page.
+priv struct OldPage {
+    priv first: u64
+    priv page: Page = Page {}
+    /// How much to believe that.
+    priv trust: Trust = Trust {}
+    priv blocks: Vec<OldBlock> = []
+    /// Who has a record of its own because it changed, and how old that is.
+    priv own: Vec<(u64, u64)> = []
+    /// The newest changes to one of its blocks and to one of those records that can't be read, or 0.
+    priv block_hole: u64 = 0
+    priv own_hole: u64 = 0
+}
+
+/// What could be read about a node.
+priv struct OldNode {
+    /// Its whole record, without the values in `gaps`. It's empty when there's nothing.
+    priv record: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv trust: Trust = Trust {}
+    /// Those of its properties that can't be read, and how many bytes each value had.
+    priv gaps: Vec<(Vec<u8>, u64)> = []
+    /// Only its id is known.
+    priv is_bare: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Presence {
+    There
+    Maybe
+    Gone
+}
+
+/// Reads what the graph said about all of its nodes together.
+priv fn start_nodes(mut r: Repair) needs { std.sys.Fs } fails { Error } {
+    let row = std.bytes.Bytes.new()
+    start_key(mut r.key, 'z')
+    if fetch_sealed(mut r.old, r.key, "key for ids", mut row)? {
+        r.old.nodes.id_key = id_key(row.view_of())?
+        r.nodes.has_key = true
+    }
+    start_key(mut r.key, 'c')
+    let trust = trust_in(mut r.old, mut r.s, r.key.view_of())?
+    if fetch_sealed(mut r.old, r.key, "counters", mut row)? {
+        let counters = counters_in(row.view_of())?
+        r.nodes.next = counters[0]
+        r.nodes.next_kind = counters[1]
+        r.nodes.lists.push(counters[4])
+        if trust.is_sure && !r.s.has_gaps {
+            r.nodes.is_known = true
+            r.nodes.count = .Some(counters[2])
+            return
+        }
+    } else if trust.is_sure && !r.s.has_gaps {
+        // Nothing was ever written.
+        r.nodes.is_known = true
+        r.nodes.count = .Some(0)
+        return
+    }
+    if r.s.has_list && !r.s.has_gaps { add_note(mut r.unsure, .Graph, "It can't be read how many nodes and links there were, so more of them may be missing.") }
+    // Whoever has no record at all can't be found anyway.
+    let (highest, last) = (0u64, 0u64)
+    let block = NodeBlock {}
+    for tag in ["b", "n", "r", "h"] {
+        each_record(r.old, everything_in(tag.byte(0)), { k, v => try {
+            let body = unsealed(k, v, "node")?
+            let number = number_in(k, "node")?.to_u64()
+            if k[0] == 'h' {
+                last = number + 1
+                let l = read_ids(body)?
+                for i in 0..l.count { highest = std.num.max(highest, std.bytes.load_u32_le(body, l.numbers + 4 * i).to_u64()) }
+                return .Ok(())
+            }
+            if k[0] == 'b' {
+                read_block(body, mut block)?
+                number += block.slots - 1
+            }
+            highest = std.num.max(highest, number)
+        } })?
+    }
+    r.nodes.next = std.num.max(r.nodes.next, std.num.min(highest + 1, LAST_NUMBER.to_u64()))
+    if last > 0 && !r.nodes.lists.contains(last) { r.nodes.lists.push(last) }
+}
+
+/// Puts all nodes into the new graph that are sure, and notes the others.
+priv fn rescue_nodes(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let o = OldNode {}
+    let size = page_size(r.old.sizes)
+    for page in 0..(r.nodes.next - 1 + size - 1) / size {
+        let p = read_old_page(mut r, page)?
+        for number in p.first..std.num.min(p.first + size, r.nodes.next) {
+            if is_gone(p.page, number - p.first) { continue }
+            read_old_node(mut r, p, number, mut o)?
+            let is_sure = o.trust.is_sure && o.gaps.is_empty() && !o.is_bare
+            match presence_of(mut r, p, number, o)? {
+                .Gone => continue
+                .Maybe => is_sure = false
+                .There => {}
+            }
+            if is_sure && put_record(mut r, o.record.view_of())? { set_bit(mut r.nodes.ready.bits, number) } else {
+                set_bit(mut r.nodes.wanted, number)
+                r.nodes.any_wanted = true
+            }
+        }
+    }
+    count_ranks(mut r.nodes.ready)
+}
+
+priv fn read_old_page(mut r: Repair, page: u64) -> OldPage needs { std.sys.Fs } fails { Error } {
+    let size = page_size(r.old.sizes)
+    let p = OldPage { first: page * size + 1 }
+    let row = std.bytes.Bytes.new()
+    set_number_key(mut r.key, 'e', page.to_u32())
+    p.trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
+    // A page without anything special has no such record.
+    if fetch_sealed(mut r.old, r.key, "page", mut row)? { p.page = page_from(row.view_of(), size, size)? }
+    let last = std.num.min(p.first + size - 1, LAST_NUMBER.to_u64())
+    let range = numbers_from('b', p.first, last)
+    p.block_hole = hole_in(r.s, range.from.view_of(), range.to.view_of())
+    let part = size / std.num.max(p.page.cut.to_u64(), 1)
+    let blocks: Vec<OldBlock> = []
+    let _ = scan(r.old, mut range, std.u64.MAX, { k, v => try {
+        let first = number_in(k, "node")?.to_u64()
+        // Only what is left from before the page was cut in another way has another place.
+        if p.trust.is_sure && (first - p.first) % part != 0 { return .Ok(true) }
+        let b = OldBlock { first, at: 0, row: HeldRow {}, picks: [] }
+        b.row.bytes.push_bytes(unsealed(k, v, "node")?)
+        read_block(b.row.bytes.view_of(), mut b.row.block)?
+        pick_strips(b.row.bytes.view_of(), b.row.block, whole_node(), mut b.picks)?
+        blocks.push(move b)
+        true
+    } })?
+    for b in mut blocks {
+        set_number_key(mut r.key, 'b', b.first.to_u32())
+        b.at = newest_of(mut r.old, mut r.s, r.key.view_of())?.at
+    }
+    p.blocks = move blocks
+    range = numbers_from('n', p.first, last)
+    p.own_hole = hole_in(r.s, range.from.view_of(), range.to.view_of())
+    let own: Vec<u64> = []
+    let _ = scan(r.old, mut range, std.u64.MAX, { k, _ => try {
+        own.push(number_in(k, "node")?.to_u64())
+        true
+    } })?
+    for number in own {
+        set_number_key(mut r.key, 'n', number.to_u32())
+        p.own.push((number, newest_of(mut r.old, mut r.s, r.key.view_of())?.at))
+    }
+    p
+}
+
+/// The keys with this tag of the numbers from one up to another.
+priv fn numbers_from(tag: u8, first: u64, last: u64) -> Range {
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    set_number_key(mut range.from, tag, first.to_u32())
+    set_number_key(mut range.to, tag, last.to_u32())
+    range.to.push_byte(0)
+    range
+}
+
+/// Reads a node from the newest place that has it.
+priv fn read_old_node(mut r: Repair, p: OldPage, number: u64, mut o: OldNode) needs { std.sys.Fs } fails { Error } {
+    o.record.clear()
+    o.gaps.clear()
+    o.is_bare = false
+    o.trust = Trust {}
+    let node = NodeRef { number: number.to_u32() }
+    // The newest block that has it, and the newest one that leaves it out.
+    let (from, at, later): (Option<u64>, u64, u64) = (.None, 0, 0)
+    // The only one that can have it, when it's clear how the page is cut.
+    let part = page_size(r.old.sizes) / std.num.max(p.page.cut.to_u64(), 1)
+    let place = p.first + (number - p.first) / part * part
+    for i in 0..p.blocks.len() {
+        let b: view OldBlock = p.blocks[i]
+        if if p.trust.is_sure { b.first != place } else { number < b.first } { continue }
+        if shape_at(b.row.bytes.view_of(), b.row.block, number - b.first) == NO_NODE {
+            // Nobody after the last one of a block is mentioned there.
+            if p.trust.is_sure || number - b.first < b.row.block.slots { later = std.num.max(later, b.at) }
+        } else if b.at > at {
+            from = .Some(i)
+            at = b.at
+        }
+    }
+    set_number_key(mut r.key, 'n', node.number)
+    let hole = if p.own_hole == 0 { 0 } else { hole_at(mut r.s, r.key.view_of()) }
+    if own_record_at(p, number) is .Some(own) && own > at {
+        if fetch_sealed(mut r.old, r.key, "node", mut o.record)? { o.trust = Trust { is_sure: own >= hole, at: own } }
+        return
+    }
+    let .Some(i) = from else { return }
+    let is_sure = at >= later && (at >= hole || newest_of(mut r.old, mut r.s, r.key.view_of())?.is_sure)
+    if p.block_hole > at {
+        set_number_key(mut r.key, 'b', place.to_u32())
+        is_sure = is_sure && p.trust.is_sure && at >= hole_at(mut r.s, r.key.view_of())
+    }
+    o.trust = Trust { is_sure, at }
+    read_from_block(mut r, p.blocks[i], node, mut o)?
+    if !is_stored_node(o.record.view_of()) {
+        o.record.clear()
+        o.trust = Trust {}
+    }
+}
+
+/// How old the record is that a node has of its own because it changed, if it has one.
+priv fn own_record_at(p: OldPage, number: u64) -> Option<u64> {
+    let (low, high) = (0u64, p.own.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if p.own[middle].0 < number { low = middle + 1 } else { high = middle }
+    }
+    if low < p.own.len() && p.own[low].0 == number { .Some(p.own[low].1) } else { .None }
+}
+
+/// Reads a node from a block, with whatever is in records of its own.
+priv fn read_from_block(mut r: Repair, b: OldBlock, node: NodeRef, mut o: OldNode) needs { std.sys.Fs } fails { Error } {
+    let (bytes, slot) = (b.row.bytes.view_of(), node.number.to_u64() - b.first)
+    let raw = std.bytes.Bytes.new()
+    let rest = try push_slot(mut raw, bytes, b.row.block, whole_node(), b.picks, slot)
+    let id = try id_at(bytes, b.row.block, slot)
+    if id is .Err(_) || rest is .Err(_) { return }
+    match rest {
+        .Ok(.Here) => o.record.push_bytes(raw.view_of())
+        .Ok(.LongValues) => {
+            let at: u64 = 0
+            let _ = read_sized(raw.view_of(), mut at)?
+            let _ = read_sized(raw.view_of(), mut at)?
+            o.record.push_bytes(raw.view_range(0, at))
+            fill_old_values(mut r, .Node(node), raw.view_of(), at, mut o)?
+        }
+        _ => {
+            let head = std.bytes.Bytes.new()
+            if id is .Ok(bytes) { push_sized(mut head, bytes) }
+            set_number_key(mut r.key, 'r', node.number)
+            o.trust.is_sure = newest_of(mut r.old, mut r.s, r.key.view_of())?.is_sure && o.trust.is_sure
+            if fetch_sealed(mut r.old, r.key, "node", mut o.record)? && std.bytes.starts_with(o.record, head) { return }
+            o.record.clear()
+            o.record.push_bytes(head.view_of())
+            o.record.push_byte(0)
+            o.is_bare = true
+        }
+    }
+}
+
+/// Adds the properties that are in `raw` from `from` on, with the long ones that are only marked there. Those that can't be
+/// read become gaps.
+priv fn fill_old_values(mut r: Repair, whose: Whose, raw: [u8], from: u64, mut o: OldNode) needs { std.sys.Fs } fails { Error } {
+    let at = from
+    let value = std.bytes.Bytes.new()
+    while at < raw.len {
+        let start = at
+        let name = read_sized(raw, mut at)?
+        let head = at
+        step_over_raw(raw, mut at)?
+        if raw[head] != LONG {
+            o.record.push_bytes(raw[start..at])
+            continue
+        }
+        let inside = head + 1
+        let len = read_count(raw, mut inside)?
+        match whose {
+            .Node(node) => set_long_key(mut r.key, name, node)
+            .Link(l) => set_link_value_key(mut r.key, l, name)
+        }
+        o.trust.is_sure = newest_of(mut r.old, mut r.s, r.key.view_of())?.is_sure && o.trust.is_sure
+        if !fetch_sealed(mut r.old, r.key, "value", mut value)? || value.len() != len {
+            o.gaps.push((name.to_vec(), len))
+            continue
+        }
+        o.record.push_bytes(raw[start..head])
+        o.record.push_bytes(value.view_of())
+    }
+}
+
+/// Whether a node is still there, as far as its page and the lists of ids say.
+priv fn presence_of(mut r: Repair, p: OldPage, number: u64, o: OldNode) -> Presence needs { std.sys.Fs } fails { Error } {
+    // Something that was removed can only be back when a change is missing that nobody knows of.
+    if p.trust.is_sure && r.s.has_list && !r.s.has_gaps { return .There }
+    if o.record.is_empty() || !r.nodes.has_key { return .Maybe }
+    let row = std.bytes.Bytes.new()
+    let id = node_id(o.record.view_of())?.to_vec()
+    let check = check_of(r.old.nodes.id_key, id)
+    let answer: Presence = .Maybe
+    for lists in r.nodes.lists.clone() {
+        if lists == 0 { continue }
+        set_number_key(mut r.key, 'h', list_of(check, lists))
+        let trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
+        if !fetch_sealed(mut r.old, r.key, "id", mut row)? { continue }
+        if find_in_list(row.view_of(), check, id)?.to_u64() == number { return if trust.is_sure || p.trust.is_sure { .There } else { .Maybe } }
+        if r.nodes.is_known && trust.at > o.trust.at { answer = .Gone }
+    }
+    answer
+}
+
+/// The number that a node has in the new graph, or `.None` when it isn't there.
+@inline
+priv fn new_number(n: OldNodes, number: u32) -> Option<NodeRef> {
+    if place_among(n.ready, number.to_u64()) is .Some(rank) { return .Some(NodeRef { number: rank + 1 }) }
+    if place_among(n.late, number.to_u64()) is .Some(rank) { .Some(NodeRef { number: n.ready.count + rank + 1 }) } else { .None }
+}

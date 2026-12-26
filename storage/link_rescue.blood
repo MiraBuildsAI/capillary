@@ -1,0 +1,368 @@
+/// Finds the links of a damaged graph in what [[salvage_files]] got, and puts them into the new one.
+///
+/// Every link is stored twice: in the list of the node where it starts, and in the one of the node it leads to. When both say
+/// the same, that's how it was. When they don't, or when one of them can't be read, the one that is sure counts, and
+/// then the newer one. That also goes for a list that doesn't have the link: when it's sure, or newer, the link was removed.
+///
+/// One kind of link comes after the other. The first time through all of its lists, every link goes into one of many sums,
+/// like in [[Sides]], so that nobody has to look closer at a link that is the same at both ends. The second time, those
+/// go into the new graph, and all others into the store with what was salvaged, under
+///
+/// ```text
+/// ~ kind from to number way sure at      way is 1 for the list of the node that it leads to
+/// ```
+///
+/// with 1 if properties are in records of their own, and the properties. There they're in the order of the links.
+namespace capillary
+
+priv const LINK_CLAIM: u8 = '~'
+
+/// A kind of link in the damaged graph.
+priv struct OldKind {
+    priv number: u32
+    priv name: str
+    /// Whether nothing says what it was called.
+    priv is_made_up: bool = false
+    /// How many links there were, if that's known.
+    priv links: Option<u64> = .None
+}
+
+/// What is known about the links of one kind.
+priv struct OldLinks {
+    priv kind: u32 = 0
+    priv name: str = ""
+    /// The kind in the new graph, once a link of it waits.
+    priv new_kind: Option<KindRef> = .None
+    /// The sums, and which of them have a link that needs a closer look.
+    priv sides: Sides = Sides { seed: 0, sums: [], shift: 0 }
+    priv marked: Vec<u64> = []
+    priv is_second: bool = false
+    /// The long lists of which not all pieces are there, or too many: the table and the node.
+    priv broken: Set<(u64, u32)> = Set.new()
+    /// Pages that were read to look for a link, with their tables, and how many bytes they have.
+    priv pages: Map<(u64, u64), ListPage> = Map.new()
+    priv held: u64 = 0
+    /// How many links are in the new graph, and how many of them may have been removed.
+    priv kept: u64 = 0
+    priv maybe: u64 = 0
+    /// How many links of all kinds there were, as far as that's known.
+    priv before: Option<u64> = .Some(0)
+    priv entry: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// What one end says about a link.
+priv struct LinkClaim { priv trust: Trust, priv is_far: bool, priv props: Vec<u8> }
+
+/// Puts all links into the new graph.
+priv fn rescue_links(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    r.links.sides.seed = r.old.key.hash13(b"repair")
+    for kind in old_kinds(mut r)? { rescue_kind(mut r, kind)? }
+}
+
+/// All kinds of link that anything is left of.
+priv fn old_kinds(mut r: Repair) -> Vec<OldKind> needs { std.sys.Fs } fails { Error } {
+    let kinds: Vec<OldKind> = []
+    let known: Map<u32, u64> = Map.new()
+    each_record(r.old, everything_in('k'), { k, v => try {
+        let at: u64 = 0
+        let number = read_count(v, mut at)?.to_u32()
+        known.insert(number, kinds.len())
+        kinds.push(OldKind { number, name: text_of(k[1..])?, links: .Some(read_count(v, mut at)?) })
+    } })?
+    for kind in mut kinds {
+        set_kind_key(mut r.key, kind.name)
+        if r.s.has_gaps || !newest_of(mut r.old, mut r.s, r.key.view_of())?.is_sure { kind.links = .None }
+    }
+    // Numbers are never used again, so some of them may have been of kinds that nobody needs anymore.
+    let names = everything_in('k')
+    if hole_in(r.s, names.from.view_of(), names.to.view_of()) > 0 && !(r.nodes.is_known && kinds.len() == r.nodes.next_kind - 1) {
+        r.links.before = .None
+        add_note(mut r.unsure, .Graph, "It can't be read which kinds of link there were, so more of them may be missing.")
+    }
+    let unnamed: Vec<u32> = []
+    for prefix in [b"o".to_vec(), b"i".to_vec(), b"O".to_vec(), b"I".to_vec(), [b"j"[0], 0], [b"j"[0], 1]] {
+        let next: u64 = 1
+        while next_number(r.old, prefix, next)? is .Some(number) {
+            if !known.contains(number) && !unnamed.contains(number) { unnamed.push(number) }
+            next = number.to_u64() + 1
+        }
+    }
+    unnamed.sort()
+    let n: u64 = 0
+    for number in unnamed {
+        n += 1
+        while kinds.any({ kind => kind.name == "unknown kind $n" }) { n += 1 }
+        kinds.push(OldKind { number, name: "unknown kind $n", is_made_up: true })
+    }
+    kinds
+}
+
+/// So many links share a sum, on average.
+priv const LINKS_PER_SUM: u64 = 8
+
+priv fn rescue_kind(mut r: Repair, kind: OldKind) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    r.links.kind = kind.number
+    r.links.name = kind.name.clone()
+    r.links.new_kind = .None
+    r.links.kept = 0
+    r.links.maybe = 0
+    r.links.broken.clear()
+    r.links.pages.clear()
+    r.links.held = 0
+    r.links.marked.clear()
+    let bits: u64 = 6
+    while bits < 20 && LINKS_PER_SUM << bits < (kind.links ?? 1 << 20) { bits += 1 }
+    r.links.sides.sums = Vec.filled(1u64 << bits, 0u64)
+    r.links.sides.shift = 64 - bits
+    for is_second in [false, true] {
+        r.links.is_second = is_second
+        for back in [false, true] {
+            let table = table_of(KindRef { number: kind.number }, back)
+            let from: u64 = 0
+            while next_list_page(mut r, table, from)? is .Some(page) {
+                go_through_page(mut r, read_list_page(mut r, table, page)?)?
+                from = page + 1
+            }
+        }
+        if !is_second { for i in 0..r.links.sides.sums.len() { if r.links.sides.sums[i] != 0 { set_bit(mut r.links.marked, i) } } }
+    }
+    write_facts(mut r)?
+    decide_links(mut r)?
+    count_kind(mut r, kind)
+}
+
+/// Says what is missing of a kind.
+priv fn count_kind(mut r: Repair, kind: OldKind) {
+    let kept = r.links.kept
+    r.links.before = if r.links.before is .Some(before) && kind.links is .Some(links) { .Some(before + links) } else { .None }
+    let about: About = .Kind { name: kind.name.clone() }
+    if kind.is_made_up {
+        if kept > 0 { add_note(mut r.lost, move about, "The name of this kind of link can't be read, so this one is made up. It stands for $kept links.") }
+        return
+    }
+    let .Some(links) = kind.links else {
+        if !r.s.has_gaps { add_note(mut r.unsure, move about, "It can't be read how many links of this kind there were, so more of them may be missing.") }
+        return
+    }
+    let missing = std.u64.saturating_sub(links, kept)
+    let most = std.u64.saturating_sub(links, kept - r.links.maybe)
+    if most > missing { add_note(mut r.lost, move about, "Up to $most links of this kind may be missing.") } else if missing > 0 { add_note(mut r.lost, move about, if missing == 1 { "One link of this kind is missing." } else { "$missing links of this kind are missing." }) }
+}
+
+/// Reads all lists of a page.
+priv fn go_through_page(mut r: Repair, p: ListPage) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let bits = nodes_with_lists(p)
+    for i in 0..std.num.min(page_size(r.old.sizes), bits.len() * 64) { if bit_in(bits, i) { go_through_old_list(mut r, p, p.first + i.to_u32())? } }
+}
+
+priv fn go_through_old_list(mut r: Repair, p: ListPage, number: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let h = find_head(mut r, p, number)
+    let long: Option<LongList> = .None
+    if h.place != NOWHERE {
+        let row = row_of_head(p, h)
+        long = long_at(row.list, h.slot)
+        if long is .None && (!p.long.contains(number) || newest_piece(mut r, p.table, number)? <= h.trust.at) { return take_row(mut r, p, number, row, list_span(row.bytes.view_of(), row.list, h.slot)?, h.trust, .None)? }
+    } else if h.trust.is_sure { return }
+    // The pieces of a list that isn't long anymore are older than that.
+    let is_whole = r.links.is_second && !r.links.broken.contains((p.table, number))
+    let range = pieces_from(p.table, number, number)
+    let (pieces, links): (u64, u64) = (0, 0)
+    // An older version of a piece can have as many links as the newest one, so counting them isn't enough.
+    let (are_sure, has_last) = (true, false)
+    let piece = next_old_piece(mut r, mut range)?
+    while piece is .Some(this) {
+        let next = next_old_piece(mut r, mut range)?
+        // When a piece got small, it went into the one after it.
+        let is_over: bool = if next is .Some(after) { after.at > this.at && after.row.list.links > 0 && first_link(after) <= this.high } else { false }
+        if !is_over {
+            pieces += 1
+            links += this.row.list.links
+            has_last = this.high == LAST_LINK
+            are_sure = are_sure && this.at >= hole_between(mut r, p.table, number, this.high, this.high, true)
+            take_row(mut r, p, number, this.row, whole_span(this.row.list), if is_whole { Trust { is_sure: h.trust.is_sure, at: std.num.max(h.trust.at, this.at) } } else { Trust { is_sure: true, at: this.at } }, if is_whole { .None } else { .Some(this.high) })?
+        }
+        piece = move next
+    }
+    let is_right: bool = if long is .Some(long) { are_sure && has_last && pieces == long.pieces && links == long.links } else { false }
+    if !is_right { let _ = r.links.broken.insert((p.table, number)) }
+}
+
+priv fn first_link(p: OldPiece) -> LinkAt { LinkAt { other: other_at(p.row.bytes.view_of(), p.row.list, 0).to_u32(), number: link_number(p.row.bytes.view_of(), p.row.list, p.row.block, 0) } }
+
+/// Notes the links in one part of a row. With `high`, it's a piece with links up to that one, and there may be others.
+priv fn take_row(mut r: Repair, p: ListPage, number: u32, row: HeldRow, span: ListSpan, trust: Trust, high: Option<LinkAt>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let ends: Vec<NodeRef> = []
+    let bytes = row.bytes.view_of()
+    read_others(bytes, row.list, span, LAST_NUMBER - 1, mut ends)?
+    let picks: Vec<bool> = []
+    let raw = std.bytes.Bytes.new()
+    for i in 0..ends.len() {
+        let at = LinkAt { other: ends[i].number, number: link_number(bytes, row.list, row.block, span.from + i) }
+        let known = trust
+        if high is .Some(last) && p.piece_hole > trust.at { known.is_sure = trust.is_sure && trust.at >= hole_between(mut r, p.table, number, at, last, true) }
+        raw.clear()
+        let is_far = push_raw(mut raw, row, mut picks, span.from + i)?
+        take_link(mut r, link_of(p.table, NodeRef { number }, at.other, at.number), p.table % 2 == 1, known, is_far, raw.view_of())?
+    }
+}
+
+/// The newest change that can't be read to a piece that ends from one link up to another.
+priv fn hole_between(mut r: Repair, table: u64, number: u32, low: LinkAt, high: LinkAt, with_high: bool) -> u64 {
+    let to = std.bytes.Bytes.new()
+    set_piece_key(mut r.key, table, NodeRef { number }, low)
+    set_piece_key(mut to, table, NodeRef { number }, high)
+    if with_high { to.push_byte(0) }
+    hole_in(r.s, r.key.view_of(), to.view_of())
+}
+
+/// Notes that one end has a link. The second time, it goes on from here.
+@overflow(wrap)
+priv fn take_link(mut r: Repair, l: LinkRef, back: bool, trust: Trust, is_far: bool, raw: [u8]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    set_link_value_key(mut r.links.entry, l, raw)
+    let hash = std.hash.wyhash(r.links.entry.view_of(), r.links.sides.seed)
+    let at = hash >> r.links.sides.shift
+    if !r.links.is_second {
+        r.links.sides.sums[at] = if back { r.links.sides.sums[at] - hash } else { r.links.sides.sums[at] + hash }
+        if !trust.is_sure { set_bit(mut r.links.marked, at) }
+        return
+    }
+    if !bit_in(r.links.marked, at) { return if !back { put_link(mut r, l, raw, is_far)? } }
+    set_link_value_key(mut r.key, l, b"")
+    r.key.set(0, LINK_CLAIM)
+    r.key.push_byte(if back { 1 } else { 0 })
+    r.key.push_byte(if trust.is_sure { 1 } else { 0 })
+    r.key.push_u64_be(trust.at)
+    let value: Vec<u8> = [if is_far { 1 } else { 0 }]
+    value.append_copy(raw.to_vec())
+    r.batch.put(r.key.view_of(), value)
+    if r.batch.byte_len() > FACT_BYTES { write_facts(mut r)? }
+}
+
+/// How many claims are read together.
+priv const FEW_CLAIMS: u64 = 256
+
+/// Looks at every link that isn't the same at both ends, or not sure at one of them.
+priv fn decide_links(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let key = std.bytes.Bytes.new()
+    start_kind_key(mut key, LINK_CLAIM, KindRef { number: r.links.kind })
+    let range = Range { from: key.clone(), to: std.bytes.Bytes.new() }
+    start_kind_key(mut range.to, LINK_CLAIM, KindRef { number: r.links.kind + 1 })
+    let last: Option<LinkRef> = .None
+    let sides: [Option<LinkClaim>; 2] = [.None, .None]
+    loop {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = []
+        let n = scan(r.old, mut range, FEW_CLAIMS, { k, v => rows.push((k.to_vec(), v.to_vec())); .Ok(true) })?
+        for (key, value) in rows {
+            let l = link_in_key(key)
+            if last is .Some(before) && before != l {
+                decide_link(mut r, before, sides[0], sides[1])?
+                sides = [.None, .None]
+            }
+            last = .Some(l)
+            // The better one of several comes last.
+            sides[key[21].to_u64()] = .Some(LinkClaim { trust: Trust { is_sure: key[22] == 1, at: std.bytes.load_u64_be(key, 23) }, is_far: value[0] == 1, props: value.view_of()[1..].to_vec() })
+        }
+        if n == 0 { break }
+    }
+    if last is .Some(l) { decide_link(mut r, l, sides[0], sides[1])? }
+}
+
+/// Decides whether there was such a link, and with which properties.
+priv fn decide_link(mut r: Repair, l: LinkRef, ours: Option<LinkClaim>, theirs: Option<LinkClaim>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if ours is .Some(a) && theirs is .Some(b) {
+        let best = if b.trust > a.trust { b.clone() } else { a.clone() }
+        if !best.trust.is_sure { doubt_link(mut r, l, "It may have changed or been removed after the version that can be read.")? } else if a.props != b.props { tell_link(mut r, l, .Back, "One of its two copies is older, so the other one counts.")? }
+        return put_link(mut r, l, best.props, best.is_far)?
+    }
+    let (claim, is_back) = if ours is .Some(a) { (a.clone(), false) } else if theirs is .Some(b) { (b.clone(), true) } else { return }
+    // The list at the other end doesn't have it.
+    let (table, node, other) = if is_back { (table_of(l.kind, false), l.from.number, l.to.number) } else { (table_of(l.kind, true), l.to.number, l.from.number) }
+    let absent = trust_without(mut r, table, node, LinkAt { other, number: l.number })?
+    if absent > claim.trust {
+        // Then it was removed later.
+        if !absent.is_sure { tell_link(mut r, l, .Lost, "Only the older one of its two copies has it, so it was left out.")? }
+        return
+    }
+    if claim.trust.is_sure { tell_link(mut r, l, .Back, "Only one of its two copies can be read.")? } else { doubt_link(mut r, l, "Only one of its two copies can be read, and it may have changed or been removed after that.")? }
+    put_link(mut r, l, claim.props, claim.is_far)?
+}
+
+/// How much to believe that a link isn't in the list of this node, where it wasn't found.
+priv fn trust_without(mut r: Repair, table: u64, number: u32, at: LinkAt) -> Trust needs { std.sys.Fs } fails { Error } {
+    let place = (table, page_of(r.old.sizes, NodeRef { number }).0)
+    let p = if r.links.pages.remove(place) is .Some(known) { known } else {
+        let new = read_list_page(mut r, table, place.1)?
+        for row in new.rows { r.links.held += row.row.bytes.len() }
+        for row in new.own { r.links.held += row.row.bytes.len() }
+        r.links.held += PAGE_ROOM
+        if r.links.held > r.old.sizes.memory / 4 {
+            r.links.pages.clear()
+            r.links.held = 0
+        }
+        new
+    }
+    let trust = trust_in_page(mut r, p, number, at)?
+    r.links.pages.insert(place, move p)
+    trust
+}
+
+/// About how many bytes a page takes in memory without its rows.
+priv const PAGE_ROOM: u64 = 512
+
+priv fn trust_in_page(mut r: Repair, p: ListPage, number: u32, at: LinkAt) -> Trust needs { std.sys.Fs } fails { Error } {
+    let h = find_head(mut r, p, number)
+    let is_long: bool = h.place != NOWHERE && long_at(row_of_head(p, h).list, h.slot) is .Some(_)
+    if !is_long && (!p.long.contains(number) || newest_piece(mut r, p.table, number)? <= h.trust.at) || is_long && !r.links.broken.contains((p.table, number)) { return h.trust }
+    // The piece that would have it.
+    let range = pieces_from(p.table, number, number)
+    set_piece_key(mut range.from, p.table, NodeRef { number }, at)
+    let .Some(piece) = next_old_piece(mut r, mut range)? else { return Trust { is_sure: h.trust.is_sure && hole_between(mut r, p.table, number, at, LAST_LINK, true) == 0, at: h.trust.at } }
+    Trust { is_sure: h.trust.is_sure && hole_between(mut r, p.table, number, at, piece.high, false) == 0 && hole_between(mut r, p.table, number, piece.high, piece.high, true) <= piece.at, at: piece.at }
+}
+
+/// In which part of the report a link belongs.
+@derive(Copy, Eq)
+priv enum LinkNote {
+    Lost
+    Back
+    Maybe
+}
+
+/// Notes that a link may not be there anymore.
+priv fn doubt_link(mut r: Repair, l: LinkRef, what: str) needs { std.sys.Fs } fails { Error } {
+    if new_number(r.nodes, l.from.number) is .Some(_) && new_number(r.nodes, l.to.number) is .Some(_) { r.links.maybe += 1 }
+    tell_link(mut r, l, .Maybe, what)?
+}
+
+/// Notes something about a link, if both of its ends are in the new graph.
+priv fn tell_link(mut r: Repair, l: LinkRef, where: LinkNote, what: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(from) = new_number(r.nodes, l.from.number) else { return }
+    let .Some(to) = new_number(r.nodes, l.to.number) else { return }
+    let about: Option<About> = if has_room(if where is .Lost { r.lost } else if where is .Back { r.back } else { r.unsure }) { .Some(.Link { from: id_of(mut r.new, from)?, kind: r.links.name.clone(), to: id_of(mut r.new, to)?, number: l.number }) } else { .None }
+    match where {
+        .Lost => add_or_count(mut r.lost, move about, what)
+        .Back => add_or_count(mut r.back, move about, what)
+        .Maybe => add_or_count(mut r.unsure, move about, what)
+    }
+}
+
+/// Puts a link into the new graph, if both of its ends are there.
+priv fn put_link(mut r: Repair, l: LinkRef, raw: [u8], is_far: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Some(from) = new_number(r.nodes, l.from.number) else { return }
+    let .Some(to) = new_number(r.nodes, l.to.number) else { return }
+    if is_far {
+        let o = OldNode { trust: Trust { is_sure: true } }
+        if raw.len == 1 && raw[0] == ALL_LONG {
+            set_link_value_key(mut r.key, l, b"")
+            o.trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
+            if !fetch_sealed(mut r.old, r.key, "link", mut o.record)? {
+                tell_link(mut r, l, .Lost, "Its properties can't be read.")?
+                o.trust.is_sure = true
+            }
+        } else { fill_old_values(mut r, .Link(l), raw, 0, mut o)? }
+        for (name, _) in o.gaps { tell_link(mut r, l, .Lost, "Its property ${quoted(std.text.from_utf8_lossy(name))} can't be read.")? }
+        if !o.trust.is_sure && o.gaps.is_empty() { tell_link(mut r, l, .Maybe, "One of its long properties may have changed after the version that can be read.")? }
+        return add_new_link(mut r, from, to, l.number, o.record.view_of())?
+    }
+    add_new_link(mut r, from, to, l.number, raw)?
+}

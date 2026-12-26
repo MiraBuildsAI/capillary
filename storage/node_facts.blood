@@ -1,0 +1,358 @@
+/// Puts nodes together again of which not everything can be read, with what the indexes still know about them.
+///
+/// Every entry of an index says something about a node: that it has a label, or a value. So does an entry in a list of ids.
+/// All of those that are about a wanted node go into the store with what was salvaged, under
+///
+/// ```text
+/// + node entry number      the entry with the name of its index, and the number of the change that wrote this
+/// ```
+///
+/// with what it says: whether the node has it, and whether something newer about it can't be read. So everything about a node is
+/// together there, however many nodes and indexes there are, and nobody needs memory for more than one of them.
+///
+/// What is newer counts, here too. When a whole index can be read, it also says what a node doesn't have anymore. Two things
+/// don't come back from an index: a value of more than 256 bytes, and whether a number was `1` or `1.0`.
+namespace capillary
+
+/// The first byte of the keys of what the indexes say, and of a node that is put together.
+priv const FACT: u8 = '+'
+priv const MENDED: u8 = '='
+/// And of the number of the node with an id, for those that are put together.
+priv const MENDED_ID: u8 = '#'
+
+/// What an index says about a node.
+@derive(Copy)
+priv struct Claim { priv trust: Trust, priv has_it: bool }
+
+/// How many records of an index are read together.
+priv const FEW_ROWS: u64 = 64
+
+/// Puts the nodes into the new graph that [[rescue_nodes]] wasn't sure about, as far as anything is known about them.
+priv fn mend_nodes(mut r: Repair) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if r.nodes.any_wanted {
+        for tag in ["h", "l", "p", "m", "L", "P", "M"] { collect_facts(mut r, tag.byte(0))? }
+        write_facts(mut r)?
+        let size = page_size(r.old.sizes)
+        for page in 0..(r.nodes.next - 1 + size - 1) / size {
+            let first = page * size + 1
+            if bits_in(r.nodes.wanted, first, first + size) == 0 { continue }
+            let p = read_old_page(mut r, page)?
+            for number in first..first + size { if bit_in(r.nodes.wanted, number) { mend_node(mut r, p, number)? } }
+        }
+        let row = std.bytes.Bytes.new()
+        for number in 1..r.nodes.next {
+            if !bit_in(r.nodes.late.bits, number) { continue }
+            set_number_key(mut r.key, MENDED, number.to_u32())
+            if !fetch(mut r.old, r.key, mut row)? || !put_record(mut r, row.view_of())? { fail damaged("node") }
+        }
+    }
+    count_ranks(mut r.nodes.late)
+    let kept = (r.nodes.ready.count + r.nodes.late.count).to_u64()
+    let missing = std.num.max(r.nodes.missing, std.u64.saturating_sub(r.nodes.count ?? 0, kept))
+    // Of those that may have been removed, nobody knows how many still counted.
+    let most = std.num.max(missing, std.u64.saturating_sub(r.nodes.count ?? 0, kept - std.num.min(r.nodes.maybe, kept)))
+    if most > missing { add_note(mut r.lost, .Graph, "Up to $most nodes may be missing, and nobody knows which ones.") } else if missing > 0 { add_note(mut r.lost, .Graph, if missing == 1 { "One node is missing, and nobody knows which one." } else { "$missing nodes are missing, and nobody knows which ones." }) }
+}
+
+/// Notes everything that the records with this tag say about wanted nodes.
+priv fn collect_facts(mut r: Repair, tag: u8) needs { std.sys.Fs } fails { Error } {
+    let range = everything_in(tag)
+    loop {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = []
+        if scan(r.old, mut range, FEW_ROWS, { k, v => rows.push((k.to_vec(), v.to_vec())); .Ok(true) })? == 0 { return }
+        for (key, record) in rows {
+            let trust = newest_of(mut r.old, mut r.s, key)?
+            let body = unsealed(key, record, "index")?
+            match tag {
+                'h' => {
+                    let l = read_ids(body)?
+                    for i in 0..l.count { add_fact(mut r, std.bytes.load_u32_le(body, l.numbers + 4 * i), "h", id_in(body, l, i)?, Claim { trust, has_it: true })? }
+                }
+                LABEL | PROPERTY | PAIR => note_leaf_facts(mut r, key, body, trust)?
+                _ => {
+                    let index = key.view_of()[..index_key_len(key)].to_vec()
+                    index[0] += 32
+                    add_fact(mut r, std.bytes.load_u32_be(key, key.len() - 4), index, key.view_of()[index.len()..key.len() - 4], Claim { trust, has_it: body[0] == 1 })?
+                }
+            }
+        }
+    }
+}
+
+/// Notes what a row of an index says, if it's one with entries.
+priv fn note_leaf_facts(mut r: Repair, key: [u8], body: [u8], trust: Trust) needs { std.sys.Fs } fails { Error } {
+    let end = index_end(key)
+    let leaf: [u8] = if key.len == end { body[body.len - read_index(key, body)?.bytes..] } else { body }
+    if leaf.len == 0 || leaf[0] == BRANCH { return }
+    let e = Entries {}
+    read_whole_leaf(leaf, mut e)?
+    // A change to an entry waits under a key of its own.
+    let waiting: Vec<u8> = key[..end].to_vec()
+    waiting[0] -= 32
+    let has_holes = hole_in(r.s, waiting, key_after(waiting)) > trust.at
+    for i in 0..e.ends.len() {
+        let value = record(e.values, i)
+        for k in value_start(e, i)..e.ends[i] {
+            let node = e.nodes[k].number
+            let known = Claim { trust, has_it: true }
+            if has_holes && bit_in(r.nodes.wanted, node.to_u64()) {
+                r.key.clear()
+                r.key.push_bytes(waiting)
+                r.key.push_bytes(value)
+                r.key.push_u32_be(node)
+                known.trust.is_sure = trust.is_sure && hole_at(mut r.s, r.key.view_of()) <= trust.at
+            }
+            add_fact(mut r, node, key[..end], value, known)?
+        }
+    }
+}
+
+/// How many bytes of facts are written together.
+priv const FACT_BYTES: u64 = 1_048_576
+
+priv fn add_fact(mut r: Repair, number: u32, index: [u8], value: [u8], known: Claim) needs { std.sys.Fs } fails { Error } {
+    if !bit_in(r.nodes.wanted, number.to_u64()) { return }
+    set_number_key(mut r.key, FACT, number)
+    r.key.push_bytes(index)
+    r.key.push_bytes(value)
+    r.key.push_u64_be(known.trust.at)
+    r.batch.put(r.key.view_of(), [if known.has_it { 1 } else { 0 }, if known.trust.is_sure { 1 } else { 0 }])
+    if r.batch.byte_len() > FACT_BYTES { write_facts(mut r)? }
+}
+
+/// Writes what waits in `r.batch`. Nobody needs it after the power went out.
+priv fn write_facts(mut r: Repair) needs { std.sys.Fs } fails { Error } {
+    if r.batch.is_empty() { return }
+    try { r.old.db.write_batch_with(r.batch, .Async)? } catch { e => fail .Storage { cause: e } }
+    r.batch.clear()
+}
+
+/// What the indexes know about one node.
+priv struct Facts {
+    priv id: Option<(Vec<u8>, Trust)> = .None
+    priv labels: Map<Vec<u8>, Claim> = Map.new()
+    /// The best one for each value of each property. The values are in their sorted form.
+    priv values: Map<(Vec<u8>, Vec<u8>), Claim> = Map.new()
+}
+
+priv fn facts_about(r: Repair, number: u64) -> Facts needs { std.sys.Fs } fails { Error } {
+    let f = Facts {}
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    set_number_key(mut range.from, FACT, number.to_u32())
+    set_number_key(mut range.to, FACT, number.to_u32() + 1)
+    // Several records can say something about the same entry. They come one after the other.
+    let last = std.bytes.Bytes.new()
+    let best = Claim { trust: Trust {}, has_it: false }
+    each_record(r.old, move range, { k, v =>
+        let known = Claim { trust: Trust { is_sure: v[1] == 1, at: std.bytes.load_u64_be(k, k.len - 8) }, has_it: v[0] == 1 }
+        let entry = k[5..k.len - 8]
+        if std.bytes.eq(last, entry) {
+            if known.trust > best.trust { best = known }
+        } else {
+            note_claim(mut f, last.view_of(), best)
+            last.clear()
+            last.push_bytes(entry)
+            best = known
+        }
+        .Ok(())
+    })?
+    note_claim(mut f, last.view_of(), best)
+    f
+}
+
+/// Notes the best claim about one entry.
+priv fn note_claim(mut f: Facts, entry: [u8], known: Claim) {
+    if entry.len == 0 { return }
+    if entry[0] == 'h' {
+        if !(f.id is .Some((_, trust)) && trust > known.trust) { f.id = .Some((entry[1..].to_vec(), known.trust)) }
+        return
+    }
+    let end = index_end(entry)
+    match entry[0] {
+        LABEL => f.labels.insert(entry[1..end - 1].to_vec(), known)
+        PROPERTY => f.values.insert((entry[1..end - 1].to_vec(), entry[end..].to_vec()), known)
+        _ => {
+            // Two properties together. When they aren't there together anymore, one of them can still be.
+            if !known.has_it { return }
+            let middle = std.bytes.find_byte(entry, 0, entry.len, 0)
+            let (at, is_vague, stored) = (end, false, std.bytes.Bytes.new())
+            // The first one may be too long for the second to be there.
+            if (try read_sorted(entry, mut at, mut stored, mut is_vague)).is_err() { return }
+            keep_better(mut f.values, (entry[1..middle].to_vec(), entry[end..at].to_vec()), known)
+            if at < entry.len && entry[at] != MISSING { keep_better(mut f.values, (entry[middle + 1..end - 1].to_vec(), entry[at..].to_vec()), known) }
+        }
+    }
+}
+
+priv fn keep_better<K: Eq + Hash>(mut all: Map<K, Claim>, move key: K, known: Claim) {
+    if all.lookup(key) is .Some(old) && old.trust >= known.trust { return }
+    all.insert(move key, known)
+}
+
+/// The best value that a node has for a property, as far as the indexes say.
+priv fn best_value(f: Facts, name: [u8]) -> Option<(Vec<u8>, Trust)> {
+    let best: Option<(Vec<u8>, Trust)> = .None
+    f.values.for_each { key, known =>
+        if known.has_it && std.bytes.eq(key.0, name) && (if best is .Some((_, trust)) { known.trust > trust } else { true }) { best = .Some((key.1.clone(), known.trust)) }
+    }
+    best
+}
+
+/// A node while it's put together.
+priv struct Mending {
+    priv id: str
+    priv labels: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv props: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much to believe what could be read of it.
+    priv trust: Trust = Trust {}
+    /// Whether something came from an index that wasn't in that, or was taken out because of one.
+    priv is_changed: bool = false
+}
+
+/// Puts one node together and keeps it for later, because another one can turn out to have the same id.
+priv fn mend_node(mut r: Repair, p: OldPage, number: u64) needs { std.sys.Fs } fails { Error } {
+    let o = OldNode {}
+    read_old_node(mut r, p, number, mut o)?
+    let f = facts_about(r, number)?
+    let is_there = !o.record.is_empty()
+    if !is_there {
+        let .Some((id, _)) = f.id else {
+            // When its page doesn't say so either, there may never have been one, or it's gone.
+            if p.trust.is_sure { r.nodes.missing += 1 }
+            return
+        }
+        push_sized(mut o.record, id)
+        o.record.push_byte(0)
+    }
+    let presence = presence_of(mut r, p, number, o)?
+    if presence is .Gone { return }
+    let m = Mending { id: text_of(node_id(o.record.view_of())?)?, trust: if is_there && !o.is_bare { o.trust } else { Trust {} } }
+    mend_labels(mut r, o, f, mut m)?
+    mend_props(mut r, o, f, mut m)?
+    let whole = std.bytes.Bytes.new()
+    push_sized(mut whole, m.id)
+    push_sized(mut whole, m.labels.view_of())
+    whole.push_bytes(m.props.view_of())
+    if !is_stored_node(whole.view_of()) {
+        // Together it's too much for one node. Then only what was read from one place counts.
+        whole = move o.record
+        m.is_changed = false
+    }
+    let about: About = .Node { id: m.id.clone() }
+    if !is_there || o.is_bare { add_note(mut r.lost, about.clone(), "It can't be read. Its labels and what the indexes know are back, and other properties are lost.") } else if !o.trust.is_sure {
+        add_note(mut r.unsure, about.clone(), if m.is_changed { "Only an older version of it can be read. What the indexes know about later changes is in it too." } else { "It may have changed after the version that can be read." })
+    }
+    if presence is .Maybe {
+        r.nodes.maybe += 1
+        add_note(mut r.unsure, move about, "It may have been removed.")
+    }
+    keep_mended(mut r, number, m.id, whole.view_of())?
+}
+
+/// Keeps a node that was put together, unless another one with this id is sure. Of two that aren't, the one with the higher
+/// number is newer.
+priv fn keep_mended(mut r: Repair, number: u64, id: str, record: [u8]) needs { std.sys.Fs } fails { Error } {
+    let two = "There was another node with this id. Only the newer one is there now."
+    if has_new_node(mut r, id)? { return add_note(mut r.unsure, .Node { id: id.clone() }, two) }
+    let value = std.bytes.Bytes.new()
+    start_key(mut r.key, MENDED_ID)
+    r.key.push_str(id)
+    if fetch(mut r.old, r.key, mut value)? {
+        add_note(mut r.unsure, .Node { id: id.clone() }, two)
+        clear_bit(mut r.nodes.late.bits, std.bytes.load_u64_le(value, 0))
+    }
+    value.clear()
+    value.push_u64_le(number)
+    r.batch.put(r.key.view_of(), value.view_of())
+    set_number_key(mut r.key, MENDED, number.to_u32())
+    r.batch.put(r.key.view_of(), record)
+    write_facts(mut r)?
+    set_bit(mut r.nodes.late.bits, number)
+}
+
+/// Adds the labels that the node had last.
+priv fn mend_labels(mut r: Repair, o: OldNode, f: Facts, mut m: Mending) fails { Error } {
+    let labels = node_labels(o.record.view_of())?
+    let had: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < labels.len {
+        let label = read_sized(labels, mut at)?.to_vec()
+        let is_kept: bool = if m.trust.is_sure { true } else if f.labels.lookup(label) is .Some(known) { known.has_it || known.trust < m.trust } else { !is_whole_index(mut r, LABEL, label)? }
+        if is_kept { push_sized(mut m.labels, label) } else { m.is_changed = true }
+        had.push(move label)
+    }
+    if m.trust.is_sure { return }
+    for label in f.labels.keys_view() {
+        let .Some(known) = f.labels.lookup(label) else { continue }
+        if !known.has_it || known.trust <= m.trust || had.contains(label) { continue }
+        push_sized(mut m.labels, label)
+        m.is_changed = true
+    }
+}
+
+/// Adds the properties that the node had last.
+priv fn mend_props(mut r: Repair, o: OldNode, f: Facts, mut m: Mending) fails { Error } {
+    let props = node_props(o.record.view_of())?
+    let had: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < props.len {
+        let from = at
+        let name = read_sized(props, mut at)?.to_vec()
+        let head = at
+        step_over(props, mut at)?
+        let sorted = sorted_form(props[head..at])?
+        sorted.truncate(std.num.min(sorted.len(), MAX_INDEXED))
+        let is_kept: bool = m.trust.is_sure
+        if !is_kept {
+            if best_value(f, name) is .Some((value, trust)) && trust > m.trust && !std.bytes.eq(value, sorted) {
+                add_known(mut r, mut m, name, value, .None)?
+                had.push(move name)
+                continue
+            }
+            is_kept = if f.values.lookup((name.clone(), sorted.view_of().to_vec())) is .Some(known) { known.has_it || known.trust < m.trust } else { !is_whole_index(mut r, PROPERTY, name)? }
+        }
+        if is_kept { m.props.push_bytes(props[from..at]) } else { m.is_changed = true }
+        had.push(move name)
+    }
+    for (name, len) in o.gaps {
+        // Without a newer value, only one of the same length can be the right one.
+        let best = best_value(f, name)
+        if best is .Some((value, trust)) { add_known(mut r, mut m, name, value, if trust > m.trust && !m.trust.is_sure { .None } else { .Some(len) })? } else { lose_prop(mut r, m, name) }
+        had.push(name.clone())
+    }
+    if m.trust.is_sure { return }
+    let names: Vec<Vec<u8>> = []
+    for key in f.values.keys_view() { if !had.contains(key.0) && !names.contains(key.0) { names.push(key.0.clone()) } }
+    for name in names { if best_value(f, name) is .Some((value, trust)) && trust > m.trust { add_known(mut r, mut m, name, value, .None)? } }
+}
+
+/// Adds a property with a value from an index, if all of that is there. `len` says how long it was, when that's known.
+priv fn add_known(mut r: Repair, mut m: Mending, name: [u8], sorted: [u8], len: Option<u64>) fails { Error } {
+    let (stored, at, is_vague) = (std.bytes.Bytes.new(), 0u64, false)
+    let is_right = (try read_sorted(sorted, mut at, mut stored, mut is_vague)).is_ok() && at == sorted.len && is_stored_value(stored.view_of()) && (len ?? stored.len()) == stored.len()
+    if !is_right { return lose_prop(mut r, m, name) }
+    m.is_changed = true
+    push_sized(mut m.props, name)
+    m.props.push_bytes(stored.view_of())
+    if is_vague { add_note(mut r.unsure, .Node { id: m.id.clone() }, "A number in its property ${quoted(text_of(name)?)} may have been a decimal one.") }
+    if len is .Some(_) { add_note(mut r.back, .Node { id: m.id.clone() }, "Its property ${quoted(text_of(name)?)} is back from the index.") }
+}
+
+priv fn lose_prop(mut r: Repair, m: Mending, name: [u8]) { add_note(mut r.lost, .Node { id: m.id.clone() }, "Its property ${quoted(std.text.from_utf8_lossy(name))} can't be read.") }
+
+/// Whether an index says everything about the nodes that there are, so that what isn't in it isn't true.
+priv fn is_whole_index(mut r: Repair, tag: u8, name: [u8]) -> bool fails { Error } {
+    if !r.s.has_list || r.s.has_gaps || !r.knows_options { return false }
+    let key: Vec<u8> = [tag]
+    for letter in name { key.push(letter) }
+    key.push(0)
+    if r.whole.lookup(key) is .Some(known) { return known }
+    let is_used = !r.old.nodes.indexes.unfinished.contains(key) && (tag == LABEL || !is_off(r.old, text_of(name)?))
+    let end = key_after(key)
+    let (from, to) = (key.clone(), end.clone())
+    from[0] -= 32
+    to[0] -= 32
+    let is_whole = is_used && hole_in(r.s, key, end) == 0 && hole_in(r.s, from, to) == 0
+    r.whole.insert(move key, is_whole)
+    is_whole
+}

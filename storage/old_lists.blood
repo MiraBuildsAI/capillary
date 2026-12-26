@@ -1,0 +1,221 @@
+/// Reads the lists of links of a damaged graph, as far as they are there.
+///
+/// A list is in one of two places: in a row with its neighbours, or in one of its own if it changed later. The newer one
+/// counts. A long list has pieces, and only the number of them and of its links is in that place. When these numbers are
+/// right and every piece is sure, all of them are there and none too many.
+namespace capillary
+
+/// A row of lists, or a list with a row of its own, and how old that is.
+priv struct OldRow { priv first: u32, priv at: u64 = 0, priv row: HeldRow = HeldRow {} }
+
+/// What could be read about the lists of one page of nodes, for one kind of link and one way.
+priv struct ListPage {
+    priv table: u64
+    priv first: u32
+    /// Into how many parts the page is cut, and how much to believe that. With 0, none of its nodes has a list.
+    priv cut: u64 = 0
+    priv trust: Trust = Trust {}
+    priv rows: Vec<OldRow> = []
+    priv own: Vec<OldRow> = []
+    /// The nodes that have pieces.
+    priv long: Vec<u32> = []
+    /// The newest changes to one of those rows, of those lists and of those pieces that can't be read, or 0.
+    priv row_hole: u64 = 0
+    priv own_hole: u64 = 0
+    priv piece_hole: u64 = 0
+}
+
+/// Where the newest version of a list is that can be read: its place in `rows` or in `own`, or [[NOWHERE]].
+@derive(Copy)
+priv struct OldHead {
+    priv place: u64 = NOWHERE
+    priv is_own: bool = false
+    priv slot: u64 = 0
+    /// How much to believe that. Without a place it's about there being no such list.
+    priv trust: Trust = Trust {}
+}
+
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// One piece of a long list.
+priv struct OldPiece { priv high: LinkAt, priv at: u64 = 0, priv row: HeldRow = HeldRow {} }
+
+/// The lowest number at least `from` in the keys that start with `prefix`.
+priv fn next_number(g: Graph, prefix: [u8], from: u64) -> Option<u32> needs { std.sys.Fs } fails { Error } {
+    if from > LAST_NUMBER.to_u64() { return .None }
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    range.from.push_bytes(prefix)
+    range.from.push_u32_be(from.to_u32())
+    range.to.push_bytes(prefix)
+    for _ in 0..5 { range.to.push_byte(255) }
+    let found: Option<u32> = .None
+    let _ = scan(g, mut range, 1, { k, _ =>
+        if k.len >= prefix.len + 4 { found = .Some(std.bytes.load_u32_be(k, prefix.len)) }
+        .Ok(false)
+    })?
+    found
+}
+
+/// The first page from this one on of which anything is there.
+priv fn next_list_page(mut r: Repair, table: u64, page: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let first: Option<u32> = .None
+    let from = page * page_size(r.old.sizes) + 1
+    for kind_of_key in 0..3 {
+        match kind_of_key {
+            0 => set_links_key(mut r.key, table, 0)
+            1 => set_own_key(mut r.key, table, NodeRef { number: 0 })
+            _ => start_pieces_key(mut r.key, table, NodeRef { number: 0 })
+        }
+        let prefix = r.key.view_range(0, r.key.len() - 4).to_vec()
+        if next_number(r.old, prefix, from)? is .Some(number) { first = .Some(std.num.min(number, first ?? number)) }
+    }
+    if first is .Some(number) { .Some(page_of(r.old.sizes, NodeRef { number }).0) } else { .None }
+}
+
+/// Reads what there is of a page.
+priv fn read_list_page(mut r: Repair, table: u64, page: u64) -> ListPage needs { std.sys.Fs } fails { Error } {
+    let size = page_size(r.old.sizes)
+    let p = ListPage { table, first: (page * size + 1).to_u32() }
+    let last = std.num.min(page * size + size, LAST_NUMBER.to_u64() - 1).to_u32()
+    let chunk = page >> r.old.sizes.chunk_bits
+    set_cuts_key(mut r.key, table, chunk)
+    p.trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
+    let cuts = std.bytes.Bytes.new()
+    if fetch_sealed(mut r.old, r.key, "links", mut cuts)? {
+        let at = page - (chunk << r.old.sizes.chunk_bits)
+        if at < cuts.len() { p.cut = 1u64 << cuts.view_of()[at].to_u32() >> 1 }
+    }
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    set_links_key(mut range.from, table, p.first)
+    set_links_key(mut range.to, table, last)
+    range.to.push_byte(0)
+    p.row_hole = hole_in(r.s, range.from.view_of(), range.to.view_of())
+    p.rows = read_old_rows(mut r, move range)?
+    let own = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    set_own_key(mut own.from, table, NodeRef { number: p.first })
+    set_own_key(mut own.to, table, NodeRef { number: last })
+    own.to.push_byte(0)
+    p.own_hole = hole_in(r.s, own.from.view_of(), own.to.view_of())
+    p.own = read_old_rows(mut r, move own)?
+    let pieces = pieces_from(table, p.first, last)
+    p.piece_hole = hole_in(r.s, pieces.from.view_of(), pieces.to.view_of())
+    start_pieces_key(mut r.key, table, NodeRef { number: 0 })
+    let prefix = r.key.view_range(0, r.key.len() - 4).to_vec()
+    let next = p.first.to_u64()
+    while next_number(r.old, prefix, next)? is .Some(number) {
+        if number > last { break }
+        p.long.push(number)
+        next = number.to_u64() + 1
+    }
+    p
+}
+
+/// The keys of all pieces of the lists of these nodes.
+priv fn pieces_from(table: u64, first: u32, last: u32) -> Range {
+    let range = Range { from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    start_pieces_key(mut range.from, table, NodeRef { number: first })
+    set_piece_key(mut range.to, table, NodeRef { number: last }, LAST_LINK)
+    range.to.push_byte(0)
+    range
+}
+
+/// Reads the rows of lists with these keys, and how old each is.
+priv fn read_old_rows(mut r: Repair, move range: Range) -> Vec<OldRow> needs { std.sys.Fs } fails { Error } {
+    let rows: Vec<OldRow> = []
+    let keys: Vec<Vec<u8>> = []
+    each_record(r.old, move range, { k, v => try {
+        let row = OldRow { first: own_key(k)?.1.number }
+        row.row.bytes.push_bytes(unsealed(k, v, "links")?)
+        read_list_row(row.row.bytes.view_of(), mut row.row.list, mut row.row.block)?
+        rows.push(move row)
+        keys.push(k.to_vec())
+    } })?
+    for i in 0..rows.len() { rows[i].at = newest_of(mut r.old, mut r.s, keys[i])?.at }
+    rows
+}
+
+/// Finds the newest version of the list of a node.
+priv fn find_head(mut r: Repair, p: ListPage, number: u32) -> OldHead {
+    // A record that is sure and says that there are no lists here is newer than all of them.
+    if p.trust.is_sure && p.cut == 0 { return OldHead { trust: p.trust } }
+    let h = OldHead {}
+    let part = (page_size(r.old.sizes) / std.num.max(p.cut, 1)).to_u32()
+    let start = p.first + (number - p.first) / part * part
+    let at: u64 = 0
+    for i in 0..p.rows.len() {
+        let row: view OldRow = p.rows[i]
+        // When it isn't clear how the page is cut, only a row with this slot says something about it.
+        if if p.trust.is_sure { row.first != start } else { number < row.first || (number - row.first).to_u64() >= row.row.list.slots } { continue }
+        if h.place != NOWHERE && row.at <= at { continue }
+        h.place = i
+        h.slot = (number - row.first).to_u64()
+        at = row.at
+    }
+    if own_place(p, number) is .Some(i) && (h.place == NOWHERE || p.own[i].at > at) {
+        h = OldHead { place: i, is_own: true }
+        at = p.own[i].at
+    }
+    let hole: u64 = 0
+    if p.own_hole > 0 {
+        set_own_key(mut r.key, p.table, NodeRef { number })
+        hole = hole_at(mut r.s, r.key.view_of())
+    }
+    if p.row_hole > 0 {
+        set_links_key(mut r.key, p.table, start)
+        hole = std.num.max(hole, if p.trust.is_sure { hole_at(mut r.s, r.key.view_of()) } else { p.row_hole })
+    }
+    h.trust = Trust { is_sure: at >= hole, at }
+    h
+}
+
+/// The place in `p.own` of the list of this node.
+priv fn own_place(p: ListPage, number: u32) -> Option<u64> {
+    let (low, high) = (0u64, p.own.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if p.own[middle].first < number { low = middle + 1 } else { high = middle }
+    }
+    if low < p.own.len() && p.own[low].first == number { .Some(low) } else { .None }
+}
+
+/// The row that a list starts in.
+priv fn row_of_head(p: ListPage, h: OldHead) -> view HeldRow from { p } { if h.is_own { p.own[h.place].row } else { p.rows[h.place].row } }
+
+/// The nodes of a page that may have a list, as bits.
+priv fn nodes_with_lists(p: ListPage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in p.rows {
+        let list: view ListHead = row.row.list
+        let start = (row.first - p.first).to_u64()
+        for long in list.long { set_bit(mut out, start + long.slot) }
+        if list.links == 0 { continue }
+        for i in 0..list.lists { set_bit(mut out, start + (if list.few > 0 { slot_at(row.row.bytes.view_of(), list, i) } else { i })) }
+    }
+    for row in p.own { set_bit(mut out, (row.first - p.first).to_u64()) }
+    for number in p.long { set_bit(mut out, (number - p.first).to_u64()) }
+    out
+}
+
+/// Reads the next piece of a list, if there's one. `range` goes on after it.
+priv fn next_old_piece(mut r: Repair, mut range: Range) -> Option<OldPiece> needs { std.sys.Fs } fails { Error } {
+    let piece = OldPiece { high: LAST_LINK }
+    let found = std.bytes.Bytes.new()
+    let _ = scan(r.old, mut range, 1, { k, v => try {
+        piece.high = piece_end(k)?
+        piece.row.bytes.push_bytes(unsealed(k, v, "links")?)
+        read_list_row(piece.row.bytes.view_of(), mut piece.row.list, mut piece.row.block)?
+        found.push_bytes(k)
+        false
+    } })?
+    if found.is_empty() { return .None }
+    piece.at = newest_of(mut r.old, mut r.s, found.view_of())?.at
+    .Some(move piece)
+}
+
+/// The number of the newest change to a piece of this list.
+priv fn newest_piece(mut r: Repair, table: u64, number: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let range = pieces_from(table, number, number)
+    let newest: u64 = 0
+    while next_old_piece(mut r, mut range)? is .Some(piece) { newest = std.num.max(newest, piece.at) }
+    newest
+}
