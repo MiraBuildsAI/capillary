@@ -71,6 +71,21 @@ g.set_indexes(capillary.IndexOptions { without: ["about"], pairs: [("city", "age
 g.rows(people.clone().keep(.Is("city", .Text("Leeds"))).keep(.Has("age")).sort_down("age").limit(10))?
 ```
 
+A rule is something that has to be true for everything with a label. The graph remembers these too, and refuses each change that breaks one:
+
+```blood
+// No two people have the same email, and everybody has a name.
+g.set_rules([.Once("Person", "email"), .Needed("Person", "name")])?
+
+// This fails with `ValueTaken`, which says that Sara has it already.
+g.apply(.Put(capillary.Node { id: "sam", labels: ["Person"], props: [
+    capillary.Prop { name: "name", value: .Text("Sam") }
+    capillary.Prop { name: "email", value: .Text("sara@example.com") }
+] }))?
+```
+
+What counts is how the graph is after the whole call. So two people can swap their emails in one `apply_all`. When something in the graph breaks a new rule already, `set_rules` fails and names a few that do. `.Once` takes about 12 bytes on the disk for each thing with that label, and changing such a value takes up to twice as long. [node_rules.blood](node_rules.blood) has the details.
+
 [query.blood](query.blood) lists every filter and column, and says how values of different types compare.
 
 Make several changes that only count together, with questions in between:
@@ -86,7 +101,7 @@ g.transaction() { mut t =>
 
 Questions in there see the changes before them. When the block fails, also with an error of your own like this one, everything is as it was before it. Nothing gets to the disk before the end, and then all of it does at once.
 
-`sync`, `tidy`, `set_indexes`, `check`, `back_up`, loading a file and a second transaction aren't allowed in there, and fail with `InTransaction`. What changed stays in memory until the end. It may take as much as `OpenOptions.memory` says (256 MB if you don't), and at least 16 MB. A change that needs more fails with `TooBig`.
+`sync`, `tidy`, `set_indexes`, `set_rules`, `check`, `back_up`, loading a file and a second transaction aren't allowed in there, and fail with `InTransaction`. What changed stays in memory until the end. It may take as much as `OpenOptions.memory` says (256 MB if you don't), and at least 16 MB. A change that needs more fails with `TooBig`.
 
 For a list of changes that is ready, use `g.apply_all(changes)`. It also makes all of them or none, and is faster.
 
@@ -176,6 +191,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`. It's on the disk when the call returns, so nothing is lost when the program never gets to close the graph.
 - `Graph.transaction` does the same for changes with questions in between. A crash in the middle leaves nothing of it.
+- Rules can say that no two things with a label have the same value in a property, or that all of them have the property. They hold for every way to change a graph: from code, with text, in a transaction, and when a file is loaded. There are none for links. A file that you save doesn't have them, but a backup does.
 - When the disk refuses a change, for example because it's full, the error says what that means. After `NotSaved` everything is as it was before that change. Questions go on, and changes work again as soon as the disk has room, without opening the graph again. After `MaybeSaved` nobody knows whether the change is on the disk, which only happens when the disk fails twice in a row. Then the graph takes no more changes until you open it again, and that shows it.
 - With `wait_for_disk: false`, a change takes about 10 to 80 µs and not 500 or more. After a power cut the newest changes can be gone then, and also when the program is killed. But no change is ever there in part, and none is missing while a later one is there. `Graph.sync`, `Graph.back_up` and `Graph.close` wait for all of them.
 - Closing a graph after many changes takes a few milliseconds more, so that opening it is quick the next time.
@@ -258,6 +274,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 `storage/failed_write_tests.blood` lets each step of every kind of write fail and goes on with the same graph. `storage/full_disk_tests.blood` fills the disk at each place instead.
 
 `storage/transaction_tests.blood` makes random transactions with random questions inside, keeps or undoes them, and compares each answer with a simple copy of the graph. It also lets the disk fail while they go on. `storage/undo_tests.blood` goes on with one graph through many of them.
+
+`node_rules_tests.blood` breaks rules in every way that a program can, and keeps them where it nearly breaks them. `storage/set_rules_tests.blood` stops the graph at every step of getting new ones, and `load/row_rules_tests.blood` loads files that break them, and compares what is left with changing one thing after the other. Most random tests also have random rules.
 
 `storage/same_memory_tests.blood` compares what a graph has in memory with a second one that reads the same store from the start. Every test that uses the second checker does this too.
 
