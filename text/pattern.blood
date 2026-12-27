@@ -1,170 +1,172 @@
-/// Nodes and links that are drawn in a text, like `(a:Person)-[:knows]->(b)`.
+/// Reads nodes and links that are drawn in a text, like `(a:Person)-[:knows]->(b)`.
 namespace capillary
 
 /// The most labels, properties or kinds of link in one place. Each new one is compared with all of the
 /// others.
 priv const MAX_LISTED: u64 = 1000
 
-/// Nodes, with a link between each of them and the next.
-priv struct Line { priv nodes: Vec<NodePart> = [], priv links: Vec<LinkPart> = [] }
-
-priv struct NodePart {
-    priv at: u64
-    priv thing: u64
-    /// It's in the text for the first time, and not a name that is used again.
-    priv is_new: bool
-    priv labels: Vec<str> = []
-    priv props: Vec<PropPart> = []
+/// Reads patterns with commas between them.
+priv fn read_paths(mut p: Parser) -> Kids fails { TextError } {
+    let start = p.stack.len()
+    loop {
+        let path = read_whole_path(mut p)?
+        p.stack.push(path)
+        if !take_mark(mut p, ',')? { return kids_since(mut p, start) }
+    }
 }
 
-priv struct LinkPart {
-    priv at: u64
-    priv thing: u64
-    priv kinds: Vec<str>
-    priv way: Way
-    /// The most links in a row, when it's a walk.
-    priv hops: Option<u64>
-    priv props: Vec<PropPart>
+/// Reads a pattern that can have a name, or a function like `shortestPath` around it.
+priv fn read_whole_path(mut p: Parser) -> u64 fails { TextError } {
+    let first = after(p, if is_name(p) && is_before(p, '=') { 2 } else { 0 })
+    read_path(mut p, if first.word is .ShortestPath | .AllShortestPaths { .Some(first) } else { .None }, true)?
 }
 
-/// `name: value`
-priv struct PropPart { priv at: u64, priv name: str, priv value: Term }
-
-/// Reads a line. When it describes what to find, each name in it has to be new.
-priv fn read_line(mut p: Parser, finds: bool) -> Line fails { TextError } {
-    if is_name(p) && is_before(p, '=')? { fail wrong(p, p.now.from, "naming a whole pattern isn't supported, but each node and link in it can have a name", .Unsupported) }
-    if is_name(p) && is_before(p, '(')? { fail wrong(p, p.now.from, unsupported_function(now_text(p)), .Unsupported) }
-    let line = Line {}
-    line.nodes.push(read_node_part(mut p, finds)?)
+/// Reads one line of nodes and links. `around` is the function around it, if there's one.
+priv fn read_path(mut p: Parser, around: Option<Token>, can_name: bool = false) -> u64 fails { TextError } {
+    let (at, first) = (p.now.from, p.next)
+    let name: Option<u64> = .None
+    if can_name && is_name(p) && is_before(p, '=') {
+        name = .Some(note_now(mut p))
+        advance(mut p)?
+        advance(mut p)?
+    }
+    let how: PathHow = if around is .Some(t) { if t.word is .ShortestPath { .Shortest } else { .AllShortest } } else { .Every }
+    if around is .Some(_) {
+        advance(mut p)?
+        need_mark(mut p, '(', "a ( and a pattern")?
+    }
+    let start = p.stack.len()
+    let node = read_node_part(mut p, can_name)?
+    p.stack.push(node)
     while p.now.sign is .Mark('-' | '<') {
-        line.links.push(read_link_part(mut p)?)
-        line.nodes.push(read_node_part(mut p, finds)?)
+        let link = read_link_part(mut p)?
+        p.stack.push(link)
+        let other = read_node_part(mut p, can_name)?
+        p.stack.push(other)
     }
-    line
+    let parts = kids_since(mut p, start)
+    if around is .Some(t) {
+        if parts.n != 3 { fail wrong(p, t.from, "${token_text(p, t)}(...) needs two nodes with one link between them, like (a)-[:knows*..5]->(b)") }
+        need_mark(mut p, ')', "a )")?
+    }
+    p.tree.paths.push(PathPart { at, first, name, how, parts })
+    p.tree.paths.len() - 1
 }
 
-priv fn read_node_part(mut p: Parser, finds: bool) -> NodePart fails { TextError } {
+/// `is_drawn` says that it's in a pattern of its own, and not in a condition.
+priv fn read_node_part(mut p: Parser, is_drawn: bool) -> u64 fails { TextError } {
     let at = p.now.from
-    need_mark(mut p, '(', "a node, like (p:Person)")?
-    let name = ""
-    if is_name(p) && !is_word(p, "WHERE") {
-        let place = p.now.from
-        name = need_name(mut p, "a name")?
-        if find_thing(p, name) is .Some(i) {
-            if finds { fail wrong(p, place, "${quoted(name)} is already in this pattern, and a question can't come back to the same node", .Unsupported) }
-            if !(p.things[i].sort is .Node) { fail wrong(p, place, "${quoted(name)} is a link, not a node") }
-            if !is_mark(p, ')') { fail wrong(p, place, "${quoted(name)} is there already, so write just (${in_text(name)}) here. SET can change it") }
-            p.things[i].used = true
-            advance(mut p)?
-            return NodePart { at, thing: i, is_new: false }
-        }
-    }
-    let labels = read_labels_part(mut p)?
-    let props = read_props_part(mut p, finds)?
-    if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern", .Unsupported) }
-    need_mark(mut p, ')', if labels.is_empty() && props.is_empty() { "a label, properties or )" } else { ") after the node" })?
-    let thing = add_thing(mut p, Thing { name, sort: .Node }, at)?
-    NodePart { at, thing, is_new: true, labels, props }
+    need_mark(mut p, '(', if is_drawn { "a node, like (p:Person)" } else { "a node, like (p) or ({id: 'x'})" })?
+    let name_at = p.now.from
+    let name = read_part_name(mut p)?
+    let labels = need_labels(mut p)?
+    let props = read_props_part(mut p)?
+    if is_word(p, .Where) { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern", .Unsupported) }
+    need_mark(mut p, ')', if labels.n == 0 && is_missing(p.tree, props) { "a label, properties or )" } else { ") after the node" })?
+    p.tree.nodes.push(NodePart { at, name, name_at, labels, props })
+    p.tree.nodes.len() - 1
 }
 
-/// Every label after a node, like `:Person:Admin`.
-priv fn read_labels_part(mut p: Parser) -> Vec<str> fails { TextError } {
-    let labels: Vec<str> = []
+/// Reads the name of a node or link, if it has one.
+priv fn read_part_name(mut p: Parser) -> Option<u64> fails { TextError } {
+    if !is_name(p) || is_word(p, .Where) { return .None }
+    let name = note_now(mut p)
+    advance(mut p)?
+    .Some(name)
+}
+
+/// Whether the name of this token is one of those on the stack since it was this long.
+priv fn is_listed(p: Parser, start: u64, token: u64) -> bool {
+    let t = p.tree.tokens[token]
+    for i in start..p.stack.len() {
+        let other = p.tree.tokens[p.stack[i]]
+        if t.sign is .Word && other.sign is .Word {
+            if token_text(p, t) == token_text(p, other) { return true }
+        } else if token_name(p.tree, token) == token_name(p.tree, p.stack[i]) { return true }
+    }
+    false
+}
+
+/// Reads every label after a node, like `:Person:Admin`. They are different names, by their tokens.
+priv fn need_labels(mut p: Parser) -> Kids fails { TextError } {
+    let start = p.stack.len()
     while take_mark(mut p, ':')? {
         if is_mark(p, '!') { fail wrong(p, p.now.from, "write NOT n:Label after WHERE instead", .Unsupported) }
         let label = need_name(mut p, "a label")?
-        if !labels.contains(label) { labels.push(label) }
-        if labels.len() > MAX_LISTED { fail wrong(p, p.now.from, "a node can't have more than $MAX_LISTED labels in a text", .TooBig) }
-        if is_mark(p, '|') { fail wrong(p, p.now.from, "a node can't be asked for one of several labels here, so write n:One OR n:Other after WHERE", .Unsupported) }
+        if !is_listed(p, start, label) { p.stack.push(label) }
+        if p.stack.len() - start > MAX_LISTED { fail wrong(p, p.now.from, "a node can't have more than $MAX_LISTED labels in a text", .TooBig) }
         if is_mark(p, '&') { fail wrong(p, p.now.from, "write :One:Other to ask for both labels", .Unsupported) }
     }
-    labels
+    kids_since(mut p, start)
 }
 
-/// Properties between curly brackets, if there are any.
-priv fn read_props_part(mut p: Parser, finds: bool = false) -> Vec<PropPart> fails { TextError } {
-    let props: Vec<PropPart> = []
-    if p.now.sign is .Param { fail wrong(p, p.now.from, "a parameter can't stand for all properties, so write each one, like {name: $$name}", if finds { .Wrong } else { .Unsupported }) }
-    if !take_mark(mut p, '{')? || take_mark(mut p, '}')? { return props }
-    loop {
-        let at = p.now.from
-        if props.len() == MAX_LISTED { fail wrong(p, at, "a node or link can't have more than $MAX_LISTED properties in a text", .TooBig) }
-        let name = need_name(mut p, "the name of a property")?
-        if props.any({ prop => prop.name == name }) { fail wrong(p, at, "the property ${quoted(name)} is here twice") }
-        need_mark(mut p, ':', ": and a value after ${quoted(name)}")?
-        props.push(PropPart { at, name, value: need_term(mut p)? })
-        if !take_mark(mut p, ',')? { break }
+/// Reads properties between curly brackets or a parameter, if there are any.
+priv fn read_props_part(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    if is_mark(p, '{') {
+        let entries = need_entries(mut p, false)?
+        return add_expr(mut p, .Map(entries), at, deepest_entry(p, entries))?
     }
-    need_mark(mut p, '}', "a comma or } after this property")?
-    props
+    if p.now.sign is .Param {
+        let i = need_param(mut p)?
+        return add_expr(mut p, .Param(i), at)?
+    }
+    add_expr(mut p, .Missing, at)?
 }
 
-priv fn read_link_part(mut p: Parser) -> LinkPart fails { TextError } {
+priv fn read_link_part(mut p: Parser) -> u64 fails { TextError } {
     let at = p.now.from
     let is_back = take_mark(mut p, '<')?
     need_mark(mut p, '-', "a link, like -[:knows]->")?
-    let link = LinkPart { at, thing: 0, kinds: [], way: .Both, hops: .None, props: [] }
-    let name = ""
+    let link = LinkPart { at, name_at: at, kinds: Kids { from: 0, n: 0 }, way: .Both, hops: .None, props: 0 }
     if take_mark(mut p, '[')? {
-        if is_name(p) && !is_word(p, "WHERE") {
-            let place = p.now.from
-            name = need_name(mut p, "a name")?
-            if find_thing(p, name) is .Some(_) { fail wrong(p, place, "${quoted(name)} is already used, and each link needs a name of its own") }
-        }
-        link.kinds = read_kinds_part(mut p)?
+        link.name_at = p.now.from
+        link.name = read_part_name(mut p)?
+        link.kinds = need_kinds(mut p)?
         if is_mark(p, '*') { link.hops = .Some(read_hops(mut p)?) }
         link.props = read_props_part(mut p)?
-        if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern", .Unsupported) }
+        if is_word(p, .Where) { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern", .Unsupported) }
         need_mark(mut p, ']', "] after the link")?
-    }
+    } else { link.props = add_expr(mut p, .Missing, at)? }
     need_mark(mut p, '-', "a - after the link")?
     let is_out = take_mark(mut p, '>')?
     link.way = if is_out == is_back { .Both } else if is_out { .Out } else { .Back }
-    link.thing = add_thing(mut p, Thing { name, sort: if link.hops is .Some(_) { .Walk } else { .Link } }, at)?
-    link
+    p.tree.links.push(link)
+    p.tree.links.len() - 1
 }
 
-/// The kinds of a link, like `:knows|likes`.
-priv fn read_kinds_part(mut p: Parser) -> Vec<str> fails { TextError } {
-    let kinds: Vec<str> = []
-    if !take_mark(mut p, ':')? { return kinds }
+/// Reads the kinds of a link, like `:knows|likes`. They are different names, by their tokens.
+priv fn need_kinds(mut p: Parser) -> Kids fails { TextError } {
+    let start = p.stack.len()
+    if !take_mark(mut p, ':')? { return kids_since(mut p, start) }
     loop {
         if is_mark(p, '!') { fail wrong(p, p.now.from, "leaving out a kind of link isn't supported, so name the kinds to follow", .Unsupported) }
         let kind = need_name(mut p, "a kind of link")?
-        if !kinds.contains(kind) { kinds.push(kind) }
-        if kinds.len() > MAX_LISTED { fail wrong(p, p.now.from, "a link can't have more than $MAX_LISTED kinds in a text", .TooBig) }
+        if !is_listed(p, start, kind) { p.stack.push(kind) }
+        if p.stack.len() - start > MAX_LISTED { fail wrong(p, p.now.from, "a link can't have more than $MAX_LISTED kinds in a text", .TooBig) }
         if !take_mark(mut p, '|')? { break }
         let _ = take_mark(mut p, ':')?
     }
     if p.now.sign is .Mark(':' | '&') { fail wrong(p, p.now.from, "a link has only one kind. Write :one|other to follow both kinds") }
-    kinds
+    kids_since(mut p, start)
 }
 
-/// How far a walk goes, like `*1..3`.
-priv fn read_hops(mut p: Parser) -> u64 fails { TextError } {
+/// Reads how far a walk goes, like `*1..3`.
+priv fn read_hops(mut p: Parser) -> Hops fails { TextError } {
     let at = p.now.from
     advance(mut p)?
-    if p.now.sign is .Param { fail wrong(p, p.now.from, "the length of a walk can't be a parameter") }
-    let least: u64 = 1
-    let is_exact: bool = false
-    if p.now.sign is .Whole {
-        least = need_hops(mut p)?
-        is_exact = !(p.now.sign is .Span)
-    }
-    if !is_exact {
-        let has_span = p.now.sign is .Span
-        if has_span { advance(mut p)? }
-        if p.now.sign is .Param { fail wrong(p, p.now.from, "the length of a walk can't be a parameter") }
-        if !has_span || !(p.now.sign is .Whole) { fail wrong(p, at, "a walk needs an upper limit, like *1..5", .Unsupported) }
-    }
-    let most = if is_exact { least } else { need_hops(mut p)? }
-    if least == 0 { fail wrong(p, at, "a walk can't include the node where it starts, so begin with 1, like *1..$most", .Unsupported) }
-    if least > 1 { fail wrong(p, at, "a walk can't leave out what is near, so begin with 1, like *1..$most, or write each link", .Unsupported) }
-    most
+    let least = read_hop(mut p)?
+    if !(p.now.sign is .Span) { return Hops { at, least, most: least } }
+    advance(mut p)?
+    Hops { at, least: .Some(least ?? 1), most: read_hop(mut p)? }
 }
 
-priv fn need_hops(mut p: Parser) -> u64 fails { TextError } {
-    let n = try { std.num.parse_u64(now_text(p))? } catch { _ => fail wrong(p, p.now.from, "this number is too big") }
+/// Reads one end of the length of a walk, if it's there.
+priv fn read_hop(mut p: Parser) -> Option<u64> fails { TextError } {
+    if p.now.sign is .Param { fail wrong(p, p.now.from, "the length of a walk can't be a parameter") }
+    if p.now.sign is .Decimal { fail wrong(p, p.now.from, "the length of a walk has to be a whole number, like *1..5") }
+    if !(p.now.sign is .Whole) { return .None }
+    let n = whole_number(now_text(p), false) ?? fail wrong(p, p.now.from, "this number is too big")
     advance(mut p)?
-    n
+    .Some(n.to_u64())
 }

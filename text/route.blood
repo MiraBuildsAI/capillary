@@ -1,64 +1,102 @@
-/// The part of a text after `MATCH`: which nodes and links to look for.
+/// The part of a text after `MATCH`, as far as one walk through the graph can answer it: which nodes and links to look for.
 namespace capillary
 
 /// Nodes, with links from each to the next, and everything that has to be true about them.
 priv struct Route {
     priv stops: Vec<Stop> = []
     priv moves: Vec<Move> = []
-    /// There's a `WHERE`.
-    priv is_filtered: bool = false
-}
-
-/// What can come next, besides what the text is for.
-priv fn more_of(route: Route) -> str {
-    if route.is_filtered { return "AND, OR" }
-    if route.stops.len() == 1 && route.stops[0].tests.is_empty() { "a link, WHERE" } else { "WHERE" }
 }
 
 priv struct Stop { priv at: u64, priv thing: u64, priv tests: Vec<Cond> }
 
 priv struct Move { priv at: u64, priv thing: u64, priv kinds: Vec<str>, priv way: Way, priv hops: Option<u64>, priv tests: Vec<Cond> }
 
-/// Reads what comes after `MATCH`, with the conditions after `WHERE`.
-priv fn read_route(mut p: Parser) -> Route fails { TextError } {
-    let line = read_line(mut p, true)?
-    if is_mark(p, ',') { fail wrong(p, p.now.from, "several patterns with a comma aren't supported. Draw one line, like (a)-[:knows]->(b)<-[:knows]-(c)", .Unsupported) }
+/// `name: value`
+priv struct PropPart { priv at: u64, priv name: str, priv value: Term }
+
+/// The error for something that is right in Cypher, but that capillary doesn't have.
+@cold
+priv fn unsupported_at(c: Checker, at: u64, why: str) -> TextError { wrong_at(c.tree.text, at, why, .Unsupported) }
+
+/// Turns a `MATCH` into a route.
+priv fn route_from(mut c: Checker, paths: Kids, filter: u64) -> Route fails { TextError } {
+    let path = c.tree.paths[kid(c.tree, paths, 0)]
+    refuse_special(c, path)?
     let route = Route {}
-    for part in line.nodes {
-        let tests: Vec<Cond> = [Cond { at: part.at, what: .Labelled { thing: part.thing, label: Term { at: part.at, what: .Fixed(.Text(label.clone())) } } } for label in part.labels]
-        for prop in part.props {
-            let is_id = prop.name == "id"
-            if is_id && p.dot_id is .None { p.dot_id = .Some(prop.at) }
-            tests.push(equals(prop, Spot { thing: part.thing, name: if is_id { .None } else { .Some(prop.name.clone()) } }))
-        }
-        route.stops.push(Stop { at: part.at, thing: part.thing, tests })
+    for j in 0..path.parts.n {
+        let part = kid(c.tree, path.parts, j)
+        if j % 2 == 0 { route.stops.push(stop_from(mut c, c.tree.nodes[part])?) } else { route.moves.push(move_from(mut c, c.tree.links[part])?) }
     }
-    for part in line.links {
-        let tests: Vec<Cond> = [equals(prop, Spot { thing: part.thing, name: .Some(prop.name.clone()) }) for prop in part.props]
-        route.moves.push(Move { at: part.at, thing: part.thing, kinds: part.kinds.clone(), way: part.way, hops: part.hops, tests })
-    }
-    if take_word(mut p, "WHERE")? {
-        hang(p, mut route, read_cond(mut p)?, false)?
-        route.is_filtered = true
-    }
-    if is_word(p, "MATCH") { fail wrong(p, p.now.from, "a text can have only one MATCH. Draw everything as one line, like (a)-[:knows]->(b)-[:knows]->(c)", .Unsupported) }
+    if paths.n > 1 { fail unsupported_at(c, c.tree.tokens[c.tree.paths[kid(c.tree, paths, 1)].first - 1].from, "several patterns with a comma aren't supported. Draw one line, like (a)-[:knows]->(b)<-[:knows]-(c)") }
+    if !is_missing(c.tree, filter) { hang(c, mut route, cond_from(mut c, filter)?, false)? }
     route
 }
+
+/// Fails for a pattern with a name, or with a function around it.
+priv fn refuse_special(c: Checker, path: PathPart) fails { TextError } {
+    if path.name is .Some(_) { fail unsupported_at(c, path.at, "naming a whole pattern isn't supported, but each node and link in it can have a name") }
+    if !(path.how is .Every) { fail unsupported_at(c, path.at, unsupported_function(if path.how is .Shortest { "shortestPath" } else { "allShortestPaths" })) }
+}
+
+priv fn stop_from(mut c: Checker, node: NodePart) -> Stop fails { TextError } {
+    if !node.is_new { fail unsupported_at(c, node.name_at, "${quoted(c.things[node.thing].name)} is already in this pattern, and a question can't come back to the same node") }
+    let tests: Vec<Cond> = [labelled(node.at, node.thing, token_name(c.tree, kid(c.tree, node.labels, i))) for i in 0..node.labels.n]
+    for prop in props_from(mut c, node.props)? {
+        let is_id = prop.name == "id"
+        if is_id { note_dot_id(mut c, prop.at) }
+        tests.push(equals(prop, Spot { thing: node.thing, name: if is_id { .None } else { .Some(prop.name.clone()) } }))
+    }
+    Stop { at: node.at, thing: node.thing, tests }
+}
+
+priv fn move_from(mut c: Checker, link: LinkPart) -> Move fails { TextError } {
+    let hops: Option<u64> = if link.hops is .Some(hops) { .Some(most_hops(c, hops)?) } else { .None }
+    let tests: Vec<Cond> = [equals(prop, Spot { thing: link.thing, name: .Some(prop.name.clone()) }) for prop in props_from(mut c, link.props)?]
+    Move { at: link.at, thing: link.thing, kinds: kid_names(c.tree, link.kinds), way: link.way, hops, tests }
+}
+
+priv fn kid_names(t: Tree, all: Kids) -> Vec<str> { [token_name(t, kid(t, all, i)) for i in 0..all.n] }
+
+/// The most links in a row that a walk goes along.
+priv fn most_hops(c: Checker, hops: Hops) -> u64 fails { TextError } {
+    let most = hops.most ?? fail unsupported_at(c, hops.at, "a walk needs an upper limit, like *1..5")
+    if hops.least is .Some(0) { fail unsupported_at(c, hops.at, "a walk can't include the node where it starts, so begin with 1, like *1..$most") }
+    if hops.least is .Some(least) && least > 1 { fail unsupported_at(c, hops.at, "a walk can't leave out what is near, so begin with 1, like *1..$most, or write each link") }
+    most
+}
+
+/// The properties between curly brackets, if there are any.
+priv fn props_from(mut c: Checker, props: u64) -> Vec<PropPart> fails { TextError } {
+    let out: Vec<PropPart> = []
+    let .Map(entries) = form_of(c.tree, props) else {
+        if !is_missing(c.tree, props) { fail unsupported_at(c, expr_at(c.tree, props), whole_props()) }
+        return out
+    }
+    for i in 0..entries.n {
+        let entry = c.tree.entries[kid(c.tree, entries, i)]
+        out.push(PropPart { at: entry.at, name: token_name(c.tree, entry.name), value: term_from(c, entry.value)? })
+    }
+    out
+}
+
+priv fn note_dot_id(mut c: Checker, at: u64) { if c.dot_id is .None { c.dot_id = .Some(at) } }
+
+priv fn labelled(at: u64, thing: u64, label: str) -> Cond { Cond { at, what: .Labelled { thing, label: Term { at, what: .Fixed(.Text(label.clone())) } } } }
 
 priv fn equals(prop: PropPart, move spot: Spot) -> Cond { Cond { at: prop.at, what: .Compare { spot, op: .Is, value: prop.value.clone() } } }
 
 /// Hangs a condition on the node or link that it's about. Those that all have to be true can be about
 /// different things.
-priv fn hang(p: Parser, mut route: Route, move c: Cond, is_not: bool) fails { TextError } {
-    let at = c.at
-    if c.what is .Each { links, inner } && !is_not {
+priv fn hang(c: Checker, mut route: Route, move cond: Cond, is_not: bool) fails { TextError } {
+    let at = cond.at
+    if cond.what is .Each { links, inner } && !is_not {
         let about: Option<u64> = .Some(links)
-        check_about(p, inner, mut about)?
+        check_about(c, inner, mut about)?
         add_condition(mut route, links, inner.clone())
         return
     }
     // When not one of several may be true, each of them has to be false.
-    let is_split = match c.what {
+    let is_split = match cond.what {
         .Not(_) => true
         .All(_) => !is_not
         .Any(_) => is_not
@@ -66,36 +104,36 @@ priv fn hang(p: Parser, mut route: Route, move c: Cond, is_not: bool) fails { Te
     }
     if !is_split {
         let about: Option<u64> = .None
-        check_about(p, c, mut about)?
-        add_condition(mut route, about ?? route.stops[0].thing, if is_not { Cond { at, what: .Not(move c) } } else { c })
+        check_about(c, cond, mut about)?
+        add_condition(mut route, about ?? route.stops[0].thing, if is_not { Cond { at, what: .Not(move cond) } } else { cond })
         return
     }
-    match move c.what {
-        .Not(inner) => hang(p, mut route, move inner, !is_not)?
-        .All(cs) | .Any(cs) => for inner in move cs { hang(p, mut route, move inner, is_not)? }
+    match move cond.what {
+        .Not(inner) => hang(c, mut route, move inner, !is_not)?
+        .All(cs) | .Any(cs) => for inner in move cs { hang(c, mut route, move inner, is_not)? }
         _ => {}
     }
 }
 
-priv fn add_condition(mut route: Route, thing: u64, move c: Cond) {
-    if route.stops.find_index({ stop => stop.thing == thing }) is .Some(i) { route.stops[i].tests.push(move c); return }
-    if route.moves.find_index({ step => step.thing == thing }) is .Some(i) { route.moves[i].tests.push(move c) }
+priv fn add_condition(mut route: Route, thing: u64, move cond: Cond) {
+    if route.stops.find_index({ stop => stop.thing == thing }) is .Some(i) { route.stops[i].tests.push(move cond); return }
+    if route.moves.find_index({ step => step.thing == thing }) is .Some(i) { route.moves[i].tests.push(move cond) }
 }
 
 /// Fails when a condition is about more than one thing. `about` is the one that was found so far.
-priv fn check_about(p: Parser, c: Cond, mut about: Option<u64>) fails { TextError } {
-    let thing: u64 = match c.what {
+priv fn check_about(c: Checker, cond: Cond, mut about: Option<u64>) fails { TextError } {
+    let thing: u64 = match cond.what {
         .Compare { spot, .. } | .Text { spot, .. } | .Among { spot, .. } | .Includes { spot, .. } => spot.thing
         .Has(spot) => spot.thing
         .Labelled { thing, .. } | .Linked { thing, .. } => thing
-        .Each { .. } => fail wrong(p, c.at, "all(...) can only be joined to other conditions with AND", .Unsupported)
-        .Not(inner) => return check_about(p, inner, mut about)?
+        .Each { .. } => fail unsupported_at(c, cond.at, "all(...) can only be joined to other conditions with AND")
+        .Not(inner) => return check_about(c, inner, mut about)?
         .All(cs) | .Any(cs) => {
-            for inner in cs { check_about(p, inner, mut about)? }
+            for inner in cs { check_about(c, inner, mut about)? }
             return
         }
         .Known(_) | .Missing(_) => return
     }
-    if about is .Some(other) && other != thing { fail wrong(p, c.at, "conditions about different things can only be joined with AND, and this one is about ${quoted(p.things[thing].name)} and not ${quoted(p.things[other].name)}", .Unsupported) }
+    if about is .Some(other) && other != thing { fail unsupported_at(c, cond.at, "conditions about different things can only be joined with AND, and this one is about ${quoted(c.things[thing].name)} and not ${quoted(c.things[other].name)}") }
     about = .Some(thing)
 }

@@ -1,0 +1,354 @@
+/// What a text says, before anybody knows whether it makes sense: its clauses, patterns and expressions,
+/// each with its place.
+namespace capillary
+
+/// How deep the parts of an expression can sit inside each other. Whatever goes through a tree can rely on that, so it
+/// can call itself for each part.
+priv const MAX_DEEP: u64 = 100
+
+/// Every part of a text. Parts name each other by where they are in these lists. An expression comes after everything
+/// that it's made of.
+priv struct Tree {
+    priv text: str
+    priv tokens: Vec<Token>
+    priv exprs: Vec<Expr> = []
+    /// Lists of parts, one after the other. See [[Kids]].
+    priv kids: Vec<u64> = []
+    priv chained: Vec<Chained> = []
+    priv entries: Vec<MapEntry> = []
+    priv loops: Vec<Loop> = []
+    priv paths: Vec<PathPart> = []
+    priv nodes: Vec<NodePart> = []
+    priv links: Vec<LinkPart> = []
+    priv gives: Vec<Give> = []
+    priv columns: Vec<ColumnPart> = []
+    priv settings: Vec<Setting> = []
+    priv clauses: Vec<Clause> = []
+    /// The clauses of the text itself. Others belong to an `EXISTS { ... }`.
+    priv whole: Kids = Kids { from: 0, n: 0 }
+    priv explains: bool = false
+    priv params: Vec<Slot> = []
+    priv names: NameBook = NameBook {}
+    /// The first bracket that is deeper than [[MAX_NESTED]].
+    priv too_nested: Option<u64> = .None
+}
+
+/// Some places in `Tree.kids`, one after the other. What is in them depends on who asks: mostly it's expressions.
+@derive(Copy)
+priv struct Kids { priv from: u64, priv n: u64 }
+
+/// A `$name`, and the first place where it's used.
+@derive(Eq)
+priv struct Slot { priv name: str, priv at: u64 }
+
+@derive(Copy)
+priv struct Expr {
+    priv form: Form
+    priv at: u64
+    /// 1 for something without parts, and one more than its deepest part for anything else.
+    priv depth: u64
+}
+
+/// What an expression is. A number stands for another expression, if nothing else is said.
+@derive(Copy)
+priv enum Form {
+    /// Nothing is written where something could be.
+    Missing
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    /// A text between quotes, by its token.
+    Text(u64)
+    /// By its place in `Tree.params`.
+    Param(u64)
+    /// By its place in `NameBook.list`. The check turns it into a `Thing`.
+    Name(u64)
+    /// What a name stands for, by its place in the list of things.
+    Thing(u64)
+    List(Kids)
+    /// Its [[MapEntry]] parts.
+    Map(Kids)
+    /// `of.name`, with the token of the name.
+    Prop { of: u64, name: u64 }
+    /// `of[key]`
+    Item { of: u64, key: u64 }
+    /// `of[from..to]`
+    Stretch { of: u64, from: u64, to: u64 }
+    /// `of:One:Other`, with the tokens of the labels.
+    Labelled { of: u64, labels: Kids }
+    /// `of {.name, other: 1, .*}`, with its [[MapEntry]] parts.
+    MapOf { of: u64, entries: Kids }
+    Or(Kids)
+    And(Kids)
+    Xor(Kids)
+    Not(u64)
+    /// `NOT NOT x`. That's just `x`, but it has to be true, false or unknown.
+    Truth(u64)
+    /// `a < b <= c`, with its [[Chained]] parts.
+    Compare(Kids)
+    /// `a + b - c` or `a * b / c` or `a ^ b`, with its [[Chained]] parts.
+    Math(Kids)
+    Minus(u64)
+    Plus(u64)
+    In { item: u64, list: u64 }
+    Match { op: TextOp, whole: u64, part: u64 }
+    IsNull(u64)
+    /// `count(*)`
+    CountAll
+    Call { function: Word, args: Kids, distinct: bool }
+    /// A function from a group of them, like `date.truncate(...)`, by its first token.
+    CallOther { name: u64, args: Kids }
+    /// The operand, or `Missing`, then what comes after each `WHEN` and `THEN`, and last what comes after `ELSE`. With
+    /// `WHEN 1, 2 THEN x`, there's `Missing` after the first `WHEN`.
+    Case(Kids)
+    /// `all(x IN list WHERE ...)` and so on, by its word and its [[Loop]].
+    Each(Word, u64)
+    /// `[x IN list WHERE ... | ...]`
+    ListOf(u64)
+    /// `reduce(sum = 0, x IN list | sum + x)`
+    Reduce(u64)
+    /// `[(a)-->(b) WHERE ... | ...]`
+    PathsOf(u64)
+    /// A pattern as a condition or as a value, by its [[PathPart]].
+    Path(u64)
+    /// `EXISTS { ... }` or `COUNT { ... }`, with its clauses.
+    Ask { how: Word, clauses: Kids }
+}
+
+/// One part of a comparison or a sum, and the sign before it. The first one has none.
+@derive(Copy)
+priv struct Chained { priv sign: Sign, priv at: u64, priv expr: u64 }
+
+/// `name: value` in a map. In `p {...}` it can also be `.name` or `.*`, which have no value, or the name of a thing.
+@derive(Copy)
+priv struct MapEntry { priv at: u64, priv name: u64, priv value: u64, priv how: EntryHow = .Written }
+
+@derive(Copy, Eq)
+priv enum EntryHow {
+    Written
+    /// `.name`
+    Same
+    /// `.*`
+    All
+}
+
+/// Something that is done for each item of a list, or for each way that a pattern finds.
+priv struct Loop {
+    /// The name for the item, and its place. With a pattern, that's in the pattern.
+    priv name: u64 = 0
+    priv at: u64
+    priv list: u64
+    priv filter: u64
+    priv then: u64
+    /// The name for the result so far, and how it starts.
+    priv sum: Option<(u64, u64)> = .None
+    priv path: u64 = 0
+    /// What the name for the item stands for, once that's checked.
+    priv thing: u64 = 0
+}
+
+/// Nodes, with a link between each of them and the next.
+@derive(Copy)
+priv struct PathPart {
+    priv at: u64
+    /// Its first token.
+    priv first: u64
+    /// `p = (a)-->(b)`: the name, and later what it stands for.
+    priv name: Option<u64> = .None
+    priv thing: u64 = 0
+    priv how: PathHow = .Every
+    /// A node, a link, a node and so on, by where they are in `Tree.nodes` and `Tree.links`.
+    priv parts: Kids
+}
+
+@derive(Copy, Eq)
+priv enum PathHow { Every, Shortest, AllShortest }
+
+priv struct NodePart {
+    priv at: u64
+    priv name: Option<u64> = .None
+    priv name_at: u64
+    priv labels: Kids
+    /// A map, a parameter or `Missing`.
+    priv props: u64
+    /// Which one it is, once the names are checked, and whether it's here for the first time.
+    priv thing: u64 = 0
+    priv is_new: bool = true
+}
+
+priv struct LinkPart {
+    priv at: u64
+    priv name: Option<u64> = .None
+    priv name_at: u64
+    priv kinds: Kids
+    priv way: Way
+    priv hops: Option<Hops>
+    priv props: u64
+    priv thing: u64 = 0
+    priv is_new: bool = true
+}
+
+/// How many links in a row, like `*1..3`. Nothing is said about a side without a number.
+@derive(Copy)
+priv struct Hops { priv at: u64, priv least: Option<u64>, priv most: Option<u64> }
+
+@derive(Copy)
+priv struct Clause { priv at: u64, priv what: ClauseWhat }
+
+@derive(Copy)
+priv enum ClauseWhat {
+    Match { optional: bool, paths: Kids, filter: u64 }
+    Unwind { list: u64, name: u64, name_at: u64 }
+    /// By its [[Give]].
+    With(u64)
+    Return(u64)
+    Create(Kids)
+    Merge { path: u64, settings: Kids }
+    Set(Kids)
+    Remove(Kids)
+    Delete { items: Kids, detach: bool }
+    Union { all: bool }
+}
+
+/// What comes after `WITH` or `RETURN`. The parts that aren't there are `Missing`.
+priv struct Give {
+    priv distinct: bool
+    /// All expressions in it come after this one.
+    priv first: u64
+    /// Where the `*` is, when there is one.
+    priv star: Option<u64>
+    priv columns: Kids
+    /// Columns too, but without names.
+    priv order: Kids
+    priv skip: u64
+    priv limit: u64
+    priv filter: u64
+}
+
+@derive(Copy)
+priv struct ColumnPart {
+    /// Where it's written.
+    priv at: u64
+    priv to: u64
+    priv expr: u64
+    /// The token after `AS`.
+    priv name: Option<u64> = .None
+    /// Largest first, when it's something to sort by.
+    priv down: bool = false
+    /// What the check finds out: what the column can be, whether it adds up many rows, and what it stands for in what comes
+    /// after it.
+    priv sorts: Sorts = Sorts { can: 0 }
+    priv has_sum: bool = false
+    priv thing: u64 = 0
+}
+
+/// One change after `SET` or `REMOVE`.
+@derive(Copy)
+priv struct Setting { priv at: u64, priv what: SettingWhat, priv when: When = .Always }
+
+@derive(Copy)
+priv enum SettingWhat {
+    /// `of.name = value`, or `Missing` as the value to take the property away.
+    Prop { of: u64, name: u64, value: u64 }
+    /// `of = value` or `of += value`
+    Props { of: u64, value: u64, keep: bool }
+    Labels { of: u64, labels: Kids, add: bool }
+    /// `REMOVE of`, which can't be right.
+    Whole(u64)
+}
+
+/// When to make a change after `MERGE`.
+@derive(Copy, Eq)
+priv enum When { Always, Created, Matched }
+
+/// Every name of a node, a link, a value or a path in the text, each once.
+priv struct NameBook {
+    priv list: Vec<str> = []
+    /// Where each of them is in the list, once there are more than [[FEW_IN_BOOK]].
+    priv places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+/// Up to so many names, looking through all of them is the fastest way to find one.
+priv const FEW_IN_BOOK: u64 = 24
+
+/// Where this name is in the book. Writes it in when it's new.
+priv fn note_name(mut b: NameBook, name: str) -> u64 {
+    if find_name(b, name) is .Some(i) { return i }
+    let own: str = ""
+    own.push(name)
+    write_name(mut b, move own)
+}
+
+/// Writes in a name that isn't there yet.
+priv fn write_name(mut b: NameBook, move own: str) -> u64 {
+    let i = b.list.len()
+    if i == FEW_IN_BOOK { for j in 0..i { b.places.insert(b.list[j].clone(), j) } }
+    if i >= FEW_IN_BOOK { b.places.insert(own.clone(), i) }
+    b.list.push(move own)
+    i
+}
+
+/// The name that this token stands for.
+priv fn token_name(t: Tree, token: u64) -> str { name_in(t.text[t.tokens[token].from..t.tokens[token].to]) }
+
+/// Whether this token stands for a name.
+@inline
+priv fn is_called(t: Tree, token: u64, name: str) -> bool {
+    let what = t.tokens[token]
+    if what.sign is .Word { t.text[what.from..what.to] == name } else { token_name(t, token) == name }
+}
+
+/// Where this name is in the book, if it's there.
+priv fn find_name(b: NameBook, name: str) -> Option<u64> {
+    if b.list.len() > FEW_IN_BOOK { return b.places.get_cloned(name) }
+    b.list.find_index({ other => other == name })
+}
+
+@inline
+priv fn kid(t: Tree, all: Kids, i: u64) -> u64 { t.kids[all.from + i] }
+
+priv fn form_of(t: Tree, e: u64) -> Form { t.exprs[e].form }
+
+priv fn expr_at(t: Tree, e: u64) -> u64 { t.exprs[e].at }
+
+priv fn is_missing(t: Tree, e: u64) -> bool { t.exprs[e].form is .Missing }
+
+/// Adds every part of an expression to this list. What `EXISTS { ... }` has inside doesn't count.
+priv fn add_inner(t: Tree, e: u64, mut out: Vec<u64>) {
+    match t.exprs[e].form {
+        .Missing | .Null | .Bool(_) | .Int(_) | .Float(_) | .Text(_) | .Param(_) | .Name(_) | .Thing(_) | .CountAll | .Ask { .. } => {}
+        .List(all) | .Or(all) | .And(all) | .Xor(all) | .Case(all) => for i in 0..all.n { out.push(kid(t, all, i)) }
+        .Call { args, .. } | .CallOther { args, .. } => for i in 0..args.n { out.push(kid(t, args, i)) }
+        .Map(entries) => for i in 0..entries.n { out.push(t.entries[kid(t, entries, i)].value) }
+        .MapOf { of, entries } => {
+            out.push(of)
+            for i in 0..entries.n { out.push(t.entries[kid(t, entries, i)].value) }
+        }
+        .Compare(parts) | .Math(parts) => for i in 0..parts.n { out.push(t.chained[kid(t, parts, i)].expr) }
+        .Prop { of, .. } | .Labelled { of, .. } | .Not(of) | .Truth(of) | .Minus(of) | .Plus(of) | .IsNull(of) => out.push(of)
+        .Item { of, key } => out.append_copy([of, key])
+        .Stretch { of, from, to } => out.append_copy([of, from, to])
+        .In { item, list } => out.append_copy([item, list])
+        .Match { whole, part, .. } => out.append_copy([whole, part])
+        .Each(_, i) | .ListOf(i) | .Reduce(i) | .PathsOf(i) => {
+            let l = t.loops[i]
+            out.append_copy([l.list, l.filter, l.then])
+            if l.sum is .Some((_, start)) { out.push(start) }
+            if t.exprs[e].form is .PathsOf(_) { add_path_parts(t, l.path, mut out) }
+        }
+        .Path(i) => add_path_parts(t, i, mut out)
+    }
+}
+
+priv fn add_path_parts(t: Tree, i: u64, mut out: Vec<u64>) {
+    let parts = t.paths[i].parts
+    for j in 0..parts.n { out.push(if j % 2 == 0 { t.nodes[kid(t, parts, j)].props } else { t.links[kid(t, parts, j)].props }) }
+}
+
+/// What is written at this place, up to the end of its token.
+@cold
+priv fn shown_at(t: Tree, at: u64) -> str {
+    let i = t.tokens.find_index({ token => token.to > at }) ?? return "the end of the text"
+    if t.tokens[i].sign is .End { "the end of the text" } else { quoted(t.text[t.tokens[i].from..t.tokens[i].to]) }
+}

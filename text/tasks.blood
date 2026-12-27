@@ -1,0 +1,126 @@
+/// Turns the clauses of a text that change a graph into a list of what to do for each row.
+namespace capillary
+
+priv enum Task {
+    Create(Vec<Line>)
+    Merge { line: Line, made: Vec<Wish>, found: Vec<Wish> }
+    /// Also what comes after `REMOVE`.
+    Set(Vec<Wish>)
+    /// Which nodes and links to delete, and where the text says so.
+    Delete { things: Vec<Doomed>, detach: bool }
+}
+
+/// Nodes to make or to find, with a link between each of them and the next.
+priv struct Line { priv nodes: Vec<LineNode> = [], priv links: Vec<LineLink> = [] }
+
+priv struct LineNode {
+    priv at: u64
+    priv thing: u64
+    /// It's in the text for the first time, and not a name that is used again.
+    priv is_new: bool
+    priv labels: Vec<str>
+    priv props: Vec<PropPart>
+}
+
+priv struct LineLink { priv at: u64, priv thing: u64, priv props: Vec<PropPart> }
+
+@derive(Copy)
+priv struct Doomed { priv thing: u64, priv at: u64 }
+
+/// One change to a node or link that is there.
+priv struct Wish { priv at: u64, priv thing: u64, priv what: WishKind }
+
+priv enum WishKind {
+    /// Gives a property a value, or takes it away when that is `null`.
+    Prop { name: str, value: Term }
+    Props { props: Vec<PropPart>, keep: bool }
+    Labels { labels: Vec<str>, add: bool }
+}
+
+/// What a clause does, or `.None` when it changes nothing.
+priv fn task_from(mut c: Checker, what: ClauseWhat) -> Option<Task> fails { TextError } {
+    .Some(match what {
+        .Create(paths) => {
+            let lines: Vec<Line> = []
+            for i in 0..paths.n { lines.push(line_from(mut c, c.tree.paths[kid(c.tree, paths, i)], "CREATE")?) }
+            .Create(move lines)
+        }
+        .Merge { path, settings } => {
+            let line = line_from(mut c, c.tree.paths[path], "MERGE")?
+            .Merge { line, made: wishes_from(mut c, settings, .Created)?, found: wishes_from(mut c, settings, .Matched)? }
+        }
+        .Set(settings) | .Remove(settings) => .Set(wishes_from(mut c, settings, .Always)?)
+        .Delete { items, detach } => {
+            let things: Vec<Doomed> = []
+            for i in 0..items.n {
+                let e = kid(c.tree, items, i)
+                things.push(Doomed { thing: changed_thing(mut c, e)?, at: expr_at(c.tree, e) })
+            }
+            .Delete { things, detach }
+        }
+        _ => return .None
+    })
+}
+
+/// A line whose new nodes and links can be made: each node has an id, and each link one kind and a direction.
+priv fn line_from(mut c: Checker, path: PathPart, what: str) -> Line fails { TextError } {
+    refuse_special(c, path)?
+    let line = Line {}
+    for j in 0..path.parts.n {
+        let part = kid(c.tree, path.parts, j)
+        if j % 2 == 0 {
+            let node = c.tree.nodes[part]
+            let props = props_from(mut c, node.props)?
+            if node.is_new {
+                let i = props.find_index({ prop => prop.name == "id" }) ?? fail unsupported_at(c, node.at, "$what needs an id for a new node, like (:Person {id: 'sara'})")
+                c.things[node.thing].origin = .Node(props[i].value.clone())
+            } else { c.things[node.thing].used = true }
+            line.nodes.push(LineNode { at: node.at, thing: node.thing, is_new: node.is_new, labels: kid_names(c.tree, node.labels), props })
+            continue
+        }
+        let link = c.tree.links[part]
+        if link.way is .Both { fail unsupported_at(c, link.at, "$what needs a direction for a new link, like -[:knows]->") }
+        let (before, after) = (c.tree.nodes[kid(c.tree, path.parts, j - 1)].thing, c.tree.nodes[kid(c.tree, path.parts, j + 1)].thing)
+        let (from, to) = if link.way is .Out { (before, after) } else { (after, before) }
+        c.things[link.thing].origin = .Link { from, kind: token_name(c.tree, kid(c.tree, link.kinds, 0)), to }
+        line.links.push(LineLink { at: link.at, thing: link.thing, props: props_from(mut c, link.props)? })
+    }
+    line
+}
+
+/// The node or link that a change is about.
+priv fn changed_thing(mut c: Checker, e: u64) -> u64 fails { TextError } {
+    let thing = thing_in(c.tree, e) ?? fail unsupported_at(c, expr_at(c.tree, e), "only a node or a link with a name can be changed")
+    c.things[thing].used = true
+    thing
+}
+
+/// The changes after `SET` or `REMOVE`, or those of a `MERGE` that are for this case.
+priv fn wishes_from(mut c: Checker, settings: Kids, when: When) -> Vec<Wish> fails { TextError } {
+    let out: Vec<Wish> = []
+    for i in 0..settings.n {
+        let s = c.tree.settings[kid(c.tree, settings, i)]
+        if s.when != when { continue }
+        let (thing, what): (u64, WishKind) = match s.what {
+            .Prop { of, name, value } => {
+                let thing = changed_thing(mut c, of)?
+                let name_here = token_name(c.tree, name)
+                if name_here == "id" && c.things[thing].sort is .Node { fail wrong_at(c.tree.text, c.tree.tokens[name].from, fixed_id()) }
+                (thing, .Prop { name: name_here, value: if is_missing(c.tree, value) { Term { at: s.at, what: .Null } } else { term_from(c, value)? } })
+            }
+            .Props { of, value, keep } => {
+                let thing = changed_thing(mut c, of)?
+                if !(form_of(c.tree, value) is .Map(_) | .Param(_)) { fail unsupported_at(c, expr_at(c.tree, value), "expected properties, like {age: 41}, not ${shown_at(c.tree, expr_at(c.tree, value))}") }
+                let props = props_from(mut c, value)?
+                if c.things[thing].sort is .Node && props.find_index({ prop => prop.name == "id" }) is .Some(j) { fail wrong_at(c.tree.text, props[j].at, fixed_id()) }
+                (thing, .Props { props, keep })
+            }
+            .Labels { of, labels, add } => (changed_thing(mut c, of)?, .Labels { labels: kid_names(c.tree, labels), add })
+            .Whole(of) => fail unsupported_form(c, of, false)
+        }
+        out.push(Wish { at: s.at, thing, what })
+    }
+    out
+}
+
+priv fn fixed_id() -> str { "the id of a node can't change" }

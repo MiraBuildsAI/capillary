@@ -1,164 +1,286 @@
-/// Reads the parts of a text that change a graph: `CREATE`, `MERGE`, `SET`, `REMOVE` and `DELETE`.
+/// Reads the clauses of a text, like `MATCH`, `WITH`, `CREATE` and `RETURN`, up to its end.
 namespace capillary
 
-priv enum Clause {
-    Create(Vec<Line>)
-    Merge { line: Line, made: Vec<Setting>, found: Vec<Setting> }
-    /// Also what comes after `REMOVE`.
-    Set(Vec<Setting>)
-    /// Which nodes and links to delete, and where the text says so.
-    Delete { things: Vec<Doomed>, detach: bool }
-}
-
-@derive(Copy)
-priv struct Doomed { priv thing: u64, priv at: u64 }
-
-/// One change to a node or link that is there.
-priv struct Setting { priv at: u64, priv thing: u64, priv what: SettingKind }
-
-priv enum SettingKind {
-    /// Gives a property a value, or takes it away when that is `null`.
-    Prop { name: str, value: Term }
-    Props { props: Vec<PropPart>, keep: bool }
-    Labels { labels: Vec<str>, add: bool }
-}
-
-/// Reads a text that changes a graph.
-priv fn read_change(text: str) -> WriteText fails { TextError } {
-    let p = parser_for(text)?
-    if is_word(p, "EXPLAIN") { fail wrong(p, p.now.from, "EXPLAIN only works for a question, with `Graph.read`", .OtherCall) }
-    let route: Option<Route> = .None
-    if take_word(mut p, "MATCH")? { route = .Some(read_route(mut p)?) }
-    let clauses: Vec<Clause> = []
-    while read_clause(mut p)? is .Some(clause) { clauses.push(clause.clone()) }
-    if is_word(p, "RETURN") {
-        fail wrong(p, p.now.from, if clauses.is_empty() { "this only reads the graph, so ask it with `Graph.read`" } else { "a text that changes the graph can't have a RETURN. `Graph.write` gives back every change it made" }, if clauses.is_empty() { .OtherCall } else { .Unsupported })
+/// Reads a whole text. When it's meant to change the graph, `writes` is true. That only makes a difference for what the
+/// errors say.
+priv fn read_tree(text: str, writes: bool) -> Tree fails { TextError } {
+    let p = parser_for(text, writes)?
+    p.tree.explains = take_word(mut p, .Explain)?
+    p.tree.whole = read_clauses(mut p)?
+    if !(p.now.sign is .End) {
+        if !take_mark(mut p, ';')? { fail expected(p, what_next(p, .Some(p.tree.clauses[p.tree.clauses.len() - 1].what))) }
+        if !(p.now.sign is .End) { fail wrong(p, p.now.from, "there can be only one question or change in a text, and nothing after the semicolon") }
     }
-    if is_word(p, "MATCH") { fail wrong(p, p.now.from, "MATCH has to come first, before any change", .Unsupported) }
-    if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE can only come after MATCH") }
-    if clauses.is_empty() { fail expected(p, "${if route is .Some(found) { "${more_of(found)}, " } else { "" }}CREATE, MERGE, SET, REMOVE, DELETE or DETACH DELETE") }
-    if is_word(p, "ON") { fail wrong(p, p.now.from, "ON CREATE and ON MATCH have to come right after a MERGE") }
-    need_end(mut p, "a comma, another change or the end of the text")?
-    WriteText { text: text.clone(), slots: p.params.clone(), things: p.things.clone(), route, clauses, dot_id: p.dot_id }
+    move p.tree
 }
 
-priv fn read_clause(mut p: Parser) -> Option<Clause> fails { TextError } {
-    if take_word(mut p, "CREATE")? {
-        let lines: Vec<Line> = []
+/// Reads what is inside `EXISTS { ... }`: clauses, or a pattern that can have a `WHERE`.
+priv fn read_inner_clauses(mut p: Parser) -> Kids fails { TextError } {
+    if !(p.now.sign is .Mark('(')) && !(is_name(p) && is_before(p, '=')) { return read_clauses(mut p)? }
+    let start = p.stack.len()
+    let what = read_match(mut p, false)?
+    push_clause(mut p, p.used, what)
+    kids_since(mut p, start)
+}
+
+priv fn push_clause(mut p: Parser, at: u64, what: ClauseWhat) {
+    p.tree.clauses.push(Clause { at, what })
+    p.stack.push(p.tree.clauses.len() - 1)
+}
+
+/// Reads clauses as long as they can go on.
+priv fn read_clauses(mut p: Parser) -> Kids fails { TextError } {
+    let start = p.stack.len()
+    // What the first UNION said, because all have to say the same.
+    let union_all: Option<bool> = .None
+    loop {
+        let at = p.now.from
+        let word = p.now.word
+        let what: ClauseWhat = match word {
+            .Match => {
+                advance(mut p)?
+                read_match(mut p, false)?
+            }
+            .Optional => {
+                advance(mut p)?
+                need_word(mut p, .Match)?
+                read_match(mut p, true)?
+            }
+            .Unwind => {
+                advance(mut p)?
+                let list = need_expr(mut p, .List)?
+                need_word(mut p, .As)?
+                let name_at = p.now.from
+                if !is_name(p) { fail expected(p, "a name for each item") }
+                let name = note_now(mut p)
+                advance(mut p)?
+                .Unwind { list, name, name_at }
+            }
+            .With => {
+                advance(mut p)?
+                .With(read_give(mut p, true)?)
+            }
+            .Return => {
+                advance(mut p)?
+                .Return(read_give(mut p, false)?)
+            }
+            .Union => {
+                if !ends_with_return(p, start) { fail wrong(p, at, "UNION can only come after a RETURN") }
+                advance(mut p)?
+                let all = take_word(mut p, .All)?
+                if (union_all ?? all) != all { fail wrong(p, at, "UNION and UNION ALL can't be mixed in one text") }
+                union_all = .Some(all)
+                .Union { all }
+            }
+            _ => read_changing(mut p)? ?? return end_clauses(mut p, start)?
+        }
+        push_clause(mut p, at, what)
+        if what is .Return(_) && !is_word(p, .Union) { return kids_since(mut p, start) }
+    }
+}
+
+priv fn ends_with_return(p: Parser, start: u64) -> bool { p.stack.len() > start && p.tree.clauses[p.stack[p.stack.len() - 1]].what is .Return(_) }
+
+/// Makes sure that the clauses can end here: with a `RETURN` or a change.
+priv fn end_clauses(mut p: Parser, start: u64) -> Kids fails { TextError } {
+    let last: Option<ClauseWhat> = if p.stack.len() > start { .Some(p.tree.clauses[p.stack[p.stack.len() - 1]].what) } else { .None }
+    if is_word(p, .Where) && !(last is .Some(.Match { .. } | .With(_))) && (p.writes || last is .Some(_)) { fail wrong(p, p.now.from, "WHERE can only come after MATCH") }
+    if is_word(p, .On) && last is .Some(.Set(_)) { fail wrong(p, p.now.from, "ON CREATE and ON MATCH have to come right after a MERGE") }
+    if last is .Some(what) && is_change(what) { return kids_since(mut p, start) }
+    if last is .Some(.Match { .. }) && p.writes && p.stack.len() > start + 1 && is_change(p.tree.clauses[p.stack[p.stack.len() - 2]].what) { fail wrong(p, p.tree.clauses[p.stack[p.stack.len() - 1]].at, match_first(), .Unsupported) }
+    // `EXISTS { MATCH ... }` needs no RETURN.
+    if p.nested > 0 && last is .Some(.Match { .. }) && is_mark(p, '}') { return kids_since(mut p, start) }
+    fail expected(p, what_next(p, last))
+}
+
+@cold
+priv fn match_first() -> str { "MATCH has to come first, before any change" }
+
+priv fn is_change(what: ClauseWhat) -> bool { what is .Create(_) | .Merge { .. } | .Set(_) | .Remove(_) | .Delete { .. } }
+
+/// What can come after this clause, for an error.
+@cold
+priv fn what_next(p: Parser, last: Option<ClauseWhat>) -> str {
+    let changes = "CREATE, MERGE, SET, REMOVE, DELETE or DETACH DELETE"
+    match last {
+        .None | .Some(.Union { .. }) => if p.writes { changes } else { "MATCH" }
+        .Some(.Match { paths, filter, .. }) => {
+            let path = p.tree.paths[kid(p.tree, paths, 0)]
+            let node = p.tree.nodes[kid(p.tree, path.parts, 0)]
+            let is_bare = path.parts.n == 1 && node.labels.n == 0 && is_missing(p.tree, node.props)
+            if lacks_comparison(p.tree, filter) { return a_comparison() }
+            let more = if !is_missing(p.tree, filter) { "AND, OR" } else if is_bare { "a link, WHERE" } else { "WHERE" }
+            if p.nested > 0 { "$more or }" } else if p.writes { "$more, $changes" } else { "$more or RETURN" }
+        }
+        .Some(.Return(i)) => {
+            let end = if p.nested > 0 { "}" } else { "the end of the text" }
+            let give = p.tree.gives[i]
+            if !is_missing(p.tree, give.limit) { end } else if !is_missing(p.tree, give.skip) { "LIMIT or $end" } else if give.order.n > 0 { "a comma, SKIP, LIMIT or $end" } else { "a comma, AS, ORDER BY, SKIP, LIMIT or $end" }
+        }
+        .Some(.With(i)) if !is_missing(p.tree, p.tree.gives[i].filter) => if lacks_comparison(p.tree, p.tree.gives[i].filter) { a_comparison() } else { "AND, OR or another clause, like RETURN" }
+        .Some(.With(_) | .Unwind { .. }) => "another clause, like RETURN"
+        _ => "a comma, another change or the end of the text"
+    }
+}
+
+/// Reads the patterns and the condition after `MATCH`.
+priv fn read_match(mut p: Parser, optional: bool) -> ClauseWhat fails { TextError } {
+    let paths = read_paths(mut p)?
+    let filter = read_filter(mut p)?
+    .Match { optional, paths, filter }
+}
+
+priv fn read_filter(mut p: Parser) -> u64 fails { TextError } {
+    if take_word(mut p, .Where)? { return need_expr(mut p, .Side)? }
+    add_expr(mut p, .Missing, p.now.from)?
+}
+
+/// Reads what comes after `RETURN` or `WITH`: the columns, how to sort them, and how many rows to give.
+priv fn read_give(mut p: Parser, is_with: bool) -> u64 fails { TextError } {
+    let none = add_expr(mut p, .Missing, p.now.from)?
+    let distinct = take_word(mut p, .Distinct)?
+    let star: Option<u64> = .None
+    let start = p.stack.len()
+    if is_mark(p, '*') {
+        star = .Some(p.now.from)
+        advance(mut p)?
+    }
+    if star is .None || take_mark(mut p, ',')? {
         loop {
-            lines.push(read_made_line(mut p, "CREATE")?)
-            if !take_mark(mut p, ',')? { return .Some(.Create(move lines)) }
+            let at = p.now.from
+            let expr = need_expr(mut p, .Column)?
+            let to = p.used
+            let name: Option<u64> = .None
+            if take_word(mut p, .As)? {
+                name = .Some(need_name(mut p, "a name for this column")?)
+                note_last(mut p)
+            }
+            push_column(mut p, ColumnPart { at, to, expr, name })
+            if !take_mark(mut p, ',')? { break }
         }
     }
-    if take_word(mut p, "MERGE")? {
-        let line = read_made_line(mut p, "MERGE")?
-        if is_mark(p, ',') { fail wrong(p, p.now.from, "MERGE takes only one pattern, so write MERGE again for the next one") }
-        let made: Vec<Setting> = []
-        let found: Vec<Setting> = []
-        while take_word(mut p, "ON")? {
-            let is_made = take_word(mut p, "CREATE")?
-            if !is_made && !take_word(mut p, "MATCH")? { fail expected(p, "CREATE or MATCH") }
-            need_word(mut p, "SET")?
-            let settings = read_settings(mut p)?
-            if is_made { made.append_move(move settings) } else { found.append_move(move settings) }
+    let give = Give { distinct, first: none, star, columns: kids_since(mut p, start), order: Kids { from: 0, n: 0 }, skip: none, limit: none, filter: none }
+    if take_word(mut p, .Order)? {
+        need_word(mut p, .By)?
+        loop {
+            let at = p.now.from
+            let expr = need_expr(mut p, .SortKey)?
+            let to = p.used
+            let down = is_word(p, .Desc) || is_word(p, .Descending)
+            if down || is_word(p, .Asc) || is_word(p, .Ascending) { advance(mut p)? }
+            push_column(mut p, ColumnPart { at, to, expr, down })
+            if !take_mark(mut p, ',')? { break }
         }
-        return .Some(.Merge { line, made, found })
+        give.order = kids_since(mut p, start)
     }
-    if take_word(mut p, "SET")? { return .Some(.Set(read_settings(mut p)?)) }
-    if take_word(mut p, "REMOVE")? { return .Some(.Set(read_removals(mut p)?)) }
-    let detach = take_word(mut p, "DETACH")?
-    if !detach && !is_word(p, "DELETE") { return .None }
-    need_word(mut p, "DELETE")?
-    let things: Vec<Doomed> = []
-    loop {
-        let at = p.now.from
-        let thing = need_changed(mut p)?
-        if is_mark(p, '.') { fail wrong(p, at, "DELETE takes away whole nodes and links. REMOVE takes away a property") }
-        things.push(Doomed { thing, at })
-        if !take_mark(mut p, ',')? { return .Some(.Delete { things, detach }) }
+    if take_word(mut p, .Skip)? { give.skip = need_expr(mut p)? }
+    if take_word(mut p, .Limit)? {
+        give.limit = need_expr(mut p)?
+        if is_word(p, .Skip) { fail wrong(p, p.now.from, "SKIP has to come before LIMIT") }
     }
+    if is_with { give.filter = read_filter(mut p)? }
+    p.tree.gives.push(give)
+    p.tree.gives.len() - 1
 }
 
-/// Reads a line whose new nodes and links can be made: each node has an id, and each link one kind and a
-/// direction.
-priv fn read_made_line(mut p: Parser, what: str) -> Line fails { TextError } {
-    let line = read_line(mut p, false)?
-    if line.links.is_empty() && !line.nodes[0].is_new { fail wrong(p, line.nodes[0].at, "${quoted(p.things[line.nodes[0].thing].name)} is there already, so there's nothing to make") }
-    for node in line.nodes {
-        if !node.is_new { continue }
-        let i = node.props.find_index({ prop => prop.name == "id" }) ?? fail wrong(p, node.at, "$what needs an id for a new node, like (:Person {id: 'sara'})", .Unsupported)
-        p.things[node.thing].origin = .Node(node.props[i].value.clone())
-    }
-    for i in 0..line.links.len() {
-        let link: view LinkPart = line.links[i]
-        if link.hops is .Some(_) { fail wrong(p, link.at, "$what can't make a walk, so write each link") }
-        if link.kinds.len() != 1 { fail wrong(p, link.at, "$what needs one kind for a new link, like -[:knows]->") }
-        if link.way is .Both { fail wrong(p, link.at, "$what needs a direction for a new link, like -[:knows]->", if what == "MERGE" { .Unsupported } else { .Wrong }) }
-        let (from, to) = if link.way is .Out { (i, i + 1) } else { (i + 1, i) }
-        p.things[link.thing].origin = .Link { from: line.nodes[from].thing, kind: link.kinds[0].clone(), to: line.nodes[to].thing }
-    }
-    line
+priv fn push_column(mut p: Parser, column: ColumnPart) {
+    p.tree.columns.push(column)
+    p.stack.push(p.tree.columns.len() - 1)
 }
 
-/// The node or link that the next token names, which a change is about.
-priv fn need_changed(mut p: Parser) -> u64 fails { TextError } {
-    if is_name(p) && find_thing(p, name_in(now_text(p))) is .Some(i) && p.things[i].sort is .Walk { fail wrong(p, p.now.from, "${now_shown(p)} stands for several links, and those can't be changed together", .Unsupported) }
-    let thing = need_thing(mut p)?
-    p.things[thing].used = true
-    thing
-}
-
-/// Reads what comes after `SET`.
-priv fn read_settings(mut p: Parser) -> Vec<Setting> fails { TextError } {
-    let out: Vec<Setting> = []
-    loop {
-        let at = p.now.from
-        let thing = need_changed(mut p)?
-        let what: SettingKind = if is_mark(p, ':') { read_label_change(mut p, thing, at, true)? } else if take_mark(mut p, '.')? {
-            let name = need_changed_prop(mut p, thing)?
-            if p.now.sign is .PlusIs { fail wrong(p, p.now.from, "calculating isn't supported, so write the new value after =", .Unsupported) }
-            need_mark(mut p, '=', "= and a value")?
-            .Prop { name, value: need_term(mut p)? }
-        } else {
-            let keep = p.now.sign is .PlusIs
-            if !keep && !is_mark(p, '=') { fail expected(p, "a property, a label, = or += after ${quoted(p.things[thing].name)}") }
+/// Reads a clause that changes the graph, if one comes next.
+priv fn read_changing(mut p: Parser) -> Option<ClauseWhat> fails { TextError } {
+    match p.now.word {
+        .Create => {
             advance(mut p)?
-            if !(p.now.sign is .Mark('{') | .Param) { fail wrong(p, p.now.from, "expected properties, like {age: 41}, not ${now_shown(p)}", .Unsupported) }
-            let props = read_props_part(mut p)?
-            if p.things[thing].sort is .Node && props.find_index({ prop => prop.name == "id" }) is .Some(i) { fail wrong(p, props[i].at, fixed_id()) }
-            .Props { props, keep }
+            .Some(.Create(read_paths(mut p)?))
         }
-        out.push(Setting { at, thing, what })
-        if !take_mark(mut p, ',')? { return out }
+        .Merge => {
+            advance(mut p)?
+            let path = read_whole_path(mut p)?
+            if is_mark(p, ',') { fail wrong(p, p.now.from, "MERGE takes only one pattern, so write MERGE again for the next one") }
+            let start = p.stack.len()
+            while take_word(mut p, .On)? {
+                let when: When = if is_word(p, .Create) { .Created } else if is_word(p, .Match) { .Matched } else { fail expected(p, "CREATE or MATCH") }
+                advance(mut p)?
+                need_word(mut p, .Set)?
+                read_settings(mut p, when)?
+            }
+            .Some(.Merge { path, settings: kids_since(mut p, start) })
+        }
+        .Set => {
+            advance(mut p)?
+            let start = p.stack.len()
+            read_settings(mut p, .Always)?
+            .Some(.Set(kids_since(mut p, start)))
+        }
+        .Remove => {
+            advance(mut p)?
+            .Some(.Remove(read_removals(mut p)?))
+        }
+        .Delete | .Detach => {
+            let detach = take_word(mut p, .Detach)?
+            need_word(mut p, .Delete)?
+            let start = p.stack.len()
+            loop {
+                let e = need_expr(mut p, .Changed)?
+                p.stack.push(e)
+                if !take_mark(mut p, ',')? { return .Some(.Delete { items: kids_since(mut p, start), detach }) }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn push_setting(mut p: Parser, setting: Setting) {
+    p.tree.settings.push(setting)
+    p.stack.push(p.tree.settings.len() - 1)
+}
+
+/// What a change after `SET` or `REMOVE` is about, without its value.
+priv fn need_changed(mut p: Parser) -> u64 fails { TextError } {
+    p.needs = .Changed
+    let e = read_parts(mut p)?
+    p.needs = .Value
+    e
+}
+
+/// Reads what comes after `SET`, and leaves the changes on the stack.
+priv fn read_settings(mut p: Parser, when: When) fails { TextError } {
+    loop {
+        let at = p.now.from
+        let e = need_changed(mut p)?
+        let what: SettingWhat = match form_of(p.tree, e) {
+            .Labelled { of, labels } => .Labels { of, labels, add: true }
+            .Prop { of, name } => {
+                if p.now.sign is .PlusIs { fail wrong(p, p.now.from, "calculating isn't supported, so write the new value after =") }
+                need_mark(mut p, '=', "= and a value")?
+                .Prop { of, name, value: need_expr(mut p)? }
+            }
+            _ => {
+                let keep = p.now.sign is .PlusIs
+                if !keep && !is_mark(p, '=') { fail expected(p, "a property, a label, = or += after ${quoted(p.tree.text[at..p.used])}") }
+                advance(mut p)?
+                .Props { of: e, value: need_expr(mut p)?, keep }
+            }
+        }
+        push_setting(mut p, Setting { at, what, when })
+        if !take_mark(mut p, ',')? { return }
     }
 }
 
 /// Reads what comes after `REMOVE`.
-priv fn read_removals(mut p: Parser) -> Vec<Setting> fails { TextError } {
-    let out: Vec<Setting> = []
+priv fn read_removals(mut p: Parser) -> Kids fails { TextError } {
+    let start = p.stack.len()
     loop {
         let at = p.now.from
-        let thing = need_changed(mut p)?
-        let what: SettingKind = if is_mark(p, ':') { read_label_change(mut p, thing, at, false)? } else {
-            if !is_mark(p, '.') { fail wrong(p, at, "REMOVE takes away a property or a label. DELETE takes away the whole ${if p.things[thing].sort is .Node { "node" } else { "link" }}") }
-            advance(mut p)?
-            .Prop { name: need_changed_prop(mut p, thing)?, value: Term { at, what: .Null } }
+        let e = need_changed(mut p)?
+        let what: SettingWhat = match form_of(p.tree, e) {
+            .Labelled { of, labels } => .Labels { of, labels, add: false }
+            .Prop { of, name } => .Prop { of, name, value: add_expr(mut p, .Missing, at)? }
+            _ => .Whole(e)
         }
-        out.push(Setting { at, thing, what })
-        if !take_mark(mut p, ',')? { return out }
+        push_setting(mut p, Setting { at, what })
+        if !take_mark(mut p, ',')? { return kids_since(mut p, start) }
     }
 }
-
-priv fn read_label_change(mut p: Parser, thing: u64, at: u64, add: bool) -> SettingKind fails { TextError } {
-    if !(p.things[thing].sort is .Node) { fail wrong(p, at, "a link has no labels, and its kind can't change") }
-    .Labels { labels: read_labels_part(mut p)?, add }
-}
-
-priv fn need_changed_prop(mut p: Parser, thing: u64) -> str fails { TextError } {
-    let at = p.now.from
-    let name = need_name(mut p, "the name of a property")?
-    if name == "id" && p.things[thing].sort is .Node { fail wrong(p, at, fixed_id()) }
-    name
-}
-
-priv fn fixed_id() -> str { "the id of a node can't change" }

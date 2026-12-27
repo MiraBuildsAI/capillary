@@ -1,0 +1,161 @@
+/// What the names in a text stand for, and where each of them can be seen.
+namespace capillary
+
+/// What something in a text is: a node, a link, the links of a walk with several of them, or any other value.
+@derive(Copy, Eq)
+priv enum Sort { Node, Link, Walk, Value }
+
+/// Something that has a name in a text, or a node or link without one.
+priv struct Thing {
+    /// Empty when it has none.
+    priv name: str
+    priv sort: Sort
+    priv sorts: Sorts
+    /// A column or a change needs to know which one it is.
+    priv used: bool = false
+    priv origin: Origin = .Found
+    /// Which pattern it's from, counted from 1.
+    priv round: u64 = 0
+}
+
+/// Where something comes from.
+priv enum Origin {
+    /// The pattern after `MATCH` finds it.
+    Found
+    /// The text makes this node, or finds it with `MERGE`, by its id.
+    Node(Term)
+    /// The text makes a link from one of its things to another.
+    Link { from: u64, kind: str, to: u64 }
+    /// A column after `WITH` or `RETURN`, counted from 0.
+    Column(u64)
+    /// It's only there for each item of a list.
+    Item
+}
+
+/// What a name stands for in the scope with this number.
+@derive(Copy)
+priv struct Meaning { priv scope: u64 = 0, priv thing: u64 = 0 }
+
+/// Where a function that adds up many rows can't be.
+@derive(Copy, Eq)
+priv enum NoSums {
+    Fine
+    /// After `WHERE`.
+    Row
+    /// Inside another one.
+    Sum
+    /// For each item of a list.
+    Item
+    /// In what to sort by, without one in a column after `RETURN` or `WITH`.
+    Order
+    WithOrder
+    /// After `SKIP` or `LIMIT`.
+    Limit
+    /// Anywhere else but after `WITH` and `RETURN`.
+    Clause
+}
+
+/// A tree with what its names stand for.
+priv struct Checker {
+    priv tree: Tree
+    /// Everything that has a name, and every node and link.
+    priv things: Vec<Thing> = []
+    /// The names of the columns after the last `RETURN`. What `*` stands for isn't among them.
+    priv names: Vec<str> = []
+    /// The first node or link that is over [[MAX_THINGS]].
+    priv too_many: Option<u64> = .None
+    /// The first place that asks for `id` as if it were a property. This and the next one are for whoever makes a [[Query]]
+    /// or changes from the tree.
+    priv dot_id: Option<u64> = .None
+    /// Inside `all(x IN r WHERE ...)`: which thing `x` is, and which one `r` is.
+    priv each: Option<(u64, u64)> = .None
+    // The rest is only for the check itself.
+    /// What each name of the text stands for now.
+    priv meanings: Vec<Meaning> = []
+    /// The scopes whose names can be seen, the innermost last. A scope is what `WITH` ends.
+    priv open: Vec<u64> = [1]
+    priv scopes: u64 = 1
+    /// How many patterns there were, and how many nodes and links.
+    priv rounds: u64 = 0
+    priv drawn: u64 = 0
+    priv no_sums: NoSums = .Clause
+    /// There was a function that adds up many rows.
+    priv has_sum: bool = false
+    /// Where something to sort by starts, while it's being checked.
+    priv sorting: Option<u64> = .None
+    /// Which scope can't be seen anymore because of the columns that are being checked, and why.
+    priv hidden: Option<(u64, Hidden)> = .None
+    priv likes: Likes = Likes {}
+}
+
+/// Which expressions say the same as a column.
+@derive(std.Default)
+priv struct Likes {
+    /// For each expression from the first one on, a number that is the same for all that say the same.
+    priv first: u64 = 0
+    priv prints: Vec<u64> = []
+    /// That number for each column, with what the column stands for.
+    priv columns: Vec<(u64, u64)> = []
+}
+
+/// Why names from before `WITH` or `RETURN` can't be used after its columns.
+@derive(Copy, Eq)
+priv enum Hidden { Distinct, Grouped }
+
+/// An error about this place.
+@cold
+priv fn refuse(c: Checker, at: u64, why: str, kind: TextError.Kind = .Wrong) -> TextError { wrong_at(c.tree.text, at, why, kind) }
+
+/// What a name stands for here, if it stands for anything.
+priv fn meaning_of(c: Checker, name: u64) -> Option<u64> {
+    let m = c.meanings[name]
+    if m.scope == 0 { return .None }
+    if m.scope == c.open[c.open.len() - 1] || c.open.contains(m.scope) { .Some(m.thing) } else { .None }
+}
+
+/// Lets this name stand for something from here on.
+priv fn give_name(mut c: Checker, name: u64, thing: u64) { c.meanings[name] = Meaning { scope: c.open[c.open.len() - 1], thing } }
+
+/// Opens a new scope inside of the others.
+priv fn open_scope(mut c: Checker) {
+    c.scopes += 1
+    c.open.push(c.scopes)
+}
+
+priv fn add_thing(mut c: Checker, move thing: Thing) -> u64 {
+    c.things.push(move thing)
+    c.things.len() - 1
+}
+
+/// Adds a node or a link.
+priv fn add_drawn(mut c: Checker, name: Option<u64>, sort: Sort, at: u64) -> u64 {
+    if c.drawn == MAX_THINGS { c.too_many = .Some(at) }
+    c.drawn += 1
+    let sorts: Sorts = match sort {
+        .Node => Sorts { can: IS_NODE }
+        .Link => Sorts { can: IS_LINK }
+        _ => Sorts { can: IS_LIST, holds: IS_LINK }
+    }
+    let thing = add_thing(mut c, Thing { name: if name is .Some(i) { c.tree.names.list[i].clone() } else { "" }, sort, sorts, round: c.rounds })
+    if name is .Some(i) { give_name(mut c, i, thing) }
+    thing
+}
+
+/// Which node or link it is, or `.None` when it's any other expression.
+priv fn thing_in(t: Tree, e: u64) -> Option<u64> { if t.exprs[e].form is .Thing(i) { .Some(i) } else { .None } }
+
+/// The error for a name that stands for nothing here.
+@cold
+priv fn unknown_name(c: Checker, name: u64, at: u64) -> TextError {
+    let said = c.tree.names.list[name].clone()
+    if c.hidden is .Some((scope, why)) && c.meanings[name].scope == scope {
+        if c.sorting is .Some(place) { return refuse(c, place, hidden_text(why)) }
+        return refuse(c, at, "${quoted(said)} can't be seen after these columns, because each row can stand for several. Name it after WITH too")
+    }
+    if ["INF", "INFINITY", "NAN"].any({ word => std.text.eq_ignore_ascii_case(said, word) }) { return refuse(c, at, "a number has to be finite", .Unsupported) }
+    let names: Vec<str> = []
+    for i in 0..c.meanings.len() { if meaning_of(c, i) is .Some(_) { names.push(c.tree.names.list[i].clone()) } }
+    refuse(c, at, "nothing here is called ${quoted(said)}${meant(said, names)}")
+}
+
+priv fn hidden_text(why: Hidden) -> str { if why is .Distinct { "with DISTINCT, rows can only be sorted by what RETURN shows" } else { "each row stands for several, so they can only be sorted by a column or by something like count(*)" } }

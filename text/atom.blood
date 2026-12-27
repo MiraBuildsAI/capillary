@@ -1,0 +1,450 @@
+/// Reads the smallest parts of an expression: values, names, functions, and whatever has brackets around it.
+namespace capillary
+
+priv fn read_atom(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    match p.now.sign {
+        .Word => read_word_atom(mut p)?
+        .Name => read_name_atom(mut p)?
+        .Whole | .Decimal => add_number(mut p, at, false)?
+        .Text => {
+            // Whatever its backslashes stand for is worked out later, but it has to make sense.
+            if now_text(p).contains("\\") { let _ = text_in(p.tree.text, p.now)? }
+            let token = p.next
+            advance(mut p)?
+            add_expr(mut p, .Text(token), at)?
+        }
+        .Param => {
+            let i = need_param(mut p)?
+            add_expr(mut p, .Param(i), at)?
+        }
+        .Mark('(') => read_brackets(mut p)?
+        .Mark('[') => need_list(mut p)?
+        .Mark('{') => {
+            let entries = need_entries(mut p, false)?
+            add_expr(mut p, .Map(entries), at, deepest_entry(p, entries))?
+        }
+        _ => fail missing(p)
+    }
+}
+
+/// The error when an expression has to come next, and something else does.
+@cold
+priv fn missing(p: Parser) -> TextError {
+    match p.needs {
+        .Value => expected(p, "a value")
+        .Side => expected(p, "a value or a property")
+        .Column => wrong(p, p.now.from, "a column has to come from a node or a link, like p.name, and not ${now_shown(p)}")
+        .SortKey => expected(p, "a column to sort by")
+        .Changed => expected(p, "the name of a node or link")
+        .List => expected(p, "a list")
+    }
+}
+
+priv fn add_fixed(mut p: Parser, form: Form) -> u64 fails { TextError } {
+    let at = p.now.from
+    advance(mut p)?
+    add_expr(mut p, form, at)?
+}
+
+/// Reads a word that can be a value, a function, a name, or the beginning of something longer like `CASE`.
+priv fn read_word_atom(mut p: Parser) -> u64 fails { TextError } {
+    let word = p.now.word
+    if word is .Other { return if after(p, 1).sign is .Mark('(' | '.') { read_dotted(mut p)? } else { read_name_atom(mut p)? } }
+    match word {
+        .True => return add_fixed(mut p, .Bool(true))?
+        .False => return add_fixed(mut p, .Bool(false))?
+        .Null => return add_fixed(mut p, .Null)?
+        _ => {}
+    }
+    let opens = is_before(p, '(')
+    if is_keyword(word) {
+        // Words like these can still be names.
+        let is_known = find_name(p.tree.names, now_text(p)) is .Some(_)
+        if word is .Case && !is_known { return read_case(mut p)? }
+        if !is_known { fail missing(p) }
+        return read_name_atom(mut p)?
+    }
+    if !opens {
+        if is_before(p, '{') && word is .Exists | .Count { return read_ask(mut p, word)? }
+        return if is_before(p, '.') { read_dotted(mut p)? } else { read_name_atom(mut p)? }
+    }
+    match word {
+        .All | .Any | .None | .Single => if after(p, 3).word is .In || word is .All { return read_each(mut p, word)? }
+        .Reduce => return read_reduce(mut p)?
+        .ShortestPath | .AllShortestPaths => {
+            let at = p.now.from
+            let from = p.tree.exprs.len()
+            let path = read_path(mut p, .Some(p.now))?
+            return add_expr(mut p, .Path(path), at, deepest_from(p, from))?
+        }
+        _ => {}
+    }
+    read_call(mut p, word)?
+}
+
+/// Reads a name, or parts of what it stands for, like `p {.name}`.
+priv fn read_name_atom(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    let name = note_now(mut p)
+    advance(mut p)?
+    if is_mark(p, '(') { fail no_function(p, at, token_name(p.tree, p.next - 1)) }
+    let of = add_expr(mut p, .Name(name), at)?
+    if !is_mark(p, '{') { return of }
+    let entries = need_entries(mut p, true)?
+    add_expr(mut p, .MapOf { of, entries }, at, deepest_entry(p, entries))?
+}
+
+/// Reads a name with points after it. When a bracket comes at the end, it's a function like `date.truncate`.
+priv fn read_dotted(mut p: Parser) -> u64 fails { TextError } {
+    let n: u64 = 0
+    while after(p, n + 1).sign is .Mark('.') && after(p, n + 2).sign is .Word | .Name { n += 2 }
+    if !(after(p, n + 1).sign is .Mark('(')) { return read_name_atom(mut p)? }
+    let (at, name) = (p.now.from, p.next)
+    for _ in 0..n + 1 { advance(mut p)? }
+    let whole: str = p.tree.text[at..p.used].clone()
+    if n == 0 || !is_other_function(whole) { fail no_function(p, at, whole) }
+    let args = read_args(mut p, .Other)?
+    add_expr(mut p, .CallOther { name, args }, at, deepest(p, args))?
+}
+
+/// Reads a function whose name comes next, with what is between its brackets.
+priv fn read_call(mut p: Parser, word: Word) -> u64 fails { TextError } {
+    let at = p.now.from
+    advance(mut p)?
+    if word is .Count && is_before(p, '*') {
+        advance(mut p)?
+        advance(mut p)?
+        need_mark(mut p, ')', "a )")?
+        return add_expr(mut p, .CountAll, at)?
+    }
+    let distinct = is_sum(word) && after(p, 1).word is .Distinct
+    if distinct { advance(mut p)? }
+    let args = read_args(mut p, word)?
+    add_expr(mut p, .Call { function: word, args, distinct }, at, deepest(p, args))?
+}
+
+/// Reads what is between the brackets of a function. The next token is the one before the first argument.
+priv fn read_args(mut p: Parser, word: Word) -> Kids fails { TextError } {
+    advance(mut p)?
+    nest(mut p)?
+    let start = p.stack.len()
+    if !is_mark(p, ')') {
+        loop {
+            if word is .Count && is_mark(p, '*') { fail wrong(p, p.now.from, "DISTINCT needs something to compare, like count(DISTINCT p.city)") }
+            let e = need_expr(mut p)?
+            p.stack.push(e)
+            if !take_mark(mut p, ',')? { break }
+        }
+    }
+    if !is_mark(p, ')') { fail expected(p, closing(word)) }
+    advance(mut p)?
+    p.nested -= 1
+    kids_since(mut p, start)
+}
+
+/// What has to come after the argument of a function.
+@cold
+priv fn closing(word: Word) -> str {
+    match word {
+        .Id | .Labels => ") after the node"
+        .Type | .Number | .StartNode | .EndNode => ") after the link"
+        .Date => ") after the day"
+        .Datetime => ") after the moment"
+        _ => "a )"
+    }
+}
+
+/// Reads what an opening bracket starts: a pattern, or something with brackets around it.
+priv fn read_brackets(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    if is_pattern(p, 0) {
+        let from = p.tree.exprs.len()
+        let path = read_path(mut p, .None)?
+        return add_expr(mut p, .Path(path), at, deepest_from(p, from))?
+    }
+    advance(mut p)?
+    nest(mut p)?
+    let inner = need_expr(mut p, if p.needs is .Side { .Side } else { .Value })?
+    if !is_mark(p, ')') { fail expected(p, if !(p.needs is .Side) && !is_condition(form_of(p.tree, inner)) { "a )" } else { after_condition(p.tree, inner) }) }
+    advance(mut p)?
+    p.nested -= 1
+    inner
+}
+
+/// What can come after a condition that has brackets around it, for an error.
+@cold
+priv fn after_condition(t: Tree, e: u64) -> str { if lacks_comparison(t, e) { a_comparison() } else { "AND, OR or ) after this condition" } }
+
+@cold
+priv fn a_comparison() -> str { "a comparison, like = or IN" }
+
+/// Whether a condition ends with something that can't be one alone, like `p.age`.
+@cold
+priv fn lacks_comparison(t: Tree, e: u64) -> bool {
+    match form_of(t, e) {
+        .Or(all) | .And(all) | .Xor(all) => lacks_comparison(t, kid(t, all, all.n - 1))
+        .Not(inner) | .Truth(inner) => lacks_comparison(t, inner)
+        form => !(form is .Missing | .Null | .Bool(_)) && !is_condition(form)
+    }
+}
+
+/// Whether this is always true, false or unknown.
+priv fn is_condition(form: Form) -> bool { form is .Or(_) | .And(_) | .Xor(_) | .Not(_) | .Truth(_) | .Compare(_) | .In { .. } | .Match { .. } | .IsNull(_) | .Labelled { .. } | .Each(_, _) | .Path(_) | .Ask { how: .Exists, .. } | .Call { function: .Exists, .. } }
+
+/// Whether the bracket `n` after the next token starts a pattern, like `(p)-[:knows]->({id: 'ali'})`. A node alone could
+/// also be a name or a map in brackets, so there has to be a link after it.
+priv fn is_pattern(p: Parser, n: u64) -> bool {
+    let i = n + 1
+    if after(p, i).sign is .Mark(')') { return true }
+    if after(p, i).sign is .Word | .Name { i += 1 }
+    while after(p, i).sign is .Mark(':') && after(p, i + 1).sign is .Word | .Name { i += 2 }
+    if after(p, i).sign is .Mark('{') { i = end_of_map(p, i) ?? return false } else if after(p, i).sign is .Param { i += 1 }
+    if !(after(p, i).sign is .Mark(')')) { return false }
+    if after(p, i + 1).sign is .Mark('<') { i += 1 }
+    if !(after(p, i + 1).sign is .Mark('-')) { return false }
+    // `(a) - -1` is a sum.
+    after(p, i + 2).sign is .Mark('[') || (after(p, i + 2).sign is .Mark('-') && after(p, i + 3).sign is .Mark('(' | '>'))
+}
+
+/// What comes after the map that starts `n` after the next token.
+priv fn end_of_map(p: Parser, n: u64) -> Option<u64> {
+    let open: u64 = 0
+    let i = n
+    loop {
+        match after(p, i).sign {
+            .Mark('{' | '[' | '(') => open += 1
+            .Mark('}' | ']' | ')') => open -= 1
+            .End | .Broken => return .None
+            _ => {}
+        }
+        i += 1
+        if open == 0 { return .Some(i) }
+    }
+}
+
+/// Reads a list, or one that is made from another list or from a pattern.
+priv fn need_list(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    if after(p, 1).sign is .Word | .Name && after(p, 2).word is .In {
+        advance(mut p)?
+        nest(mut p)?
+        let loop_at = read_loop(mut p, at)?
+        let (filter, then) = read_loop_end(mut p, false)?
+        need_mark(mut p, ']', "a ]")?
+        p.nested -= 1
+        return add_loop(mut p, Loop { filter, then, ..loop_at }, at, .ListOf(0))?
+    }
+    let has_name = after(p, 1).sign is .Word | .Name && after(p, 2).sign is .Mark('=')
+    if after(p, if has_name { 3 } else { 1 }).sign is .Mark('(') && is_pattern(p, if has_name { 3 } else { 1 }) {
+        advance(mut p)?
+        nest(mut p)?
+        // Its depth stands for the depth of the whole pattern.
+        let from = p.tree.exprs.len()
+        let path = read_path(mut p, .None, true)?
+        let list = add_expr(mut p, .Missing, at, deepest_from(p, from))?
+        let (filter, then) = read_loop_end(mut p, true)?
+        need_mark(mut p, ']', "a ]")?
+        p.nested -= 1
+        return add_loop(mut p, Loop { at, list, filter, then, path }, at, .PathsOf(0))?
+    }
+    advance(mut p)?
+    nest(mut p)?
+    let start = p.stack.len()
+    if !is_mark(p, ']') {
+        loop {
+            let e = need_expr(mut p)?
+            p.stack.push(e)
+            if !take_mark(mut p, ',')? { break }
+        }
+    }
+    need_mark(mut p, ']', "a comma or ] in this list")?
+    p.nested -= 1
+    let all = kids_since(mut p, start)
+    add_expr(mut p, .List(all), at, deepest(p, all))?
+}
+
+/// Reads `x IN list`.
+priv fn read_loop(mut p: Parser, at: u64) -> Loop fails { TextError } {
+    let place = p.now.from
+    if !is_name(p) { fail expected(p, "a name for each item") }
+    let name = note_now(mut p)
+    advance(mut p)?
+    need_word(mut p, .In)?
+    let list = need_expr(mut p, .List)?
+    Loop { name, at: place, list, filter: list, then: list }
+}
+
+/// Reads `WHERE condition` and `| result`, as far as they are there.
+priv fn read_loop_end(mut p: Parser, needs_then: bool) -> (u64, u64) fails { TextError } {
+    let filter = if take_word(mut p, .Where)? { need_expr(mut p, .Side)? } else { add_expr(mut p, .Missing, p.now.from)? }
+    if needs_then && !is_mark(p, '|') { fail expected(p, "| and what to give for each way") }
+    let then = if take_mark(mut p, '|')? { need_expr(mut p)? } else { add_expr(mut p, .Missing, p.now.from)? }
+    (filter, then)
+}
+
+priv fn add_loop(mut p: Parser, move l: Loop, at: u64, form: Form) -> u64 fails { TextError } {
+    let i = p.tree.loops.len()
+    let inside = std.num.max(depth_of(p, l.list), std.num.max(depth_of(p, l.filter), depth_of(p, l.then)))
+    if l.sum is .Some((_, start)) { inside = std.num.max(inside, depth_of(p, start)) }
+    p.tree.loops.push(move l)
+    let numbered: Form = match form {
+        .ListOf(_) => .ListOf(i)
+        .Reduce(_) => .Reduce(i)
+        .PathsOf(_) => .PathsOf(i)
+        .Each(how, _) => .Each(how, i)
+        _ => form
+    }
+    add_expr(mut p, numbered, at, inside)?
+}
+
+/// Reads `all(x IN list WHERE ...)`, or the same with `any`, `none` or `single`.
+priv fn read_each(mut p: Parser, how: Word) -> u64 fails { TextError } {
+    let at = p.now.from
+    advance(mut p)?
+    advance(mut p)?
+    let l = read_loop(mut p, at)?
+    need_word(mut p, .Where)?
+    nest(mut p)?
+    let filter = need_expr(mut p, .Side)?
+    p.nested -= 1
+    if !is_mark(p, ')') { fail expected(p, after_condition(p.tree, filter)) }
+    advance(mut p)?
+    let then = add_expr(mut p, .Missing, at)?
+    add_loop(mut p, Loop { filter, then, ..l }, at, .Each(how, 0))?
+}
+
+/// Reads `reduce(sum = 0, x IN list | sum + x)`.
+priv fn read_reduce(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    advance(mut p)?
+    advance(mut p)?
+    nest(mut p)?
+    if !is_name(p) { fail expected(p, "a name for the result so far") }
+    let sum = note_now(mut p)
+    advance(mut p)?
+    need_mark(mut p, '=', "= and how to start")?
+    let start = need_expr(mut p)?
+    need_mark(mut p, ',', "a comma and a list, like x IN list")?
+    let l = read_loop(mut p, at)?
+    need_mark(mut p, '|', "| and the next result")?
+    let then = need_expr(mut p)?
+    need_mark(mut p, ')', "a )")?
+    p.nested -= 1
+    let filter = add_expr(mut p, .Missing, at)?
+    add_loop(mut p, Loop { filter, then, sum: .Some((sum, start)), ..l }, at, .Reduce(0))?
+}
+
+/// Reads a map. In `p {...}`, an entry can also be `.name`, `.*` or a name alone.
+priv fn need_entries(mut p: Parser, picks: bool) -> Kids fails { TextError } {
+    let start = p.stack.len()
+    advance(mut p)?
+    if take_mark(mut p, '}')? { return kids_since(mut p, start) }
+    nest(mut p)?
+    loop {
+        let at = p.now.from
+        if picks && take_mark(mut p, '.')? {
+            let none = add_expr(mut p, .Missing, at)?
+            if is_mark(p, '*') { p.tree.entries.push(MapEntry { at, name: p.next, value: none, how: .All }) } else {
+                if !is_name(p) { fail expected(p, "the name of a property or *") }
+                p.tree.entries.push(MapEntry { at, name: p.next, value: none, how: .Same })
+            }
+            advance(mut p)?
+        } else {
+            let name = p.next
+            let known: Option<u64> = if picks && is_name(p) && !is_before(p, ':') { .Some(note_now(mut p)) } else { .None }
+            if p.now.sign is .NoName { advance(mut p)? } else { let _ = need_name(mut p, "the name of a property")? }
+            let value = if known is .Some(i) { add_expr(mut p, .Name(i), at)? } else {
+                if !is_mark(p, ':') { fail expected(p, ": and a value after ${quoted(token_name(p.tree, name))}") }
+                advance(mut p)?
+                need_expr(mut p)?
+            }
+            p.tree.entries.push(MapEntry { at, name, value })
+        }
+        p.stack.push(p.tree.entries.len() - 1)
+        if !take_mark(mut p, ',')? { break }
+    }
+    need_mark(mut p, '}', "a comma or } after this property")?
+    p.nested -= 1
+    kids_since(mut p, start)
+}
+
+priv fn deepest_entry(p: Parser, all: Kids) -> u64 {
+    let out: u64 = 0
+    for i in all.from..all.from + all.n { out = std.num.max(out, depth_of(p, p.tree.entries[p.tree.kids[i]].value)) }
+    out
+}
+
+/// Reads `CASE x WHEN 1 THEN 'one' ELSE 'more' END`.
+priv fn read_case(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    advance(mut p)?
+    nest(mut p)?
+    let start = p.stack.len()
+    let of = if is_word(p, .When) { add_expr(mut p, .Missing, at)? } else { need_expr(mut p)? }
+    p.stack.push(of)
+    if !is_word(p, .When) { fail expected(p, "WHEN") }
+    while take_word(mut p, .When)? {
+        loop {
+            let when = need_expr(mut p, .Side)?
+            p.stack.push(when)
+            if is_missing(p.tree, of) || !is_mark(p, ',') { break }
+            advance(mut p)?
+            let same = add_expr(mut p, .Missing, p.now.from)?
+            p.stack.push(same)
+        }
+        need_word(mut p, .Then)?
+        let then = need_expr(mut p)?
+        p.stack.push(then)
+    }
+    let other = if take_word(mut p, .Else)? { need_expr(mut p)? } else { add_expr(mut p, .Null, p.now.from)? }
+    p.stack.push(other)
+    if !is_word(p, .End) { fail expected(p, "WHEN, ELSE or END") }
+    advance(mut p)?
+    p.nested -= 1
+    let all = kids_since(mut p, start)
+    add_expr(mut p, .Case(all), at, deepest(p, all))?
+}
+
+/// Reads `EXISTS { ... }` or `COUNT { ... }`, with a pattern or with clauses in it.
+priv fn read_ask(mut p: Parser, how: Word) -> u64 fails { TextError } {
+    let at = p.now.from
+    advance(mut p)?
+    advance(mut p)?
+    nest(mut p)?
+    let from = p.tree.exprs.len()
+    let clauses = read_inner_clauses(mut p)?
+    need_mark(mut p, '}', "a }")?
+    p.nested -= 1
+    add_expr(mut p, .Ask { how, clauses }, at, deepest_from(p, from))?
+}
+
+/// Reads a number. `at` is where its minus is, if it has one.
+priv fn add_number(mut p: Parser, at: u64, is_below: bool) -> u64 fails { TextError } {
+    let place = p.now.from
+    let text = now_text(p)
+    let form: Form = if p.now.sign is .Decimal {
+        let x = try { std.num.parse_f64(text)? } catch { _ => fail wrong(p, place, "this isn't a number") }
+        if !x.is_finite() { fail wrong(p, place, "this number is too big") }
+        .Float(if is_below { -x } else { x })
+    } else { .Int(whole_number(text, is_below) ?? fail wrong(p, place, "a whole number has to fit in 64 bits")) }
+    advance(mut p)?
+    add_expr(mut p, form, at)?
+}
+
+/// The number that these digits stand for, or `.None` when it doesn't fit.
+priv fn whole_number(digits: str, is_below: bool) -> Option<i64> {
+    let b: [u8] = digits
+    let base = base_at(b, 0)
+    let most: u64 = if is_below { 1 << 63 } else { (1 << 63) - 1 }
+    let n: u64 = 0
+    let from: u64 = if base == 10 { 0 } else { 2 }
+    for i in from..b.len {
+        let c = std.text.ascii_lower(b[i])
+        let digit = (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64()
+        if n > (most - digit) / base { return .None }
+        n = n * base + digit
+    }
+    if !is_below { return .Some(n.to_i64()) }
+    .Some(if n == 1 << 63 { std.i64.MIN } else { -n.to_i64() })
+}

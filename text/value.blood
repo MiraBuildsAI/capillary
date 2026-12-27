@@ -1,4 +1,4 @@
-/// Values in a text: written out, or as a parameter.
+/// Values that are the same for every node and link: written out in a text, or as a parameter.
 namespace capillary
 
 /// A value, and where it is.
@@ -7,7 +7,7 @@ priv struct Term { priv at: u64, priv what: What }
 priv enum What {
     Fixed(Value)
     Null
-    /// A parameter, by its place in `Parser.params`.
+    /// A parameter, by its place in `Tree.params`.
     Param(u64)
     /// A list with something in it that isn't known yet, or `null`, or another list.
     List(Vec<Term>)
@@ -127,94 +127,41 @@ priv fn count_for(mut given: Given, t: Term, what: str) -> u64 fails { TextError
     fail wrong_at(given.text, t.at, "$what needs a whole number that isn't below zero")
 }
 
-/// Reads a value. `null` is one too.
-priv fn need_term(mut p: Parser) -> Term fails { TextError } {
-    let at = p.now.from
-    let what = read_what(mut p)?
-    if p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^') { fail wrong(p, p.now.from, "calculating isn't supported, so pass the result as a parameter", .Unsupported) }
-    Term { at, what: move what }
-}
-
-priv fn read_what(mut p: Parser) -> What fails { TextError } {
-    let at = p.now.from
-    match p.now.sign {
-        .Whole | .Decimal => need_number(mut p, false)?
-        .Mark('-') => {
-            advance(mut p)?
-            if !(p.now.sign is .Whole | .Decimal) { fail expected(p, "a number after the minus") }
-            need_number(mut p, true)?
+/// The value that an expression stands for, when it's the same for all rows.
+priv fn term_from(c: Checker, e: u64) -> Term fails { TextError } {
+    let at = expr_at(c.tree, e)
+    let what: What = match form_of(c.tree, e) {
+        .Null => .Null
+        .Bool(yes) => .Fixed(.Bool(yes))
+        .Int(n) => .Fixed(.Int(n))
+        .Float(x) => .Fixed(.Float(x))
+        .Text(token) => .Fixed(.Text(text_in(c.tree.text, c.tree.tokens[token])?))
+        .Param(i) => .Param(i)
+        .List(items) => list_from(c, items)?
+        .Call { function, args, .. } if function is .Date | .Datetime => {
+            let (text, place) = literal_text(c, args)? ?? fail unsupported_form(c, e, true)
+            .Fixed(if function is .Date { .Date(try { Date.from_str(text)? } catch { _ => fail wrong_at(c.tree.text, place, "${quoted(text)} isn't a day like 2019-05-01") }) } else {
+                .DateTime(try { DateTime.from_str(text)? } catch {
+                    Error.BadValue { why } => fail wrong_at(c.tree.text, place, why)
+                    other => fail wrong_at(c.tree.text, place, std.text.show(other))
+                })
+            })
         }
-        .Text => .Fixed(.Text(need_text(mut p)?))
-        .Param => .Param(need_param(mut p)?)
-        .Mark('[') => need_list(mut p)?
-        .Mark('{') => fail wrong(p, at, "a map can't be a value", .Unsupported)
-        .Word => {
-            if take_word(mut p, "true")? { return .Fixed(.Bool(true)) }
-            if take_word(mut p, "false")? { return .Fixed(.Bool(false)) }
-            if take_word(mut p, "null")? { return .Null }
-            if is_word(p, "date") && is_before(p, '(')? { return .Fixed(.Date(need_date(mut p)?)) }
-            if is_word(p, "datetime") && is_before(p, '(')? { return .Fixed(.DateTime(need_moment(mut p)?)) }
-            if is_before(p, '(')? { fail wrong(p, at, unsupported_function(now_text(p)), .Unsupported) }
-            if find_thing(p, now_text(p)) is .Some(_) { fail wrong(p, at, "a value has to be written out or be a parameter, and can't come from ${now_shown(p)}", .Unsupported) }
-            fail expected(p, "a value")
-        }
-        _ => fail expected(p, "a value")
+        _ => fail unsupported_form(c, e, true)
     }
+    Term { at, what }
 }
 
-priv fn need_number(mut p: Parser, is_below: bool) -> What fails { TextError } {
-    let at = p.now.from
-    let digits: str = if is_below { "-${now_text(p)}" } else { now_text(p).to_owned() }
-    let value: Value = if p.now.sign is .Whole {
-        .Int(try { std.num.parse_i64(digits)? } catch { _ => fail wrong(p, at, "a whole number has to fit in 64 bits") })
-    } else {
-        let x = try { std.num.parse_f64(digits)? } catch { _ => fail wrong(p, at, "this isn't a number") }
-        if !x.is_finite() { fail wrong(p, at, "this number is too big") }
-        .Float(x)
-    }
-    advance(mut p)?
-    .Fixed(move value)
+/// The text between the brackets of a function, and its place, when there's nothing else.
+priv fn literal_text(c: Checker, args: Kids) -> Option<(str, u64)> fails { TextError } {
+    if args.n != 1 { return .None }
+    let arg = kid(c.tree, args, 0)
+    if form_of(c.tree, arg) is .Text(token) { .Some((text_in(c.tree.text, c.tree.tokens[token])?, expr_at(c.tree, arg))) } else { .None }
 }
 
-/// `date('2019-05-01')`
-priv fn need_date(mut p: Parser) -> Date fails { TextError } {
-    advance(mut p)?
-    advance(mut p)?
-    if !(p.now.sign is .Text) { fail expected(p, "a day between quotes, like date('2019-05-01')") }
-    let at = p.now.from
-    let text = need_text(mut p)?
-    let date = try { Date.from_str(text)? } catch { _ => fail wrong(p, at, "${quoted(text)} isn't a day like 2019-05-01") }
-    need_mark(mut p, ')', ") after the day")?
-    date
-}
-
-/// `datetime('2026-12-24T18:30:00Z')`
-priv fn need_moment(mut p: Parser) -> DateTime fails { TextError } {
-    advance(mut p)?
-    advance(mut p)?
-    if !(p.now.sign is .Text) { fail expected(p, "a moment between quotes, like datetime('2026-12-24T18:30:00Z')") }
-    let at = p.now.from
-    let text = need_text(mut p)?
-    let moment = try { DateTime.from_str(text)? } catch {
-        Error.BadValue { why } => fail wrong(p, at, why)
-        e => fail wrong(p, at, std.text.show(e))
-    }
-    need_mark(mut p, ')', ") after the moment")?
-    moment
-}
-
-priv fn need_list(mut p: Parser) -> What fails { TextError } {
-    advance(mut p)?
-    nest(mut p)?
+priv fn list_from(c: Checker, all: Kids) -> What fails { TextError } {
     let items: Vec<Term> = []
-    if !is_mark(p, ']') {
-        loop {
-            items.push(need_term(mut p)?)
-            if !take_mark(mut p, ',')? { break }
-        }
-    }
-    need_mark(mut p, ']', "a comma or ] in this list")?
-    p.nested -= 1
+    for i in 0..all.n { items.push(term_from(c, kid(c.tree, all, i))?) }
     // Most lists are known already, and then nothing is left to do for each question.
     let is_known = items.all({ item => item.what is .Fixed(value) && !(value is .List(_)) })
     if !is_known { return .List(move items) }
@@ -224,15 +171,16 @@ priv fn need_list(mut p: Parser) -> What fails { TextError } {
 }
 
 /// The text between quotes, with whatever its backslashes stand for.
-priv fn need_text(mut p: Parser) -> str fails { TextError } {
-    let (from, to) = (p.now.from + 1, p.now.to - 1)
-    let b: [u8] = p.text
+priv fn text_in(text: str, token: Token) -> str fails { TextError } {
+    let (from, to) = (token.from + 1, token.to - 1)
+    let b: [u8] = text
     let out: str = ""
     let at = from
     loop {
         let slash = std.bytes.find_byte(b, at, to, '\\')
-        if at == from && slash == to { out = p.text[from..to].clone() } else { out.push(p.text[at..slash]) }
-        if slash == to { break }
+        if at == from && slash == to { return text[from..to].clone() }
+        out.push(text[at..slash])
+        if slash == to { return out }
         at = slash + 2
         match b[slash + 1] {
             'n' => out.push("\n")
@@ -244,26 +192,24 @@ priv fn need_text(mut p: Parser) -> str fails { TextError } {
             '\'' => out.push("'")
             '"' => out.push("\"")
             '`' => out.push("`")
-            'u' => out.push(coded_char(p, mut at, 4, to)?)
-            'U' => out.push(coded_char(p, mut at, 8, to)?)
-            _ => fail wrong(p, slash, "a backslash can't come before this. Write \\\\ for one backslash")
+            'u' => out.push(coded_char(text, mut at, 4, to)?)
+            'U' => out.push(coded_char(text, mut at, 8, to)?)
+            _ => fail wrong_at(text, slash, "a backslash can't come before this. Write \\\\ for one backslash")
         }
     }
-    advance(mut p)?
-    out
 }
 
 /// The character whose number is written in this many hexadecimal digits.
-priv fn coded_char(p: Parser, mut at: u64, digits: u64, end: u64) -> str fails { TextError } {
-    let b: [u8] = p.text
+priv fn coded_char(text: str, mut at: u64, digits: u64, end: u64) -> str fails { TextError } {
+    let b: [u8] = text
     let from = at
     let c: u32 = 0
     for _ in 0..digits {
-        if at == end || !std.text.is_ascii_hexdigit(b[at]) { fail wrong(p, from - 2, "this needs $digits hexadecimal digits, like \\u00e9") }
+        if at == end || !std.text.is_ascii_hexdigit(b[at]) { fail wrong_at(text, from - 2, "this needs $digits hexadecimal digits, like \\u00e9") }
         let digit = std.text.ascii_lower(b[at])
         c = c * 16 + (if digit >= 'a' { digit - 'a' + 10 } else { digit - '0' }).to_u32()
         at += 1
     }
-    if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) { fail wrong(p, from - 2, "there's no such character") }
+    if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) { fail wrong_at(text, from - 2, "there's no such character") }
     std.text.from_scalar(c)
 }

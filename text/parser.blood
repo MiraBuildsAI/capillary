@@ -4,88 +4,111 @@ namespace capillary
 /// The longest text that is read, in bytes.
 priv const MAX_TEXT: u64 = 100_000
 
-/// How deep brackets can sit inside each other. A filter made from them is up to three times as deep,
-/// and still within [[MAX_DEPTH]].
+/// How deep brackets can sit inside each other in what a [[Query]] or a list of changes is made from. A filter made from
+/// them is up to three times as deep, and still within [[MAX_DEPTH]].
 priv const MAX_NESTED: u64 = 20
 
-/// The most things that one text can name. Finding one goes through all of them.
+/// The most parameters that one text can have, and the most nodes and links in a [[Query]] or a list of changes that is
+/// made from one.
 priv const MAX_THINGS: u64 = 1000
 
-/// A text, and how far it was read.
+/// A text, how far it was read, and what it says up to there.
 priv struct Parser {
-    priv text: str
-    /// The next token, which wasn't used yet.
+    priv tree: Tree
+    /// The next token, which wasn't used yet, and where it is in the list.
     priv now: Token
+    priv next: u64 = 0
     /// Where the last token that was used ends.
     priv used: u64 = 0
-    priv things: Vec<Thing> = []
-    priv params: Vec<Slot> = []
     priv nested: u64 = 0
-    /// The first place that asks for `id` as if it were a property.
-    priv dot_id: Option<u64> = .None
-    /// Inside `all(x IN r WHERE ...)`: the name of `x`, and which thing `r` is.
-    priv each: Option<(str, u64)> = .None
+    /// What to call an expression in an error, when there is none.
+    priv needs: Needed = .Value
+    /// The text has to change the graph. Otherwise it's a question.
+    priv writes: bool
+    /// Parts of lists that aren't finished yet.
+    priv stack: Vec<u64> = []
 }
 
-/// A `$name`, and the first place where it's used.
-@derive(Eq)
-priv struct Slot { priv name: str, priv at: u64 }
-
-/// What something in a pattern is: a node, a link, or the links of a walk with several of them.
+/// What kind of expression has to come next.
 @derive(Copy, Eq)
-priv enum Sort { Node, Link, Walk }
-
-/// A node or link in a text. Its name is empty when it has none.
-priv struct Thing {
-    priv name: str
-    priv sort: Sort
-    /// A column or a change needs to know which one it is.
-    priv used: bool = false
-    priv origin: Origin = .Found
+priv enum Needed {
+    Value
+    /// One side of a comparison.
+    Side
+    Column
+    /// Something to sort by.
+    SortKey
+    /// What `SET`, `REMOVE` or `DELETE` is about.
+    Changed
+    List
 }
 
-/// Where a node or link comes from.
-priv enum Origin {
-    /// The pattern after `MATCH` finds it.
-    Found
-    /// The text makes this node, or finds it with `MERGE`, by its id.
-    Node(Term)
-    /// The text makes a link from one of its things to another.
-    Link { from: u64, kind: str, to: u64 }
-}
-
-priv fn parser_for(text: str) -> Parser fails { TextError } {
+priv fn parser_for(text: str, writes: bool) -> Parser fails { TextError } {
     if text.len() > MAX_TEXT { fail wrong_at(text, 0, "a text can't be longer than $MAX_TEXT bytes, but its values can be passed as parameters", .TooBig) }
-    Parser { text: text.clone(), now: next_token(text, 0)? }
+    let tokens = tokens_in(text)
+    let now = tokens[0]
+    // Room for most texts, so that the lists don't have to grow.
+    let n = tokens.len()
+    let p = Parser { tree: Tree { text: text.clone(), exprs: Vec.with_capacity(n / 2 + 4), kids: Vec.with_capacity(n / 4 + 4), tokens }, now, writes, stack: Vec.with_capacity(16) }
+    refuse_broken(p)?
+    p
 }
 
 /// An error about this byte of the text.
-priv fn wrong(p: Parser, at: u64, why: str, kind: TextError.Kind = .Wrong) -> TextError { wrong_at(p.text, at, why, kind) }
+@cold
+priv fn wrong(p: Parser, at: u64, why: str, kind: TextError.Kind = .Wrong) -> TextError { wrong_at(p.tree.text, at, why, kind) }
 
-/// Moves on to the next token.
-priv fn advance(mut p: Parser) fails { TextError } {
-    p.used = p.now.to
-    p.now = next_token(p.text, p.now.to)?
+/// Fails when the next token can't be read.
+@inline
+priv fn refuse_broken(p: Parser) fails { TextError } { if p.now.sign is .Broken | .NoName { refuse_now(p)? } }
+
+@cold
+priv fn refuse_now(p: Parser) fails { TextError } {
+    if p.now.sign is .Broken { let _ = next_token(p.tree.text, p.now.from)? }
+    // It can still be in a map. Whoever reads anything else there wants something with a name.
+    if p.next == 0 || !(p.tree.tokens[p.next - 1].sign is .Mark('{' | ',')) { fail wrong(p, p.now.from, bad_name()) }
 }
 
+/// Moves on to the next token. After the last one comes nothing else.
+@inline
+priv fn advance(mut p: Parser) fails { TextError } {
+    p.used = p.now.to
+    if p.next + 1 < p.tree.tokens.len() {
+        p.next += 1
+        p.now = p.tree.tokens[p.next]
+        refuse_broken(p)?
+    }
+}
+
+/// The token that comes `n` after the next one. The end of the text goes on forever.
+@inline
+priv fn after(p: Parser, n: u64) -> Token { p.tree.tokens[std.num.min(p.next + n, p.tree.tokens.len() - 1)] }
+
+priv fn token_text(p: Parser, t: Token) -> view str { p.tree.text[t.from..t.to] }
+
 /// The text of the next token.
-priv fn now_text(p: Parser) -> view str { p.text[p.now.from..p.now.to] }
+priv fn now_text(p: Parser) -> view str { p.tree.text[p.now.from..p.now.to] }
 
-priv fn is_mark(p: Parser, mark: u8) -> bool { p.now.sign == .Mark(mark) }
+@inline
+priv fn is_mark(p: Parser, mark: u8) -> bool { p.now.sign is .Mark(c) && c == mark }
 
-priv fn is_word(p: Parser, word: str) -> bool { p.now.sign is .Word && p.now.to - p.now.from == word.len() && std.text.eq_ignore_ascii_case(now_text(p), word) }
+@inline
+priv fn is_word(p: Parser, word: Word) -> bool { p.now.word == word }
 
 /// Whether the token after the next one is this mark.
-priv fn is_before(p: Parser, mark: u8) -> bool fails { TextError } { next_token(p.text, p.now.to)?.sign == .Mark(mark) }
+@inline
+priv fn is_before(p: Parser, mark: u8) -> bool { after(p, 1).sign is .Mark(c) && c == mark }
 
 /// Moves past the mark if it's next, and says whether it was.
+@inline
 priv fn take_mark(mut p: Parser, mark: u8) -> bool fails { TextError } {
     if !is_mark(p, mark) { return false }
     advance(mut p)?
     true
 }
 
-priv fn take_word(mut p: Parser, word: str) -> bool fails { TextError } {
+@inline
+priv fn take_word(mut p: Parser, word: Word) -> bool fails { TextError } {
     if !is_word(p, word) { return false }
     advance(mut p)?
     true
@@ -93,92 +116,109 @@ priv fn take_word(mut p: Parser, word: str) -> bool fails { TextError } {
 
 priv fn need_mark(mut p: Parser, mark: u8, wanted: str) fails { TextError } { if !take_mark(mut p, mark)? { fail expected(p, wanted) } }
 
-priv fn need_word(mut p: Parser, word: str) fails { TextError } { if !take_word(mut p, word)? { fail expected(p, word) } }
+priv fn need_word(mut p: Parser, word: Word) fails { TextError } { if !take_word(mut p, word)? { fail expected(p, word_text(word)) } }
 
-/// Words with a meaning, for asking whether one of them was meant.
-priv const KEYWORDS: [str; 30] = ["MATCH", "WHERE", "RETURN", "DISTINCT", "ORDER", "SKIP", "LIMIT", "CREATE", "MERGE", "SET", "REMOVE", "DELETE", "DETACH", "EXPLAIN", "AND", "OR", "NOT", "STARTS", "ENDS", "WITH", "CONTAINS", "NULL", "ASC", "DESC", "TRUE", "FALSE", "AS", "IN", "IS", "BY"]
-
-priv fn is_keyword(p: Parser) -> bool { p.now.sign is .Word && KEYWORDS.any({ word => std.text.eq_ignore_ascii_case(now_text(p), word) }) }
+/// Whether this is a word like `MATCH`, and not a function or any other name.
+priv fn is_keyword(word: Word) -> bool { word != .Other && word < .All }
 
 /// The error for a token that can't come next.
 @cold
 priv fn expected(p: Parser, wanted: str) -> TextError {
     let guess = ""
     if p.now.sign is .Word {
-        if unsupported(now_text(p)) is .Some(why) { return wrong(p, p.now.from, why, .Unsupported) }
-        if !is_keyword(p) { guess = meant(now_text(p), KEYWORDS) }
+        if p.now.word is .Other && unsupported(now_text(p)) is .Some(why) { return wrong(p, p.now.from, why, .Unsupported) }
+        // The words of CASE are only meant inside of it.
+        if !is_keyword(p.now.word) { guess = meant(now_text(p), [row.text.clone() for row in WORD_ROWS[..KEYWORDS] if !(row.word is .Case | .When | .Then | .Else | .End) || wanted.contains(row.text)]) }
     }
-    wrong(p, p.now.from, "expected $wanted, not ${now_shown(p)}$guess", if may_be_right(p) { .Unsupported } else { .Wrong })
+    if is_mark(p, '|') && p.next > 1 && p.tree.tokens[p.next - 2].sign is .Mark(':') { return wrong(p, p.now.from, "a node can't be asked for one of several labels here, so write n:One OR n:Other after WHERE", .Unsupported) }
+    wrong(p, p.now.from, "expected $wanted, not ${now_shown(p)}$guess")
 }
-
-/// Whether what comes next could be right in all of Cypher, so that it's only here that nobody expects it.
-priv fn may_be_right(p: Parser) -> bool { is_keyword(p) || p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^' | '<' | '>' | '=' | '(' | '[' | '{' | '.') || p.now.sign is .AtMost | .AtLeast | .IsNot | .Whole | .Decimal | .Text | .Param }
 
 priv fn now_shown(p: Parser) -> str { if p.now.sign is .End { "the end of the text" } else { quoted(now_text(p)) } }
 
+/// Goes one bracket deeper.
 priv fn nest(mut p: Parser) fails { TextError } {
     p.nested += 1
-    if p.nested > MAX_NESTED { fail wrong(p, p.now.from, "brackets can't be nested more than $MAX_NESTED deep", .TooBig) }
+    if p.nested == MAX_NESTED + 1 && p.tree.too_nested is .None { p.tree.too_nested = .Some(p.now.from) }
+    if p.nested > MAX_DEEP { fail wrong(p, p.now.from, too_deep(), .TooBig) }
 }
 
+priv fn too_deep() -> str { "brackets and other parts can't be more than $MAX_DEEP deep inside each other" }
+
 /// Whether the next token can be a name.
+@inline
 priv fn is_name(p: Parser) -> bool { p.now.sign is .Word | .Name }
 
-/// A name of anything: with backticks or without.
-priv fn need_name(mut p: Parser, what: str) -> str fails { TextError } {
+/// Moves past a name of anything, with backticks or without, and returns its token.
+priv fn need_name(mut p: Parser, what: str) -> u64 fails { TextError } {
     if !is_name(p) {
         if p.now.sign is .Param { fail wrong(p, p.now.from, "$what can't be a parameter, only a value can") }
         fail wrong(p, p.now.from, "expected $what, not ${now_shown(p)}")
     }
+    let token = p.next
+    advance(mut p)?
+    token
+}
+
+/// The next token as the name of a node, a link, a value or a path. Whoever calls this moves on.
+priv fn note_now(mut p: Parser) -> u64 {
+    if p.now.sign is .Word { return note_name(mut p.tree.names, p.tree.text[p.now.from..p.now.to]) }
     let name = name_in(now_text(p))
-    advance(mut p)?
-    name
+    note_name(mut p.tree.names, name)
 }
 
-/// Which parameter this is.
-priv fn need_param(mut p: Parser) -> u64 fails { TextError } {
-    let name = name_in(p.text[p.now.from + 1..p.now.to])
-    let at = p.params.find_index({ slot => slot.name == name }) ?? p.params.len()
-    if at == p.params.len() {
-        if at == MAX_THINGS { fail wrong(p, p.now.from, "a text can't have more than $MAX_THINGS parameters", .TooBig) }
-        p.params.push(Slot { name, at: p.now.from })
+/// The same for the token before that. From here on, it's a name also when it's a word like `END`.
+priv fn note_last(mut p: Parser) {
+    let last = p.tree.tokens[p.next - 1]
+    let _ = if last.sign is .Word { note_name(mut p.tree.names, p.tree.text[last.from..last.to]) } else {
+        let name = name_in(p.tree.text[last.from..last.to])
+        note_name(mut p.tree.names, name)
     }
-    advance(mut p)?
-    at
 }
 
-/// Adds a node or link, and returns which one it is.
-priv fn add_thing(mut p: Parser, move thing: Thing, at: u64) -> u64 fails { TextError } {
-    if p.things.len() == MAX_THINGS { fail wrong(p, at, "a text can't have more than $MAX_THINGS nodes and links", .TooBig) }
-    p.things.push(move thing)
-    p.things.len() - 1
-}
-
-priv fn find_thing(p: Parser, name: str) -> Option<u64> {
-    if p.each is .Some((each, links)) && each == name { return .Some(links) }
-    p.things.find_index({ thing => thing.name == name })
-}
-
-/// The node or link that the next token names. `wanted` is for the error when it isn't a name at all.
-priv fn need_thing(mut p: Parser, wanted: str = "the name of a node or link") -> u64 fails { TextError } {
-    if !is_name(p) { fail expected(p, wanted) }
-    let at = p.now.from
-    if p.each is .Some((each, _)) && name_in(now_text(p)) != each { fail wrong(p, at, "only ${quoted(each)} can be used inside this all(...)", .Unsupported) }
-    let .Some(i) = find_thing(p, name_in(now_text(p))) else { fail unknown_name(p, [], wanted) }
-    if p.things[i].sort is .Walk && !(p.each is .Some((_, links)) && links == i) {
-        fail wrong(p, at, "${quoted(p.things[i].name)} stands for several links, so it can't be used here. WHERE can ask about each of them, like all(x IN ${in_text(p.things[i].name)} WHERE x.since > 2015)", .Unsupported)
+/// Which parameter the next token is.
+priv fn need_param(mut p: Parser) -> u64 fails { TextError } {
+    let name = name_in(p.tree.text[p.now.from + 1..p.now.to])
+    let i = p.tree.params.find_index({ slot => slot.name == name }) ?? p.tree.params.len()
+    if i == p.tree.params.len() {
+        if i == MAX_THINGS { fail wrong(p, p.now.from, "a text can't have more than $MAX_THINGS parameters", .TooBig) }
+        p.tree.params.push(Slot { name, at: p.now.from })
     }
     advance(mut p)?
     i
 }
 
-/// The error for a name that nothing in the text has. `more` are names that would do too.
-@cold
-priv fn unknown_name(p: Parser, more: [str], wanted: str) -> TextError {
-    if is_keyword(p) || (p.now.sign is .Word && unsupported(now_text(p)) is .Some(_)) { return expected(p, wanted) }
-    let names: Vec<str> = more.to_vec()
-    for thing in p.things { if !thing.name.is_empty() { names.push(thing.name.clone()) } }
-    wrong(p, p.now.from, "nothing here is called ${now_shown(p)}${meant(name_in(now_text(p)), names)}")
+/// Takes the parts off the stack that were put there since it was this long.
+priv fn kids_since(mut p: Parser, start: u64) -> Kids {
+    let from = p.tree.kids.len()
+    let n = p.stack.len() - start
+    for i in start..p.stack.len() { p.tree.kids.push(p.stack[i]) }
+    p.stack.truncate(start)
+    Kids { from, n }
+}
+
+priv fn add_expr(mut p: Parser, form: Form, at: u64, inside: u64 = 0) -> u64 fails { TextError } {
+    if inside >= MAX_DEEP { fail wrong(p, at, too_deep(), .TooBig) }
+    p.tree.exprs.push(Expr { form, at, depth: inside + 1 })
+    p.tree.exprs.len() - 1
+}
+
+/// How deep an expression is.
+@inline
+priv fn depth_of(p: Parser, e: u64) -> u64 { p.tree.exprs[e].depth }
+
+/// How deep the deepest of these expressions is.
+priv fn deepest(p: Parser, all: Kids) -> u64 {
+    let out: u64 = 0
+    for i in all.from..all.from + all.n { out = std.num.max(out, p.tree.exprs[p.tree.kids[i]].depth) }
+    out
+}
+
+/// How deep the deepest expression is that was read since there were `from` of them.
+priv fn deepest_from(p: Parser, from: u64) -> u64 {
+    let out: u64 = 0
+    for i in from..p.tree.exprs.len() { out = std.num.max(out, depth_of(p, i)) }
+    out
 }
 
 /// Asks whether one of these was meant, when it's only a slip away.

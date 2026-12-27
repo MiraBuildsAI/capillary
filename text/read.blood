@@ -1,30 +1,61 @@
-/// Questions as text: `MATCH ... WHERE ... RETURN ...`.
+/// Decides who answers a text: `Graph.read` or `Graph.write`, and what of today's [[Query]] or list of changes says the
+/// same. Everything else is refused by its name.
 namespace capillary
 
 /// Reads a question. Nothing in it can change a graph.
 priv fn read_question(text: str) -> ReadText fails { TextError } {
-    let p = parser_for(text)?
-    let explains = take_word(mut p, "EXPLAIN")?
-    refuse_change(p)?
-    need_word(mut p, "MATCH")?
-    let route = read_route(mut p)?
-    refuse_change(p)?
-    if !is_word(p, "RETURN") { fail expected(p, "${more_of(route)} or RETURN") }
-    let last = route.stops[route.stops.len() - 1].thing
-    let returned = read_returned(mut p, last)?
-    let r = ReadText { text: text.clone(), slots: p.params.clone(), things: p.things.clone(), route, returned, explains, dot_id: p.dot_id, ready: .None }
+    let c = checked(text, false)?
+    let whole = c.tree.whole
+    for i in 0..whole.n {
+        let clause = clause_at(c, i)
+        if is_change(clause.what) { fail wrong_at(c.tree.text, clause.at, "${shown_at(c.tree, clause.at)} changes the graph, and this can only read it. `Graph.write` can change it", .OtherCall) }
+    }
+    let first = clause_at(c, 0)
+    let .Match { optional: false, paths, filter } = first.what else { fail unsupported_clause(c, first) }
+    let route = route_from(mut c, paths, filter)?
+    let second = clause_at(c, 1)
+    let .Return(give) = second.what else { fail unsupported_clause(c, second) }
+    let returned = returned_from(mut c, c.tree.gives[give], route.stops[route.stops.len() - 1].thing)?
+    if whole.n > 2 { fail unsupported_clause(c, clause_at(c, 2)) }
+    refuse_big(c)?
+    let r = ReadText { text: std.mem.take(mut c.tree.text), slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, returned, explains: c.tree.explains, dot_id: c.dot_id, ready: .None }
     if r.slots.is_empty() { r.ready = .Some(question_for(r, [])?) }
     r
 }
 
-/// Fails when the next word would change the graph.
-priv fn refuse_change(p: Parser) fails { TextError } {
-    if !CHANGES.any({ word => is_word(p, word) }) { return }
-    fail wrong(p, p.now.from, "${now_shown(p)} changes the graph, and this can only read it. `Graph.write` can change it", .OtherCall)
+priv fn clause_at(c: Checker, i: u64) -> Clause { c.tree.clauses[kid(c.tree, c.tree.whole, i)] }
+
+/// Fails when there's more than a [[Query]] or a list of changes can take.
+priv fn refuse_big(c: Checker) fails { TextError } {
+    if c.tree.too_nested is .Some(at) { fail wrong_at(c.tree.text, at, "brackets can't be nested more than $MAX_NESTED deep", .TooBig) }
+    if c.too_many is .Some(at) { fail wrong_at(c.tree.text, at, "a text can't have more than $MAX_THINGS nodes and links", .TooBig) }
 }
 
-/// Every word that a change can start with.
-priv const CHANGES: [str; 6] = ["CREATE", "MERGE", "SET", "REMOVE", "DELETE", "DETACH"]
+/// Reads a text that changes a graph.
+priv fn read_change(text: str) -> WriteText fails { TextError } {
+    let c = checked(text, true)?
+    if c.tree.explains { fail wrong_at(c.tree.text, c.tree.tokens[0].from, "EXPLAIN only works for a question, with `Graph.read`", .OtherCall) }
+    let n = c.tree.whole.n
+    let last = clause_at(c, n - 1)
+    let changes: u64 = 0
+    for i in 0..n { if is_change(clause_at(c, i).what) { changes += 1 } }
+    if changes == 0 { fail wrong_at(c.tree.text, last.at, "this only reads the graph, so ask it with `Graph.read`", .OtherCall) }
+    let route: Option<Route> = .None
+    let tasks: Vec<Task> = []
+    for i in 0..n {
+        let clause = clause_at(c, i)
+        if i == 0 && clause.what is .Match { optional: false, paths, filter } {
+            route = .Some(route_from(mut c, paths, filter)?)
+            // Only what comes with `MATCH` can stand for the id of a node there.
+            continue
+        }
+        if clause.what is .Match { optional: false, .. } && !tasks.is_empty() { fail unsupported_at(c, clause.at, match_first()) }
+        if clause.what is .Return(_) && !tasks.is_empty() { fail unsupported_at(c, clause.at, "a text that changes the graph can't have a RETURN. `Graph.write` gives back every change it made") }
+        tasks.push(task_from(mut c, clause.what)? ?? fail unsupported_clause(c, clause))
+    }
+    refuse_big(c)?
+    WriteText { text: std.mem.take(mut c.tree.text), slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, tasks, dot_id: c.dot_id }
+}
 
 /// The question with these values for its parameters.
 priv fn question_for(r: ReadText, params: [Param]) -> Query fails { TextError } {

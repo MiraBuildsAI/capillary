@@ -1,4 +1,4 @@
-/// Reads the conditions after `WHERE`.
+/// Turns the conditions after `WHERE` into some that a [[Filter]] can be made from.
 namespace capillary
 
 /// Something that is true, false or unknown, and where it's written.
@@ -35,22 +35,66 @@ priv struct Operand { priv at: u64, priv what: OperandKind }
 
 priv enum OperandKind { Value(Term), Spot(Spot), Labels(u64), Kind }
 
-/// Reads conditions with `OR` between them, which counts least.
-priv fn read_cond(mut p: Parser) -> Cond fails { TextError } {
-    let at = p.now.from
-    let first = read_and(mut p)?
-    if is_word(p, "XOR") { fail expected(p, "AND or OR") }
-    if !is_word(p, "OR") { return first }
-    let any: Vec<Cond> = [move first]
-    while take_word(mut p, "OR")? { any.push(read_and(mut p)?) }
-    Cond { at, what: .Any(move any) }
+/// The condition that this expression stands for.
+priv fn cond_from(mut c: Checker, e: u64) -> Cond fails { TextError } {
+    let at = expr_at(c.tree, e)
+    match form_of(c.tree, e) {
+        .Null => Cond { at, what: .Known(.None) }
+        .Bool(yes) => Cond { at, what: .Known(.Some(yes)) }
+        .Or(all) => Cond { at, what: .Any(conds_from(mut c, all)?) }
+        .And(all) => Cond { at, what: .All(conds_from(mut c, all)?) }
+        .Not(inner) => Cond { at, what: .Not(cond_from(mut c, inner)?) }
+        .Truth(inner) => cond_from(mut c, inner)?
+        .Compare(parts) => {
+            let all: Vec<Cond> = []
+            let left = side_from(mut c, c.tree.chained[kid(c.tree, parts, 0)].expr)?
+            // `18 <= p.age < 65` stands for `18 <= p.age AND p.age < 65`.
+            for i in 1..parts.n {
+                let part = c.tree.chained[kid(c.tree, parts, i)]
+                let right = side_from(mut c, part.expr)?
+                all.push(compare_sides(c, left, part.sign, right)?)
+                left = move right
+            }
+            every_one(at, move all)
+        }
+        .In { item, list } => {
+            let left = side_from(mut c, item)?
+            among(c, move left, side_from(mut c, list)?)?
+        }
+        .Match { op, whole, part } => {
+            let left = side_from(mut c, whole)?
+            let .Spot(spot) = move left.what else { fail unsupported_at(c, at, "only a property can be compared like this, like p.name CONTAINS 'a'") }
+            if spot.name is .None { fail unsupported_at(c, at, id_only()) }
+            let right = side_from(mut c, part)?
+            let .Value(value) = move right.what else { fail unsupported_at(c, right.at, two_things()) }
+            Cond { at, what: .Text { spot, op, value } }
+        }
+        .IsNull(inner) => {
+            let left = side_from(mut c, inner)?
+            Cond { at, what: match move left.what {
+                .Value(term) => .Missing(move term)
+                .Spot(spot) => .Not(Cond { at, what: .Has(move spot) })
+                // Every node has labels, even when that's an empty list, and every link has a kind.
+                .Labels(_) | .Kind => .Known(.Some(false))
+            } }
+        }
+        .Labelled { of, labels } => {
+            let thing = thing_in(c.tree, of) ?? fail unsupported_at(c, at, "only a node from the pattern can be asked for a label")
+            if !(c.things[thing].sort is .Node) { fail unsupported_at(c, at, "a link has no labels, so ${kind_goes_first()}") }
+            every_one(at, [labelled(at, thing, name) for name in kid_names(c.tree, labels)])
+        }
+        .Each(.All, i) => each_from(mut c, at, i)?
+        .Path(i) if c.tree.paths[i].how is .Every => linked_from(mut c, c.tree.paths[i])?
+        .Prop { of, .. } if thing_in(c.tree, of) is .Some(_) => fail unsupported_at(c, at, "a property alone can't be a condition. To ask whether it's true, write ${prop_text(c.tree, e)} = true")
+        .Param(_) => fail unsupported_at(c, at, "a parameter alone can't be a condition, so compare something with it")
+        _ => fail unsupported_form(c, e, false)
+    }
 }
 
-priv fn read_and(mut p: Parser) -> Cond fails { TextError } {
-    let at = p.now.from
-    let all: Vec<Cond> = [read_not(mut p)?]
-    while take_word(mut p, "AND")? { all.push(read_not(mut p)?) }
-    every_one(at, move all)
+priv fn conds_from(mut c: Checker, all: Kids) -> Vec<Cond> fails { TextError } {
+    let out: Vec<Cond> = Vec.with_capacity(all.n)
+    for i in 0..all.n { out.push(cond_from(mut c, kid(c.tree, all, i))?) }
+    out
 }
 
 /// The condition that all of these are true.
@@ -59,157 +103,43 @@ priv fn every_one(at: u64, move all: Vec<Cond>) -> Cond {
     all.pop() ?? Cond { at, what: .Known(.Some(true)) }
 }
 
-priv fn read_not(mut p: Parser) -> Cond fails { TextError } {
-    let at = p.now.from
-    let is_not: bool = false
-    // Two of them cancel out, also for what is unknown.
-    while take_word(mut p, "NOT")? { is_not = !is_not }
-    let inner = read_one(mut p)?
-    if is_not { Cond { at, what: .Not(move inner) } } else { inner }
-}
-
-/// Reads a comparison, or whatever is between brackets.
-priv fn read_one(mut p: Parser) -> Cond fails { TextError } {
-    let at = p.now.from
-    if is_mark(p, '(') {
-        if is_pattern(p)? { return read_linked(mut p)? }
-        refuse_brackets(p, true)?
-        advance(mut p)?
-        nest(mut p)?
-        let inner = read_cond(mut p)?
-        need_mark(mut p, ')', "AND, OR or ) after this condition")?
-        p.nested -= 1
-        if is_mark(p, '-') { fail wrong(p, at, "a pattern here can only have the name of one node and the id of another, like (p)-[:kind]->({id: 'x'})", .Unsupported) }
-        return inner
-    }
-    if is_word(p, "all") && is_before(p, '(')? { return read_each(mut p)? }
-    if is_word(p, "exists") && is_before(p, '{')? { fail wrong(p, at, "EXISTS isn't supported, but (p)-[:kind]->({id: 'x'}) asks whether a node has that link", .Unsupported) }
-    if is_name(p) && is_before(p, ':')? { return read_labelled(mut p)? }
-    let left = read_operand(mut p)?
-    if is_word(p, "NOT") { fail wrong(p, p.now.from, "NOT has to come before the whole condition, like NOT p.x IN [1, 2]") }
-    let all: Vec<Cond> = []
-    // `18 <= p.age < 65` stands for `18 <= p.age AND p.age < 65`.
-    loop {
-        let sign = p.now.sign
-        if !(sign is .Mark('=' | '<' | '>') | .AtMost | .AtLeast | .IsNot) { break }
-        advance(mut p)?
-        let right = read_operand(mut p)?
-        all.push(compare_sides(p, left, sign, right)?)
-        left = move right
-    }
-    if all.is_empty() { read_words(mut p, move left)? } else { every_one(at, move all) }
-}
-
-/// Fails when these brackets are around one side of a comparison, like in `(p.age) > 30`. On the left,
-/// that only shows once the brackets are closed.
-priv fn refuse_brackets(p: Parser, is_left: bool) fails { TextError } {
-    let opened: Vec<u64> = []
-    let t = p.now
-    while t.sign == .Mark('(') {
-        opened.push(t.from)
-        t = next_token(p.text, t.to)?
-    }
-    let from = t.from
-    let end = side_end(p, t)? ?? return
-    t = next_token(p.text, end)?
-    let closed: u64 = 0
-    while t.sign == .Mark(')') && closed < opened.len() {
-        closed += 1
-        t = next_token(p.text, t.to)?
-    }
-    let word = p.text[t.from..t.to]
-    let is_compared = t.sign is .Mark('=' | '<' | '>') | .AtMost | .AtLeast | .IsNot || (t.sign is .Word && ["IN", "IS", "CONTAINS", "STARTS", "ENDS"].any({ other => std.text.eq_ignore_ascii_case(word, other) }))
-    if closed == 0 || (is_left && !is_compared) { return }
-    fail wrong(p, opened[opened.len() - closed], "leave out the brackets around ${quoted(p.text[from..end])}, because only a whole condition can have them", .Unsupported)
-}
-
-/// Where a value, a property or a function of one node ends that starts with this token, or `.None` when
-/// it's anything else.
-priv fn side_end(p: Parser, t: Token) -> Option<u64> fails { TextError } {
-    if t.sign is .Whole | .Decimal | .Text | .Param { return .Some(t.to) }
-    if !(t.sign is .Word | .Name) { return .None }
-    let mark = next_token(p.text, t.to)?
-    let name = next_token(p.text, mark.to)?
-    if !(name.sign is .Word | .Name) { return .None }
-    if mark.sign == .Mark('.') { return .Some(name.to) }
-    let last = next_token(p.text, name.to)?
-    if mark.sign == .Mark('(') && last.sign == .Mark(')') { .Some(last.to) } else { .None }
-}
-
-/// Reads what comes after one side when it isn't a sign like `<`: `IN`, `IS NULL` and so on, or nothing.
-priv fn read_words(mut p: Parser, move left: Operand) -> Cond fails { TextError } {
-    let at = left.at
-    if take_word(mut p, "IN")? { return read_in(mut p, move left)? }
-    if take_word(mut p, "IS")? {
-        let is_not = take_word(mut p, "NOT")?
-        need_word(mut p, "NULL")?
-        let asked: Asked = match move left.what {
-            .Value(term) => .Missing(move term)
-            .Spot(spot) => .Not(Cond { at, what: .Has(move spot) })
-            // Every node has labels, even when that's an empty list, and every link has a kind.
-            .Labels(_) | .Kind => .Known(.Some(false))
-        }
-        return if is_not { Cond { at, what: .Not(Cond { at, what: move asked }) } } else { Cond { at, what: move asked } }
-    }
-    let op: Option<TextOp> = .None
-    if take_word(mut p, "CONTAINS")? { op = .Some(.Contains) } else if is_word(p, "STARTS") || is_word(p, "ENDS") {
-        op = .Some(if is_word(p, "STARTS") { .StartsWith } else { .EndsWith })
-        advance(mut p)?
-        need_word(mut p, "WITH")?
-    }
-    if op is .Some(op) {
-        let .Spot(spot) = move left.what else { fail wrong(p, at, "only a property can be compared like this, like p.name CONTAINS 'a'", .Unsupported) }
-        if spot.name is .None { fail wrong(p, at, id_only(), .Unsupported) }
-        let right = read_operand(mut p)?
-        let .Value(value) = move right.what else { fail wrong(p, right.at, two_things(), .Unsupported) }
-        return Cond { at, what: .Text { spot, op, value } }
-    }
-    match left.what {
-        .Value(Term { what: .Fixed(.Bool(yes)), .. }) => Cond { at, what: .Known(.Some(yes)) }
-        .Value(Term { what: .Null, .. }) => Cond { at, what: .Known(.None) }
-        .Spot(Spot { name: .Some(_), .. }) if p.now.sign is .End | .Mark(')') || is_keyword(p) => fail wrong(p, p.now.from, "expected a comparison, not ${now_shown(p)}. To ask whether something is true, write = true", .Unsupported)
-        _ => fail expected(p, "a comparison, like = or IN")
-    }
-}
-
 priv fn two_things() -> str { "comparing two things with each other isn't supported, so one side has to be a value or a parameter" }
 
 priv fn id_only() -> str { "an id can only be compared with =, <> and IN" }
 
-/// Reads the list after `IN`.
-priv fn read_in(mut p: Parser, move left: Operand) -> Cond fails { TextError } {
+/// The condition that one side is in the list on the other side.
+priv fn among(c: Checker, move left: Operand, move right: Operand) -> Cond fails { TextError } {
     let at = left.at
-    let right = read_operand(mut p)?
     match move left.what {
         .Spot(spot) => {
-            let .Value(value) = move right.what else { fail wrong(p, right.at, two_things(), .Unsupported) }
+            let .Value(value) = move right.what else { fail unsupported_at(c, right.at, two_things()) }
             Cond { at, what: .Among { spot, value } }
         }
         .Value(value) => match move right.what {
             .Spot(spot) => {
-                if spot.name is .None { fail wrong(p, right.at, id_only(), .Unsupported) }
+                if spot.name is .None { fail unsupported_at(c, right.at, id_only()) }
                 Cond { at, what: .Includes { spot, value } }
             }
             .Labels(thing) => Cond { at, what: .Labelled { thing, label: value } }
-            _ => fail wrong(p, right.at, "one side of IN has to be a property, or the labels of a node", .Unsupported)
+            _ => fail unsupported_at(c, right.at, "one side of IN has to be a property, or the labels of a node")
         }
-        .Labels(_) => fail wrong(p, at, "labels can only come after IN, like 'Person' IN labels(p)", .Unsupported)
-        .Kind => fail wrong(p, at, kind_goes_first(), .Unsupported)
+        .Labels(_) => fail unsupported_at(c, at, "labels can only come after IN, like 'Person' IN labels(p)")
+        .Kind => fail unsupported_at(c, at, kind_goes_first())
     }
 }
 
 priv fn kind_goes_first() -> str { "name the kinds of link in the pattern instead, like -[r:knows|likes]->" }
 
 /// The condition for two sides with a sign between them.
-priv fn compare_sides(p: Parser, left: Operand, sign: Sign, right: Operand) -> Cond fails { TextError } {
-    not_a_value(p, left)?
-    not_a_value(p, right)?
+priv fn compare_sides(c: Checker, left: Operand, sign: Sign, right: Operand) -> Cond fails { TextError } {
+    not_a_value(c, left)?
+    not_a_value(c, right)?
     let at = left.at
     let (spot, value, is_flipped) = match (left.what, right.what) {
         (.Spot(spot), .Value(value)) => (spot.clone(), value.clone(), false)
         (.Value(value), .Spot(spot)) => (spot.clone(), value.clone(), true)
-        (.Value(_), _) => fail wrong(p, at, "one side of a comparison has to be a property", .Unsupported)
-        _ => fail wrong(p, right.at, two_things(), .Unsupported)
+        (.Value(_), _) => fail unsupported_at(c, at, "one side of a comparison has to be a property")
+        _ => fail unsupported_at(c, right.at, two_things())
     }
     let op: Op = match sign {
         .Mark('<') => if is_flipped { .More } else { .Less }
@@ -218,166 +148,94 @@ priv fn compare_sides(p: Parser, left: Operand, sign: Sign, right: Operand) -> C
         .AtLeast => if is_flipped { .AtMost } else { .AtLeast }
         _ => .Is
     }
-    if spot.name is .None && !(op is .Is) { fail wrong(p, at, id_only(), .Unsupported) }
-    let c = Cond { at, what: .Compare { spot, op, value } }
-    if sign is .IsNot { Cond { at, what: .Not(move c) } } else { c }
+    if spot.name is .None && !(op is .Is) { fail unsupported_at(c, at, id_only()) }
+    let cond = Cond { at, what: .Compare { spot, op, value } }
+    if sign is .IsNot { Cond { at, what: .Not(move cond) } } else { cond }
 }
 
 /// Fails for a side that is about the labels of a node or the kind of a link.
-priv fn not_a_value(p: Parser, side: Operand) fails { TextError } {
-    if side.what is .Kind { fail wrong(p, side.at, kind_goes_first(), .Unsupported) }
-    if side.what is .Labels(_) { fail wrong(p, side.at, "labels can only be asked about like p:Person or 'Person' IN labels(p)", .Unsupported) }
+priv fn not_a_value(c: Checker, side: Operand) fails { TextError } {
+    if side.what is .Kind { fail unsupported_at(c, side.at, kind_goes_first()) }
+    if side.what is .Labels(_) { fail unsupported_at(c, side.at, "labels can only be asked about like p:Person or 'Person' IN labels(p)") }
 }
 
-priv fn read_operand(mut p: Parser) -> Operand fails { TextError } {
-    let at = p.now.from
-    if is_mark(p, '(') { refuse_brackets(p, false)? }
-    if !is_name(p) || is_word(p, "true") || is_word(p, "false") || is_word(p, "null") || ((is_word(p, "date") || is_word(p, "datetime")) && is_before(p, '(')?) {
-        return Operand { at, what: .Value(need_term(mut p)?) }
+/// One side of a comparison: a value, or something of a node or link.
+priv fn side_from(mut c: Checker, e: u64) -> Operand fails { TextError } {
+    let at = expr_at(c.tree, e)
+    match form_of(c.tree, e) {
+        .Prop { of, name } if thing_in(c.tree, of) is .Some(_) => Operand { at, what: .Spot(spot_from(mut c, of, name)?) }
+        .Call { function: .Id, args, .. } => {
+            let thing = thing_in(c.tree, kid(c.tree, args, 0)) ?? fail unsupported_at(c, at, ends_are_columns())
+            if !(c.things[thing].sort is .Node) { fail no_id(c, args) }
+            Operand { at, what: .Spot(Spot { thing, name: .None }) }
+        }
+        .Call { function: .Labels, args, .. } => Operand { at, what: .Labels(thing_in(c.tree, kid(c.tree, args, 0)) ?? fail unsupported_at(c, at, ends_are_columns())) }
+        .Call { function: .Type, args, .. } if thing_in(c.tree, kid(c.tree, args, 0)) is .Some(_) => Operand { at, what: .Kind }
+        .Call { function: .StartNode | .EndNode, .. } => fail unsupported_at(c, at, ends_are_columns())
+        .Prop { of, .. } if form_of(c.tree, of) is .Call { function: .StartNode | .EndNode, .. } => fail unsupported_at(c, at, ends_are_columns())
+        .Call { function: .Number, .. } => fail unsupported_at(c, at, "number only works after RETURN. To tell links of one kind apart here, ask about their properties")
+        .Thing(i) => fail unsupported_at(c, at, "comparing whole nodes and links isn't supported, so write a property, like ${in_text(c.things[i].name)}.name")
+        _ => Operand { at, what: .Value(term_from(c, e)?) }
     }
-    let what: OperandKind = if is_before(p, '(')? { read_function(mut p)? } else {
-        let thing = need_thing(mut p, "a value or a property")?
-        .Spot(need_spot(mut p, thing)?)
-    }
-    no_math(p)?
-    Operand { at, what }
-}
-
-/// Reads `id(p)`, `labels(p)` or `type(r)`.
-priv fn read_function(mut p: Parser) -> OperandKind fails { TextError } {
-    let at = p.now.from
-    if is_word(p, "startNode") || is_word(p, "endNode") { fail wrong(p, at, ends_are_columns(), .Unsupported) }
-    if ["count", "sum", "avg", "min", "max"].any({ word => is_word(p, word) }) { fail wrong(p, at, "WHERE looks at one row at a time, so it can't use ${now_text(p)}(...)") }
-    if is_word(p, "id") {
-        if is_id_of_end(p)? { fail wrong(p, at, ends_are_columns(), .Unsupported) }
-        return .Spot(Spot { thing: need_node_in(mut p)?, name: .None })
-    }
-    if is_word(p, "labels") { return .Labels(need_node_in(mut p)?) }
-    if is_word(p, "type") {
-        let _ = need_link_in(mut p)?
-        return .Kind
-    }
-    if is_word(p, "number") { fail wrong(p, at, "number only works after RETURN. To tell links of one kind apart here, ask about their properties", .Unsupported) }
-    fail wrong(p, at, unsupported_function(now_text(p)), .Unsupported)
 }
 
 priv fn ends_are_columns() -> str { "startNode and endNode only work after RETURN. Here, ask about the node in the pattern" }
 
-/// Moves past a function that takes one node, and returns which node it is.
-priv fn need_node_in(mut p: Parser) -> u64 fails { TextError } {
-    let function: str = now_text(p).to_owned()
-    advance(mut p)?
-    advance(mut p)?
-    let at = p.now.from
-    let thing = need_thing(mut p)?
-    if !(p.things[thing].sort is .Node) { fail wrong(p, at, if std.text.eq_ignore_ascii_case(function, "id") { "a link has no id" } else { "a link has no labels, but type(${in_text(p.things[thing].name)}) gives its kind" }) }
-    need_mark(mut p, ')', ") after the node")?
-    thing
-}
+@cold
+priv fn no_id(c: Checker, args: Kids) -> TextError { wrong_at(c.tree.text, expr_at(c.tree, kid(c.tree, args, 0)), "a link has no id") }
 
-/// The same for one link.
-priv fn need_link_in(mut p: Parser) -> u64 fails { TextError } {
-    advance(mut p)?
-    advance(mut p)?
-    let at = p.now.from
-    let thing = need_thing(mut p)?
-    if p.things[thing].sort is .Node { fail wrong(p, at, "${quoted(p.things[thing].name)} is a node, and this needs a link") }
-    need_mark(mut p, ')', ") after the link")?
-    thing
-}
-
-priv fn no_math(p: Parser) fails { TextError } {
-    if p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^') { fail wrong(p, p.now.from, "calculating isn't supported", .Unsupported) }
-}
-
-/// Reads `.name` after a node or link.
-priv fn need_spot(mut p: Parser, thing: u64) -> Spot fails { TextError } {
-    let is_link = !(p.things[thing].sort is .Node)
-    if !is_mark(p, '.') { fail wrong(p, p.now.from, "expected a property, like ${in_text(p.things[thing].name)}.name, not ${now_shown(p)}", .Unsupported) }
-    advance(mut p)?
-    let at = p.now.from
-    let name = need_name(mut p, "the name of a property")?
-    if is_mark(p, '.') { fail wrong(p, p.now.from, "a property has nothing inside it to ask for", .Unsupported) }
-    if is_link || name != "id" { return Spot { thing, name: .Some(move name) } }
-    if p.dot_id is .None { p.dot_id = .Some(at) }
+/// A property of a node or link, by the token of its name.
+priv fn spot_from(mut c: Checker, of: u64, name: u64) -> Spot fails { TextError } {
+    let thing = thing_in(c.tree, of) ?? fail unsupported_form(c, of, false)
+    if c.each is .Some((each, walk)) {
+        if thing != each { fail unsupported_at(c, expr_at(c.tree, of), "only ${quoted(c.things[each].name)} can be used inside this all(...)") }
+        thing = walk
+    } else if !(c.things[thing].sort is .Node | .Link) { fail unsupported_form(c, of, false) }
+    let name_here = token_name(c.tree, name)
+    if !(c.things[thing].sort is .Node) || name_here != "id" { return Spot { thing, name: .Some(move name_here) } }
+    note_dot_id(mut c, c.tree.tokens[name].from)
     Spot { thing, name: .None }
 }
 
-/// Reads `p:Person:Admin`.
-priv fn read_labelled(mut p: Parser) -> Cond fails { TextError } {
-    let at = p.now.from
-    let thing = need_thing(mut p)?
-    if !(p.things[thing].sort is .Node) { fail wrong(p, at, "a link has no labels, so ${kind_goes_first()}", .Unsupported) }
-    let all: Vec<Cond> = [Cond { at, what: .Labelled { thing, label: Term { at, what: .Fixed(.Text(label.clone())) } } } for label in read_labels_part(mut p)?]
-    every_one(at, move all)
-}
-
-/// Reads `all(x IN r WHERE ...)`, where `r` is a walk.
-priv fn read_each(mut p: Parser) -> Cond fails { TextError } {
-    let at = p.now.from
-    if p.each is .Some(_) { fail wrong(p, at, "all(...) can't be inside another one", .Unsupported) }
-    advance(mut p)?
-    advance(mut p)?
-    let name = need_name(mut p, "a name for each link")?
-    need_word(mut p, "IN")?
-    let place = p.now.from
-    if !is_name(p) { fail expected(p, "the name of a walk") }
-    let .Some(links) = find_thing(p, name_in(now_text(p))) else { fail unknown_name(p, [], "the name of a walk") }
-    if !(p.things[links].sort is .Walk) { fail wrong(p, place, "${now_shown(p)} isn't a walk of several links, so ask about it directly", .Unsupported) }
-    advance(mut p)?
-    need_word(mut p, "WHERE")?
-    nest(mut p)?
-    p.each = .Some((name, links))
-    let inner = read_cond(mut p)?
-    p.each = .None
-    p.nested -= 1
-    need_mark(mut p, ')', "AND, OR or ) after this condition")?
+/// The condition for `all(x IN r WHERE ...)`, where `r` is a walk.
+priv fn each_from(mut c: Checker, at: u64, i: u64) -> Cond fails { TextError } {
+    if c.each is .Some(_) { fail unsupported_at(c, at, "all(...) can't be inside another one") }
+    let l = c.tree.loops[i]
+    // The only thing here that is a list is a walk.
+    let links = thing_in(c.tree, l.list) ?? fail unsupported_at(c, expr_at(c.tree, l.list), "all(...) only works for the links of a walk")
+    c.each = .Some((l.thing, links))
+    let inner = cond_from(mut c, l.filter)?
+    c.each = .None
     Cond { at, what: .Each { links, inner } }
 }
 
-/// Whether the bracket that comes next starts a pattern, like `(p)-[:knows]->({id: 'ali'})`.
-priv fn is_pattern(p: Parser) -> bool fails { TextError } {
-    let first = next_token(p.text, p.now.to)?
-    if first.sign is .Mark(')' | '{' | ':') { return true }
-    if !(first.sign is .Word | .Name) { return false }
-    let second = next_token(p.text, first.to)?
-    if second.sign is .Mark('{') { return true }
-    second.sign is .Mark(')') && next_token(p.text, second.to)?.sign is .Mark('-' | '<')
-}
-
-/// Reads a pattern that asks whether a node has a link to another one.
-priv fn read_linked(mut p: Parser) -> Cond fails { TextError } {
-    let at = p.now.from
-    let left = read_linked_end(mut p)?
-    let place = p.now.from
-    if !(p.now.sign is .Mark('-' | '<')) { fail expected(p, "a link, like -[:knows]->") }
-    let link = read_link_part(mut p)?
-    let right = read_linked_end(mut p)?
-    if link.kinds.len() != 1 || link.hops is .Some(_) || !link.props.is_empty() || !p.things[link.thing].name.is_empty() || link.way is .Both { fail wrong(p, place, "a link in WHERE needs one kind and a direction and nothing else, like -[:knows]->", .Unsupported) }
-    if p.now.sign is .Mark('-' | '<') { fail wrong(p, p.now.from, "a pattern in WHERE can only have one link", .Unsupported) }
+/// The condition for a pattern that asks whether a node has a link to another one.
+priv fn linked_from(mut c: Checker, path: PathPart) -> Cond fails { TextError } {
+    let (first, second) = (c.tree.nodes[kid(c.tree, path.parts, 0)], c.tree.nodes[kid(c.tree, path.parts, 2)])
+    if first.name is .Some(_) && (first.labels.n > 0 || !is_missing(c.tree, first.props)) { fail unsupported_at(c, path.at, "a pattern here can only have the name of one node and the id of another, like (p)-[:kind]->({id: 'x'})") }
+    let left = linked_end(mut c, first)?
+    let link = c.tree.links[kid(c.tree, path.parts, 1)]
+    let right = linked_end(mut c, second)?
+    if link.kinds.n != 1 || link.hops is .Some(_) || !is_missing(c.tree, link.props) || link.name is .Some(_) || link.way is .Both { fail unsupported_at(c, link.at, "a link in WHERE needs one kind and a direction and nothing else, like -[:knows]->") }
+    if path.parts.n > 3 { fail unsupported_at(c, c.tree.links[kid(c.tree, path.parts, 3)].at, "a pattern in WHERE can only have one link") }
     let (from, to) = if link.way is .Out { (left, right) } else { (right, left) }
     match (move from, move to) {
-        (.Thing(thing), .Id(id)) => Cond { at, what: .Linked { thing, kind: link.kinds[0].clone(), to: id } }
-        _ => fail wrong(p, at, "a pattern in WHERE can only go from a node with a name to one with an id, like (p)-[:kind]->({id: 'x'}). Put anything else after MATCH", .Unsupported)
+        (.Thing(thing), .Id(id)) => Cond { at: path.at, what: .Linked { thing, kind: token_name(c.tree, kid(c.tree, link.kinds, 0)), to: id } }
+        _ => fail unsupported_at(c, path.at, linked_like())
     }
 }
+
+priv fn linked_like() -> str { "a pattern in WHERE can only go from a node with a name to one with an id, like (p)-[:kind]->({id: 'x'}). Put anything else after MATCH" }
 
 priv enum LinkedEnd { Thing(u64), Id(Term) }
 
-priv fn read_linked_end(mut p: Parser) -> LinkedEnd fails { TextError } {
-    need_mark(mut p, '(', "a node, like (p) or ({id: 'x'})")?
-    let end: LinkedEnd = if is_name(p) {
-        let at = p.now.from
-        let thing = need_thing(mut p)?
-        if !(p.things[thing].sort is .Node) { fail wrong(p, at, "${quoted(p.things[thing].name)} is a link, not a node") }
-        .Thing(thing)
-    } else {
-        let at = p.now.from
-        let props = read_props_part(mut p)?
-        if props.len() != 1 || props[0].name != "id" { fail wrong(p, at, "a node in this pattern has to have a name or an id and nothing else, like (p) or ({id: 'x'})", .Unsupported) }
-        if p.dot_id is .None { p.dot_id = .Some(props[0].at) }
-        .Id(props[0].value.clone())
+priv fn linked_end(mut c: Checker, node: NodePart) -> LinkedEnd fails { TextError } {
+    if node.name is .Some(_) && node.labels.n == 0 && is_missing(c.tree, node.props) {
+        if c.each is .Some((each, _)) { fail unsupported_at(c, node.name_at, "only ${quoted(c.things[each].name)} can be used inside this all(...)") }
+        return .Thing(node.thing)
     }
-    need_mark(mut p, ')', ") after the node")?
-    end
+    let props = if node.name is .None && node.labels.n == 0 { props_from(mut c, node.props)? } else { [] }
+    if props.len() != 1 || props[0].name != "id" { fail unsupported_at(c, node.name_at, "a node in this pattern has to have a name or an id and nothing else, like (p) or ({id: 'x'})") }
+    note_dot_id(mut c, props[0].at)
+    .Id(props[0].value.clone())
 }

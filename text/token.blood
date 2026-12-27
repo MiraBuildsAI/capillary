@@ -1,4 +1,4 @@
-/// Cuts a text into words, names, values and signs, one at a time.
+/// Cuts a text into words, names, values and signs.
 namespace capillary
 
 @derive(Copy, Eq)
@@ -7,8 +7,9 @@ priv enum Sign {
     End
     /// A name without quotes, or a word like `MATCH`. Which of them it is depends on where it is.
     Word
-    /// A name between backticks.
+    /// A name between backticks, and one with nothing between them. Only a map can have something with that name.
     Name
+    NoName
     /// A text between quotes.
     Text
     /// A whole number, and one with a point or an exponent.
@@ -24,14 +25,74 @@ priv enum Sign {
     IsNot
     Span
     PlusIs
+    /// Something is wrong here, and [[next_token]] says what.
+    Broken
 }
 
 /// A piece of the text, from byte `from` up to `to`.
 @derive(Copy)
-priv struct Token { priv sign: Sign, priv from: u64, priv to: u64 }
+priv struct Token { priv sign: Sign, priv word: Word = .Other, priv from: u64, priv to: u64 }
+
+/// Cuts the whole text, up to the first piece that is broken. Whoever gets that far says what is wrong with it,
+/// because something before it can be wrong too.
+priv fn tokens_in(text: str) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity(text.len() / 3 + 4)
+    let b: [u8] = text
+    // Where the last piece ends.
+    let from: u64 = 0
+    loop {
+        // Nearly everything in a text is a word or a sign of its own, with a space before it.
+        let at = from
+        while at < b.len && BYTE_KINDS[b[at]] == SPACE { at += 1 }
+        if at < b.len {
+            let kind = BYTE_KINDS[b[at]]
+            if kind == ALONE {
+                out.push(Token { sign: .Mark(b[at]), from: at, to: at + 1 })
+                from = at + 1
+                continue
+            }
+            if kind == LETTER {
+                let to = at + 1
+                while to < b.len && BYTE_KINDS[b[to]] >= DIGIT { to += 1 }
+                if (to == b.len || b[to] < 128) && to - at <= MAX_NAME {
+                    out.push(Token { sign: .Word, word: word_at(b, at, to), from: at, to })
+                    from = to
+                    continue
+                }
+            }
+        }
+        let t = try { next_token(text, from)? } catch { TextError { .. } => Token { sign: .Broken, from, to: from } }
+        out.push(t)
+        if t.sign is .End | .Broken { return out }
+        from = t.to
+    }
+}
+
+/// What a byte is: a space, a sign that no other one can belong to, a digit, or another part of a name. Or it's 0, and needs a
+/// closer look.
+priv const SPACE: u8 = 1
+priv const ALONE: u8 = 2
+priv const DIGIT: u8 = 3
+priv const LETTER: u8 = 4
+
+priv const BYTE_KINDS: [u8; 256] = byte_kinds()
+
+priv fn byte_kinds() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..out.len {
+        let c = i.to_u8()
+        out[i] = match c {
+            ' ' | 9 | 10 | 11 | 12 | 13 => SPACE
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':' | '-' | '*' | ';' | '%' | '^' => ALONE
+            '_' => LETTER
+            _ => if std.text.is_ascii_digit(c) { DIGIT } else if std.text.is_ascii_alnum(c) { LETTER } else { 0 }
+        }
+    }
+    out
+}
 
 @inline
-priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+priv fn is_name_byte(b: u8) -> bool { BYTE_KINDS[b] >= DIGIT }
 
 /// The next piece of the text, after byte `from`. When there's nothing left but space, that's an `End`
 /// right here, so that an error about it doesn't point at an empty line.
@@ -72,10 +133,15 @@ priv fn next_token(text: str, from: u64) -> Token fails { TextError } {
 /// mean the first of those.
 priv fn name_token(text: str, from: u64, start: u64, to: u64) -> Token fails { TextError } {
     // Without backticks there are only letters, digits and _ in it.
+    if start == from && text[from..to] == "``" { return Token { sign: .NoName, from, to } }
     let is_fine = if text.byte(start) == '`' { can_name(name_in(text[start..to])) } else { to > start && to - start <= MAX_NAME }
-    if !is_fine { fail wrong_at(text, from, "a name has to have 1 to $MAX_NAME bytes, and none of them can be zero") }
-    Token { sign: if start > from { .Param } else if text.byte(from) == '`' { .Name } else { .Word }, from, to }
+    if !is_fine { fail wrong_at(text, from, bad_name()) }
+    if start > from { return Token { sign: .Param, from, to } }
+    if text.byte(from) == '`' { Token { sign: .Name, from, to } } else { Token { sign: .Word, word: word_at(text, from, to), from, to } }
 }
+
+@cold
+priv fn bad_name() -> str { "a name has to have 1 to $MAX_NAME bytes, and none of them can be zero" }
 
 /// The name that a token stands for, without its backticks.
 priv fn name_in(token: str) -> str {
@@ -155,8 +221,20 @@ priv fn digits_end(b: [u8], from: u64) -> u64 {
     at
 }
 
+/// `0x1F` is written with 16 digits and `0o17` with 8. How many it is for the number that starts here.
+priv fn base_at(b: [u8], from: u64) -> u64 {
+    if b[from] != '0' || from + 1 >= b.len { return 10 }
+    match b[from + 1] {
+        'x' | 'X' => 16
+        'o' => 8
+        _ => 10
+    }
+}
+
 priv fn number_token(text: str, from: u64) -> Token fails { TextError } {
     let b: [u8] = text
+    let base = base_at(b, from)
+    if base != 10 { return Token { sign: .Whole, from, to: other_digits_end(text, from, base)? } }
     let at = digits_end(b, from)
     let sign: Sign = .Whole
     // `1..3` is about the numbers 1 to 3.
@@ -174,4 +252,18 @@ priv fn number_token(text: str, from: u64) -> Token fails { TextError } {
     }
     if at < b.len && (is_name_byte(b[at]) || b[at] >= 128) && name_end(text, at)? > at { fail wrong_at(text, from, "a number can't have letters in it, and a name can't start with a digit unless it has backticks around it, like `2nd`") }
     Token { sign, from, to: at }
+}
+
+/// Where a number with 16 or 8 digits ends.
+priv fn other_digits_end(text: str, from: u64, base: u64) -> u64 fails { TextError } {
+    let b: [u8] = text
+    let at = from + 2
+    while at < b.len && (is_name_byte(b[at]) || b[at] >= 128) {
+        if !std.text.is_ascii_hexdigit(b[at]) || (base == 8 && b[at] > '7') { break }
+        at += 1
+    }
+    if at == from + 2 || (at < b.len && (is_name_byte(b[at]) || b[at] >= 128)) {
+        fail wrong_at(text, from, if base == 16 { "after 0x, a number can only have the digits 0 to 9 and a to f" } else { "after 0o, a number can only have the digits 0 to 7" })
+    }
+    at
 }

@@ -1,0 +1,335 @@
+/// Checks what comes after `WITH` and `RETURN`: the columns, what the rows are sorted by, and how many there are.
+namespace capillary
+
+/// Checks the columns, and returns their names. After them, only what `WITH` names can be seen.
+priv fn check_give(mut c: Checker, i: u64, is_with: bool) -> Vec<str> fails { TextError } {
+    let give = c.tree.gives[i]
+    let has_star = give.star is .Some(_)
+    let has_sums: bool = false
+    c.no_sums = .Fine
+    for j in 0..give.columns.n {
+        c.has_sum = false
+        let column = kid(c.tree, give.columns, j)
+        let sorts = check_expr(mut c, c.tree.columns[column].expr)?
+        c.tree.columns[column].sorts = sorts
+        c.tree.columns[column].has_sum = c.has_sum
+        has_sums = has_sums || c.has_sum
+    }
+    c.no_sums = .Clause
+    if give.star is .Some(at) && !is_with && c.meanings.find_index({ m => m.scope != 0 && c.open.contains(m.scope) }) is .None { fail refuse(c, at, "there's nothing with a name that * could stand for") }
+    let names = column_names(c, give, is_with)?
+    let hides = !has_star && (give.distinct || has_sums)
+    if has_sums { check_groups(mut c, give)? }
+    if !is_with && give.order.n == 0 && is_missing(c.tree, give.skip) && is_missing(c.tree, give.limit) { return names }
+
+    let before = c.open.pop() ?? 0
+    if !hides { c.open.push(before) }
+    if !has_star { open_scope(mut c) }
+    for j in 0..give.columns.n { name_column(mut c, give, j, names[j], before)? }
+    if hides { c.hidden = .Some((before, if give.distinct { .Distinct } else { .Grouped })) }
+    // `Graph.rows` can sort by a sum that isn't a column. In Cypher, that's only so after RETURN.
+    check_order(mut c, give, give.distinct || has_sums, if is_with { .WithOrder } else if has_sums && !give.distinct { .Fine } else { .Order })?
+    if is_with { need_names(c, give)? }
+    let likes = std.mem.take(mut c.likes)
+    c.no_sums = .Limit
+    for (e, what) in [(give.skip, "SKIP"), (give.limit, "LIMIT")] { check_count(mut c, e, what)? }
+    c.no_sums = .Clause
+    if is_with && !is_missing(c.tree, give.filter) {
+        if hides {
+            c.likes = move likes
+            like_columns(mut c, give, give.filter)
+        }
+        check_filter(mut c, give.filter)?
+        c.likes = Likes {}
+    }
+    c.hidden = .None
+    // From here on, only the columns can be seen.
+    if !hides && !has_star {
+        let columns = c.open.pop() ?? 0
+        let _ = c.open.pop() ?? 0
+        c.open.push(columns)
+    }
+    names
+}
+
+/// What each column is called. Two of them can't have the same name.
+priv fn column_names(c: Checker, give: Give, is_with: bool) -> Vec<str> fails { TextError } {
+    let book = NameBook {}
+    book.list.reserve(give.columns.n)
+    for j in 0..give.columns.n {
+        let column = c.tree.columns[kid(c.tree, give.columns, j)]
+        let place = if column.name is .Some(token) { c.tree.tokens[token].from } else { column.at }
+        let name = if column.name is .Some(token) { token_name(c.tree, token) } else if is_with { name_in(c.tree.text[column.at..column.to]) } else { c.tree.text[column.at..column.to].clone() }
+        if find_name(book, name) is .Some(_) { fail refuse(c, place, "there are two columns called ${quoted(name)}, so give one another name with AS") }
+        if give.star is .Some(_) && find_name(c.tree.names, name) is .Some(old) && meaning_of(c, old) is .Some(_) { fail refuse(c, place, "* stands for ${quoted(name)} too, so give this column another name with AS") }
+        let _ = write_name(mut book, move name)
+    }
+    move book.list
+}
+
+/// After `WITH`, only a node, a link or anything else with a name can do without a new one.
+priv fn need_names(c: Checker, give: Give) fails { TextError } {
+    for j in 0..give.columns.n {
+        let column = c.tree.columns[kid(c.tree, give.columns, j)]
+        if column.name is .None && !(form_of(c.tree, column.expr) is .Thing(_)) { fail refuse(c, column.at, "WITH needs a name for this, so write AS and a name after it") }
+    }
+}
+
+/// Lets the name of a column stand for it. `before` is the scope that ends with these columns.
+priv fn name_column(mut c: Checker, give: Give, j: u64, name: str, before: u64) fails { TextError } {
+    let column = c.tree.columns[kid(c.tree, give.columns, j)]
+    let old = thing_in(c.tree, column.expr)
+    let thing = if old is .Some(i) && column.name is .None { i } else {
+        let sort: Sort = if old is .Some(i) { c.things[i].sort } else { .Value }
+        add_thing(mut c, Thing { name: name.clone(), sort, sorts: column.sorts, origin: .Column(j) })
+    }
+    c.tree.columns[kid(c.tree, give.columns, j)].thing = thing
+    if column.name is .None && old is .None {
+        // `p.name` can be sorted by with its whole text between backticks.
+        if find_name(c.tree.names, name) is .Some(i) && meaning_of(c, i) is .None { give_name(mut c, i, thing) }
+        return
+    }
+    let i = note_name(mut c.tree.names, name)
+    if i == c.meanings.len() { c.meanings.push(Meaning {}) }
+    let meaning = c.meanings[i]
+    if meaning.scope != before && meaning_of(c, i) is .Some(_) {
+        // It's from outside of `EXISTS { ... }`, and stays there.
+        if meaning.thing == thing { return }
+        fail refuse(c, column.at, "${quoted(name)} stands for something else outside of these brackets, so give this column another name")
+    }
+    give_name(mut c, i, thing)
+}
+
+/// Checks what the rows are sorted by. With `is_many`, a row can stand for several.
+priv fn check_order(mut c: Checker, give: Give, is_many: bool, no_sums: NoSums) fails { TextError } {
+    if give.order.n == 0 { return }
+    if is_many { for j in 0..give.order.n {
+        // The name of a column needs no closer look.
+        let key = c.tree.columns[kid(c.tree, give.order, j)].expr
+        if form_of(c.tree, key) is .Name(name) && meaning_of(c, name) is .Some(_) { continue }
+        like_columns(mut c, give, c.tree.columns[kid(c.tree, give.order, give.order.n - 1)].expr)
+        break
+    } }
+    c.no_sums = no_sums
+    for j in 0..give.order.n {
+        let key = c.tree.columns[kid(c.tree, give.order, j)]
+        c.sorting = .Some(key.at)
+        let _ = check_expr(mut c, key.expr)?
+    }
+    c.sorting = .None
+}
+
+/// Checks the number after `SKIP` or `LIMIT`. It has to be the same for all rows.
+priv fn check_count(mut c: Checker, e: u64, what: str) fails { TextError } {
+    if is_missing(c.tree, e) { return }
+    let sorts = check_expr(mut c, e)?
+    if can_be(sorts, IS_INT) && !(form_of(c.tree, e) is .Null) && !(form_of(c.tree, e) is .Int(n) && n < 0) { return }
+    fail refuse(c, expr_at(c.tree, e), "$what needs a whole number that isn't below zero")
+}
+
+/// Finds out what each column says. Everything up to the expression `last` can then say the same, also when the parts of the
+/// columns can't be seen anymore.
+priv fn like_columns(mut c: Checker, give: Give, last: u64) {
+    if c.likes.columns.is_empty() && give.columns.n > 0 {
+        c.likes.first = give.first
+        print_up_to(mut c, c.tree.columns[kid(c.tree, give.columns, give.columns.n - 1)].expr)
+        for j in 0..give.columns.n {
+            let column = c.tree.columns[kid(c.tree, give.columns, j)]
+            c.likes.columns.push((c.likes.prints[column.expr - give.first], column.thing))
+        }
+        c.likes.columns.sort_by_key { column => column.0 }
+    }
+    print_up_to(mut c, last)
+}
+
+/// The column that says the same as this expression, while something to sort by is checked.
+priv fn column_like(c: Checker, e: u64) -> Option<u64> {
+    let print = c.likes.prints[e - c.likes.first]
+    let i = c.likes.columns.view_of().partition_point({ column => column.0 < print })
+    if i < c.likes.columns.len() && c.likes.columns[i].0 == print { .Some(c.likes.columns[i].1) } else { .None }
+}
+
+/// Gives every expression up to this one its number. The parts of each come before it.
+@overflow(wrap)
+priv fn print_up_to(mut c: Checker, last: u64) {
+    let parts: Vec<u64> = []
+    for e in c.likes.first + c.likes.prints.len()..last + 1 {
+        if print_like(c, e) is .Some(print) {
+            c.likes.prints.push(print)
+            continue
+        }
+        parts.clear()
+        add_inner(c.tree, e, mut parts)
+        let print = own_print(c, e)
+        for part in parts { print = mixed(print, c.likes.prints[part - c.likes.first]) }
+        c.likes.prints.push(print)
+    }
+}
+
+/// The number for what can be written in two ways: `p.id` is `id(p)`, and `count(p)` is `count(*)` when there's always a `p`.
+priv fn print_like(c: Checker, e: u64) -> Option<u64> {
+    match form_of(c.tree, e) {
+        .Prop { of, name } if is_a_node(c, of) && is_called(c.tree, name, "id") => .Some(print_of_id(c, of))
+        .Call { function: .Count, args, distinct } => {
+            // Counting nodes is the same as counting their ids.
+            let arg = kid(c.tree, args, 0)
+            let of = match form_of(c.tree, arg) {
+                .Call { function: .Id, args: inner, .. } => kid(c.tree, inner, 0)
+                .Prop { of, name } if is_a_node(c, of) && is_called(c.tree, name, "id") => of
+                _ => arg
+            }
+            let thing = thing_known(c, of) ?? return .None
+            if distinct { return if is_a_node(c, of) { .Some(mixed(own_print(c, e), print_of_id(c, of))) } else { .None } }
+            if c.things[thing].sorts.can & IS_NULL != 0 { .None } else { .Some(PRINT_OF_ALL) }
+        }
+        _ => .None
+    }
+}
+
+/// The number for `count(*)`.
+priv const PRINT_OF_ALL: u64 = 29
+
+/// The number for the id of what this expression says.
+priv fn print_of_id(c: Checker, e: u64) -> u64 { mixed(mixed(mixed(31, print_of(word_text(.Id))), 1), c.likes.prints[e - c.likes.first]) }
+
+priv fn is_a_node(c: Checker, e: u64) -> bool {
+    if thing_known(c, e) is .Some(i) { return c.things[i].sort is .Node }
+    form_of(c.tree, e) is .Call { function: .StartNode | .EndNode, .. }
+}
+
+/// What this name stands for, also when the columns hide it.
+priv fn thing_known(c: Checker, e: u64) -> Option<u64> {
+    match form_of(c.tree, e) {
+        .Thing(i) => .Some(i)
+        .Name(name) => if meaning_of(c, name) is .Some(_) || (c.hidden is .Some((scope, _)) && c.meanings[name].scope == scope) { .Some(c.meanings[name].thing) } else { .None }
+        _ => .None
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn mixed(a: u64, b: u64) -> u64 {
+    let x = (a ^ b.rotate_left(29)) * 0x9E3779B97F4A7C15
+    x ^ (x >> 32)
+}
+
+priv fn print_of_name(t: Tree, token: u64) -> u64 {
+    let what = t.tokens[token]
+    if what.sign is .Word { print_of(t.text[what.from..what.to]) } else { print_of(token_name(t, token)) }
+}
+
+priv fn print_of(text: [u8]) -> u64 {
+    let out: u64 = 7
+    for b in text { out = mixed(out, b.to_u64()) }
+    out
+}
+
+/// The number for an expression without its parts. For what is too hard to compare, it's one of its own.
+priv fn own_print(c: Checker, e: u64) -> u64 {
+    match form_of(c.tree, e) {
+        .Missing => 1
+        .Null => 2
+        .Bool(yes) => if yes { 3 } else { 4 }
+        .Int(n) => mixed(if n < 0 { 5 } else { 34 }, n.unsigned_abs())
+        .Float(x) => mixed(6, x.to_bits())
+        .Text(token) => mixed(7, print_of(c.tree.text[c.tree.tokens[token].from + 1..c.tree.tokens[token].to - 1]))
+        .Param(i) => mixed(8, i)
+        .Name(_) | .Thing(_) => if thing_known(c, e) is .Some(thing) { mixed(9, thing) } else { mixed(10, e) }
+        .List(all) => mixed(11, all.n)
+        .Map(entries) => print_entries(c.tree, entries, 12)
+        .MapOf { entries, .. } => print_entries(c.tree, entries, 13)
+        .Prop { name, .. } => mixed(14, print_of_name(c.tree, name))
+        .Item { .. } => 15
+        .Stretch { .. } => 16
+        .Labelled { labels, .. } => {
+            let out: u64 = 17
+            for i in 0..labels.n { out = mixed(out, print_of_name(c.tree, kid(c.tree, labels, i))) }
+            out
+        }
+        .Or(_) => 18
+        .And(_) => 19
+        .Xor(_) => 20
+        .Not(_) => 21
+        .Truth(_) => 22
+        .Compare(parts) | .Math(parts) => {
+            let out: u64 = 23
+            for i in 0..parts.n { out = mixed(out, print_of_sign(c.tree.chained[kid(c.tree, parts, i)].sign)) }
+            out
+        }
+        .Minus(_) => 24
+        .Plus(_) => 25
+        .In { .. } => 26
+        .Match { op, .. } => mixed(27, print_of(words_of(op)))
+        .IsNull(_) => 28
+        .CountAll => PRINT_OF_ALL
+        .Call { function, args, distinct } => mixed(mixed(if distinct { 30 } else { 31 }, print_of(word_text(function))), args.n)
+        .Case(all) => mixed(32, all.n)
+        _ => mixed(33, e)
+    }
+}
+
+priv fn print_of_sign(sign: Sign) -> u64 {
+    match sign {
+        .Mark(c) => c.to_u64()
+        .AtMost => 256
+        .AtLeast => 257
+        .IsNot => 258
+        _ => 259
+    }
+}
+
+priv fn print_entries(t: Tree, entries: Kids, kind: u64) -> u64 {
+    let out = kind
+    for i in 0..entries.n {
+        let entry = t.entries[kid(t, entries, i)]
+        out = mixed(out, if entry.how is .All { 1 } else { print_of_name(t, entry.name) })
+    }
+    out
+}
+
+/// In a column that adds up many rows, everything else has to be the same in all of those rows. So it has to be a column
+/// of its own.
+priv fn check_groups(mut c: Checker, give: Give) fails { TextError } {
+    let is_plain = true
+    for j in 0..give.columns.n {
+        let column = c.tree.columns[kid(c.tree, give.columns, j)]
+        if column.has_sum && !is_sum_alone(c.tree, column.expr) { is_plain = false }
+    }
+    if is_plain { return }
+    let columns: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.columns, j)] for j in 0..give.columns.n]
+    c.likes = Likes { first: give.first }
+    print_up_to(mut c, columns[columns.len() - 1].expr)
+    let keys: Vec<u64> = []
+    for column in columns { if !column.has_sum { keys.push(c.likes.prints[column.expr - c.likes.first]) } }
+    keys.sort()
+    for column in columns { if column.has_sum { refuse_loose(c, keys, column.expr)? } }
+    c.likes = Likes {}
+}
+
+/// Whether nothing is around the function that adds up many rows, as in most columns.
+priv fn is_sum_alone(t: Tree, e: u64) -> bool {
+    match form_of(t, e) {
+        .CountAll => true
+        .Call { function, .. } => is_sum(function)
+        _ => false
+    }
+}
+
+priv fn refuse_loose(c: Checker, keys: Vec<u64>, e: u64) fails { TextError } {
+    match form_of(c.tree, e) {
+        .CountAll => return
+        .Call { function, .. } if is_sum(function) => return
+        .Thing(i) => if c.things[i].origin is .Item || is_key(c, keys, e) { return }
+        .Prop { of, .. } if form_of(c.tree, of) is .Thing(_) => return if !is_key(c, keys, e) { refuse_loose(c, keys, of)? }
+        _ => {
+            let parts: Vec<u64> = []
+            add_inner(c.tree, e, mut parts)
+            for part in parts { refuse_loose(c, keys, part)? }
+            return
+        }
+    }
+    fail refuse(c, expr_at(c.tree, e), "this can be different in each of the rows that are added up here, so make it a column of its own too")
+}
+
+/// Whether one of the columns that don't add up anything is the same as this.
+priv fn is_key(c: Checker, keys: Vec<u64>, e: u64) -> bool { (try keys.binary_search(c.likes.prints[e - c.likes.first])).is_ok() }

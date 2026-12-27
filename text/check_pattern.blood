@@ -1,0 +1,128 @@
+/// Checks nodes and links that are drawn in a text: what their names stand for, and what can be asked or made there.
+namespace capillary
+
+/// Finds out what every name in a pattern stands for that is looked for.
+priv fn meet_path(mut c: Checker, i: u64) fails { TextError } {
+    let path = c.tree.paths[i]
+    if path.name is .Some(name) { c.tree.paths[i].thing = name_path(mut c, name, path)? }
+    for j in 0..path.parts.n {
+        let part = kid(c.tree, path.parts, j)
+        if j % 2 == 0 { meet_node(mut c, part)? } else { meet_link(mut c, part)? }
+    }
+}
+
+/// Lets a name stand for a whole pattern.
+priv fn name_path(mut c: Checker, name: u64, path: PathPart) -> u64 fails { TextError } {
+    if meaning_of(c, name) is .Some(_) { fail refuse(c, path.at, "${quoted(c.tree.names.list[name])} is already used, and a pattern needs a name of its own") }
+    let sorts = if path.how is .AllShortest { Sorts { can: IS_LIST, holds: IS_PATH } } else { Sorts { can: IS_PATH | IS_NULL } }
+    let thing = add_thing(mut c, Thing { name: c.tree.names.list[name].clone(), sort: .Value, sorts, round: c.rounds })
+    give_name(mut c, name, thing)
+    thing
+}
+
+priv fn meet_node(mut c: Checker, i: u64) fails { TextError } {
+    let node = c.tree.nodes[i]
+    if node.name is .Some(name) && meaning_of(c, name) is .Some(thing) {
+        need_sort(c, thing, IS_NODE, node.name_at, "a node")?
+        c.tree.nodes[i].thing = thing
+        c.tree.nodes[i].is_new = false
+        return
+    }
+    c.tree.nodes[i].thing = add_drawn(mut c, node.name, .Node, node.at)
+}
+
+/// Fails when a name that is used again stands for something else.
+priv fn need_sort(c: Checker, thing: u64, wanted: u32, at: u64, what: str) fails { TextError } {
+    let t: view Thing = c.things[thing]
+    if t.sorts.can & wanted != 0 || t.sorts.can == IS_NULL { return }
+    fail refuse(c, at, "${quoted(t.name)} is ${sorts_text(t.sorts)}, not $what")
+}
+
+priv fn meet_link(mut c: Checker, i: u64) fails { TextError } {
+    let link = c.tree.links[i]
+    if link.name is .Some(name) && meaning_of(c, name) is .Some(thing) {
+        let is_walk = link.hops is .Some(_)
+        if !can_be(c.things[thing].sorts, if is_walk { IS_LIST } else { IS_LINK }) { fail refuse(c, link.name_at, "${quoted(c.tree.names.list[name])} is ${sorts_text(c.things[thing].sorts)}, so this ${if is_walk { "walk" } else { "link" }} needs another name") }
+        // One pattern goes along each link only once, so the same name can't be there twice.
+        if c.things[thing].round == c.rounds { fail refuse(c, link.name_at, "${quoted(c.tree.names.list[name])} is already used, and each link needs a name of its own") }
+        c.tree.links[i].thing = thing
+        c.tree.links[i].is_new = false
+        return
+    }
+    c.tree.links[i].thing = add_drawn(mut c, link.name, if link.hops is .Some(_) { .Walk } else { .Link }, link.at)
+}
+
+/// Checks the properties in a pattern that is looked for.
+priv fn check_path_props(mut c: Checker, path: PathPart) fails { TextError } {
+    for j in 0..path.parts.n {
+        let part = kid(c.tree, path.parts, j)
+        let props = if j % 2 == 0 { c.tree.nodes[part].props } else { c.tree.links[part].props }
+        if form_of(c.tree, props) is .Param(_) { fail refuse(c, expr_at(c.tree, props), whole_props()) }
+        check_props_part(mut c, props)?
+    }
+}
+
+priv fn whole_props() -> str { "a parameter can't stand for all properties, so write each one, like {name: $$name}" }
+
+/// Checks each value, and that no property is there twice.
+priv fn check_props_part(mut c: Checker, props: u64) fails { TextError } {
+    let .Map(entries) = form_of(c.tree, props) else { return }
+    if entries.n > MAX_LISTED { fail refuse(c, c.tree.entries[kid(c.tree, entries, MAX_LISTED)].at, "a node or link can't have more than $MAX_LISTED properties in a text", .TooBig) }
+    let names: Vec<str> = []
+    for i in 0..entries.n {
+        let entry = c.tree.entries[kid(c.tree, entries, i)]
+        let name = token_name(c.tree, entry.name)
+        if name.is_empty() { fail refuse(c, entry.at, bad_name()) }
+        if entries.n > 1 {
+            if names.contains(name) { fail refuse(c, entry.at, "the property ${quoted(name)} is here twice") }
+            names.push(name)
+        }
+        let _ = look_value(mut c, entry.value)?
+    }
+}
+
+/// Checks a pattern that asks something about nodes and links from before, so it can't have new names.
+priv fn check_known_path(mut c: Checker, path: PathPart) fails { TextError } {
+    c.rounds += 1
+    for j in 0..path.parts.n {
+        let part = kid(c.tree, path.parts, j)
+        let (name, at) = if j % 2 == 0 { (c.tree.nodes[part].name, c.tree.nodes[part].name_at) } else { (c.tree.links[part].name, c.tree.links[part].name_at) }
+        if name is .Some(n) && meaning_of(c, n) is .None { fail unknown_name(c, n, at) }
+        if j % 2 == 0 { meet_node(mut c, part)? } else { meet_link(mut c, part)? }
+    }
+    check_path_props(mut c, path)?
+}
+
+/// Checks a pattern after `CREATE` or `MERGE`. New links need one kind, and more besides.
+priv fn check_made_path(mut c: Checker, i: u64, what: str) fails { TextError } {
+    let path = c.tree.paths[i]
+    if !(path.how is .Every) { fail refuse(c, path.at, "$what can't make the shortest way, so draw what to make") }
+    for j in 0..path.parts.n {
+        let part = kid(c.tree, path.parts, j)
+        if j % 2 == 0 { check_made_node(mut c, part, path.parts.n == 1, what)? } else { check_made_link(mut c, part, what)? }
+    }
+    if path.name is .Some(name) { c.tree.paths[i].thing = name_path(mut c, name, path)? }
+}
+
+priv fn check_made_node(mut c: Checker, i: u64, is_alone: bool, what: str) fails { TextError } {
+    let node = c.tree.nodes[i]
+    if what == "MERGE" && form_of(c.tree, node.props) is .Param(_) { fail refuse(c, expr_at(c.tree, node.props), whole_props()) }
+    if node.name is .Some(name) && meaning_of(c, name) is .Some(thing) {
+        let t: view Thing = c.things[thing]
+        need_sort(c, thing, IS_NODE, node.name_at, "a node")?
+        if node.labels.n > 0 || !is_missing(c.tree, node.props) { fail refuse(c, node.name_at, "${quoted(t.name)} is there already, so write just (${in_text(t.name)}) here. SET can change it") }
+        if is_alone { fail refuse(c, node.at, "${quoted(t.name)} is there already, so there's nothing to make") }
+    } else { check_props_part(mut c, node.props)? }
+    meet_node(mut c, i)?
+}
+
+priv fn check_made_link(mut c: Checker, i: u64, what: str) fails { TextError } {
+    let link = c.tree.links[i]
+    if what == "MERGE" && form_of(c.tree, link.props) is .Param(_) { fail refuse(c, expr_at(c.tree, link.props), whole_props()) }
+    if link.name is .Some(name) && meaning_of(c, name) is .Some(_) { fail refuse(c, link.name_at, "${quoted(c.tree.names.list[name])} is already used, and each link needs a name of its own") }
+    if link.hops is .Some(_) { fail refuse(c, link.at, "$what can't make a walk, so write each link") }
+    if link.kinds.n != 1 { fail refuse(c, link.at, "$what needs one kind for a new link, like -[:knows]->") }
+    if link.way is .Both && what != "MERGE" { fail refuse(c, link.at, "$what needs a direction for a new link, like -[:knows]->") }
+    check_props_part(mut c, link.props)?
+    meet_link(mut c, i)?
+}

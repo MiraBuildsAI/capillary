@@ -1,0 +1,105 @@
+/// The functions of Cypher: how many values each of them takes, what those have to be, and what comes out.
+/// It's another question which of them capillary has.
+namespace capillary
+
+@derive(Copy)
+priv struct Signature {
+    /// The fewest and the most values that it takes.
+    priv least: u64
+    priv most: u64
+    /// What the first value can be, and what the others can.
+    priv takes: u32 = ANYTHING
+    priv more: u32 = ANYTHING
+    priv gives: Gives
+}
+
+/// What comes out of a function. It can depend on what goes in.
+@derive(Copy)
+priv enum Gives {
+    Just(u32)
+    /// A list of these.
+    ListOf(u32)
+    /// The same as the first value, or as an item of it, or a list of such values.
+    Same
+    Item
+    ListOfSame
+    /// Any of the values.
+    OneOf
+}
+
+/// Functions that turn the values of many rows into one.
+priv fn is_sum(function: Word) -> bool { function is .Count | .Sum | .Avg | .Min | .Max | .Collect | .PercentileCont | .PercentileDisc | .StDev | .StDevP }
+
+/// What a function takes and gives, or `.None` when it needs more than values, like `all(x IN list WHERE ...)`.
+priv fn signature_of(function: Word) -> Option<Signature> {
+    .Some(match function {
+        .Count => Signature { least: 1, most: 1, gives: .Just(IS_INT) }
+        .Sum => Signature { least: 1, most: 1, takes: IS_NUMBER | IS_TIME, gives: .Same }
+        .Avg => Signature { least: 1, most: 1, takes: IS_NUMBER | IS_TIME, gives: .Just(IS_FLOAT | IS_TIME | IS_NULL) }
+        .Min | .Max => Signature { least: 1, most: 1, gives: .Same }
+        .Collect => Signature { least: 1, most: 1, gives: .ListOfSame }
+        .PercentileCont => Signature { least: 2, most: 2, takes: IS_NUMBER, more: IS_NUMBER, gives: .Just(IS_FLOAT | IS_NULL) }
+        .PercentileDisc => Signature { least: 2, most: 2, takes: IS_NUMBER, more: IS_NUMBER, gives: .Same }
+        .StDev | .StDevP => Signature { least: 1, most: 1, takes: IS_NUMBER, gives: .Just(IS_FLOAT) }
+        .Id | .ElementId => Signature { least: 1, most: 1, takes: IS_NODE | IS_LINK, gives: .Just(IS_TEXT) }
+        .Number => Signature { least: 1, most: 1, takes: IS_LINK, gives: .Just(IS_INT) }
+        .Labels => Signature { least: 1, most: 1, takes: IS_NODE, gives: .ListOf(IS_TEXT) }
+        .Type => Signature { least: 1, most: 1, takes: IS_LINK, gives: .Just(IS_TEXT) }
+        .StartNode | .EndNode => Signature { least: 1, most: 1, takes: IS_LINK, gives: .Just(IS_NODE) }
+        .Properties => Signature { least: 1, most: 1, takes: IS_NODE | IS_LINK | IS_MAP, gives: .Just(IS_MAP) }
+        .Keys => Signature { least: 1, most: 1, takes: IS_NODE | IS_LINK | IS_MAP, gives: .ListOf(IS_TEXT) }
+        .Nodes => Signature { least: 1, most: 1, takes: IS_PATH, gives: .ListOf(IS_NODE) }
+        .Relationships => Signature { least: 1, most: 1, takes: IS_PATH, gives: .ListOf(IS_LINK) }
+        .Length => Signature { least: 1, most: 1, takes: IS_PATH, gives: .Just(IS_INT) }
+        .Date | .Datetime | .Localdatetime | .Time | .Localtime => Signature { least: 0, most: 1, takes: IS_TEXT | IS_MAP | IS_TIME, gives: .Just(IS_TIME) }
+        .Duration => Signature { least: 1, most: 1, takes: IS_TEXT | IS_MAP | IS_TIME, gives: .Just(IS_TIME) }
+        .Timestamp => Signature { least: 0, most: 0, gives: .Just(IS_INT) }
+        .Size => Signature { least: 1, most: 1, takes: IS_TEXT | IS_LIST, gives: .Just(IS_INT) }
+        .IsEmpty => Signature { least: 1, most: 1, takes: IS_TEXT | IS_LIST | IS_MAP, gives: .Just(IS_BOOL) }
+        .Head | .Last => Signature { least: 1, most: 1, takes: IS_LIST, gives: .Item }
+        .Tail => Signature { least: 1, most: 1, takes: IS_LIST, gives: .Same }
+        .Reverse => Signature { least: 1, most: 1, takes: IS_TEXT | IS_LIST, gives: .Same }
+        .Range => Signature { least: 2, most: 3, gives: .ListOf(IS_INT) }
+        .Coalesce => Signature { least: 1, most: std.u64.MAX, gives: .OneOf }
+        .ToBoolean => Signature { least: 1, most: 1, gives: .Just(IS_BOOL) }
+        .ToInteger => Signature { least: 1, most: 1, gives: .Just(IS_INT) }
+        .ToFloat => Signature { least: 1, most: 1, gives: .Just(IS_FLOAT) }
+        .ToString => Signature { least: 1, most: 1, gives: .Just(IS_TEXT) }
+        .RandomUUID => Signature { least: 0, most: 0, gives: .Just(IS_TEXT) }
+        .ToLower | .ToUpper | .Trim | .LTrim | .RTrim => Signature { least: 1, most: 1, takes: IS_TEXT, gives: .Just(IS_TEXT) }
+        .Replace => Signature { least: 3, most: 3, takes: IS_TEXT, more: IS_TEXT, gives: .Just(IS_TEXT) }
+        .Split => Signature { least: 2, most: 2, takes: IS_TEXT, more: IS_TEXT | IS_LIST, gives: .ListOf(IS_TEXT) }
+        .Substring => Signature { least: 2, most: 3, takes: IS_TEXT, more: IS_INT, gives: .Just(IS_TEXT) }
+        .Left | .Right => Signature { least: 2, most: 2, takes: IS_TEXT, more: IS_INT, gives: .Just(IS_TEXT) }
+        .Abs => Signature { least: 1, most: 1, takes: IS_NUMBER | IS_TIME, gives: .Same }
+        .Sign => Signature { least: 1, most: 1, takes: IS_NUMBER, gives: .Just(IS_INT) }
+        .Round => Signature { least: 1, most: 3, takes: IS_NUMBER, more: IS_INT | IS_TEXT, gives: .Just(IS_FLOAT) }
+        .Rand | .E | .Pi => Signature { least: 0, most: 0, gives: .Just(IS_FLOAT) }
+        .Atan2 => Signature { least: 2, most: 2, takes: IS_NUMBER, more: IS_NUMBER, gives: .Just(IS_FLOAT) }
+        .Ceil | .Floor | .Sqrt | .Exp | .Log | .Log10 | .Sin | .Cos | .Tan | .Cot | .Asin | .Acos | .Atan | .Degrees | .Radians | .Haversin => Signature { least: 1, most: 1, takes: IS_NUMBER, gives: .Just(IS_FLOAT) }
+        _ => return .None
+    })
+}
+
+/// Functions from a group of them, which have a point in their name.
+priv const OTHER_FUNCTIONS: [str; 30] = [
+    "date.truncate", "date.transaction", "date.statement", "date.realtime", "datetime.truncate", "datetime.transaction", "datetime.statement", "datetime.realtime", "datetime.fromepoch", "datetime.fromepochmillis"
+    "localdatetime.truncate", "localdatetime.transaction", "localdatetime.statement", "localdatetime.realtime", "time.truncate", "time.transaction", "time.statement", "time.realtime"
+    "localtime.truncate", "localtime.transaction", "localtime.statement", "localtime.realtime", "duration.between", "duration.inmonths", "duration.indays", "duration.inseconds"
+    "point.distance", "point.withinbbox", "graph.names", "graph.propertiesbyname"
+]
+
+priv fn is_other_function(name: str) -> bool { OTHER_FUNCTIONS.any({ other => std.text.eq_ignore_ascii_case(name, other) }) }
+
+/// The error for a function that this library doesn't know. It can still be one of another database.
+@cold
+priv fn no_function(p: Parser, at: u64, name: str) -> TextError {
+    if ELSEWHERE.any({ other => std.text.eq_ignore_ascii_case(name, other) }) || std.text.ascii_lower_str(name).starts_with("apoc.") { return wrong(p, at, "the function ${quoted(name)} isn't supported", .Unsupported) }
+    wrong(p, at, "there's no function called ${quoted(name)}${meant(name, [row.text.clone() for row in WORD_ROWS[KEYWORDS..]])}")
+}
+
+/// Functions that some other databases have, but not all of Cypher.
+priv const ELSEWHERE: [str; 21] = [
+    "point", "distance", "upper", "lower", "char_length", "character_length", "normalize", "isNaN", "nullIf", "valueType", "linenumber", "file"
+    "toBooleanOrNull", "toIntegerOrNull", "toFloatOrNull", "toStringOrNull", "toBooleanList", "toIntegerList", "toFloatList", "toStringList", "vector.similarity.cosine"
+]

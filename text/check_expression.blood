@@ -1,0 +1,406 @@
+/// Checks the names in an expression, and that each part of it can be what it has to be.
+namespace capillary
+
+/// Checks an expression, and says what it can be. Names turn into what they stand for.
+priv fn check_expr(mut c: Checker, e: u64) -> Sorts fails { TextError } {
+    // What is added up comes from the rows before the columns.
+    if !c.likes.columns.is_empty() && !(c.no_sums is .Sum) && column_like(c, e) is .Some(thing) {
+        c.tree.exprs[e].form = .Thing(thing)
+        return c.things[thing].sorts
+    }
+    let at = expr_at(c.tree, e)
+    match form_of(c.tree, e) {
+        .Missing | .Param(_) => Sorts { can: ANYTHING }
+        .Null => Sorts { can: IS_NULL }
+        .Bool(_) => Sorts { can: IS_BOOL }
+        .Int(_) => Sorts { can: IS_INT }
+        .Float(_) => Sorts { can: IS_FLOAT }
+        .Text(_) => Sorts { can: IS_TEXT }
+        .Name(name) => look_name(mut c, e, name)?
+        .Thing(i) => c.things[i].sorts
+        .List(items) => {
+            let holds: u32 = 0
+            for i in 0..items.n { holds |= check_expr(mut c, kid(c.tree, items, i))?.can }
+            Sorts { can: IS_LIST, holds }
+        }
+        .Map(entries) => {
+            look_entries(mut c, entries)?
+            Sorts { can: IS_MAP }
+        }
+        .Prop { of, .. } => look_prop(mut c, of)?
+        .Item { of, key } => look_item(mut c, of, key)?
+        .Stretch { of, from, to } => {
+            let list = need(mut c, of, IS_LIST | IS_TEXT, "only a list has a part like [1..3]")?
+            for end in [from, to] { need(mut c, end, IS_INT, "a place in a list has to be a whole number")? }
+            list
+        }
+        .Labelled { of, .. } => {
+            need(mut c, of, IS_NODE | IS_LINK, "only a node can have a label")?
+            Sorts { can: IS_BOOL | IS_NULL }
+        }
+        .MapOf { of, entries } => {
+            need(mut c, of, IS_NODE | IS_LINK | IS_MAP, "only a node, a link or a map has properties")?
+            look_entries(mut c, entries)?
+            Sorts { can: IS_MAP | IS_NULL }
+        }
+        .Or(all) | .And(all) | .Xor(all) => {
+            for i in 0..all.n { need_condition(mut c, kid(c.tree, all, i))? }
+            Sorts { can: IS_BOOL | IS_NULL }
+        }
+        .Not(inner) | .Truth(inner) => {
+            need_condition(mut c, inner)?
+            Sorts { can: IS_BOOL | IS_NULL }
+        }
+        .Compare(parts) => {
+            for i in 0..parts.n { let _ = check_expr(mut c, c.tree.chained[kid(c.tree, parts, i)].expr)? }
+            Sorts { can: IS_BOOL | IS_NULL }
+        }
+        .Math(parts) => look_math(mut c, parts)?
+        .Minus(inner) | .Plus(inner) => need(mut c, inner, IS_NUMBER | IS_TIME, "only a number can have a sign")?
+        .In { item, list } => {
+            let _ = check_expr(mut c, item)?
+            need(mut c, list, IS_LIST, "IN needs a list")?
+            Sorts { can: IS_BOOL | IS_NULL }
+        }
+        .Match { whole, part, .. } => {
+            let _ = check_expr(mut c, whole)?
+            let _ = check_expr(mut c, part)?
+            Sorts { can: IS_BOOL | IS_NULL }
+        }
+        .IsNull(inner) => {
+            let _ = check_expr(mut c, inner)?
+            Sorts { can: IS_BOOL }
+        }
+        .CountAll => {
+            note_sum(mut c, at, .Count)?
+            Sorts { can: IS_INT }
+        }
+        .Call { function, args, distinct } => look_call(mut c, at, function, args, distinct)?
+        .CallOther { args, .. } => {
+            for i in 0..args.n { let _ = check_expr(mut c, kid(c.tree, args, i))? }
+            Sorts { can: IS_TIME | IS_NULL }
+        }
+        .Case(parts) => look_case(mut c, parts)?
+        .Each(_, i) => {
+            look_items(mut c, i)?
+            Sorts { can: IS_BOOL | IS_NULL }
+        }
+        .ListOf(i) | .Reduce(i) => look_items(mut c, i)?
+        .PathsOf(i) => look_ways(mut c, i)?
+        .Path(i) => {
+            let path = c.tree.paths[i]
+            if path.how is .Every { fail refuse(c, at, "a pattern can only be a condition here, like after WHERE, or be between the brackets of EXISTS { }") }
+            check_known_path(mut c, path)?
+            if path.how is .Shortest { Sorts { can: IS_PATH | IS_NULL } } else { Sorts { can: IS_LIST, holds: IS_PATH } }
+        }
+        .Ask { how, clauses } => {
+            check_inside(mut c, clauses)?
+            Sorts { can: if how is .Count { IS_INT } else { IS_BOOL } }
+        }
+    }
+}
+
+/// Checks an expression that has to be one of these. `why` says what for.
+priv fn need(mut c: Checker, e: u64, wanted: u32, why: str) -> Sorts fails { TextError } {
+    let sorts = check_expr(mut c, e)?
+    if !can_be(sorts, wanted) { fail misfit(c, e, sorts, why) }
+    sorts
+}
+
+/// The error for an expression that can't be what it has to be.
+@cold
+priv fn misfit(c: Checker, e: u64, sorts: Sorts, why: str) -> TextError {
+    if walk_in(c, e) is .Some(name) { return refuse(c, expr_at(c.tree, e), walk_text(name)) }
+    refuse(c, expr_at(c.tree, e), "$why, and this is ${sorts_text(sorts)}")
+}
+
+/// The name of the walk that this stands for, if it does.
+priv fn walk_in(c: Checker, e: u64) -> Option<str> {
+    let i = thing_in(c.tree, e) ?? return .None
+    if c.things[i].sort is .Walk { .Some(c.things[i].name.clone()) } else { .None }
+}
+
+@cold
+priv fn walk_text(name: str) -> str { "${quoted(name)} stands for several links, so it can't be used here. WHERE can ask about each of them, like all(x IN ${in_text(name)} WHERE x.since > 2015)" }
+
+/// Checks something that has to be true, false or unknown.
+priv fn need_condition(mut c: Checker, e: u64) fails { TextError } {
+    if form_of(c.tree, e) is .Path(i) && c.tree.paths[i].how is .Every { return check_known_path(mut c, c.tree.paths[i])? }
+    let sorts = check_expr(mut c, e)?
+    if can_be(sorts, IS_BOOL) { return }
+    let more = if thing_in(c.tree, e) is .Some(i) && can_be(sorts, IS_NODE | IS_LINK) { ". Ask about a property, like ${in_text(c.things[i].name)}.name = 'x'" } else { "" }
+    fail refuse(c, expr_at(c.tree, e), "a condition has to be true or false, and this is ${sorts_text(sorts)}$more")
+}
+
+priv fn look_name(mut c: Checker, e: u64, name: u64) -> Sorts fails { TextError } {
+    let at = expr_at(c.tree, e)
+    let thing = meaning_of(c, name) ?? fail unknown_name(c, name, at)
+    if c.no_sums is .Limit && !(c.things[thing].origin is .Item) { fail refuse(c, at, "how many rows to skip or to give can't depend on a row, so ${quoted(c.tree.names.list[name])} can't be used here") }
+    c.tree.exprs[e].form = .Thing(thing)
+    c.things[thing].sorts
+}
+
+/// What a property of something can be.
+priv fn look_prop(mut c: Checker, of: u64) -> Sorts fails { TextError } {
+    let sorts = need(mut c, of, IS_NODE | IS_LINK | IS_MAP | IS_TIME, "only a node, a link or a map has properties")?
+    // Properties hold no maps, but a map can hold anything.
+    Sorts { can: if sorts.can & (IS_MAP | IS_TIME) == 0 { IS_STORED } else { ANYTHING } }
+}
+
+priv fn look_item(mut c: Checker, of: u64, key: u64) -> Sorts fails { TextError } {
+    let sorts = need(mut c, of, IS_LIST | IS_MAP | IS_NODE | IS_LINK, "only a list or a map has something at [...]")?
+    let at_key = check_expr(mut c, key)?
+    let kinds = sorts.can & (IS_LIST | IS_MAP | IS_NODE | IS_LINK)
+    if kinds == IS_LIST && !can_be(at_key, IS_INT) { fail misfit(c, key, at_key, "a place in a list has to be a whole number") }
+    if kinds != 0 && kinds & IS_LIST == 0 && !can_be(at_key, IS_TEXT) { fail misfit(c, key, at_key, "the name of a property has to be a text") }
+    if kinds == IS_LIST { item_of(sorts) } else { Sorts { can: ANYTHING } }
+}
+
+priv fn look_entries(mut c: Checker, entries: Kids) fails { TextError } {
+    for i in 0..entries.n {
+        let entry = c.tree.entries[kid(c.tree, entries, i)]
+        // In `p {name}`, that is a name for sure.
+        let _ = if expr_at(c.tree, entry.value) == entry.at { check_expr(mut c, entry.value)? } else { look_value(mut c, entry.value)? }
+    }
+}
+
+/// Checks the value of a property. Somebody who forgets the quotes of a text writes a name.
+priv fn look_value(mut c: Checker, e: u64) -> Sorts fails { TextError } {
+    if form_of(c.tree, e) is .Name(name) && meaning_of(c, name) is .None {
+        let said = c.tree.names.list[name].clone()
+        fail refuse(c, expr_at(c.tree, e), "nothing here is called ${quoted(said)}. A text needs quotes, like '${said.replace("'", "\\'")}'")
+    }
+    check_expr(mut c, e)?
+}
+
+/// Checks a sum. With `+`, a text or a list can take in other things too.
+priv fn look_math(mut c: Checker, parts: Kids) -> Sorts fails { TextError } {
+    let out = Sorts { can: 0 }
+    for i in 0..parts.n {
+        let part = c.tree.chained[kid(c.tree, parts, i)]
+        let next = check_expr(mut c, part.expr)?
+        let sign = if i == 0 { c.tree.chained[kid(c.tree, parts, 1)].sign } else { part.sign }
+        if sign != .Mark('+') && !can_be(next, IS_NUMBER | IS_TIME) { fail misfit(c, part.expr, next, "only numbers can be calculated with") }
+        if i == 0 {
+            out = next
+            continue
+        }
+        let both = calculated(out, next)
+        if sign == .Mark('+') {
+            both = added(out, next, both)
+            if both.can == 0 { fail refuse(c, part.at, "+ needs numbers, texts or lists, and here ${sorts_text(out)} comes before it and ${sorts_text(next)} after it") }
+        } else if !can_be(out, IS_NUMBER | IS_TIME) { fail refuse(c, part.at, "only numbers can be calculated with, and before this is ${sorts_text(out)}") }
+        out = both
+    }
+    out
+}
+
+/// What comes out when two numbers or times are calculated with each other. Two whole numbers give a whole one.
+priv fn calculated(a: Sorts, b: Sorts) -> Sorts {
+    let can = (a.can | b.can) & (IS_NULL | IS_TIME)
+    if a.can & b.can & IS_INT != 0 { can |= IS_INT }
+    if (a.can & IS_FLOAT != 0 && b.can & IS_NUMBER != 0) || (b.can & IS_FLOAT != 0 && a.can & IS_NUMBER != 0) { can |= IS_FLOAT }
+    Sorts { can }
+}
+
+/// The same when they are added up, where one of them can also be a text or a list.
+priv fn added(a: Sorts, b: Sorts, sum: Sorts) -> Sorts {
+    let can = sum.can
+    if (a.can | b.can) & IS_TEXT != 0 && can_be(a, IS_TEXT | IS_NUMBER | IS_BOOL | IS_TIME) && can_be(b, IS_TEXT | IS_NUMBER | IS_BOOL | IS_TIME) { can |= IS_TEXT }
+    if (a.can | b.can) & IS_LIST == 0 { return Sorts { can } }
+    Sorts { can: can | IS_LIST, holds: behind(a) | behind(b) }
+}
+
+/// What a list brings into a sum of lists: what it holds, or itself when it's a single thing.
+priv fn behind(sorts: Sorts) -> u32 {
+    let single = sorts.can & (ANYTHING ^ IS_LIST)
+    if sorts.can & IS_LIST != 0 { single | sorts.holds } else { single }
+}
+
+/// Notes that there is a function that adds up many rows, or fails when there can't be one.
+priv fn note_sum(mut c: Checker, at: u64, function: Word) fails { TextError } {
+    c.has_sum = true
+    if !(c.no_sums is .Fine) { fail no_sum(c, at, name_of_call(c, at, function)) }
+}
+
+@cold
+priv fn no_sum(c: Checker, at: u64, name: str) -> TextError {
+    refuse(c, c.sorting ?? at, match c.no_sums {
+        .Fine => ""
+        .Row => "WHERE looks at one row at a time, so it can't use $name(...)"
+        .Sum => "$name(...) can't be inside another function"
+        .Item => "$name(...) can't be asked for each item of a list"
+        .Order => if c.hidden is .Some((_, .Distinct)) { hidden_text(.Distinct) } else { "to sort by this, it has to come after RETURN too" }
+        .WithOrder => "to sort by this, it has to come after WITH too"
+        .Limit => "how many rows to skip or to give can't depend on the rows, so $name(...) can't be used here"
+        .Clause => "$name(...) can only come after RETURN or WITH"
+    })
+}
+
+/// The name of a function as the text has it, for an error.
+@cold
+priv fn name_of_call(c: Checker, at: u64, function: Word) -> str { c.tree.text[at..at + word_text(function).len()].clone() }
+
+/// Checks a function and what is between its brackets.
+priv fn look_call(mut c: Checker, at: u64, function: Word, args: Kids, distinct: bool) -> Sorts fails { TextError } {
+    let takes = signature_of(function) ?? if function is .Exists { return look_exists(mut c, at, args)? } else { fail no_list(c, at, function) }
+    if args.n < takes.least || args.n > takes.most { fail wrong_count(c, at, function, takes, args.n) }
+    let before = c.no_sums
+    let hidden = c.hidden
+    if is_sum(function) {
+        note_sum(mut c, at, function)?
+        c.no_sums = .Sum
+        // It goes through the rows from before the columns.
+        if hidden is .Some((scope, _)) {
+            c.open.push(scope)
+            c.hidden = .None
+        }
+    } else if function is .Rand && before is .Sum { fail refuse(c, at, "${name_of_call(c, at, function)}() is different each time, so it can't be added up") }
+    let first = Sorts { can: IS_NULL }
+    let all = Sorts { can: 0 }
+    for i in 0..args.n {
+        let arg = kid(c.tree, args, i)
+        let sorts = check_expr(mut c, arg)?
+        if i == 0 { first = sorts }
+        all = either(all, sorts)
+        if !can_be(sorts, if i == 0 { takes.takes } else { takes.more }) { fail wrong_arg(c, at, function, arg, sorts, if i == 0 { takes.takes } else { takes.more }) }
+    }
+    if is_sum(function) {
+        c.no_sums = before
+        if hidden is .Some(_) {
+            let _ = c.open.pop() ?? 0
+            c.hidden = hidden
+        }
+    }
+    match takes.gives {
+        .Just(can) => Sorts { can: can | IS_NULL }
+        .ListOf(holds) => Sorts { can: IS_LIST | IS_NULL, holds }
+        .Same => first
+        .Item => item_of(first)
+        .ListOfSame => Sorts { can: IS_LIST, holds: first.can }
+        .OneOf => all
+    }
+}
+
+/// The error for something like `any(x)`.
+@cold
+priv fn no_list(c: Checker, at: u64, function: Word) -> TextError {
+    let name = name_of_call(c, at, function)
+    refuse(c, at, "$name(...) needs a list to go through, like $name(x IN [1, 2] WHERE x > 1)")
+}
+
+/// The error for too many or too few values between the brackets.
+@cold
+priv fn wrong_count(c: Checker, at: u64, function: Word, takes: Signature, n: u64) -> TextError {
+    let hint = if function is .Timestamp { ". Write a day like date('2019-05-01'), and a moment like datetime('2026-12-24T18:30:00Z')" } else { "" }
+    refuse(c, at, "${name_of_call(c, at, function)}(...) ${count_text(takes)} between its brackets, and here ${if n == 1 { "is 1" } else { "are $n" }}$hint")
+}
+
+@cold
+priv fn count_text(takes: Signature) -> str {
+    if takes.most == 0 { return "takes nothing" }
+    let most = if takes.most == 1 { "1 value" } else { "${takes.most} values" }
+    if takes.least == 0 { return "takes at most $most" }
+    if takes.least == takes.most { "takes $most" } else if takes.most > 100 { "takes ${takes.least} or more values" } else { "takes ${takes.least} to $most" }
+}
+
+/// The error for a value that a function can't take.
+@cold
+priv fn wrong_arg(c: Checker, call_at: u64, function: Word, arg: u64, sorts: Sorts, wanted: u32) -> TextError {
+    let at = expr_at(c.tree, arg)
+    let said = if thing_in(c.tree, arg) is .Some(i) { c.things[i].name.clone() } else { "" }
+    if walk_in(c, arg) is .Some(walk) { return refuse(c, at, walk_text(walk)) }
+    if wanted == IS_LINK && !said.is_empty() && can_be(sorts, IS_NODE) { return refuse(c, at, "${quoted(said)} is a node, and this needs a link") }
+    if function is .Labels && can_be(sorts, IS_LINK) { return refuse(c, at, "a link has no labels, but type(${in_text(said)}) gives its kind") }
+    if function is .Date { return refuse(c, at, "expected a day between quotes, like date('2019-05-01'), not ${shown_at(c.tree, at)}") }
+    if function is .Datetime { return refuse(c, at, "expected a moment between quotes, like datetime('2026-12-24T18:30:00Z'), not ${shown_at(c.tree, at)}") }
+    let needs = match wanted {
+        IS_NODE => "a node"
+        IS_LINK => "a link"
+        IS_PATH => "a path"
+        IS_LIST => "a list"
+        IS_TEXT => "a text"
+        IS_INT => "a whole number"
+        _ => if wanted == IS_TEXT | IS_LIST { "a text or a list" } else if wanted & IS_NODE != 0 { "a node or a link" } else if wanted & IS_NUMBER != 0 { "a number" } else { "something else" }
+    }
+    refuse(c, at, "${name_of_call(c, call_at, function)}(...) needs $needs, and this is ${sorts_text(sorts)}")
+}
+
+/// Checks `exists(p.name)` or `exists((a)-->(b))`.
+priv fn look_exists(mut c: Checker, at: u64, args: Kids) -> Sorts fails { TextError } {
+    let arg = if args.n == 1 { kid(c.tree, args, 0) } else { fail refuse(c, at, "exists(...) takes 1 value between its brackets, and here are ${args.n}") }
+    if form_of(c.tree, arg) is .Path(_) { need_condition(mut c, arg)? } else {
+        if !(form_of(c.tree, arg) is .Prop { .. } | .Item { .. }) { fail refuse(c, expr_at(c.tree, arg), "exists(...) needs a property or a pattern, like exists(p.name)") }
+        let _ = check_expr(mut c, arg)?
+    }
+    Sorts { can: IS_BOOL }
+}
+
+priv fn look_case(mut c: Checker, parts: Kids) -> Sorts fails { TextError } {
+    let of = kid(c.tree, parts, 0)
+    let is_simple = !is_missing(c.tree, of)
+    if is_simple { let _ = check_expr(mut c, of)? }
+    let out = Sorts { can: 0 }
+    let i: u64 = 1
+    while i + 1 < parts.n {
+        let (when, then) = (kid(c.tree, parts, i), kid(c.tree, parts, i + 1))
+        if is_simple { let _ = check_expr(mut c, when)? } else { need_condition(mut c, when)? }
+        if !is_missing(c.tree, then) { out = either(out, check_expr(mut c, then)?) }
+        i += 2
+    }
+    either(out, check_expr(mut c, kid(c.tree, parts, parts.n - 1))?)
+}
+
+/// Checks something that goes through a list, and says what comes out of it.
+priv fn look_items(mut c: Checker, i: u64) -> Sorts fails { TextError } {
+    let l = c.tree.loops[i]
+    let list = check_expr(mut c, l.list)?
+    if !can_be(list, IS_LIST) {
+        if thing_in(c.tree, l.list) is .Some(link) && c.things[link].sort is .Link { fail refuse(c, expr_at(c.tree, l.list), "${quoted(c.things[link].name)} isn't a walk of several links, so ask about it directly") }
+        fail misfit(c, l.list, list, "IN needs a list")
+    }
+    let out = Sorts { can: ANYTHING }
+    let sum_before: Option<(u64, Meaning)> = .None
+    if l.sum is .Some((name, start)) {
+        let _ = check_expr(mut c, start)?
+        sum_before = .Some((name, c.meanings[name]))
+        let _ = give_item(mut c, name, out)
+    }
+    let before = c.meanings[l.name]
+    let item = item_of(list)
+    c.tree.loops[i].thing = give_item(mut c, l.name, item)
+    let no_sums = c.no_sums
+    if no_sums is .Fine | .Order | .WithOrder { c.no_sums = .Item }
+    if !is_missing(c.tree, l.filter) { need_condition(mut c, l.filter)? }
+    if !is_missing(c.tree, l.then) {
+        let then = check_expr(mut c, l.then)?
+        if l.sum is .None { out = Sorts { can: IS_LIST | IS_NULL, holds: then.can } }
+    } else { out = Sorts { can: IS_LIST | IS_NULL, holds: item.can } }
+    c.no_sums = no_sums
+    c.meanings[l.name] = before
+    if sum_before is .Some((name, meaning)) { c.meanings[name] = meaning }
+    out
+}
+
+/// Lets a name stand for an item of a list, or for the result so far.
+priv fn give_item(mut c: Checker, name: u64, sorts: Sorts) -> u64 {
+    let thing = add_thing(mut c, Thing { name: c.tree.names.list[name].clone(), sort: .Value, sorts, origin: .Item })
+    give_name(mut c, name, thing)
+    thing
+}
+
+/// Checks `[(a)-->(b) WHERE ... | ...]`. New names in it can only be seen there.
+priv fn look_ways(mut c: Checker, i: u64) -> Sorts fails { TextError } {
+    let l = c.tree.loops[i]
+    open_scope(mut c)
+    c.rounds += 1
+    meet_path(mut c, l.path)?
+    check_path_props(mut c, c.tree.paths[l.path])?
+    let no_sums = c.no_sums
+    if no_sums is .Fine | .Order | .WithOrder { c.no_sums = .Item }
+    if !is_missing(c.tree, l.filter) { need_condition(mut c, l.filter)? }
+    let then = check_expr(mut c, l.then)?
+    c.no_sums = no_sums
+    let _ = c.open.pop() ?? 0
+    Sorts { can: IS_LIST, holds: then.can }
+}

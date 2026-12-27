@@ -1,0 +1,235 @@
+/// Reads expressions: conditions, sums, and everything that is made of them.
+namespace capillary
+
+/// Reads an expression of which one kind has to be there.
+priv fn need_expr(mut p: Parser, needs: Needed = .Value) -> u64 fails { TextError } {
+    let before = p.needs
+    p.needs = needs
+    let e = read_expr(mut p)?
+    p.needs = before
+    e
+}
+
+/// Reads a whole expression. Most of them have no `AND`, `OR` or `NOT`.
+priv fn read_expr(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    if is_word(p, .Not) { return read_or(mut p, at, .None)? }
+    let first = read_compare(mut p)?
+    if p.now.word is .And | .Or | .Xor { read_or(mut p, at, .Some(first))? } else { first }
+}
+
+/// Reads parts with `OR` between them, which counts least of all. `known` is the beginning, when it's read already.
+priv fn read_or(mut p: Parser, at: u64, known: Option<u64>) -> u64 fails { TextError } {
+    let first = read_xor(mut p, at, known)?
+    if !is_word(p, .Or) { return first }
+    let start = p.stack.len()
+    p.stack.push(first)
+    while take_word(mut p, .Or)? {
+        let next = read_xor(mut p, p.now.from, .None)?
+        p.stack.push(next)
+    }
+    let all = kids_since(mut p, start)
+    add_expr(mut p, .Or(all), at, deepest(p, all))?
+}
+
+priv fn read_xor(mut p: Parser, at: u64, known: Option<u64>) -> u64 fails { TextError } {
+    let first = read_and(mut p, at, known)?
+    if !is_word(p, .Xor) { return first }
+    let start = p.stack.len()
+    p.stack.push(first)
+    while take_word(mut p, .Xor)? {
+        let next = read_and(mut p, p.now.from, .None)?
+        p.stack.push(next)
+    }
+    let all = kids_since(mut p, start)
+    add_expr(mut p, .Xor(all), at, deepest(p, all))?
+}
+
+priv fn read_and(mut p: Parser, at: u64, known: Option<u64>) -> u64 fails { TextError } {
+    let first: u64 = if known is .Some(e) { e } else { read_not(mut p)? }
+    if !is_word(p, .And) { return first }
+    let start = p.stack.len()
+    p.stack.push(first)
+    while take_word(mut p, .And)? {
+        let next = read_not(mut p)?
+        p.stack.push(next)
+    }
+    let all = kids_since(mut p, start)
+    add_expr(mut p, .And(all), at, deepest(p, all))?
+}
+
+priv fn read_not(mut p: Parser) -> u64 fails { TextError } {
+    if !is_word(p, .Not) { return read_compare(mut p)? }
+    let at = p.now.from
+    // Two of them cancel out, also for what is unknown.
+    let is_not: bool = false
+    while take_word(mut p, .Not)? { is_not = !is_not }
+    let inner = read_compare(mut p)?
+    add_expr(mut p, if is_not { .Not(inner) } else { .Truth(inner) }, at, depth_of(p, inner))?
+}
+
+/// Reads `a < b <= c`, which stands for `a < b AND b <= c`.
+priv fn read_compare(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    let first = read_test(mut p)?
+    if !(p.now.sign is .Mark('=' | '<' | '>') | .AtMost | .AtLeast | .IsNot) { return first }
+    p.needs = if p.needs is .Value { .Value } else { .Side }
+    let start = p.stack.len()
+    push_chained(mut p, .End, at, first)
+    let inside = depth_of(p, first)
+    while p.now.sign is .Mark('=' | '<' | '>') | .AtMost | .AtLeast | .IsNot {
+        let (sign, place) = (p.now.sign, p.now.from)
+        advance(mut p)?
+        let next = read_test(mut p)?
+        inside = std.num.max(inside, depth_of(p, next))
+        push_chained(mut p, sign, place, next)
+    }
+    let all = kids_since(mut p, start)
+    add_expr(mut p, .Compare(all), at, inside)?
+}
+
+priv fn push_chained(mut p: Parser, sign: Sign, at: u64, expr: u64) {
+    p.tree.chained.push(Chained { sign, at, expr })
+    p.stack.push(p.tree.chained.len() - 1)
+}
+
+/// Reads `a IN b`, `a IS NULL`, `a STARTS WITH b` and so on.
+priv fn read_test(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    let left = read_sum(mut p)?
+    loop {
+        match p.now.word {
+            .In => {
+                advance(mut p)?
+                let list = need_side(mut p)?
+                left = add_expr(mut p, .In { item: left, list }, at, std.num.max(depth_of(p, left), depth_of(p, list)))?
+            }
+            .Is => {
+                advance(mut p)?
+                let is_not = take_word(mut p, .Not)?
+                need_word(mut p, .Null)?
+                left = add_expr(mut p, .IsNull(left), at, depth_of(p, left))?
+                if is_not { left = add_expr(mut p, .Not(left), at, depth_of(p, left))? }
+            }
+            .Starts | .Ends | .Contains => {
+                let op: TextOp = if is_word(p, .Starts) { .StartsWith } else if is_word(p, .Ends) { .EndsWith } else { .Contains }
+                advance(mut p)?
+                if !(op is .Contains) { need_word(mut p, .With)? }
+                let part = need_side(mut p)?
+                left = add_expr(mut p, .Match { op, whole: left, part }, at, std.num.max(depth_of(p, left), depth_of(p, part)))?
+            }
+            .Not => fail wrong(p, p.now.from, "NOT has to come before the whole condition, like NOT p.x IN [1, 2]")
+            _ => return left
+        }
+    }
+}
+
+/// Reads what comes after a word like `IN`.
+priv fn need_side(mut p: Parser) -> u64 fails { TextError } {
+    if !(p.needs is .Value) { p.needs = .Side }
+    read_sum(mut p)?
+}
+
+/// Reads something that can be calculated with. Most of the time it's a value or a property alone.
+priv fn read_sum(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    let first = read_signed(mut p)?
+    if !(p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^')) { return first }
+    read_chain(mut p, at, read_product(mut p, at, first)?, .Sum)?
+}
+
+/// Reads parts with `*`, `/` and `%` between them, after the first of them.
+priv fn read_product(mut p: Parser, at: u64, first: u64) -> u64 fails { TextError } { read_chain(mut p, at, read_chain(mut p, at, first, .Power)?, .Product)? }
+
+/// Which signs belong together. Each of them counts more than those before it.
+@derive(Copy, Eq)
+priv enum Level { Sum, Product, Power }
+
+/// Reads what comes after the first part of a sum, a product or `a ^ b ^ c`, from left to right.
+priv fn read_chain(mut p: Parser, at: u64, first: u64, level: Level) -> u64 fails { TextError } {
+    if !is_sign_of(p, level) { return first }
+    let start = p.stack.len()
+    push_chained(mut p, .End, at, first)
+    let inside = depth_of(p, first)
+    while is_sign_of(p, level) {
+        let (sign, place) = (p.now.sign, p.now.from)
+        advance(mut p)?
+        let part_at = p.now.from
+        let next = read_signed(mut p)?
+        if !(level is .Power) { next = read_chain(mut p, part_at, next, .Power)? }
+        if level is .Sum { next = read_chain(mut p, part_at, next, .Product)? }
+        inside = std.num.max(inside, depth_of(p, next))
+        push_chained(mut p, sign, place, next)
+    }
+    let all = kids_since(mut p, start)
+    add_expr(mut p, .Math(all), at, inside)?
+}
+
+@inline
+priv fn is_sign_of(p: Parser, level: Level) -> bool {
+    match level {
+        .Sum => p.now.sign is .Mark('+' | '-')
+        .Product => p.now.sign is .Mark('*' | '/' | '%')
+        .Power => p.now.sign is .Mark('^')
+    }
+}
+
+/// Reads `-a`, or `a` with parts of it like in `a.b[0]`.
+priv fn read_signed(mut p: Parser) -> u64 fails { TextError } {
+    if !(p.now.sign is .Mark('-' | '+')) { return read_parts(mut p)? }
+    let at = p.now.from
+    let is_minus: bool = false
+    let signs: u64 = 0
+    // The lowest whole number only fits together with its minus.
+    while p.now.sign is .Mark('-' | '+') {
+        if is_mark(p, '-') { is_minus = !is_minus }
+        signs += 1
+        advance(mut p)?
+        if is_minus && signs == 1 && p.now.sign is .Whole | .Decimal {
+            let number = add_number(mut p, at, true)?
+            return read_more_parts(mut p, at, number)?
+        }
+    }
+    if p.now.sign is .End | .Text || (p.now.sign is .Mark(_) && !(p.now.sign is .Mark('(' | '['))) { fail expected(p, "a number after the ${if is_minus || signs > 1 { "minus" } else { "plus" }}") }
+    let inner = read_parts(mut p)?
+    add_expr(mut p, if is_minus { .Minus(inner) } else { .Plus(inner) }, at, depth_of(p, inner))?
+}
+
+/// Reads `a`, `a.b`, `a[0]`, `a[1..3]` and `a:Label`.
+priv fn read_parts(mut p: Parser) -> u64 fails { TextError } {
+    let at = p.now.from
+    let first = read_atom(mut p)?
+    if p.now.sign is .Mark('.' | '[' | ':') { read_more_parts(mut p, at, first)? } else { first }
+}
+
+/// Reads as many parts as there are after something that starts at this place.
+priv fn read_more_parts(mut p: Parser, at: u64, whole: u64) -> u64 fails { TextError } {
+    let of = whole
+    loop {
+        if take_mark(mut p, '.')? {
+            let name = need_name(mut p, "the name of a property")?
+            of = add_expr(mut p, .Prop { of, name }, at, depth_of(p, of))?
+        } else if is_mark(p, '[') { of = read_item(mut p, at, of)? } else if is_mark(p, ':') {
+            let labels = need_labels(mut p)?
+            of = add_expr(mut p, .Labelled { of, labels }, at, depth_of(p, of))?
+        } else { return of }
+    }
+}
+
+/// Reads `[key]` or `[from..to]` after something.
+priv fn read_item(mut p: Parser, at: u64, of: u64) -> u64 fails { TextError } {
+    let place = p.now.from
+    advance(mut p)?
+    nest(mut p)?
+    let from = if p.now.sign is .Span { add_expr(mut p, .Missing, place)? } else { need_expr(mut p)? }
+    let out: u64 = 0
+    if p.now.sign is .Span {
+        advance(mut p)?
+        let to = if is_mark(p, ']') { add_expr(mut p, .Missing, p.now.from)? } else { need_expr(mut p)? }
+        let inside = std.num.max(depth_of(p, of), std.num.max(depth_of(p, from), depth_of(p, to)))
+        out = add_expr(mut p, .Stretch { of, from, to }, at, inside)?
+    } else { out = add_expr(mut p, .Item { of, key: from }, at, std.num.max(depth_of(p, of), depth_of(p, from)))? }
+    need_mark(mut p, ']', "a ]")?
+    p.nested -= 1
+    out
+}

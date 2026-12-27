@@ -1,0 +1,136 @@
+/// Checks what a text says before anything runs, and without looking at a graph: that every name stands for something,
+/// that nothing is where it can't be, and that the clauses fit together.
+namespace capillary
+
+/// Reads a text and checks it. What comes back makes sense, but nobody may have built yet what it asks for.
+priv fn checked(text: str, writes: bool) -> Checker fails { TextError } {
+    let c = Checker { tree: read_tree(text, writes)? }
+    for _ in c.tree.names.list { c.meanings.push(Meaning {}) }
+    c.names = check_clauses(mut c, c.tree.whole)?
+    c
+}
+
+/// Checks clauses, one after the other, and returns the names of the columns. At a `UNION`, everything starts again.
+priv fn check_clauses(mut c: Checker, clauses: Kids) -> Vec<str> fails { TextError } {
+    let is_inside = c.open.len() > 1
+    let columns: Option<Vec<str>> = .None
+    for i in 0..clauses.n {
+        let clause = c.tree.clauses[kid(c.tree, clauses, i)]
+        c.no_sums = .Clause
+        if is_inside && is_change(clause.what) { fail refuse(c, clause.at, "${shown_at(c.tree, clause.at)} changes the graph, and what is between these brackets can only ask") }
+        match clause.what {
+            .Match { paths, filter, .. } => {
+                c.rounds += 1
+                for j in 0..paths.n { meet_path(mut c, kid(c.tree, paths, j))? }
+                for j in 0..paths.n { check_path_props(mut c, c.tree.paths[kid(c.tree, paths, j)])? }
+                check_filter(mut c, filter)?
+            }
+            .Unwind { list, name, name_at } => {
+                let sorts = check_expr(mut c, list)?
+                if meaning_of(c, name) is .Some(_) { fail refuse(c, name_at, "${quoted(c.tree.names.list[name])} is already used, so give each item another name") }
+                let thing = add_thing(mut c, Thing { name: c.tree.names.list[name].clone(), sort: .Value, sorts: if sorts.can & (ANYTHING ^ (IS_LIST | IS_NULL)) == 0 { item_of(sorts) } else { Sorts { can: ANYTHING } } })
+                give_name(mut c, name, thing)
+            }
+            .With(give) => {
+                let _ = check_give(mut c, give, true)?
+            }
+            .Return(give) => {
+                let names = check_give(mut c, give, false)?
+                if columns is .Some(first) && !same_names(first, names) { fail refuse(c, clause.at, "every part of a UNION needs the same columns") }
+                columns = .Some(move names)
+            }
+            .Create(paths) => for j in 0..paths.n {
+                c.rounds += 1
+                check_made_path(mut c, kid(c.tree, paths, j), "CREATE")?
+            }
+            .Merge { path, settings } => {
+                c.rounds += 1
+                check_made_path(mut c, path, "MERGE")?
+                check_settings(mut c, settings)?
+            }
+            .Set(settings) | .Remove(settings) => check_settings(mut c, settings)?
+            .Delete { items, .. } => for j in 0..items.n { check_deleted(mut c, kid(c.tree, items, j))? }
+            .Union { .. } => {
+                let _ = c.open.pop() ?? 0
+                open_scope(mut c)
+            }
+        }
+    }
+    columns ?? []
+}
+
+/// Whether these are the same names, in any order.
+priv fn same_names(a: Vec<str>, b: Vec<str>) -> bool {
+    if a == b { return true }
+    let (x, y) = (a.clone(), b.clone())
+    x.sort()
+    y.sort()
+    x == y
+}
+
+/// Checks what is between the brackets of `EXISTS { ... }`. It can see all names from outside, but not the other way
+/// around.
+priv fn check_inside(mut c: Checker, clauses: Kids) fails { TextError } {
+    let (no_sums, has_sum, sorting, hidden) = (c.no_sums, c.has_sum, c.sorting, c.hidden)
+    let likes = std.mem.take(mut c.likes)
+    c.sorting = .None
+    c.hidden = .None
+    open_scope(mut c)
+    check_clauses(mut c, clauses)?
+    let _ = c.open.pop() ?? 0
+    c.likes = move likes
+    c.no_sums = no_sums
+    c.has_sum = has_sum
+    c.sorting = sorting
+    c.hidden = hidden
+}
+
+priv fn check_filter(mut c: Checker, filter: u64) fails { TextError } {
+    if is_missing(c.tree, filter) { return }
+    let before = c.no_sums
+    c.no_sums = .Row
+    need_condition(mut c, filter)?
+    c.no_sums = before
+}
+
+/// Checks something that `SET` or `REMOVE` changes.
+priv fn need_changed_thing(mut c: Checker, of: u64) -> Sorts fails { TextError } {
+    let sorts = check_expr(mut c, of)?
+    if walk_in(c, of) is .Some(name) { fail refuse(c, expr_at(c.tree, of), "${quoted(name)} stands for several links, and those can't be changed together") }
+    if !can_be(sorts, IS_NODE | IS_LINK) { fail misfit(c, of, sorts, "only a node or a link can be changed") }
+    sorts
+}
+
+priv fn check_settings(mut c: Checker, settings: Kids) fails { TextError } {
+    for i in 0..settings.n {
+        let s = c.tree.settings[kid(c.tree, settings, i)]
+        match s.what {
+            .Prop { of, value, .. } => {
+                let _ = need_changed_thing(mut c, of)?
+                let _ = look_value(mut c, value)?
+            }
+            .Props { of, value, .. } => {
+                let _ = need_changed_thing(mut c, of)?
+                if form_of(c.tree, value) is .Map(_) { check_props_part(mut c, value)? } else {
+                    let sorts = check_expr(mut c, value)?
+                    if !can_be(sorts, IS_MAP | IS_NODE | IS_LINK) { fail refuse(c, expr_at(c.tree, value), "expected properties, like {age: 41}, not ${shown_at(c.tree, expr_at(c.tree, value))}") }
+                }
+            }
+            .Labels { of, .. } => if !can_be(need_changed_thing(mut c, of)?, IS_NODE) { fail refuse(c, s.at, "a link has no labels, and its kind can't change") }
+            .Whole(of) => fail refuse(c, s.at, "REMOVE takes away a property or a label. DELETE takes away the whole ${if can_be(need_changed_thing(mut c, of)?, IS_NODE) { "node" } else { "link" }}")
+        }
+    }
+}
+
+priv fn check_deleted(mut c: Checker, e: u64) fails { TextError } {
+    let form = form_of(c.tree, e)
+    let sorts = check_expr(mut c, e)?
+    let at = expr_at(c.tree, e)
+    if walk_in(c, e) is .Some(name) { fail refuse(c, at, "${quoted(name)} stands for several links, and those can't be changed together") }
+    if form is .Labelled { .. } { fail refuse(c, at, "DELETE takes away whole nodes and links. REMOVE takes away a label") }
+    if form is .Prop { of, .. } && !can_be(sorts_of_thing(c, of), IS_MAP) { fail refuse(c, at, "DELETE takes away whole nodes and links. REMOVE takes away a property") }
+    if !can_be(sorts, IS_NODE | IS_LINK | IS_PATH) { fail misfit(c, e, sorts, "DELETE takes away nodes and links") }
+}
+
+/// What a thing can be. This knows nothing about other expressions, so those can be anything.
+priv fn sorts_of_thing(c: Checker, e: u64) -> Sorts { if thing_in(c.tree, e) is .Some(i) { c.things[i].sorts } else { Sorts { can: ANYTHING } } }
