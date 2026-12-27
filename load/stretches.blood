@@ -46,6 +46,8 @@ priv struct Stretch {
     /// Every id in the order of the lines, by its group, and how many of each group are at an end of a link.
     priv uses: Vec<Vec<IdUse>> = []
     priv ends: Vec<u32> = []
+    /// The values in the nodes that a rule is about, by the group of their hash. Empty without such a rule.
+    priv values: Vec<Vec<ValueUse>> = []
     /// The first line that is refused, and why. Nothing after it was read.
     priv wrong: Option<(u32, Error)> = .None
     /// The links as they wait to be written.
@@ -67,16 +69,13 @@ priv fn clear_stretch(mut s: Stretch) {
     for _ in s.uses.len()..ID_GROUPS { s.uses.push([]) }
     for uses in mut s.uses { uses.clear() }
     s.ends = Vec.filled(ID_GROUPS, 0u32)
+    for uses in mut s.values { uses.clear() }
     s.wrong = .None
     s.edits.clear()
 }
 
-/// The keys for hashes: the one for the ids of this graph, and the one for everything else.
-@derive(Copy)
-priv struct HashKeys { priv ids: std.crypto.SipKey, priv other: std.crypto.SipKey }
-
 /// Reads the lines of a stretch.
-priv fn read_stretch(keys: HashKeys, text: [u8], mut s: Stretch) {
+priv fn read_stretch(keys: RowKeys, text: [u8], mut s: Stretch) {
     clear_stretch(mut s)
     let row = LinkRow {}
     let at = s.from
@@ -99,13 +98,14 @@ priv fn read_stretch(keys: HashKeys, text: [u8], mut s: Stretch) {
 }
 
 /// Adds a node or a link, on the line after all others, or notes why it's refused.
-priv fn add_stretch_row(keys: HashKeys, text: [u8], mut s: Stretch, change: Change) {
+priv fn add_stretch_row(keys: RowKeys, text: [u8], mut s: Stretch, change: Change) {
     let done = try {
         match change {
             .Put(n) => {
                 check_node(n)?
                 let from = s.records.len()
                 push_node(mut s.records, n)
+                if !keys.rules.is_empty() { note_row_values(keys, s.records.view_range(from, s.records.len()), s.nodes.len(), mut s.values)? }
                 add_use(mut s, check_of(keys.ids, n.id), IdUse { check: 0, row: s.nodes.len().to_u32(), from: 0, len: 0 })
                 s.nodes.push(NodeEdit { stored: 0, number: 0, from, to: s.records.len() })
                 s.node_lines.push(s.lines.to_u32())
@@ -129,7 +129,7 @@ priv fn add_stretch_row(keys: HashKeys, text: [u8], mut s: Stretch, change: Chan
 }
 
 /// Adds a link whose names and properties are checked.
-priv fn add_stretch_link(keys: HashKeys, text: [u8], mut s: Stretch, from: Span, kind: [u8], to: Span, number: u64, props: [u8]) {
+priv fn add_stretch_link(keys: RowKeys, text: [u8], mut s: Stretch, from: Span, kind: [u8], to: Span, number: u64, props: [u8]) {
     let row = s.links.len().to_u32()
     let link = StretchLink { kind: stretch_kind(keys, mut s, kind), line: s.lines.to_u32(), props: s.props.len().to_u32(), from: SAME_ID, to: 0 }
     let start = id_in_text(text, s.ids, from)
@@ -158,7 +158,7 @@ priv fn add_use(mut s: Stretch, check: u32, use: IdUse) -> u8 {
 priv fn id_in_text(text: [u8], ids: std.bytes.Bytes, at: Span) -> [u8] from { text, ids } { if at.from < text.len { text[at.from..at.to] } else { ids.view_range(at.from - text.len, at.to - text.len) } }
 
 /// The place of a kind among those of a stretch, where it's added when it wasn't there.
-priv fn stretch_kind(keys: HashKeys, mut s: Stretch, name: [u8]) -> u32 {
+priv fn stretch_kind(keys: RowKeys, mut s: Stretch, name: [u8]) -> u32 {
     if !s.links.is_empty() {
         let last = s.links[s.links.len() - 1].kind
         if is_piece(s.kinds, s.kind_names.view_of(), last.to_u64(), name) { return last }
@@ -172,9 +172,9 @@ priv fn stretch_kind(keys: HashKeys, mut s: Stretch, name: [u8]) -> u32 {
 
 /// Adds everything in these stretches of a text to what waits to be written. When a line is refused, that's only what
 /// comes before it. Returns that line, counted from 0 where the text starts, and why.
-priv fn add_stretches(mut g: Graph, mut p: Pending, text: [u8], mut stretches: [Stretch], mut groups: Vec<IdGroup>) -> Option<(u64, Error)> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn add_stretches(mut g: Graph, mut p: Pending, text: [u8], mut stretches: [Stretch], mut groups: Vec<IdGroup>, mut values: RowRules) -> Option<(u64, Error)> needs { std.sys.Fs, std.tasks.Tasks } {
     // Whatever comes after a refused line doesn't count.
-    for i in 0..stretches.len - 1 { if stretches[i].wrong is .Some(_) { return add_stretches(mut g, mut p, text, mut stretches[..i + 1], mut groups) } }
+    for i in 0..stretches.len - 1 { if stretches[i].wrong is .Some(_) { return add_stretches(mut g, mut p, text, mut stretches[..i + 1], mut groups, mut values) } }
     let refused: Option<(u64, Error)> = .None
     let first = p.rows.len()
     let firsts: Vec<u64> = []
@@ -194,6 +194,7 @@ priv fn add_stretches(mut g: Graph, mut p: Pending, text: [u8], mut stretches: [
         end = at
         refused = .Some((at / 2, e.clone()))
     } }
+    check_row_values(mut g, p, stretches, firsts, groups, mut values, mut refused)
     let kinds = number_kinds(g, mut p, stretches, mut refused)
     number_nodes(mut p, stretches, firsts, groups, mut refused)
     let last: u64 = if refused is .Some((line, _)) { line } else { std.u64.MAX }

@@ -233,7 +233,7 @@ test "rows are written before they fill the memory" {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         let l = loader_for(g, LoadOptions { memory: 1000 })
-        let keys = HashKeys { ids: g.nodes.id_key, other: g.key }
+        let keys = keys_of(g)
         for i in 0..2 {
             clear_stretch(mut l.stretches[0])
             add_stretch_row(keys, b"", mut l.stretches[0], .Put(Node { id: "n$i", props: [Prop { name: "p", value: .Text(long_text("x", i * 400)) }] }))
@@ -268,6 +268,31 @@ test "rows only wait as long as the next ones still fit" {
         }
         assert waiting_bytes(l.p) >= 384_000 && links > 15_000
     }
+}
+
+test "what loading keeps for a rule counts as memory too" {
+    let rows: Vec<u64> = []
+    for has_rule in [false, true] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            if has_rule { g.set_rules([.Once("T", "p")])? }
+            let l = loader_for(g, LoadOptions { memory: 256_000 })
+            let keys = keys_of(g)
+            let n: u64 = 0
+            while l.saved.nodes == 0 {
+                clear_stretch(mut l.stretches[0])
+                for _ in 0..10 {
+                    add_stretch_row(keys, b"", mut l.stretches[0], .Put(Node { id: "n$n", labels: ["T"], props: [prop("p", .Int(n.to_i64()))] }))
+                    n += 1
+                }
+                l.stretches[0].lines = 10
+                add_text(mut l, mut g, b"", 1)?
+            }
+            rows.push(n)
+        }
+    }
+    assert rows[1] > 300 && rows[1] * 5 < rows[0] * 4
 }
 
 test "links are written in parts that stay small, however long the lists are" {

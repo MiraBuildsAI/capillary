@@ -30,6 +30,9 @@
 ///
 /// Put nodes before the links that need them. Loading the same file twice changes nothing.
 ///
+/// For the rules of `Graph.set_rules`, every row is a change of its own. So the first row that breaks one is an error, also when a
+/// later row would make it right again.
+///
 /// Loading uses all threads that `std.tasks.Tasks` offers. A program provides `std.tasks.PoolTasks` for that, and
 /// `BLOOD_THREADS` sets how many there are. The graph is the same with any number of them.
 ///
@@ -88,6 +91,7 @@ priv struct Loader {
     priv stretch: u64
     priv stretches: Vec<Stretch> = []
     priv groups: Vec<IdGroup> = []
+    priv values: RowRules = RowRules {}
 }
 
 /// How many stretches of a file are read together. Threads share them, but how many threads there are changes nothing here.
@@ -127,7 +131,7 @@ priv fn Loader.stop(l: Loader, line: u64, move cause: Error) -> LoadError { Load
 priv fn add_text(mut l: Loader, mut g: Graph, text: [u8], n: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } {
     let stretches = std.mem.take(mut l.stretches)
     let groups = std.mem.take(mut l.groups)
-    let refused = add_stretches(mut g, mut l.p, text, mut stretches.items.slice_mut(0, n), mut groups)
+    let refused = add_stretches(mut g, mut l.p, text, mut stretches.items.slice_mut(0, n), mut groups, mut l.values)
     let before = l.lines
     for s in stretches.view_of()[..n] { l.lines += s.lines }
     l.stretches = move stretches
@@ -138,10 +142,14 @@ priv fn add_text(mut l: Loader, mut g: Graph, text: [u8], n: u64) needs { std.sy
 
 /// Whether the rows that wait are enough for a write. All nodes are in one part, so they have to fit there with those that the
 /// next stretches bring. Links can be in several, and usually take less than while they wait.
-priv fn has_enough(l: Loader) -> bool { node_bytes(l.p) + l.stretch * STRETCHES >= l.most || waiting_bytes(l.p) >= l.most / 2 * 3 }
+priv fn has_enough(l: Loader) -> bool {
+    let values = uses_bytes(l.values)
+    node_bytes(l.p) + values + l.stretch * STRETCHES >= l.most || waiting_bytes(l.p) + values >= l.most / 2 * 3
+}
 
 priv fn Loader.write(mut l: Loader, mut g: Graph) needs { std.sys.Fs, std.tasks.Tasks } fails { LoadError } {
     for group in mut l.groups { empty_group(mut group) }
+    empty_rules(mut l.values)
     let p = std.mem.replace(mut l.p, nothing_pending(g))
     try { l.written += write_parts(mut g, move p, l.most, mut l.link_bytes, mut l.saved)? } catch { e => fail l.stop(0, e) }
     // The numbers that the next nodes and kinds get.
@@ -189,7 +197,7 @@ priv fn load_file(mut g: Graph, path: str, what: FileKind, options: LoadOptions,
     } catch { e => fail l.stop(0, e) }
     let fd = try { open_file(path, .Read)? } catch { e => fail l.stop(0, e) }
     defer std.sys.Fs.close_quiet(move fd)
-    let keys = HashKeys { ids: g.nodes.id_key, other: g.key }
+    let keys = keys_of(g)
     let columns: Vec<CsvColumn> = []
     let buf = std.bytes.Bytes.new()
     let is_start: bool = true
@@ -609,7 +617,7 @@ priv fn Loader.read_names(mut l: Loader, text: [u8], from: u64, is_end: bool, wh
 }
 
 /// Reads the lines of a stretch from a CSV file.
-priv fn read_csv_stretch(keys: HashKeys, text: [u8], columns: [CsvColumn], nodes: bool, mut s: Stretch) {
+priv fn read_csv_stretch(keys: RowKeys, text: [u8], columns: [CsvColumn], nodes: bool, mut s: Stretch) {
     clear_stretch(mut s)
     let rows = csv.Cursor.new(s.from, 1)
     let spans: Vec<csv.FieldSpan> = []

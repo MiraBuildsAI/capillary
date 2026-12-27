@@ -1,0 +1,146 @@
+/// Loads files into graphs with rules. Whatever is read and checked at the same time, it has to come out as if each row was a change of
+/// its own, one after the other.
+namespace capillary
+
+/// Values of which some are the same for a rule. The long ones only differ at their end.
+priv fn row_values() -> Vec<Value> {
+    let all: Vec<Value> = [.Float(1.0), .List([.Int(1), .Text("x")]), .List([.Float(1.0), .Text("x")]), .Date(Date { year: 2020, month: 2, day: 29 })]
+    all.append_cloned(values())
+    all
+}
+
+/// Adds a row for this node to a file.
+priv fn put_row(mut out: std.bytes.Bytes, n: Node, what: FileKind) {
+    if what == .Json { return json_node(mut out, n) }
+    csv_cell(mut out, n.id)
+    out.push_byte(',')
+    csv_cell(mut out, std.text.join(n.labels, ";"))
+    for name in ["p", "q"] {
+        out.push_byte(',')
+        if n.props.find({ p => p.name == name }) is .Some(p) { push_csv_value(mut out, p.value) }
+    }
+    out.push_byte('\n')
+}
+
+/// A node for a file, often with an id and values that others have or had.
+priv fn draw_row(mut t: std.Tape, what: FileKind, many: bool) -> Node {
+    let n = draw_node(mut t)
+    if many { n.id = "m${t.pick(40)}" }
+    for p in mut n.props {
+        // In a CSV file they are all texts here.
+        p.value = if many && t.pick(8) > 0 { .Text("v${t.pick(30)}") } else if what == .Json { choose(mut t, row_values()) } else { choose(mut t, [.Text("1"), .Text("a\0b"), values()[3].clone(), values()[4].clone()]) }
+    }
+    n
+}
+
+/// Loads random rows into a random graph with rules. Returns what is wrong, or nothing, and counts the rows that break a rule.
+priv fn loaded_life(mut t: std.Tape, mut broken: u64) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let m = empty_model()
+    let g = open_sized("/g", if t.bool() { tiny_sizes(mut t) } else { Sizes { hash_bits: choose(mut t, [1u64, 63]) } })?
+    defer g.close_quiet()
+    let what: FileKind = if t.pick(3) == 0 { .Nodes } else { .Json }
+    // Few ids and values collide all the time, and with many of them more rows get in.
+    let many = t.bool()
+    if t.bool() { for _ in 0..t.pick(3) { let _ = edit_both(mut g, mut m, draw_changes(mut t))? } }
+    let wrong = change_rules(mut g, mut m, draw_rules(mut t, labels(), ["p", "q"]))?
+    let text = std.bytes.Bytes.new()
+    if what == .Nodes { text.push_str("id,labels,p,q\n") }
+    let (line, rows, links): (u64, u64, u64) = (if what == .Nodes { 1 } else { 0 }, 0, 0)
+    let want: Option<(u64, Option<Error>)> = .None
+    for _ in 0..t.pick(if many { 80 } else { 25 }) {
+        line += 1
+        if t.pick(12) == 0 { text.push_byte('\n') } else if t.pick(40) == 0 {
+            text.push_str(if what == .Json { "{\"id\":7}\n" } else { "x,y\n" })
+            if want is .None { want = .Some((line, .None)) }
+        } else if what == .Json && t.pick(6) == 0 {
+            let l = Link { from: choose(mut t, ids()), kind: "k", to: choose(mut t, ids()) }
+            json_link(mut text, l)
+            if want is .None { if model_refuses(mut m, [.Connect(l)]) is .Some(e) { want = .Some((line, .Some(e))) } else { links += 1 } }
+        } else {
+            let n = draw_row(mut t, what, many)
+            // Mostly one that keeps the rules, or nothing would come after it.
+            let keeps = t.pick(16) > 0
+            for _ in 0..6 { if want is .None && keeps && model_refuses(mut m.clone(), [.Put(n.clone())]) is .Some(_) { n = draw_row(mut t, what, many) } }
+            if what == .Nodes { n.props = as_columns(n.props) }
+            put_row(mut text, n, what)
+            if want is .None { if model_refuses(mut m, [.Put(n)]) is .Some(e) { want = .Some((line, .Some(e))) } else { rows += 1 } }
+        }
+    }
+    put_file("/rows", text.to_str() ?? "")?
+    let options = LoadOptions { memory: choose(mut t, [0u64, 2_000, 20_000, 128_000_000]) }
+    let got = try load_file(mut g, "/rows", what, options, choose(mut t, [0u64, 1, 40, 200, 1_000]))
+    let is_right: bool = match (got, want) {
+        (.Ok(loaded), .None) => loaded == Loaded { nodes: rows, links }
+        (.Err(e), .Some((at, cause))) => {
+            if cause is .Some(.ValueTaken { .. } | .PropMissing { .. }) { broken += 1 }
+            e.line == at && (cause is .None && e.cause is .BadRow { .. } || cause == .Some(e.cause.clone())) && e.saved == Loaded { nodes: rows, links }
+        }
+        _ => false
+    }
+    if wrong.is_empty() && !is_right { wrong = "it said ${std.text.show(got)}, and not ${std.text.show(want)}" }
+    if wrong.is_empty() { wrong = faults_in(mut g)? }
+    let holds = picture_of(mut g)?
+    if wrong.is_empty() && holds != picture(m) { wrong = "the graph holds\n$holds\nand not\n${picture(m)}" }
+    if wrong.is_empty() { "" } else { "$wrong\nafter loading\n${text.to_str() ?? ""}" }
+}
+
+/// Changes a graph and its model, and says whether that worked.
+priv fn edit_both(mut g: Graph, mut m: Model, changes: [Change]) -> bool needs { std.sys.Fs } fails { Error } {
+    let refused = (try g.apply_all(changes)).err()
+    if refused is .Some(e) && !is_refusal(e) { fail e.clone() }
+    edit_model(mut m, changes) == (refused is .None)
+}
+
+test "a value goes on from one row to another in a file, and only the first row that breaks a rule counts" {
+    let (a, b, c) = ("{\"id\":\"a\",\"labels\":[\"T\"],\"props\":{\"p\":1}}", "{\"id\":\"b\",\"labels\":[\"T\"],\"props\":{\"p\":1.0}}", "{\"id\":\"c\",\"labels\":[\"T\"],\"props\":{\"p\":1}}")
+    let (bare, other, broken, link) = ("{\"id\":\"a\"}", "{\"id\":\"a\",\"labels\":[\"T\"],\"props\":{\"p\":2}}", "{\"id\":7}", "{\"from\":\"a\",\"kind\":\"k\",\"to\":\"nobody\"}")
+    // The graph has the node `old` with the value 1 at first. Then each file, its first wrong line, and who has the value there.
+    let cases: Vec<(Vec<str>, u64, str)> = [
+        ([bare.clone(), a.clone()], 2, "old")
+        ([a.replace("\"a\"", "\"old\""), other.clone()], 0, "")
+        ([other.replace("\"a\"", "\"old\""), a.clone(), b.clone()], 3, "a")
+        ([other.replace("\"a\"", "\"old\""), a.clone(), bare.clone(), b.clone(), c.clone()], 5, "b")
+        ([other.replace("\"a\"", "\"old\""), a.clone(), other.replace("2", "3"), b.clone(), a.clone()], 5, "b")
+        ([bare.replace("\"a\"", "\"old\""), a.clone(), bare.clone(), a.clone(), a.clone()], 0, "")
+        // What comes after another wrong line doesn't count, whatever that is.
+        ([bare.clone(), broken.clone(), a.clone()], 2, "BadRow")
+        ([bare.clone(), link.clone(), a.clone()], 2, "NoSuchNode")
+        ([bare.clone(), a.clone(), broken.clone()], 2, "old")
+        ([bare.clone(), a.clone(), link.clone()], 2, "old")
+    ]
+    for (rows, line, why) in cases {
+        for stretch in [0u64, 1, 60] {
+            for bits in [63u64, 1] {
+                provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(3) } {
+                    let g = open_sized("/g", Sizes { hash_bits: bits })?
+                    defer g.close_quiet()
+                    g.set_rules([.Once("T", "p")])?
+                    g.apply(.Put(Node { id: "old", labels: ["T"], props: [prop("p", .Int(1))] }))?
+                    put_file("/rows", std.text.join(rows, "\n"))?
+                    let error = (try load_file(mut g, "/rows", .Json, LoadOptions {}, stretch)).err()
+                    let said = if error is .Some(e) { std.text.show(e.cause) } else { "" }
+                    assert (if error is .Some(e) { e.line } else { 0 }) == line
+                    assert if said.starts_with("Error.ValueTaken") { said.contains("other: $why }") } else { said.contains(why) && said.is_empty() == why.is_empty() }
+                    assert faults_in(mut g)? == ""
+                }
+            }
+        }
+    }
+}
+
+test "rows of a file keep the rules as if each was a change of its own" {
+    for n in WIDTHS {
+        let broken: u64 = 0
+        let trials: u64 = 1000
+        let proof = verify.check(name: "row_rules", seed: 20261227 + n, trials: trials, shrink_replays: 300) { mut t =>
+            provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(n) } {
+                is_fine(.Ok(try { loaded_life(mut t, mut broken)? } catch {
+                    std.sys.IoError { path, .. } => "$path can't be written"
+                    e => std.text.show(e)
+                }))
+            }
+        }
+        proof.assert_ok()
+        assert broken > trials / 25
+    }
+}

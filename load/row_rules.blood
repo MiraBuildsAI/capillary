@@ -1,0 +1,236 @@
+/// Finds the first row of a file that breaks a rule, as if each row was a change of its own.
+///
+/// The threads that read the rows already see when one lacks a property, and note the hash of each value that only one node may have.
+/// Nearly always all of those are different, and none is in the graph. Finding that out is fast: threads look for equal ones among all
+/// rows that wait, and the index of the rule has those of the graph. Only the rows with a hash that was somewhere else too are
+/// looked at one by one, in the order of the file.
+///
+/// At each row the ones before it kept the rule. So one node at most has a value then, and that's easy to find: it's in the last
+/// row before with that value, unless a later one changed the node. Without such a row it's in the graph, unless any row changed it.
+namespace capillary
+
+/// A value in a row that only one node with some label may have.
+@derive(Copy)
+priv struct ValueUse {
+    priv hash: u64
+    /// The place of the rule.
+    priv rule: u32
+    /// The place of the node, in its stretch at first, and then in `Pending.rows`.
+    priv row: u32
+    /// The place of the last one before with the same hash and rule among all of a group, plus one, or 0.
+    priv before: u32 = 0
+}
+
+/// The values of all rows that wait, for the hashes of one group.
+priv struct ValueGroup {
+    priv uses: Vec<ValueUse> = []
+    /// Where to find them. Each slot is 0, or the place of the last use with some hash plus one.
+    priv slots: Vec<u32> = []
+    priv count: u64 = 0
+    /// How many of the uses are from rows before this text.
+    priv old: u64 = 0
+    /// The places of those that have the hash of another one.
+    priv doubtful: Vec<u32> = []
+}
+
+/// What is known about the rows that wait, when there's a rule about values.
+priv struct RowRules {
+    priv groups: Vec<ValueGroup> = []
+    /// For the place of a node the one of its next version, when there is one. And for a node in the graph the place of its first.
+    priv newer: Map<u32, u32> = Map.new()
+    priv firsts: Map<u32, u32> = Map.new()
+}
+
+/// What a thread that reads rows has to know about the graph.
+priv struct RowKeys {
+    /// The key for the ids of this graph and for the hashes of values, and the one for everything else.
+    priv ids: std.crypto.SipKey
+    priv other: std.crypto.SipKey
+    priv rules: Vec<HeldRule> = []
+    priv hash_bits: u64 = 63
+}
+
+priv fn keys_of(g: Graph) -> RowKeys { RowKeys { ids: g.nodes.id_key, other: g.key, rules: g.nodes.indexes.rules.clone(), hash_bits: g.sizes.hash_bits } }
+
+/// Forgets the rows that waited.
+priv fn empty_rules(mut r: RowRules) {
+    for group in mut r.groups { group = ValueGroup {} }
+    r.newer = Map.new()
+    r.firsts = Map.new()
+}
+
+/// About how much memory the values take, like [[node_bytes]] for the nodes. Measured: writing the index for a rule needs about as much
+/// for each value as for this many bytes in a record.
+priv fn uses_bytes(r: RowRules) -> u64 {
+    let count: u64 = 0
+    for group in r.groups { count += group.uses.len() }
+    count * 32
+}
+
+/// Fails when a node lacks a property that it needs, and notes its values that only one node may have. `row` is its place in the stretch.
+priv fn note_row_values(keys: RowKeys, record: [u8], row: u64, mut into: Vec<Vec<ValueUse>>) fails { Error } {
+    if missing_prop(keys.rules, record)? is .Some(e) { fail e }
+    let labels = node_labels(record)?
+    let props = node_props(record)?
+    let at: u64 = 0
+    let sorted = std.bytes.Bytes.new()
+    while at < labels.len {
+        let label = read_sized(labels, mut at)?
+        for i in first_rule(keys.rules, label)..keys.rules.len() {
+            if !std.bytes.eq(keys.rules[i].label, label) { break }
+            let read: u64 = 0
+            if !keys.rules[i].is_once { continue }
+            let .Some(value) = find_prop(props, keys.rules[i].name, mut read)? else { continue }
+            sorted.clear()
+            let from: u64 = 0
+            push_sorted(mut sorted, value, mut from)?
+            let hash = hash_of_value(keys.ids, keys.hash_bits, sorted.view_of())
+            for _ in into.len()..ID_GROUPS { into.push([]) }
+            into[hash % ID_GROUPS].push(ValueUse { hash, rule: i.to_u32(), row: row.to_u32() })
+        }
+    }
+}
+
+/// Finds the first of the new rows that has the value of another node, when it's before the one that is refused already. `firsts` says for
+/// each stretch where its first node is in `Pending.rows`.
+priv fn check_row_values(mut g: Graph, p: Pending, stretches: [Stretch], firsts: [u64], ids: [IdGroup], mut r: RowRules, mut refused: Option<(u64, Error)>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if !g.nodes.indexes.rules.any({ rule => rule.is_once }) { return }
+    for group in ids {
+        for (older, newer) in group.again { r.newer.insert(older, newer) }
+        for (place, number) in group.stored { r.firsts.insert(number, place) }
+    }
+    for _ in r.groups.len()..ID_GROUPS { r.groups.push(ValueGroup {}) }
+    std.tasks.par_for_chunks_mut(mut r.groups, 1) { i, mut one => note_values(stretches, firsts, i, mut one[0]) }
+    let found = try {
+        look_in_graph(mut g, p, firsts[0], ids, mut r)?
+        first_broken_row(mut g, p, r)?
+    }
+    match found {
+        .Ok(.None) => {}
+        .Ok(.Some((place, e))) => {
+            let line = line_of_row(stretches, firsts, place)
+            if refused is .Some((other, _)) && other <= line { return }
+            refused = .Some((line, e))
+        }
+        // Then nobody knows about any of the rows, not even the first.
+        .Err(e) => refused = .Some((0, e))
+    }
+}
+
+/// Adds the values of the new rows to a group, in the order of the lines.
+priv fn note_values(stretches: [Stretch], firsts: [u64], i: u64, mut group: ValueGroup) {
+    group.old = group.uses.len()
+    group.doubtful.clear()
+    for k in 0..stretches.len {
+        if stretches[k].values.is_empty() { continue }
+        for use in stretches[k].values[i] {
+            if group.count * 2 >= group.slots.len() { grow_values(mut group) }
+            let last = group.slots.len() - 1
+            // All hashes of a group have the same lowest bits.
+            let at = (use.hash / ID_GROUPS ^ use.rule.to_u64()) & last
+            while group.slots[at] != 0 && !is_same_use(group.uses[(group.slots[at] - 1).to_u64()], use) { at = (at + 1) & last }
+            let before = group.slots[at]
+            if before == 0 { group.count += 1 } else { group.doubtful.push(group.uses.len().to_u32()) }
+            group.uses.push(ValueUse { row: (firsts[k] + use.row.to_u64()).to_u32(), before, ..use })
+            group.slots[at] = group.uses.len().to_u32()
+        }
+    }
+}
+
+priv fn is_same_use(a: ValueUse, b: ValueUse) -> bool { a.hash == b.hash && a.rule == b.rule }
+
+priv fn grow_values(mut group: ValueGroup) {
+    let slots = Vec.filled(std.num.max(group.slots.len() * 2, 64), 0u32)
+    let last = slots.len() - 1
+    for slot in group.slots {
+        if slot == 0 { continue }
+        let use = group.uses[(slot - 1).to_u64()]
+        let at = (use.hash / ID_GROUPS ^ use.rule.to_u64()) & last
+        while slots[at] != 0 { at = (at + 1) & last }
+        slots[at] = slot
+    }
+    group.slots = move slots
+}
+
+/// Notes which of the new values have a hash that another node in the graph has too. `first` is the place of the first new row.
+priv fn look_in_graph(mut g: Graph, p: Pending, first: u64, ids: [IdGroup], mut r: RowRules) needs { std.sys.Fs } fails { Error } {
+    let rules = g.nodes.indexes.rules.clone()
+    // The number in the graph of the node in each new row.
+    let numbers: Vec<u32> = []
+    for i in 0..rules.len() {
+        if !rules[i].is_once { continue }
+        let index = rule_index(rules[i])
+        if find_index(mut g, index)? is .None { continue }
+        if numbers.is_empty() {
+            numbers = Vec.filled(p.rows.len() - first, 0u32)
+            for group in ids { for (place, number) in group.stored { numbers[place.to_u64() - first] = number } }
+        }
+        // Each hash, its group and its place there. In the order of the hashes one part of the index comes after the other.
+        let uses: Vec<(u64, u32, u32)> = []
+        for k in 0..r.groups.len() { for at in r.groups[k].old..r.groups[k].uses.len() { if r.groups[k].uses[at].rule.to_u64() == i { uses.push((r.groups[k].uses[at].hash, k.to_u32(), at.to_u32())) } } }
+        uses.sort_by_key { use => use.0 }
+        let hash = std.bytes.Bytes.new()
+        let there: Vec<NodeRef> = []
+        for n in 0..uses.len() {
+            let (value, k, at) = uses[n]
+            if n == 0 || uses[n - 1].0 != value {
+                hash.clear()
+                hash.push_u64_be(value)
+                nodes_with_hash(mut g, index, hash.view_of(), uses.len(), mut there)?
+            }
+            let group = k.to_u64()
+            let place = r.groups[group].uses[at.to_u64()].row.to_u64()
+            if there.any({ node => node.number != numbers[place - first] }) { r.groups[group].doubtful.push(at) }
+        }
+    }
+}
+
+/// The first of the doubtful rows that breaks a rule, by its place in `Pending.rows`.
+priv fn first_broken_row(mut g: Graph, p: Pending, r: RowRules) -> Option<(u64, Error)> needs { std.sys.Fs } fails { Error } {
+    // The place of each, its rule, its group and its place there.
+    let all: Vec<(u32, u32, u32, u32)> = []
+    for k in 0..r.groups.len() { for at in r.groups[k].doubtful { all.push((r.groups[k].uses[at.to_u64()].row, r.groups[k].uses[at.to_u64()].rule, k.to_u32(), at)) } }
+    all.sort()
+    let rules = g.nodes.indexes.rules.clone()
+    for (place, rule, group, at) in all {
+        let r2: view HeldRule = rules[rule.to_u64()]
+        let record = p.records.view_range(p.rows[place.to_u64()].from, p.rows[place.to_u64()].to)
+        let value = value_in(record, r2.name)?
+        if who_had(mut g, p, r, r2, r.groups[group.to_u64()].uses, at, sorted_form(value)?, node_id(record)?)? is .Some(other) { return .Some((place.to_u64(), value_taken(r2, value, text_of(node_id(record)?)?, other)?)) }
+    }
+    .None
+}
+
+/// The other node that has a value just before a row, by the place of that in `uses`. `id` is the one of the row.
+priv fn who_had(mut g: Graph, p: Pending, r: RowRules, rule: HeldRule, uses: [ValueUse], at: u32, sorted: std.bytes.Bytes, id: [u8]) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let row = uses[at.to_u64()].row
+    let before = uses[at.to_u64()].before
+    while before != 0 {
+        let other = uses[(before - 1).to_u64()]
+        let record = p.records.view_range(p.rows[other.row.to_u64()].from, p.rows[other.row.to_u64()].to)
+        if std.bytes.eq(sorted_form(value_in(record, rule.name)?)?, sorted) {
+            // This was the last row with the value.
+            if std.bytes.eq(node_id(record)?, id) || (r.newer.lookup(other.row) ?? std.u32.MAX) < row { return .None }
+            return .Some(text_of(node_id(record)?)?)
+        }
+        before = other.before
+    }
+    let hash = std.bytes.Bytes.new()
+    hash.push_u64_be(uses[at.to_u64()].hash)
+    let there: Vec<NodeRef> = []
+    nodes_with_hash(mut g, rule_index(rule), hash.view_of(), 1, mut there)?
+    for node in there {
+        // Whatever it has now, some row before gave it that.
+        if (r.firsts.lookup(node.number) ?? std.u32.MAX) <= row { continue }
+        let (value, other) = stored_value(mut g, node, rule.name)?
+        if std.bytes.eq(value, sorted) { return .Some(other) }
+    }
+    .None
+}
+
+/// The line of the node at this place in `Pending.rows`.
+priv fn line_of_row(stretches: [Stretch], firsts: [u64], place: u64) -> u64 {
+    let i = firsts.partition_point({ first => first <= place }) - 1
+    // Those without any node start at the same place as the next one.
+    stretches[i].before + stretches[i].node_lines[place - firsts[i]].to_u64()
+}
