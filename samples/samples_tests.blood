@@ -1,0 +1,328 @@
+/// Opens a copy of every sample graph and works with it, and says when this version writes something else than the samples have.
+///
+/// Every folder next to this file with a `graph` in it is a sample. Nothing here changes one.
+namespace samples
+
+priv struct Sample {
+    priv name: str
+    /// The files of the graph, by their names.
+    priv files: Vec<(str, Vec<u8>)> = []
+    /// What is in it, as lines in the order of the alphabet.
+    priv content: Vec<str> = []
+    priv settings: str = ""
+    /// Every record of its store, or why that can't be read.
+    priv records: Vec<kv.Entry> = []
+    priv trouble: str = ""
+}
+
+/// A file or folder of this repo, from its own folder or one inside of it.
+priv fn in_repo(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for up in ["", "../", "../../"] { if std.sys.Fs.exists("$up$name")? { return "$up$name" } }
+    name.clone()
+}
+
+/// All samples, in the order of their names.
+priv fn read_samples() -> Vec<Sample> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let out: Vec<Sample> = []
+    let folder = in_repo("samples")?
+    for entry in std.sys.Fs.list(folder)? {
+        let at = "$folder/${entry.name}"
+        if !std.sys.Fs.exists("$at/graph")? { continue }
+        let s = Sample { name: entry.name.clone(), settings: std.sys.Fs.read_text("$at/settings.txt")? }
+        for file in std.sys.Fs.list("$at/graph")? { s.files.push((file.name.clone(), std.sys.Fs.read("$at/graph/${file.name}")?)) }
+        s.content = sorted_lines(std.sys.Fs.read_text("$at/content.jsonl")?)
+        let dir = std.r#test.TempDir.with_prefix("capillary-sample-")?
+        defer dir.close_quiet()
+        copy_to(s, "${dir.path()}/graph")?
+        match (try records_in("${dir.path()}/graph")) {
+            .Ok(records) => s.records = records
+            .Err(e) => s.trouble = "The store in ${s.name} can't be read: ${std.text.show(e)}. If nobody changed the sample, the store that comes with Blood reads its files in another way than before. CONTRIBUTING.md says what to do when Blood gets newer."
+        }
+        out.push(move s)
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+priv fn copy_to(s: Sample, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for (name, bytes) in s.files { std.sys.Fs.write("$folder/$name", bytes)? }
+}
+
+priv fn sorted_lines(text: str) -> Vec<str> {
+    let out = text.lines()
+    out.sort()
+    out
+}
+
+/// Every record that a graph has in its store.
+priv fn records_in(folder: str) -> Vec<kv.Entry> needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(folder)?
+    defer db.close_quiet()
+    db.scan(.None, .None)?
+}
+
+/// The version of the layout that these records say they have.
+priv fn version_in(records: [kv.Entry]) -> u64 {
+    for r in records { if r.key.view_of().len == 1 && r.key[0] == 'v' { return r.value[0].to_u64() } }
+    0
+}
+
+/// The same graph, made by the version of capillary that is here.
+priv fn made_now() -> Vec<kv.Entry> fails { capillary.Error, std.sys.IoError, kv.Error } {
+    provide { std.sys.MemFs } {
+        make("/new")?
+        records_in("/new/graph")?
+    }
+}
+
+/// Everything in a graph, as [[Sample.content]].
+priv fn content_of(mut g: capillary.Graph, folder: str) -> Vec<str> needs { std.sys.Fs } fails { capillary.Error, std.sys.IoError, Malformed } {
+    g.save_json("$folder/now.jsonl")?
+    let text = std.sys.Fs.read_text("$folder/now.jsonl")?
+    std.sys.Fs.remove("$folder/now.jsonl")?
+    sorted_lines(text)
+}
+
+/// The first line that only one of the two has, or nothing.
+priv fn difference(have: [str], want: [str]) -> str {
+    let (i, j) = (0u64, 0u64)
+    while i < have.len || j < want.len {
+        if i < have.len && j < want.len && have[i] == want[j] {
+            i += 1
+            j += 1
+        } else if j == want.len || i < have.len && have[i] < want[j] { return "it has ${have[i]}" } else { return "it doesn't have ${want[j]}" }
+    }
+    ""
+}
+
+/// What is wrong with a graph that should have this in it.
+priv fn faults(mut g: capillary.Graph, folder: str, content: [str], settings: str) -> str needs { std.sys.Fs } fails { capillary.Error, std.sys.IoError, Malformed } {
+    for f in g.check()? { return "the check says: ${f.to_str()}" }
+    if settings_of(g) != settings { return "its settings are\n${settings_of(g)}" }
+    difference(content_of(mut g, folder)?, content)
+}
+
+/// Questions that go through every kind of index and list.
+priv const QUESTIONS: [str; 13] = [
+    "MATCH (p:Person {email: 'p40@example.com'}) RETURN p.id, p.name, p.age"
+    "MATCH (p:Person {email: 'new2@example.com'}) RETURN p.id, p.name, p.age"
+    "MATCH (p:Person) WHERE p.age > 85 RETURN p.id, p.age ORDER BY p.age DESC, p.id LIMIT 30"
+    "MATCH (p:Person) WHERE p.city = 'City 3' AND p.age < 20 RETURN p.id ORDER BY p.id"
+    "MATCH (p:Person) WHERE p.note = 'seen 7 times' RETURN p.id"
+    "MATCH (d:Doctor)-[k:knows]->(p) RETURN d.id, k.since, p.id ORDER BY d.id, p.id"
+    "MATCH (p:Person)-[v:visited]->(c:City {name: 'City 0'}) WHERE v.day > 1000 RETURN count(*), min(v.day), max(v.day)"
+    "MATCH (p)-[:lives_in]->(c:City) RETURN c.id, count(*), avg(p.age) ORDER BY c.id"
+    "MATCH (a)-[w:`wrote to`]->(b) RETURN a.id, w.number, w.about, b.id ORDER BY a.id, w.number"
+    "MATCH (b:Book) WHERE b.text ENDS WITH 'again. ' OR b.`field 7` CONTAINS 'question 7' RETURN b.id, b.title ORDER BY b.id"
+    "MATCH (p:Person) RETURN p.age, count(*) ORDER BY p.age"
+    "MATCH (a:Person {name: 'Name 0'})-[:knows*1..3]->(b) RETURN DISTINCT b.id ORDER BY b.id"
+    "MATCH (n) WHERE NOT (n)--() RETURN count(*)"
+]
+
+/// What a program could do next, one call after the other. The last ones break a rule.
+priv fn next_calls() -> Vec<Vec<capillary.Change>> {
+    [
+        [person(3), person(5_000), link("p5000", "knows", "p3"), link("c4", "is near", "c5")]
+        [.Remove { id: "p1" }, .Remove { id: "c7" }]
+        [.Disconnect { from: "p2", kind: "knows", to: "p34" }, link("p2", "visited", "c0", 0, [prop("day", .Int(5))])]
+        [link("p4", "wrote to", "p5"), .Put(capillary.Node { id: "book", labels: ["Book"], props: [prop("text", .Text("short"))] })]
+        [.Put(capillary.Node { id: "twin", labels: ["Person"], props: [prop("name", .Text("Twin")), prop("email", .Text("p30@example.com"))] })]
+        [.Put(capillary.Node { id: "p31", labels: ["Person"], props: [prop("email", .Text("p31@example.com"))] })]
+    ]
+}
+
+/// What a graph says to all of this: tables, and errors.
+priv fn answers(mut g: capillary.Graph) -> str needs { std.sys.Fs } fails { capillary.Error } {
+    let out = ""
+    for text in QUESTIONS { out.push("$text\n${std.json.encode(try { g.read(text)? } catch { capillary.TextError { why, .. } => capillary.Table { columns: [why], rows: [] }, e => fail e })}\n") }
+    let way = g.path("p5", "knows", "p85", 9)?
+    out.push("a way: ${std.text.show(way)}\n")
+    out
+}
+
+/// Works with a graph, and with one that has the same things in it but was made by this version. Returns the first thing that isn't
+/// the same.
+priv fn work_with(mut g: capillary.Graph, mut twin: capillary.Graph, folder: str) -> str needs { std.sys.Fs } fails { capillary.Error, std.sys.IoError, Malformed } {
+    if answers(mut g)? != answers(mut twin)? { return "it answers\n${answers(mut g)?}\nand not\n${answers(mut twin)?}" }
+    for changes in next_calls() {
+        let (said, want) = ((try g.apply_all(changes)).err(), (try twin.apply_all(changes)).err())
+        if said != want { return "a change gives ${std.text.show(said)}, and not ${std.text.show(want)}" }
+        let wrong = faults(mut g, folder, content_of(mut twin, folder)?, settings_of(twin))?
+        if !wrong.is_empty() { return "after a change $wrong" }
+    }
+    let undone = try g.transaction() { inside =>
+        inside.apply(person(6_000))?
+        inside.connect("p6000", "knows", "p40")?
+        // The last change of a transaction that fails.
+        inside.connect("p6000", "knows", "nobody there")?
+    }
+    if undone.is_ok() { return "a transaction that fails ends well" }
+    g.transaction() { inside => inside.apply_all([.Remove { id: "p50" }, person(7_000)])? }?
+    twin.apply_all([.Remove { id: "p50" }, person(7_000)])?
+    let wrong = faults(mut g, folder, content_of(mut twin, folder)?, settings_of(twin))?
+    if !wrong.is_empty() { return "after a transaction $wrong" }
+    if answers(mut g)? != answers(mut twin)? { return "after all changes it answers\n${answers(mut g)?}\nand not\n${answers(mut twin)?}" }
+    ""
+}
+
+/// Gives a graph the settings that are written down in a sample.
+priv fn give_settings(mut g: capillary.Graph, settings: str) needs { std.sys.Fs } fails { capillary.Error } {
+    let options = capillary.IndexOptions {}
+    let rules: Vec<capillary.Rule> = []
+    for line in settings.lines() {
+        let words = line.split(" ")
+        match words[0] {
+            "without" => options.without.push(words[1].clone())
+            "pair" => options.pairs.push((words[1].clone(), words[2].clone()))
+            "once" => rules.push(.Once(words[1].clone(), words[2].clone()))
+            _ => rules.push(.Needed(words[1].clone(), words[2].clone()))
+        }
+    }
+    g.set_indexes(options)?
+    g.set_rules(rules)?
+}
+
+/// What is wrong with a graph when it's opened, or after putting everything in order.
+priv fn open_again(at: str, folder: str, content: [str], settings: str) -> str needs { std.sys.Fs, std.sys.Random } fails { capillary.Error, std.sys.IoError, Malformed } {
+    let g = capillary.Graph.open(at)?
+    defer g.close_quiet()
+    let wrong = faults(mut g, folder, content, settings)?
+    g.tidy()?
+    if wrong.is_empty() { faults(mut g, folder, content, settings)? } else { wrong }
+}
+
+/// Opens a copy of a sample and does everything with it that a program can. Returns what is wrong, or nothing.
+priv fn try_sample(s: Sample, folder: str) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { capillary.Error, capillary.LoadError, std.sys.IoError, Malformed } {
+    copy_to(s, "$folder/graph")?
+    let now: Vec<str> = []
+    {
+        let g = capillary.Graph.open("$folder/graph")?
+        defer g.close_quiet()
+        let wrong = faults(mut g, folder, s.content, s.settings)?
+        if !wrong.is_empty() { return wrong }
+        g.back_up("$folder/backup")?
+        let twin = capillary.Graph.open("$folder/twin")?
+        defer twin.close_quiet()
+        give_settings(mut twin, s.settings)?
+        std.sys.write_text("$folder/content.jsonl", std.text.join(s.content.filter({ line => line.starts_with("{\"id\"") }), "\n"))?
+        let _ = twin.load_json("$folder/content.jsonl")?
+        std.sys.write_text("$folder/content.jsonl", std.text.join(s.content.filter({ line => line.starts_with("{\"from\"") }), "\n"))?
+        let _ = twin.load_json("$folder/content.jsonl")?
+        wrong = work_with(mut g, mut twin, folder)?
+        if !wrong.is_empty() { return wrong }
+        now = content_of(mut twin, folder)?
+    }
+    // The backup is as it was, and the graph has all changes, also after putting everything in order.
+    for (name, want) in [("backup", s.content.clone()), ("graph", now.clone()), ("graph", now)] {
+        let wrong = open_again("$folder/$name", folder, want, s.settings)?
+        if !wrong.is_empty() { return "opened again, the $name is wrong: $wrong" }
+    }
+    let said = capillary.repair("$folder/backup", "$folder/repaired")?
+    if !said.damage.is_empty() || !said.lost.is_empty() || !said.back.is_empty() || !said.unsure.is_empty() { return "a repair finds something wrong: ${std.text.show(said)}" }
+    let wrong = open_again("$folder/repaired", folder, s.content, s.settings)?
+    if wrong.is_empty() { "" } else { "repaired, it's wrong: $wrong" }
+}
+
+/// Says what is wrong in plain words, because an assertion can't.
+priv fn is_fine(wrong: str) -> bool needs { std.sys.Stdio } {
+    if !wrong.is_empty() { std.sys.Stdio.eprintln("\n$wrong\n") }
+    wrong.is_empty()
+}
+
+test "capillary still reads the graphs of older versions, and works with them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let samples = read_samples()?
+        assert !samples.is_empty()
+        for s in samples {
+            assert is_fine(s.trouble)
+            let dir = std.r#test.TempDir.with_prefix("capillary-sample-")?
+            defer dir.close_quiet()
+            let wrong = try { try_sample(s, dir.path())? } catch {
+                capillary.Error.OtherVersion { found, needed } => if found == version_in(s.records) { "It has layout $found, and this capillary only reads $needed. People have graphs like it, so this version has to bring them along. CONTRIBUTING.md says how." } else { "Its records are there, but looking one up doesn't find it. If nobody changed that here, the store that comes with Blood looks for them in another place than before. CONTRIBUTING.md says what to do when Blood gets newer." }
+                capillary.LoadError { cause, .. } => std.text.show(cause)
+                std.sys.IoError { path, kind, .. } => "$path: ${std.text.show(kind)}"
+                Malformed { .. } => "a file isn't text"
+                e => std.text.show(e)
+            }
+            assert is_fine(if wrong.is_empty() { "" } else { "The sample ${s.name}: $wrong" })
+        }
+    }
+}
+
+/// The first byte of every kind of key in the list at the top of `storage/keys.blood`, and what it says about it.
+priv fn kinds_of_records() -> Vec<(u8, str)> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let out: Vec<(u8, str)> = []
+    let is_list: bool = false
+    for line in std.sys.Fs.read_text(in_repo("storage/keys.blood")?)?.lines() {
+        if line.starts_with("/// ```") { is_list = line == "/// ```text" } else if is_list {
+            // Some lines are about several, like `L, P, M, Q`.
+            let text: str = line[4..].clone()
+            let keys: str = text.split("  ")[0].clone()
+            for key in keys.split(", ") { if !key.is_empty() { out.push((key.byte(0), text.clone())) } }
+        }
+    }
+    out
+}
+
+test "there's a sample for this layout, with every kind of record" {
+    provide { std.sys.Host } {
+        let version = version_in(made_now()?)
+        let there: Set<u8> = Set.new()
+        for s in read_samples()? {
+            assert is_fine(s.trouble)
+            if version_in(s.records) == version { for r in s.records { let _ = there.insert(r.key[0]) } }
+        }
+        assert is_fine(if there.is_empty() { "There's no sample for layout $version yet. CONTRIBUTING.md says how to make one." } else { "" })
+        let kinds = kinds_of_records()?
+        assert kinds.len() > 20
+        for (tag, line) in kinds { assert is_fine(if there.contains(tag) { "" } else { "No sample for layout $version has this record, so nobody would notice when it can't be read anymore. Add something to `fill` in samples/main.blood that needs it:\n$line" }) }
+        for tag in there.items_view() { assert is_fine(if kinds.any({ kind => kind.0 == tag }) { "" } else { "A sample has a record that isn't in the list in storage/keys.blood: its key starts with ${std.text.from_utf8_lossy([tag])}." }) }
+    }
+}
+
+/// How the records of a graph differ from those of a sample, or nothing.
+priv fn other_records(have: [kv.Entry], want: [kv.Entry]) -> str {
+    let (i, j) = (0u64, 0u64)
+    while i < have.len || j < want.len {
+        let order: Ordering = if i == have.len { .Greater } else if j == want.len { .Less } else { std.bytes.cmp(have[i].key, want[j].key) }
+        let key = if order is .Greater { want[j].key.view_of() } else { have[i].key.view_of() }
+        let name = "the one with the key ${std.json.encode(std.text.from_utf8_lossy(key))}"
+        if order is .Less { return "$name is new" }
+        if order is .Greater { return "$name is missing" }
+        if have[i].value != want[j].value { return "$name has other bytes" }
+        i += 1
+        j += 1
+    }
+    ""
+}
+
+/// What to do when none of the samples with this layout is the same.
+priv fn advice(version: u64, others: Vec<str>) -> str {
+    """
+This version of capillary writes the sample graph in another way than before, but still calls its layout $version:
+${std.text.join(others, "\n")}
+
+Can a capillary from before still read all that this one writes, and this one all that was written before?
+- If not, the layout has a new version. CONTRIBUTING.md says what to do then.
+- If so, for example because the same rows are only cut in other places, keep the samples and make one more:
+  blood run samples.main -- samples/layout-$version-${others.len() + 1}
+"""
+}
+
+test "nobody changed what is written without a new version for the layout" {
+    let now = made_now()?
+    let version = version_in(now)
+    let others: Vec<str> = []
+    let is_known: bool = false
+    provide { std.sys.Host } {
+        for s in read_samples()? {
+            assert is_fine(s.trouble)
+            if version_in(s.records) != version { continue }
+            let other = other_records(now, s.records)
+            is_known = is_known || other.is_empty()
+            others.push("${s.name}: $other")
+        }
+        assert is_fine(if is_known || others.is_empty() { "" } else { advice(version, others) })
+    }
+}

@@ -289,6 +289,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `storage/store_tests.blood` has the big cases: a thing with 100,000 links, links with a megabyte each, hundreds of kinds, and graphs of other versions.
 
+`samples/samples_tests.blood` opens a copy of each graph in [samples](samples), which has one for each layout, does everything with it that a program can, and compares what is in it with the text next to it. It also notices when capillary writes something in another way than before.
+
 `query/model_tests.blood` asks random questions about random graphs, and compares each answer with one worked out the slow way, by following every link one after the other.
 
 `query/index_tests.blood` compares what the index finds with what reading every node finds.
