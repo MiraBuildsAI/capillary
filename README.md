@@ -336,6 +336,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `text/docs_tests.blood` runs every example in `docs/text-queries.md`.
 
+[tck](tck) runs the open tests for Cypher, and has a list of all that don't pass.
+
 `query/ends_tests.blood` asks random questions from both ends, and checks that the answers are the same.
 
 ## License

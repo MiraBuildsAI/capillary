@@ -1,0 +1,147 @@
+/// Small made-up cases. A yardstick that says "pass" too easily is worse than none, so most of these have to fail, each for its reason.
+namespace tck
+
+/// The graph of all these cases, and the text to run on it.
+priv fn asks(text: str) -> str {
+    "    Given an empty graph\n    And having executed:\n    \"\"\"\n    CREATE (a:Person {id: 'a', name: 'Sara', age: 41, tags: ['x', 'y']}), (b:Person {id: 'b', name: 'Ali', age: 41}), (a)-[:knows {since: 1}]->(b)\n    \"\"\"\n    When executing query:\n    \"\"\"\n    $text\n    \"\"\"\n"
+}
+
+priv fn case_with(steps: str, topic: str = "a") -> Case fails { Unreadable } { cases_in("$topic/b.feature", "Feature: X\n  Scenario: [1] X\n$steps")?[0].clone() }
+
+priv fn reason_of(outcome: Outcome) -> str {
+    match outcome {
+        .Passed => "passed"
+        .Failed { why, .. } => why_text(why)
+    }
+}
+
+/// How the case with these steps goes, in the words of the list, or `passed`.
+priv fn result_of(steps: str) -> str {
+    let c = try { case_with(steps)? } catch { Unreadable { why } => return why }
+    try { reason_of(play(c, [NamedGraph { name: "pair", script: "CREATE (a:P {id: 'x', n: 1})-[:T]->(b:P {id: 'y', n: 2});" }])?) } catch { e => std.text.show(e) }
+}
+
+/// The same for a text that has to give this table.
+priv fn answer_is(text: str, rows: str, how: str = ", in any order:") -> str { result_of("${asks(text)}    Then the result should be$how\n$rows\n    And no side effects") }
+
+/// The same for a text that has to be refused.
+priv fn refusal_is(text: str, wanted: str) -> str { result_of("${asks(text)}    Then a $wanted") }
+
+/// The same for one that changes something.
+priv fn effect_is(text: str, effects: str) -> str { result_of("${asks(text)}    Then the result should be empty\n    $effects") }
+
+test "only exactly the right answer passes" {
+    let names = "MATCH (p:Person) RETURN p.name, p.age"
+    assert answer_is(names, "| p.name | p.age |\n| 'Sara' | 41 |\n| 'Ali' | 41 |") == "passed"
+    assert answer_is(names, "| p.name | p.age |\n| 'Ali' | 41 |\n| 'Sara' | 41 |") == "passed"
+    for wrong in [
+        // The columns: another name, another order, one too few and one too many.
+        "| name | p.age |\n| 'Sara' | 41 |\n| 'Ali' | 41 |", "| p.age | p.name |\n| 41 | 'Sara' |\n| 41 | 'Ali' |", "| p.name |\n| 'Sara' |\n| 'Ali' |", "| p.name | p.age | x |\n| 'Sara' | 41 | null |\n| 'Ali' | 41 | null |"
+        // The rows: one too few, one too many, the same one twice, and none.
+        "| p.name | p.age |\n| 'Sara' | 41 |", "| p.name | p.age |\n| 'Sara' | 41 |\n| 'Ali' | 41 |\n| null | null |", "| p.name | p.age |\n| 'Sara' | 41 |\n| 'Sara' | 41 |", "| p.name | p.age |"
+        // The values: another one, another type, and nothing.
+        "| p.name | p.age |\n| 'Sara' | 41 |\n| 'Ali' | 42 |", "| p.name | p.age |\n| 'Sara' | 41 |\n| 'Ali' | 41.0 |", "| p.name | p.age |\n| 'Sara' | 41 |\n| 'Ali' | '41' |", "| p.name | p.age |\n| 'Sara' | 41 |\n| 'Ali' | null |"
+        // Each value is there, but not in the same row.
+        "| p.name | p.age |\n| 'Sara' | 'Ali' |\n| 41 | 41 |"
+        // A whole node isn't its id.
+        "| p.name | p.age |\n| 'Sara' | 41 |\n| (:Person {name: 'Ali'}) | 41 |"
+    ] { assert answer_is(names, wrong) == "another answer" }
+    assert result_of("${asks(names)}    Then the result should be empty\n    And no side effects") == "another answer"
+    let none = "MATCH (p:Nobody) RETURN p.name"
+    assert result_of("${asks(none)}    Then the result should be empty\n    And no side effects") == "passed"
+    assert answer_is(none, "| p.name |") == "passed" && answer_is(none, "| p.name |\n| null |") == "another answer"
+}
+
+test "the order only matters where the case says so" {
+    let sorted = "MATCH (p:Person) RETURN p.name ORDER BY p.name"
+    assert answer_is(sorted, "| p.name |\n| 'Ali' |\n| 'Sara' |", ", in order:") == "passed"
+    assert answer_is(sorted, "| p.name |\n| 'Sara' |\n| 'Ali' |", ", in order:") == "another answer"
+    assert answer_is(sorted, "| p.name |\n| 'Sara' |\n| 'Ali' |") == "passed"
+    let tags = "MATCH (p {id: 'a'}) RETURN p.tags"
+    assert answer_is(tags, "| p.tags |\n| ['x', 'y'] |") == "passed" && answer_is(tags, "| p.tags |\n| ['y', 'x'] |") == "another answer"
+    for how in [" (ignoring element order for lists):", ", in order (ignoring element order for lists):"] {
+        assert answer_is(tags, "| p.tags |\n| ['y', 'x'] |", how) == "passed" && answer_is(tags, "| p.tags |\n| ['y', 'x', 'x'] |", how) == "another answer"
+    }
+}
+
+test "a refusal passes only at the right time and for the right reason" {
+    let unknown = "MATCH (p) RETURN q.name"
+    assert refusal_is(unknown, "SyntaxError should be raised at compile time: UndefinedVariable") == "passed"
+    assert refusal_is(unknown, "SyntaxError should be raised at any time: UndefinedVariable") == "passed"
+    assert refusal_is(unknown, "SyntaxError should be raised at runtime: UndefinedVariable") == "refused at another time"
+    assert refusal_is(unknown, "SyntaxError should be raised at compile time: ColumnNameConflict") == "refused for another reason"
+    assert refusal_is(unknown, "SyntaxError should be raised at compile time: SomethingNew") == "refused for another reason"
+    // Nothing is wrong with this one.
+    assert refusal_is("MATCH (p) RETURN p.name", "SyntaxError should be raised at compile time: UndefinedVariable") == "not refused"
+    // "Isn't supported" is never a pass, whatever else is wrong with the text.
+    assert refusal_is("FOREACH (x IN [q] | CREATE (:A))", "SyntaxError should be raised at compile time: UndefinedVariable") == "not there yet"
+    assert refusal_is("MATCH (p) RETURN p.name LIMIT -1", "SyntaxError should be raised at compile time: NegativeIntegerArgument") == "passed"
+    assert refusal_is("MATCH (p) RETURN p.name LIMIT -1", "SyntaxError should be raised at runtime: NegativeIntegerArgument") == "refused at another time"
+    // What is wrong with a value only shows when the text runs, but one that isn't there at all shows before.
+    let given = "    And parameters are:\n    | n | -1 |\n    When executing"
+    let limit = asks("MATCH (p) RETURN p.name LIMIT $$n")
+    assert result_of("${limit.replace("    When executing", given)}    Then a SyntaxError should be raised at runtime: NegativeIntegerArgument") == "passed"
+    assert result_of("${limit.replace("    When executing", given)}    Then a SyntaxError should be raised at compile time: NegativeIntegerArgument") == "refused at another time"
+    assert result_of("$limit    Then a ParameterMissing should be raised at compile time: MissingParameter") == "passed"
+    assert result_of("$limit    Then a ParameterMissing should be raised at runtime: MissingParameter") == "refused at another time"
+    // The graph decides about this one.
+    assert refusal_is("MATCH (p {id: 'a'}) DELETE p", "ConstraintVerificationFailed should be raised at runtime: DeleteConnectedNode") == "passed"
+}
+
+test "what is right may not be refused" {
+    assert answer_is("MATCH (p} RETURN p.name", "| p.name |") == "refused"
+    assert answer_is("FOREACH (x IN [1] | CREATE (:A))", "| p.name |") == "not there yet"
+    assert result_of("${asks("MATCH (p) RETURN p.name")}    Then a SyntaxError should be raised at compile time: UndefinedVariable") == "not refused"
+}
+
+/// The reason that the list has for a case with this text and one row without anything in it.
+priv fn listed(text: str, topic: str = "a") -> str fails { Unreadable } { reason_of(run_case(case_with("${asks(text)}    Then the result should be, in any order:\n| x |\n| null |", topic)?, [])) }
+
+test "the list has the reason that says most" {
+    assert listed("MATCH (p {born: duration('P1D')}) RETURN p.name")? == "kinds of time"
+    assert listed("MATCH (p) RETURN p.name", TIME_TOPIC)? == "kinds of time"
+    assert listed("MATCH (p) RETURN p.name", CALL_TOPIC)? == "procedures"
+    assert listed("MATCH (p {id: 3}) RETURN p.name")? == "the id of a node"
+    assert listed("MATCH (p) RETURN p.id")? == "the id of a node"
+    // The id is also in these, but it isn't what they fail for.
+    assert listed("MATCH (p {id: 3}) CALL x.y() RETURN p.name")? == "not there yet"
+    assert listed("MATCH (p {id: 3}} RETURN p.name")? == "refused"
+    assert reason_of(with_reason(Case { topic: TIME_TOPIC.clone(), name: "" }, .Failed { why: .Crash, said: "" })) == "crash"
+}
+
+test "what a text does to the graph counts too" {
+    assert effect_is("MATCH (p {id: 'a'}) SET p.age = 42", "And the side effects should be:\n| +properties | 1 |\n| -properties | 1 |") == "passed"
+    assert effect_is("MATCH (p {id: 'a'}) SET p.age = 41", "And no side effects") == "passed"
+    assert effect_is("CREATE (:New:Person {id: 'c', x: 1})", "And the side effects should be:\n| +nodes | 1 |\n| +labels | 1 |\n| +properties | 1 |") == "passed"
+    assert effect_is("MATCH (p {id: 'a'}) DETACH DELETE p", "And the side effects should be:\n| -nodes | 1 |\n| -relationships | 1 |\n| -properties | 4 |") == "passed"
+    assert effect_is("MATCH (p:Person) DETACH DELETE p", "And the side effects should be:\n| -nodes | 2 |\n| -relationships | 1 |\n| -properties | 6 |\n| -labels | 1 |") == "passed"
+    assert effect_is("MATCH (a {id: 'a'})-[:knows]->(b) CREATE (a)-[:knows {since: 1}]->(b)", "And the side effects should be:\n| +relationships | 1 |\n| +properties | 1 |") == "passed"
+    // One wrong number, one that isn't named, and one that didn't happen.
+    assert effect_is("MATCH (p {id: 'a'}) SET p.age = 42", "And the side effects should be:\n| +properties | 2 |\n| -properties | 1 |") == "other side effects"
+    assert effect_is("MATCH (p {id: 'a'}) SET p.age = 42", "And the side effects should be:\n| +properties | 1 |") == "other side effects"
+    assert effect_is("MATCH (p {id: 'a'}) SET p.age = 42", "And no side effects") == "other side effects"
+    assert effect_is("MATCH (p {id: 'a'}) SET p.age = 41", "And the side effects should be:\n| +nodes | 1 |") == "other side effects"
+    // A case that says nothing about them means that there are none.
+    assert effect_is("MATCH (p {id: 'a'}) SET p.age = 42", "") == "other side effects"
+}
+
+test "the question afterwards has to be right as well" {
+    let change = "${asks("MATCH (p {id: 'a'}) SET p.age = 42")}    Then the result should be empty\n    And the side effects should be:\n| +properties | 1 |\n| -properties | 1 |\n    When executing control query:\n    \"\"\"\n    MATCH (p) RETURN p.age\n    \"\"\"\n    Then the result should be, in any order:\n| p.age |"
+    assert result_of("$change\n| 42 |\n| 41 |") == "passed"
+    assert result_of("$change\n| 41 |\n| 41 |") == "another answer"
+}
+
+test "a named graph and the parameters are there" {
+    let start = "    Given the pair graph\n    And parameters are:\n    | n | 2 |\n    | gone | null |\n    When executing query:\n    \"\"\"\n    MATCH (p {n: $$n}) WHERE $$gone IS NULL RETURN p.n\n    \"\"\"\n    Then the result should be, in any order:\n    | p.n |\n"
+    assert result_of("$start    | 2 |") == "passed" && result_of("$start    | 1 |") == "another answer"
+    // A graph that isn't there, and a text that can't make it.
+    assert result_of("${start.replace("pair", "other")}    | 2 |") == "refused"
+    assert result_of("${start.replace("| 2 |\n", "| {a: 1} |\n")}    | 2 |") == "not there yet"
+    assert result_of("    Given an empty graph\n    And having executed:\n    \"\"\"\n    CREATE (:A\n    \"\"\"\n    When executing query:\n    \"\"\"\n    MATCH (p) RETURN p.n\n    \"\"\"\n    Then the result should be, in any order:\n    | p.n |") == "refused"
+    assert result_of("    Given an empty graph\n    And there exists a procedure x.y() :: ():\n    |\n    When executing query:\n    \"\"\"\n    MATCH (p) RETURN p.n\n    \"\"\"\n    Then the result should be, in any order:\n    | p.n |") == "procedures"
+}
+
+test "only a property counts as an id" {
+    for text in ["RETURN n.id", "RETURN n.id AS x", "MATCH (n {id: 1})", "MATCH (n {a: 1, id : 1})", "SET n.id = 1"] { assert names_id(text) }
+    for text in ["RETURN id(n)", "RETURN n.idea", "RETURN n.valid", "MATCH (id:A)", "RETURN n.identity, {idx: 1}", "RETURN 'x' AS id", ""] { assert !names_id(text) }
+}

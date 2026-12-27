@@ -1,0 +1,65 @@
+namespace tck
+
+priv fn small() -> str {
+    "Feature: Small\n\n  Background:\n    Given an empty graph\n    And having executed:\n      \"\"\"\n      CREATE (:A)\n      \"\"\"\n\n  # A comment\n  @skipStyleCheck\n  Scenario: [1] First\n    And having executed:\n      \"\"\"\n      CREATE (:B)\n        CREATE (:C)\n      \"\"\"\n    And parameters are:\n      | a | [1, 'x'] |\n      | b | null |\n    When executing query:\n      \"\"\"\n      MATCH (n)\n        RETURN n | 1\n\n      \"\"\"\n    Then the result should be, in order (ignoring element order for lists):\n      | n | 'a\\|b' |\n      | (:A) | 'x\\|y\\\\\\\\z' |\n    And the side effects should be:\n      | +nodes | 1 |\n      | -labels | 2 |\n    When executing control query:\n      \"\"\"\n      RETURN 1\n      \"\"\"\n    Then the result should be empty\n\n  Scenario Outline: [2] Second with <what>\n    When executing query:\n      \"\"\"\n      RETURN <what> < 3 AS <name>, <other>\n      \"\"\"\n    Then a <kind> should be raised at runtime: <detail>\n\n    Examples:\n      | what | name | kind | detail |\n      | 1 | x | TypeError | One |\n      | '<name>' | y | SyntaxError | Two |\n    Examples:\n      | name | what | detail | kind |\n      | z | 7 | Three | TypeError |\n"
+}
+
+test "a file is read with everything in it" {
+    let cases = cases_in("clauses/small/Small1.feature", small())?
+    assert [c.name.clone() for c in cases] == ["clauses/small/Small1 [1]", "clauses/small/Small1 [2] #1", "clauses/small/Small1 [2] #2", "clauses/small/Small1 [2] #3"]
+    let first = cases[0].clone()
+    assert first.topic == "clauses/small" && first.graph is .None && !first.has_procedure
+    assert first.setup == ["CREATE (:A)", "CREATE (:B)\n  CREATE (:C)"]
+    assert ["${p.name} ${cell_text(p.value)}" for p in first.params] == ["a [1, 'x']", "b null"]
+    assert first.query == "MATCH (n)\n  RETURN n | 1\n"
+    assert first.effects == Effects { nodes_in: 1, labels_out: 2 }
+    let .Rows { columns, rows, in_order, any_list_order } = first.wants else { fail NotFound {} }
+    assert columns == ["n", "'a|b'"] && in_order && any_list_order
+    assert [row_text(row) for row in rows] == ["| (:A) | 'x|y\\\\z' |"]
+    assert first.control == "RETURN 1" && first.control_wants is .Nothing
+
+    let outlined: Vec<str> = []
+    for c in cases.view_of()[1..] {
+        let .Refusal { kind, phase, detail } = c.wants else { continue }
+        outlined.push("${c.query} $kind $detail ${std.text.show(phase)} ${c.setup.len()}")
+    }
+    assert outlined == ["RETURN 1 < 3 AS x, <other> TypeError One Phase.While 1", "RETURN '<name>' < 3 AS y, <other> SyntaxError Two Phase.While 1", "RETURN 7 < 3 AS z, <other> TypeError Three Phase.While 1"]
+}
+
+/// The error for a file with one scenario that has these lines.
+priv fn trouble_with(steps: str) -> str {
+    try { "${cases_in("a/b.feature", "Feature: X\n  Scenario: [1] X\n$steps")?.len()} cases" } catch { Unreadable { why } => why }
+}
+
+test "a file with anything unknown in it ends the run" {
+    let query = "Given any graph\nWhen executing query:\n\"\"\"\nRETURN 1\n\"\"\"\n"
+    let fine = "${query}Then the result should be, in any order:\n| 1 |\n| 1 |\nAnd no side effects"
+    assert trouble_with(fine) == "1 cases"
+    let wrong: Vec<(str, str)> = [
+        ("$fine\nThen the result should be better", "unknown step")
+        ("$fine\nPerhaps no side effects", "expected a step")
+        ("$fine\n\"\"\"\nno end", "this text has no end")
+        ("$fine\nExamples:\n| a |", "examples without an outline")
+        ("$fine\nWhen executing query:\n\"\"\"\nRETURN 2\n\"\"\"", "unknown step")
+        ("$fine\nWhen executing control query:\n\"\"\"\nRETURN 2\n\"\"\"", "what has to come out")
+        (query.clone(), "what has to come out")
+        ("Given a big graph\n", "expected a graph")
+        ("${query}Then the result should be, more or less:\n| 1 |", "unknown step")
+        ("${query}Then the result should be, in any order:", "this answer has no table")
+        ("${query}Then the result should be, in any order:\n| a |\n| 1 | 2 |", "isn't as long as the first one")
+        ("${query}Then the result should be, in any order:\n| a |\n| 1", "no | at its end")
+        ("${query}Then the result should be, in any order:\n| a |\n| what |", "expected a value")
+        ("${query}Then the result should be empty\nAnd the side effects should be:\n| +things | 1 |", "unknown side effect")
+        ("${query}Then the result should be empty\nAnd the side effects should be:\n| +nodes | many |", "unknown side effect")
+        ("${query}Then a TypeError should be raised at some time: X", "unknown time")
+        ("${query}Then a TypeError should be raised at runtime", "unknown step")
+        ("Given any graph\nWhen executing query:\nThen the result should be empty", "no text to run")
+        ("$fine\n  Scenario: [1] Again\n$fine", "is there twice")
+        ("$fine\n  Scenario Outline: [2] Without examples\n$fine", "has no examples")
+    ]
+    for (steps, why) in wrong {
+        let said = trouble_with(steps)
+        assert said.contains(why) || said == why
+    }
+    assert (try cases_in("a/b.feature", "Feature: X\nGiven any graph")).is_err()
+}

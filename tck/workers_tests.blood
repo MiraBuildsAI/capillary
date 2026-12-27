@@ -1,0 +1,44 @@
+namespace tck
+
+/// Does what a program for this share would. Case 7 crashes always, case 12 only after another one, case 15 never ends.
+priv fn pretend(s: Share) -> Ended {
+    let out = ""
+    for i in s.from..s.to {
+        if i == 7 || i == 12 && s.from < 12 { return Ended { output: "$out$i\tpass", stopped: .Some(.Crash), said: "boom" } }
+        if i == 15 { return Ended { output: out, stopped: .Some(.TooLong), said: "slow" } }
+        out.push(outcome_line(i, if i % 3 == 0 { .Failed { why: .NotYet, said: "case\t$i\n" } } else { .Passed }))
+    }
+    Ended { output: out }
+}
+
+test "a crash or a case without an end stops only itself" {
+    for share in [1u64, 4, 10, 100] {
+        let outcomes = run_shares(20, share, { shares => [pretend(s) for s in shares] })?
+        assert outcomes.len() == 20
+        for i in 0..20u64 {
+            let text = outcome_line(i, outcomes[i])
+            assert text == (if i == 7 { "7\tcrash\tboom.\n" } else if i == 15 { "15\ttoo long\tslow.\n" } else if i % 3 == 0 { "$i\tnot there yet\tcase $i .\n" } else { "$i\tpassed\t.\n" })
+        }
+    }
+}
+
+test "a case that a program leaves out ends the run" {
+    // Nothing stopped this one, but it only ran half of its share.
+    assert (try run_shares(10, 10, { shares => [Ended { output: "0\tpassed\t.\n" } for _ in shares] })).is_err()
+    // This one says too much.
+    assert (try run_shares(1, 1, { shares => [Ended { output: "0\tpassed\t.\n1\tpassed\t.\n" } for _ in shares] })).is_err()
+}
+
+test "only a whole line about the right case counts" {
+    assert outcome_in("3\tpassed\t.", 3) is .Some(.Passed)
+    assert outcome_in("3\tcrash\tx.", 3) is .Some(.Failed { why: .Crash, .. })
+    for line in ["", "3", "3\tpassed", "3\tpassed\t", "3\tpass\t.", "4\tpassed\t.", "3\tpassed\t.\tx.", "3\tcrash\tx"] { assert outcome_in(line, 3) is .None }
+}
+
+test "how a program ends says how its last case went" {
+    let o = std.sys.Output { status: .Code(0), stdout: "a", stderr: "" }
+    assert ended_of(o).stopped is .None
+    assert ended_of(std.sys.Output { status: .Code(101), stdout: "a", stderr: "blood trap\n" }).stopped is .Some(.Crash)
+    assert ended_of(std.sys.Output { status: .Signal(11), stdout: "a", stderr: "" }).stopped is .Some(.Crash)
+    assert ended_of(std.sys.Output { status: .Signal(9), stdout: "a", stderr: "", timed_out: true }).stopped is .Some(.TooLong)
+}

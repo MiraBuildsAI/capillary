@@ -1,0 +1,66 @@
+/// What a text did to the graph. The test files define that by looking at the graph before and after, and so does this.
+namespace tck
+
+/// Everything in a graph that counts, each written as one text. Those of a property have the node or link, its name and its value.
+priv struct Picture {
+    priv nodes: std.Set<str> = std.Set.new()
+    priv links: std.Set<str> = std.Set.new()
+    priv props: std.Set<str> = std.Set.new()
+    /// Every label that some node has, once.
+    priv labels: std.Set<str> = std.Set.new()
+}
+
+priv fn picture_of(mut g: capillary.Graph) -> Picture needs { std.sys.Fs } fails { capillary.Error } {
+    let out = Picture {}
+    for id in g.ask(capillary.Query.everything())? {
+        let node = g.node(id)? ?? continue
+        out.nodes.insert(quoted(id))
+        for label in node.labels { out.labels.insert(label.clone()) }
+        add_props(mut out.props, quoted(id), node.props)
+    }
+    let every = capillary.Query.everything().follow(capillary.Follow { name: .Some("r") })
+    for row in g.rows(every.show([column(.From), column(.Kind), column(.To), column(.Number)]))? {
+        let (from, kind, to) = (text_in(row[0]), text_in(row[1]), text_in(row[2]))
+        let number: u64 = if row[3] is .Some(.Int(n)) { n.to_u64() } else { 0 }
+        let link = g.link(from, kind, to, number)? ?? continue
+        let name = "${quoted(from)} ${quoted(kind)} ${quoted(to)} $number"
+        out.links.insert(name.clone())
+        add_props(mut out.props, name, link.props)
+    }
+    out
+}
+
+priv fn text_in(cell: Option<capillary.Value>) -> str { if cell is .Some(.Text(text)) { text.clone() } else { "" } }
+
+priv fn column(move field: capillary.Field) -> capillary.Column { capillary.Column { of: "r", field } }
+
+priv fn quoted(name: str) -> str { cell_text(.Text(name.clone())) }
+
+priv fn add_props(mut props: std.Set<str>, owner: str, all: [capillary.Prop]) {
+    for prop in all { props.insert("$owner ${quoted(prop.name)} ${cell_text(cell_of(.Some(prop.value.clone())))}") }
+}
+
+priv fn effects_of(before: Picture, after: Picture) -> Effects {
+    Effects {
+        nodes_in: missing(after.nodes, before.nodes), nodes_out: missing(before.nodes, after.nodes)
+        links_in: missing(after.links, before.links), links_out: missing(before.links, after.links)
+        props_in: missing(after.props, before.props), props_out: missing(before.props, after.props)
+        labels_in: missing(after.labels, before.labels), labels_out: missing(before.labels, after.labels)
+    }
+}
+
+/// How many of these the other one doesn't have.
+priv fn missing(of: std.Set<str>, other: std.Set<str>) -> u64 {
+    let n: u64 = 0
+    for item in of.items_view() { if !other.contains(item) { n += 1 } }
+    n
+}
+
+/// The way the test files write it.
+priv fn effects_text(e: Effects) -> str {
+    let out: Vec<str> = []
+    for (name, n) in [("+nodes", e.nodes_in), ("-nodes", e.nodes_out), ("+relationships", e.links_in), ("-relationships", e.links_out), ("+properties", e.props_in), ("-properties", e.props_out), ("+labels", e.labels_in), ("-labels", e.labels_out)] {
+        if n > 0 { out.push("$name $n") }
+    }
+    if out.is_empty() { "no side effects" } else { std.text.join(out, ", ") }
+}

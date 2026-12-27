@@ -6,8 +6,9 @@ Before you send a change:
 
 1. Run `blood test`, `blood check` and `blood lint`. Lint may only complain about other packages.
 2. Add a test that fails without your change.
-3. If it could change the speed, run the speed program from the [README](README.md#speed) before and after, and say what you measured.
-4. Write docs and comments in short, plain English.
+3. If it's about questions or changes as text, run the open tests for Cypher too. [tck/README.md](tck/README.md) says how.
+4. If it could change the speed, run the speed program from the [README](README.md#speed) before and after, and say what you measured.
+5. Write docs and comments in short, plain English.
 
 For something big, open an issue first, so nobody builds it twice.
 

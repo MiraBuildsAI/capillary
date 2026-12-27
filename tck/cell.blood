@@ -1,0 +1,279 @@
+/// The values in the tables of the test files, and what capillary answers in the same form.
+namespace tck
+
+/// A value that an answer can have.
+priv enum Cell {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    /// The test files also write days and moments like this.
+    Text(str)
+    List(Vec<Cell>)
+    Map(Vec<Entry>)
+    /// `(:Person {name: 'Sara'})`
+    Node { labels: Vec<str>, props: Vec<Entry> }
+    /// `[:knows {since: 2019}]`
+    Link { kind: str, props: Vec<Entry> }
+    /// `<(:A)-[:T]->(:B)>`, as the node where it starts and then each step.
+    Path { start: Cell, steps: Vec<PathStep> }
+}
+
+priv struct Entry { priv name: str, priv value: Cell }
+
+/// A link in a path and the node after it. `is_back` says that the link points at the node before it.
+priv struct PathStep { priv link: Cell, priv node: Cell, priv is_back: bool }
+
+/// A test file has something that nothing here can read. That ends the whole run, because a case that's left out could never fail.
+@derive(Eq, Show)
+priv struct Unreadable { priv why: str }
+
+priv struct CellReader { priv text: str, priv at: u64 = 0 }
+
+/// Reads a value the way that the test files write them. Fails when anything is left after it.
+priv fn read_cell(text: str) -> Cell fails { Unreadable } {
+    let r = CellReader { text: text.clone() }
+    let cell = next_cell(mut r)?
+    skip_space(mut r)
+    if r.at < r.text.len() { fail odd(r, "the end") }
+    cell
+}
+
+@cold
+priv fn odd(r: CellReader, wanted: str) -> Unreadable { Unreadable { why: "expected $wanted at byte ${r.at} of ${r.text}" } }
+
+priv fn skip_space(mut r: CellReader) { while r.at < r.text.len() && r.text.byte(r.at) == ' ' { r.at += 1 } }
+
+/// Moves past this sign and the space in front of it, if it's there.
+priv fn take(mut r: CellReader, sign: str) -> bool {
+    skip_space(mut r)
+    if !std.bytes.starts_with(r.text[r.at..], sign) { return false }
+    r.at += sign.len()
+    true
+}
+
+priv fn need(mut r: CellReader, sign: str) fails { Unreadable } { if !take(mut r, sign) { fail odd(r, sign) } }
+
+priv fn next_cell(mut r: CellReader) -> Cell fails { Unreadable } {
+    skip_space(mut r)
+    if r.at == r.text.len() { fail odd(r, "a value") }
+    match r.text.byte(r.at) {
+        '\'' => .Text(next_text(mut r)?)
+        '(' => next_node(mut r)?
+        '<' => next_path(mut r)?
+        '{' => .Map(next_entries(mut r)?)
+        '[' => {
+            // A link starts like a list, but no value starts with a colon.
+            if r.text[r.at..].starts_with("[:") { next_link(mut r)? } else { next_list(mut r)? }
+        }
+        _ => word_cell(r, next_word(mut r)?)?
+    }
+}
+
+/// Everything up to the next sign that ends a value.
+priv fn next_word(mut r: CellReader) -> str fails { Unreadable } {
+    let from = r.at
+    while r.at < r.text.len() && !is_sign(r.text.byte(r.at)) { r.at += 1 }
+    if r.at == from { fail odd(r, "a value") }
+    r.text[from..r.at].clone()
+}
+
+priv fn is_sign(b: u8) -> bool { b == ' ' || b == ',' || b == ':' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '<' || b == '>' || b == '\'' }
+
+priv fn word_cell(r: CellReader, word: str) -> Cell fails { Unreadable } {
+    match word {
+        "null" => return .Null
+        "true" => return .Bool(true)
+        "false" => return .Bool(false)
+        "NaN" => return .Float(std.f64.NAN)
+        "Inf" => return .Float(std.f64.INFINITY)
+        "-Inf" => return .Float(-std.f64.INFINITY)
+        _ => {}
+    }
+    let digits = word.replace("-", "").replace("+", "")
+    if digits.is_empty() || !(std.text.is_ascii_digit(digits.byte(0)) || digits.byte(0) == '.') { fail odd(r, "a value and not $word") }
+    if word.contains(".") || word.contains("e") || word.contains("E") { return .Float(std.num.parse_f64(word) ?? fail odd(r, "a number and not $word")) }
+    .Int(std.num.parse_i64(word) ?? fail odd(r, "a number and not $word"))
+}
+
+/// A text between quotes. A backslash is only in front of another one or of a quote.
+priv fn next_text(mut r: CellReader) -> str fails { Unreadable } {
+    let out = std.bytes.Bytes.new()
+    r.at += 1
+    loop {
+        if r.at == r.text.len() { fail odd(r, "a closing quote") }
+        let b = r.text.byte(r.at)
+        r.at += 1
+        if b == '\'' { break }
+        if b == '\\' {
+            if r.at == r.text.len() || !(r.text.byte(r.at) == '\\' || r.text.byte(r.at) == '\'') { fail odd(r, "a quote or a backslash after a backslash") }
+            out.push_byte(r.text.byte(r.at))
+            r.at += 1
+        } else { out.push_byte(b) }
+    }
+    out.to_str() ?? fail odd(r, "whole characters")
+}
+
+priv fn next_list(mut r: CellReader) -> Cell fails { Unreadable } {
+    need(mut r, "[")?
+    let items: Vec<Cell> = []
+    if take(mut r, "]") { return .List(move items) }
+    loop {
+        items.push(next_cell(mut r)?)
+        if !take(mut r, ",") { break }
+    }
+    need(mut r, "]")?
+    .List(move items)
+}
+
+/// `{name: 'Sara', age: 41}`
+priv fn next_entries(mut r: CellReader) -> Vec<Entry> fails { Unreadable } {
+    need(mut r, "{")?
+    let out: Vec<Entry> = []
+    if take(mut r, "}") { return out }
+    loop {
+        skip_space(mut r)
+        let name = next_word(mut r)?
+        need(mut r, ":")?
+        if out.any({ entry => entry.name == name }) { fail odd(r, "another name than $name, which is there already,") }
+        out.push(Entry { name, value: next_cell(mut r)? })
+        if !take(mut r, ",") { break }
+    }
+    need(mut r, "}")?
+    out
+}
+
+/// The properties of a node or a link, if there are any.
+priv fn next_props(mut r: CellReader) -> Vec<Entry> fails { Unreadable } {
+    skip_space(mut r)
+    if r.at < r.text.len() && r.text.byte(r.at) == '{' { next_entries(mut r)? } else { [] }
+}
+
+priv fn next_node(mut r: CellReader) -> Cell fails { Unreadable } {
+    need(mut r, "(")?
+    let labels: Vec<str> = []
+    while take(mut r, ":") { labels.push(next_word(mut r)?) }
+    let props = next_props(mut r)?
+    need(mut r, ")")?
+    .Node { labels, props }
+}
+
+priv fn next_link(mut r: CellReader) -> Cell fails { Unreadable } {
+    need(mut r, "[:")?
+    let kind = next_word(mut r)?
+    let props = next_props(mut r)?
+    need(mut r, "]")?
+    .Link { kind, props }
+}
+
+priv fn next_path(mut r: CellReader) -> Cell fails { Unreadable } {
+    need(mut r, "<")?
+    let start = next_node(mut r)?
+    let steps: Vec<PathStep> = []
+    while !take(mut r, ">") {
+        let is_back = take(mut r, "<-")
+        if !is_back { need(mut r, "-")? }
+        let link = next_link(mut r)?
+        need(mut r, if is_back { "-" } else { "->" })?
+        steps.push(PathStep { link, node: next_node(mut r)?, is_back })
+    }
+    .Path { start, steps }
+}
+
+/// A value as text, always the same one for values that are the same. Labels and the names in a map have no order, so they're sorted.
+/// With `any_order` that goes for what is in lists too.
+///
+/// `1` and `1.0` are different here, and so are `0.0` and `-0.0`, because the test files tell them apart.
+priv fn cell_text(cell: Cell, any_order: bool = false) -> str {
+    match cell {
+        .Null => "null"
+        .Bool(yes) => "$yes"
+        .Int(n) => "$n"
+        .Float(x) => float_text(x)
+        .Text(text) => "'${text.replace("\\", "\\\\").replace("'", "\\'")}'"
+        .List(items) => {
+            let texts = [cell_text(item, any_order) for item in items]
+            if any_order { texts.sort() }
+            "[${std.text.join(texts, ", ")}]"
+        }
+        .Map(entries) => entries_text(entries, any_order)
+        .Node { labels, props } => {
+            let sorted = [":$label" for label in labels]
+            sorted.sort()
+            "(${std.text.join(sorted, "")}${props_text(props, !sorted.is_empty(), any_order)})"
+        }
+        .Link { kind, props } => "[:$kind${props_text(props, true, any_order)}]"
+        .Path { start, steps } => {
+            let out = "<${cell_text(start, any_order)}"
+            for step in steps {
+                let link = cell_text(step.link, any_order)
+                out.push(if step.is_back { "<-$link-" } else { "-$link->" })
+                out.push(cell_text(step.node, any_order))
+            }
+            out.push(">")
+            out
+        }
+    }
+}
+
+priv fn float_text(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if !x.is_finite() { return if x > 0.0 { "Inf" } else { "-Inf" } }
+    let out = "$x"
+    if !out.contains(".") && !out.contains("e") { out.push(".0") }
+    out
+}
+
+priv fn entries_text(entries: [Entry], any_order: bool) -> str {
+    let texts = ["${entry.name}: ${cell_text(entry.value, any_order)}" for entry in entries]
+    texts.sort()
+    "{${std.text.join(texts, ", ")}}"
+}
+
+priv fn props_text(props: [Entry], after_name: bool, any_order: bool) -> str {
+    if props.len == 0 { return "" }
+    "${if after_name { " " } else { "" }}${entries_text(props, any_order)}"
+}
+
+/// What capillary answered. Whole nodes, links, paths and maps can't be in an answer yet.
+priv fn cell_of(value: Option<capillary.Value>) -> Cell {
+    let .Some(known) = value else { return .Null }
+    match known {
+        .Text(text) => .Text(text.clone())
+        .Int(n) => .Int(n)
+        .Float(x) => .Float(x)
+        .Bool(yes) => .Bool(yes)
+        .Date(day) => .Text(day.to_str())
+        .DateTime(moment) => .Text(moment.to_str())
+        .List(items) => .List([cell_of(.Some(item.clone())) for item in items])
+    }
+}
+
+/// The value for a parameter, or what it is that capillary can't take as one yet.
+priv fn param_of(name: str, cell: Cell) -> capillary.Param fails { NoParam } {
+    if cell is .Null { return capillary.Param.null(name) }
+    capillary.Param.new(name, value_of(cell)?)
+}
+
+@derive(Eq, Show)
+priv struct NoParam { priv why: str }
+
+priv fn value_of(cell: Cell) -> capillary.Value fails { NoParam } {
+    match cell {
+        .Bool(yes) => .Bool(yes)
+        .Int(n) => .Int(n)
+        .Float(x) => .Float(x)
+        .Text(text) => .Text(text.clone())
+        .List(items) => {
+            let values: Vec<capillary.Value> = []
+            for item in items {
+                if item is .List(_) { fail NoParam { why: "a parameter can't hold a list in a list" } }
+                values.push(value_of(item)?)
+            }
+            .List(move values)
+        }
+        .Null => fail NoParam { why: "a parameter can't hold a list with null in it" }
+        .Map(_) => fail NoParam { why: "a parameter can't be a map" }
+        .Node { .. } | .Link { .. } | .Path { .. } => fail NoParam { why: "a parameter can't be a node, a link or a path" }
+    }
+}

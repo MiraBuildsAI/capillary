@@ -1,0 +1,200 @@
+/// Runs one case on a graph of its own, and compares everything that comes out with what the case says.
+namespace tck
+
+/// How a case went.
+priv enum Outcome {
+    Passed
+    /// `said` has what came out, for whoever wants to know.
+    Failed { why: Why, said: str }
+}
+
+/// Why a case doesn't pass, in the words of the list.
+@derive(Copy, Eq, Show)
+priv enum Why {
+    /// capillary says that it doesn't have something that this needs.
+    NotYet
+    /// It needs a duration, a time without a day, or a time zone with a name.
+    Time
+    Procedure
+    /// It has a property called `id`, and for capillary that's the id of the node.
+    NodeId
+    /// capillary refuses what is right.
+    Refused
+    /// What has to be refused isn't.
+    Accepted
+    /// It's refused, but before it runs instead of while it runs, or the other way around.
+    OtherTime
+    /// It's refused at the right time, but not for what is wrong with it.
+    OtherReason
+    OtherAnswer
+    /// The answer is right, and what happened to the graph isn't.
+    OtherEffects
+    Crash
+    TooLong
+}
+
+priv const WHYS: [Why; 12] = [.NotYet, .Time, .Procedure, .NodeId, .Refused, .Accepted, .OtherTime, .OtherReason, .OtherAnswer, .OtherEffects, .Crash, .TooLong]
+
+priv fn why_text(why: Why) -> str {
+    match why {
+        .NotYet => "not there yet"
+        .Time => "kinds of time"
+        .Procedure => "procedures"
+        .NodeId => "the id of a node"
+        .Refused => "refused"
+        .Accepted => "not refused"
+        .OtherTime => "refused at another time"
+        .OtherReason => "refused for another reason"
+        .OtherAnswer => "another answer"
+        .OtherEffects => "other side effects"
+        .Crash => "crash"
+        .TooLong => "too long"
+    }
+}
+
+/// What capillary said to a text.
+priv enum Said {
+    /// Without columns when the text has no `RETURN`.
+    Answer { columns: Vec<str>, rows: Vec<Vec<Cell>> }
+    /// `kind` is `.None` for an error that isn't about the text.
+    No { kind: Option<capillary.TextError.Kind>, why: str, phase: Phase }
+}
+
+/// Runs a text, whether it reads or changes the graph.
+priv fn say(mut g: capillary.Graph, text: str, params: Vec<capillary.Param>) -> Said needs { std.sys.Fs } {
+    match (try capillary.ReadText.parse(text)) {
+        .Ok(question) => {
+            try {
+                let table = question.run(mut g, params)?
+                .Answer { columns: table.columns.clone(), rows: [[cell_of(cell) for cell in row] for row in table.rows] }
+            } catch {
+                capillary.TextError { kind, why, .. } => no(kind, why)
+                e => .No { kind: .None, why: std.text.show(e), phase: .While }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .OtherCall) { return .No { kind: .Some(e.kind), why: e.why.clone(), phase: .Before } }
+            let change = match (try capillary.WriteText.parse(text)) {
+                .Ok(change) => change
+                .Err(e) => return .No { kind: .Some(e.kind), why: e.why.clone(), phase: .Before }
+            }
+            try {
+                let _ = change.run(mut g, params)?
+                .Answer { columns: [], rows: [] }
+            } catch {
+                capillary.TextError { kind, why, .. } => no(kind, why)
+                e => .No { kind: .None, why: std.text.show(e), phase: .While }
+            }
+        }
+    }
+}
+
+/// An error about a text that was read already. Reading it doesn't take the parameters, so a missing one only shows now. It's still
+/// before anything runs, because capillary looks for all of them first.
+priv fn no(kind: capillary.TextError.Kind, why: str) -> Said { .No { kind: .Some(kind), why: why.clone(), phase: if why.starts_with(NO_VALUE) { .Before } else { .While } } }
+
+priv fn run_case(c: Case, graphs: Vec<NamedGraph>) -> Outcome {
+    match (try play(c, graphs)) {
+        .Ok(outcome) => with_reason(c, move outcome)
+        .Err(e) => .Failed { why: .Crash, said: "the graph is broken: ${std.text.show(e)}" }
+    }
+}
+
+priv struct NamedGraph { priv name: str, priv script: str }
+
+/// Plays through a case in memory.
+priv fn play(c: Case, graphs: Vec<NamedGraph>) -> Outcome fails { capillary.Error } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = capillary.Graph.open("/graph")?
+        defer g.close_quiet()
+        if c.has_procedure { return .Failed { why: .Procedure, said: "it needs a procedure" } }
+        let setup = c.setup.clone()
+        if c.graph is .Some(name) { setup = [(graphs.find({ graph => graph.name == name }) ?? NamedGraph { name: "", script: "there is no graph called $name" }).script] }
+        for text in setup { if say(mut g, text, []) is .No { kind, why, .. } { return .Failed { why: why_not(kind), said: "to make the graph: $why" } } }
+        let params: Vec<capillary.Param> = []
+        for p in c.params { params.push(try { param_of(p.name, p.value)? } catch { NoParam { why } => return .Failed { why: .NotYet, said: why.clone() } }) }
+        let before = picture_of(mut g)?
+        let said = say(mut g, c.query, params)
+        if fault_in(said, c.wants) is .Some(fault) { return move fault }
+        let effects = effects_of(before, picture_of(mut g)?)
+        if effects != c.effects { return .Failed { why: .OtherEffects, said: "wanted ${effects_text(c.effects)}, and got ${effects_text(effects)}" } }
+        if c.control.is_empty() { return .Passed }
+        if fault_in(say(mut g, c.control, []), c.control_wants) is .Some(.Failed { why, said }) { return .Failed { why, said: "afterwards: $said" } }
+        .Passed
+    }
+}
+
+/// Why a text that's right wasn't answered.
+priv fn why_not(kind: Option<capillary.TextError.Kind>) -> Why { if kind is .Some(.Unsupported) { .NotYet } else { .Refused } }
+
+/// What is wrong with this, or `.None` when it's what the case wants.
+priv fn fault_in(said: Said, wants: Wanted) -> Option<Outcome> {
+    match (said, wants) {
+        (.No { kind, why, phase }, .Refusal { detail, phase: wanted, .. }) => {
+            if kind is .Some(.Unsupported) { return .Some(.Failed { why: .NotYet, said: why.clone() }) }
+            if kind is .Some(.TooBig | .OtherCall) || !is_reason(detail, why) { return .Some(.Failed { why: .OtherReason, said: "wanted $detail, and got: $why" }) }
+            if wanted != phase && !(wanted is .Whenever) { return .Some(.Failed { why: .OtherTime, said: "${if phase is .Before { "before it ran" } else { "only while it ran" }}: $why" }) }
+            .None
+        }
+        (.No { kind, why, .. }, _) => .Some(.Failed { why: why_not(kind), said: why.clone() })
+        (.Answer { columns, rows }, .Refusal { detail, .. }) => .Some(.Failed { why: .Accepted, said: "wanted $detail, and got ${table_text(columns, rows)}" })
+        (.Answer { columns, rows }, .Nothing) => if rows.is_empty() { .None } else { .Some(.Failed { why: .OtherAnswer, said: "wanted nothing, and got ${table_text(columns, rows)}" }) }
+        (.Answer { columns, rows }, .Rows { columns: want_columns, rows: want_rows, in_order, any_list_order }) => {
+            if columns == want_columns && same_rows(rows, want_rows, in_order, any_list_order) { return .None }
+            .Some(.Failed { why: .OtherAnswer, said: "wanted ${table_text(want_columns, want_rows)}, and got ${table_text(columns, rows)}" })
+        }
+    }
+}
+
+priv fn same_rows(have: Vec<Vec<Cell>>, want: Vec<Vec<Cell>>, in_order: bool, any_list_order: bool) -> bool {
+    let a = [row_text(row, any_list_order) for row in have]
+    let b = [row_text(row, any_list_order) for row in want]
+    if !in_order {
+        a.sort()
+        b.sort()
+    }
+    a == b
+}
+
+priv fn row_text(row: [Cell], any_list_order: bool = false) -> str { "| ${std.text.join([cell_text(cell, any_list_order) for cell in row], " | ")} |" }
+
+/// An answer on one line.
+priv fn table_text(columns: Vec<str>, rows: [Vec<Cell>]) -> str { "| ${std.text.join(columns, " | ")} | ${std.text.join([row_text(row) for row in rows], " ")}" }
+
+/// Gives a failure the reason that says more about it. A crash is always called one.
+priv fn with_reason(c: Case, move outcome: Outcome) -> Outcome {
+    let .Failed { why, said } = outcome else { return .Passed }
+    if why is .Crash | .TooLong { return .Failed { why, said } }
+    if c.topic == TIME_TOPIC || why is .NotYet && TIME_WORDS.any({ word => said.contains("\"$word\"") }) { return .Failed { why: .Time, said } }
+    if c.topic == CALL_TOPIC { return .Failed { why: .Procedure, said } }
+    // An answer of another kind can only be about the id when there is one.
+    if !(why is .NotYet) && uses_id(c) && (said.contains("an id ") || why is .OtherAnswer | .OtherEffects) { return .Failed { why: .NodeId, said } }
+    .Failed { why, said }
+}
+
+priv const TIME_TOPIC: str = "expressions/temporal"
+priv const CALL_TOPIC: str = "clauses/call"
+/// Functions that make a kind of time which capillary doesn't have.
+priv const TIME_WORDS: [str; 4] = ["localdatetime", "localtime", "time", "duration"]
+
+/// Whether some text of the case has a property called `id`.
+priv fn uses_id(c: Case) -> bool {
+    let texts = c.setup.clone()
+    texts.push(c.query.clone())
+    texts.push(c.control.clone())
+    texts.any({ text => names_id(text) })
+}
+
+/// Looks for `.id` and `id:`, but not for a function like `id(n)`.
+priv fn names_id(text: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = text.find_from("id", from) ?? return false
+        from = at + 2
+        if starts_with_letter(text[from..]) { continue }
+        let before = text[..at].trim_end()
+        if before.ends_with(".") || (before.ends_with("{") || before.ends_with(",")) && text[from..].trim_start().starts_with(":") { return true }
+    }
+}
+
+priv fn starts_with_letter(text: str) -> bool { !text.is_empty() && (std.text.is_ascii_alnum(text.byte(0)) || text.byte(0) == '_') }

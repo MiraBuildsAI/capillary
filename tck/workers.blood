@@ -1,0 +1,76 @@
+/// Runs the cases in programs of their own, many at a time. So a case that crashes or never ends stops only its own program.
+namespace tck
+
+/// The cases from `from` up to `to`, for one program.
+@derive(Copy, Eq, Show)
+priv struct Share { priv from: u64, priv to: u64 }
+
+/// How a program for a share ended: what it wrote, and whether something stopped it.
+priv struct Ended { priv output: str, priv stopped: Option<Why> = .None, priv said: str = "" }
+
+/// How many cases a program gets, and how long it may take for all of them. A case that takes too long is tried once more alone, and
+/// then it has as much time for itself.
+priv const SHARE: u64 = 100
+priv const SECONDS: u64 = 10
+
+/// Runs all cases, and gives back how each one went. `run` starts a program for each share and waits for them.
+priv fn run_shares(count: u64, share: u64, run: [Share] -> Vec<Ended> fails E) -> Vec<Outcome> fails { Unreadable, E } {
+    let out: Vec<Option<Outcome>> = [.None for _ in 0..count]
+    let todo: Vec<Share> = [Share { from: i * share, to: std.num.min((i + 1) * share, count) } for i in 0..(count + share - 1) / share]
+    while !todo.is_empty() {
+        let next: Vec<Share> = []
+        let ended = run(todo)?
+        for i in 0..todo.len() {
+            let s = todo[i]
+            let at = s.from
+            for line in ended[i].output.lines() {
+                // The last line of a program that was stopped may be cut.
+                let .Some(outcome) = outcome_in(line, at) else { break }
+                if at == s.to { fail Unreadable { why: "a program ran more cases than it should" } }
+                out[at] = .Some(move outcome)
+                at += 1
+            }
+            if at == s.to { continue }
+            let why = ended[i].stopped ?? fail Unreadable { why: "a program ended before case $at, and nothing had stopped it" }
+            if s.to - s.from == 1 {
+                out[at] = .Some(.Failed { why, said: ended[i].said.clone() })
+                continue
+            }
+            next.push(Share { from: at, to: at + 1 })
+            if at + 1 < s.to { next.push(Share { from: at + 1, to: s.to }) }
+        }
+        todo = move next
+    }
+    let all: Vec<Outcome> = []
+    for outcome in move out { all.push(outcome ?? fail Unreadable { why: "a case was left out" }) }
+    all
+}
+
+/// One line for the outcome of case `at`.
+priv fn outcome_line(at: u64, outcome: Outcome) -> str {
+    match outcome {
+        .Passed => "$at\tpassed\t.\n"
+        .Failed { why, said } => "$at\t${why_text(why)}\t${said.replace("\n", " ").replace("\t", " ").replace("\r", " ")}.\n"
+    }
+}
+
+/// Reads such a line back, or gives `.None` when it isn't a whole one.
+priv fn outcome_in(line: str, at: u64) -> Option<Outcome> {
+    let parts = line.split("\t")
+    if parts.len() != 3 || parts[0] != "$at" || !parts[2].ends_with(".") { return .None }
+    if parts[1] == "passed" { return .Some(.Passed) }
+    let i = WHYS.find_index({ why => why_text(why) == parts[1] }) ?? return .None
+    .Some(.Failed { why: WHYS[i], said: parts[2][..parts[2].len() - 1].clone() })
+}
+
+/// Starts this same program for each share, at most so many at the same time.
+priv fn start_workers(program: str, folder: str, shares: [Share], width: u64) -> Vec<Ended> needs { std.sys.Process } fails { std.sys.IoError } {
+    let commands: Vec<std.sys.Command> = [std.sys.Command { args: [folder.clone(), "--share", "${s.from}", "${s.to}"], timeout_ns: SECONDS * 1_000_000_000, ..std.sys.command(program) } for s in shares]
+    [ended_of(output) for output in std.sys.run_batch(commands, width)?]
+}
+
+priv fn ended_of(o: std.sys.Output) -> Ended {
+    if o.timed_out { return Ended { output: o.stdout.clone(), stopped: .Some(.TooLong), said: "it took more than $SECONDS seconds" } }
+    if o.status is .Code(code) && code == 0 { return Ended { output: o.stdout.clone() } }
+    Ended { output: o.stdout.clone(), stopped: .Some(.Crash), said: o.stderr.trim() }
+}

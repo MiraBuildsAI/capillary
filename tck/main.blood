@@ -1,0 +1,112 @@
+/// `tck FOLDER LIST` runs every open test for Cypher in the folder `tck` of a copy of
+/// [openCypher](https://github.com/opencypher/openCypher), prints how many pass, and fails when LIST, the file with all others, isn't
+/// right anymore.
+///
+/// - `--write` writes the list again, and nothing fails.
+/// - `--show TEXT` runs only the cases with this in their name, and shows each one that doesn't pass.
+///
+/// [README.md](README.md) says what counts as a pass.
+namespace tck
+
+/// How many programs run cases at the same time.
+priv const WIDTH: u64 = 8
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            match args.len() {
+                2 => run_all(args[0], args[1], false)?
+                3 if args[1] == "--show" => show(args[0], args[2])?
+                3 if args[2] == "--write" => run_all(args[0], args[1], true)?
+                4 if args[1] == "--share" => run_share(args[0], args[2], args[3])?
+                _ => { std.sys.Stdio.eprintln("usage: tck FOLDER LIST [--write]\n       tck FOLDER --show TEXT"); 2 }
+            }
+        } catch {
+            Unreadable { why } => { std.sys.Stdio.eprintln(why); 2 }
+            std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("$path: ${std.text.show(kind)}"); 2 }
+            Malformed { .. } => { std.sys.Stdio.eprintln("a file isn't text"); 2 }
+        }
+    }
+}
+
+priv fn run_all(folder: str, list: str, writes: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError, Malformed } {
+    let cases = read_cases("$folder/features")?
+    let program = std.sys.Process.self_path()?
+    let outcomes = run_shares(cases.len(), SHARE, { shares => start_workers(program, folder, shares, WIDTH)? })?
+    std.sys.Stdio.write_out(summary(cases, outcomes))?
+    if writes {
+        let known: Vec<Known> = []
+        for i in 0..cases.len() { if outcomes[i] is .Failed { why, .. } { known.push(Known { name: cases[i].name.clone(), why }) } }
+        std.sys.write_text(list, known_text(known))?
+        return 0
+    }
+    let changes = changes_since(read_known(std.sys.Fs.read_text(list)?)?, cases, outcomes)
+    if changes.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("\n$list isn't right anymore:\n${std.text.join(changes, "\n")}\n\nWhen all of this is meant to be, run it again with --write.")
+    1
+}
+
+/// What a program that [[start_workers]] started does.
+priv fn run_share(folder: str, first: str, end: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Unreadable, std.sys.IoError, Malformed } {
+    let (from, to) = (std.num.parse_u64(first) ?? 0, std.num.parse_u64(end) ?? 0)
+    let cases = read_cases("$folder/features")?
+    let graphs = read_graphs("$folder/graphs")?
+    for i in from..std.num.min(to, cases.len()) { std.sys.Stdio.write_out(outcome_line(i, run_case(cases[i], graphs)))? }
+    0
+}
+
+/// The graphs that the tests name. Each has a folder with a file of the same name.
+priv fn read_graphs(folder: str) -> Vec<NamedGraph> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let out: Vec<NamedGraph> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind is .Dir { out.push(NamedGraph { name: entry.name.clone(), script: std.sys.Fs.read_text("$folder/${entry.name}/${entry.name}.cypher")? }) }
+    }
+    out
+}
+
+priv fn show(folder: str, part: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Unreadable, std.sys.IoError, Malformed } {
+    let graphs = read_graphs("$folder/graphs")?
+    let (ran, passed): (u64, u64) = (0, 0)
+    for c in read_cases("$folder/features")? {
+        if !c.name.contains(part) { continue }
+        ran += 1
+        match run_case(c, graphs) {
+            .Passed => passed += 1
+            .Failed { why, said } => std.sys.Stdio.write_out("${c.name}: ${why_text(why)}\n${c.query}\n$said\n\n")?
+        }
+    }
+    std.sys.Stdio.write_out("$passed of $ran pass\n")?
+    0
+}
+
+/// How many pass, all together and for each topic, and how many of the others there are for each reason.
+priv fn summary(cases: [Case], outcomes: [Outcome]) -> str {
+    let out = ""
+    let topics: Vec<str> = []
+    for c in cases { if !topics.contains(c.topic) { topics.push(c.topic.clone()) } }
+    out.push(count_line("Everything", cases, outcomes, { _ => true }))
+    out.push(count_line("Without kinds of time and procedures", cases, outcomes, { topic => topic != TIME_TOPIC && topic != CALL_TOPIC }))
+    out.push("\n")
+    for topic in topics { out.push(count_line(topic, cases, outcomes, { other => other == topic })) }
+    out.push("\n")
+    for why in WHYS {
+        let n: u64 = 0
+        for outcome in outcomes { if outcome is .Failed { why: other, .. } && other == why { n += 1 } }
+        if n > 0 { out.push("${padded("$n", 5)}  ${why_text(why)}\n") }
+    }
+    out
+}
+
+priv fn count_line(name: str, cases: [Case], outcomes: [Outcome], fits: str -> bool) -> str {
+    let (all, passed): (u64, u64) = (0, 0)
+    for i in 0..cases.len {
+        if !fits(cases[i].topic) { continue }
+        all += 1
+        if outcomes[i] is .Passed { passed += 1 }
+    }
+    "${padded("$passed", 5)} of ${padded("$all", 4)}  $name\n"
+}
+
+/// With spaces in front, up to this length.
+priv fn padded(text: str, width: u64) -> str { "${" ".repeat(width.saturating_sub(text.len()))}$text" }

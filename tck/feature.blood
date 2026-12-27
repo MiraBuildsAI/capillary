@@ -1,0 +1,321 @@
+/// Reads the test files. They're written in Gherkin, and this reads as much of that as they use. It stops at the first line that it
+/// doesn't know, so that no case goes missing without anybody noticing.
+namespace tck
+
+/// One case: a graph, a text to run on it, and what has to come out.
+priv struct Case {
+    /// The folder of its file, like `clauses/match`.
+    priv topic: str
+    /// `clauses/match/Match1 [3]`, or `clauses/match/Match1 [3] #2` for the second line of its examples.
+    priv name: str
+    /// The graph that it starts with, or `.None` for an empty one.
+    priv graph: Option<str> = .None
+    /// What makes the rest of the graph.
+    priv setup: Vec<str> = []
+    priv params: Vec<Entry> = []
+    /// It needs a procedure that the tests bring along.
+    priv has_procedure: bool = false
+    priv query: str = ""
+    priv wants: Wanted = .Nothing
+    priv effects: Effects = Effects {}
+    /// A second question, to look at the graph afterwards.
+    priv control: str = ""
+    priv control_wants: Wanted = .Nothing
+}
+
+priv enum Wanted {
+    /// No rows.
+    Nothing
+    Rows { columns: Vec<str>, rows: Vec<Vec<Cell>>, in_order: bool, any_list_order: bool }
+    /// The text is refused, `kind` and `detail` say why, and `phase` when.
+    Refusal { kind: str, phase: Phase, detail: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Before, While, Whenever }
+
+/// How many nodes and so on a graph has now that it didn't have before, and the other way around.
+@derive(Copy, Eq, Show)
+priv struct Effects {
+    priv nodes_in: u64 = 0, priv nodes_out: u64 = 0
+    priv links_in: u64 = 0, priv links_out: u64 = 0
+    priv props_in: u64 = 0, priv props_out: u64 = 0
+    priv labels_in: u64 = 0, priv labels_out: u64 = 0
+}
+
+/// A line that starts with `Given`, `When`, `Then` or `And`, and what is under it.
+priv struct Step { priv text: str, priv line: u64, priv doc: str = "", priv table: Vec<Vec<str>> = [] }
+
+priv struct Scenario {
+    priv name: str
+    priv line: u64
+    priv steps: Vec<Step> = []
+    /// With examples, the scenario stands for one case for each of their lines. The first line of each table has the names.
+    priv is_outline: bool = false
+    priv examples: Vec<Vec<Vec<str>>> = []
+}
+
+/// Every case in every file below this folder, in the order of their names.
+priv fn read_cases(folder: str) -> Vec<Case> needs { std.sys.Fs } fails { Unreadable, std.sys.IoError, Malformed } {
+    let files: Vec<str> = []
+    find_files(folder, "", mut files)?
+    files.sort()
+    if files.is_empty() { fail Unreadable { why: "there are no .feature files in $folder" } }
+    let out: Vec<Case> = []
+    for file in files { out.append_move(cases_in(file, std.sys.Fs.read_text("$folder/$file")?)?) }
+    out
+}
+
+priv fn find_files(folder: str, inside: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("$folder/$inside")? {
+        let name = if inside.is_empty() { entry.name.clone() } else { "$inside/${entry.name}" }
+        if entry.name.ends_with(".feature") { files.push(name) } else if entry.kind is .Dir { find_files(folder, name, mut files)? }
+    }
+}
+
+/// Every case in one file, whose name is something like `clauses/match/Match1.feature`.
+priv fn cases_in(file: str, text: str) -> Vec<Case> fails { Unreadable } {
+    let topic = std.path.parent(file) ?? ""
+    let out: Vec<Case> = []
+    try {
+        for s in read_scenarios(text)? {
+            // Scenarios are called something like `[3] Matching nothing`, and the number is there only once in a file.
+            let number: str = if s.name.starts_with("[") { s.name[..(s.name.find("]") ?? s.name.len() - 1) + 1].clone() } else { s.name.clone() }
+            let name = "${file.replace(".feature", "")} $number"
+            if !s.is_outline {
+                out.push(case_of(topic, name, s.line, s.steps)?)
+                continue
+            }
+            let n: u64 = 0
+            for table in s.examples {
+                for row in table.view_of()[1..] {
+                    n += 1
+                    out.push(case_of(topic, "$name #$n", s.line, [filled(step, table[0], row) for step in s.steps])?)
+                }
+            }
+            if n == 0 { fail at_line(s.line, "this outline has no examples") }
+        }
+    } catch { Unreadable { why } => fail Unreadable { why: "$file: $why" } }
+    for i in 0..out.len() { if out.view_of()[..i].any({ other => other.name == out[i].name }) { fail Unreadable { why: "${out[i].name} is there twice" } } }
+    out
+}
+
+priv fn at_line(line: u64, why: str) -> Unreadable { Unreadable { why: "line $line: $why" } }
+
+priv fn read_scenarios(text: str) -> Vec<Scenario> fails { Unreadable } {
+    let lines = text.lines()
+    let out: Vec<Scenario> = []
+    // The steps of a background come before those of each scenario.
+    let background: Vec<Step> = []
+    let in_background = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        i += 1
+        if line.is_empty() || line.starts_with("#") || line.starts_with("@") || line.starts_with("Feature:") { continue }
+        if line == "Background:" {
+            if !out.is_empty() { fail at_line(i, "a background after a scenario") }
+            in_background = true
+            continue
+        }
+        let is_outline = line.starts_with("Scenario Outline:")
+        if is_outline || line.starts_with("Scenario:") {
+            in_background = false
+            out.push(Scenario { name: line[(line.find(":") ?? 0) + 1..].trim(), line: i, steps: background.clone(), is_outline })
+            continue
+        }
+        if !in_background && out.is_empty() { fail at_line(i, "expected a scenario, not $line") }
+        let last = out.len().saturating_sub(1)
+        if line == "Examples:" {
+            if in_background || !out[last].is_outline { fail at_line(i, "examples without an outline") }
+            out[last].examples.push([])
+            continue
+        }
+        if line.starts_with("|") {
+            let cells = cells_in(line) ?? fail at_line(i, "this row has no | at its end")
+            if !in_background && !out[last].examples.is_empty() {
+                let table = out[last].examples.len() - 1
+                out[last].examples[table].push(cells)
+            } else {
+                let step = if in_background { background.len() } else { out[last].steps.len() }
+                if step == 0 { fail at_line(i, "a table without a step") }
+                if in_background { background[step - 1].table.push(cells) } else { out[last].steps[step - 1].table.push(cells) }
+            }
+            continue
+        }
+        if line == "\"\"\"" {
+            let doc = doc_at(lines, mut i)?
+            let step = if in_background { background.len() } else { out[last].steps.len() }
+            if step == 0 { fail at_line(i, "a text without a step") }
+            if in_background { background[step - 1].doc = doc } else { out[last].steps[step - 1].doc = doc }
+            continue
+        }
+        let space = line.find(" ") ?? line.len()
+        if !["Given", "When", "Then", "And", "But"].any({ word => std.bytes.eq(word, line[..space]) }) { fail at_line(i, "expected a step, not $line") }
+        let step = Step { text: line[space..].trim(), line: i }
+        if in_background { background.push(move step) } else { out[last].steps.push(move step) }
+    }
+    out
+}
+
+/// The lines up to the next three quotes, without the space that the first three have in front of them.
+priv fn doc_at(lines: [str], mut i: u64) -> str fails { Unreadable } {
+    let from = i
+    let indent = space_before(lines[i - 1])
+    let out: Vec<str> = []
+    while i < lines.len {
+        i += 1
+        if lines[i - 1].trim() == "\"\"\"" { return std.text.join(out, "\n") }
+        out.push(lines[i - 1][std.num.min(indent, space_before(lines[i - 1]))..].clone())
+    }
+    fail at_line(from, "this text has no end")
+}
+
+priv fn space_before(line: str) -> u64 { line.len() - line.trim_start().len() }
+
+/// The cells of a row, or a failure when it doesn't end with a line. `\|`, `\\` and `\n` stand for one character
+/// each. A line alone is a row without cells.
+priv fn cells_in(line: str) -> Vec<str> fails { NotFound } {
+    if !line.ends_with("|") { fail NotFound {} }
+    let out: Vec<str> = []
+    let cell = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < line.len() {
+        let b = line.byte(i)
+        i += 1
+        if b == '|' {
+            out.push((cell.to_str() ?? "").trim())
+            cell.clear()
+        } else if b == '\\' && i < line.len() && (line.byte(i) == '|' || line.byte(i) == '\\' || line.byte(i) == 'n') {
+            cell.push_byte(if line.byte(i) == 'n' { '\n' } else { line.byte(i) })
+            i += 1
+        } else { cell.push_byte(b) }
+    }
+    if !cell.is_empty() { fail NotFound {} }
+    out
+}
+
+/// The step with the values of this row for every `<name>` in it.
+priv fn filled(step: Step, names: [str], row: [str]) -> Step {
+    Step { text: filled_text(step.text, names, row), line: step.line, doc: filled_text(step.doc, names, row), table: [[filled_text(cell, names, row) for cell in cells] for cells in step.table] }
+}
+
+priv fn filled_text(text: str, names: [str], row: [str]) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let open = text.find_from("<", from) ?? text.len()
+        out.push(text[from..open])
+        if open == text.len() { break }
+        let close = text.find_from(">", open) ?? open
+        let which = names.find_index({ name => close > open && std.bytes.eq(name, text[open + 1..close]) })
+        if which is .Some(k) {
+            out.push(row[k])
+            from = close + 1
+        } else {
+            out.push("<")
+            from = open + 1
+        }
+    }
+    out
+}
+
+/// Turns the steps of one scenario into a case.
+priv fn case_of(topic: str, name: str, line: u64, steps: [Step]) -> Case fails { Unreadable } {
+    let c = Case { topic: topic.clone(), name: name.clone() }
+    let (has_graph, has_query, has_result, has_effects, in_control, has_control) = (false, false, false, false, false, false)
+    for s in steps {
+        let text: str = s.text
+        if !has_graph {
+            has_graph = true
+            if text == "an empty graph" || text == "any graph" { continue }
+            if !text.starts_with("the ") || !text.ends_with(" graph") { fail at_line(s.line, "expected a graph, not $text") }
+            c.graph = .Some(text[4..text.len() - 6].clone())
+        } else if text == "having executed:" && !has_query {
+            c.setup.push(s.doc.clone())
+        } else if text == "parameters are:" && !has_query {
+            for row in s.table {
+                if row.len() != 2 { fail at_line(s.line, "a parameter needs a name and a value") }
+                c.params.push(Entry { name: row[0].clone(), value: read_cell(row[1])? })
+            }
+        } else if text.starts_with("there exists a procedure ") && !has_query {
+            c.has_procedure = true
+        } else if text == "executing query:" && !has_query {
+            has_query = true
+            c.query = s.doc.clone()
+        } else if text == "executing control query:" && has_result && !in_control {
+            in_control = true
+            c.control = s.doc.clone()
+        } else if text == "no side effects" && has_result && !has_effects && !in_control {
+            has_effects = true
+        } else if text == "the side effects should be:" && has_result && !has_effects && !in_control {
+            has_effects = true
+            for row in s.table { add_effect(mut c.effects, row) ?? fail at_line(s.line, "unknown side effect ${std.text.join(row, " ")}") }
+        } else if has_query && (!has_result || in_control && !has_control) {
+            let wants = wanted_in(s)?
+            if in_control {
+                has_control = true
+                c.control_wants = move wants
+            } else {
+                has_result = true
+                c.wants = move wants
+            }
+        } else { fail at_line(s.line, "unknown step: $text") }
+    }
+    if !has_result || in_control != has_control { fail at_line(line, "this case doesn't say what has to come out") }
+    if c.query.trim().is_empty() || in_control && c.control.trim().is_empty() { fail at_line(line, "this case has no text to run") }
+    c
+}
+
+priv fn add_effect(mut e: Effects, row: [str]) fails { NotFound } {
+    if row.len != 2 { fail NotFound {} }
+    let n = std.num.parse_u64(row[1]) ?? fail NotFound {}
+    match row[0] {
+        "+nodes" => e.nodes_in = n
+        "-nodes" => e.nodes_out = n
+        "+relationships" => e.links_in = n
+        "-relationships" => e.links_out = n
+        "+properties" => e.props_in = n
+        "-properties" => e.props_out = n
+        "+labels" => e.labels_in = n
+        "-labels" => e.labels_out = n
+        _ => fail NotFound {}
+    }
+}
+
+/// What has to come out, from a step like `the result should be, in any order:`.
+priv fn wanted_in(s: Step) -> Wanted fails { Unreadable } {
+    match s.text {
+        "the result should be empty" => return .Nothing
+        "the result should be, in any order:" => return rows_in(s, false, false)?
+        "the result should be, in order:" => return rows_in(s, true, false)?
+        "the result should be (ignoring element order for lists):" => return rows_in(s, false, true)?
+        "the result should be, in order (ignoring element order for lists):" => return rows_in(s, true, true)?
+        _ => {}
+    }
+    // `a SyntaxError should be raised at compile time: UndefinedVariable`
+    let words = s.text.replace(":", " :").split(" ")
+    let middle = " should be raised at "
+    let at = s.text.find(middle) ?? fail at_line(s.line, "unknown step: ${s.text}")
+    let rest = s.text[at + middle.len()..].clone().split(": ")
+    let phase: Phase = match rest[0] {
+        "compile time" => .Before
+        "runtime" => .While
+        "any time" => .Whenever
+        _ => fail at_line(s.line, "unknown time: ${rest[0]}")
+    }
+    if words.len() < 2 || rest.len() != 2 { fail at_line(s.line, "unknown step: ${s.text}") }
+    .Refusal { kind: words[1].clone(), phase, detail: rest[1].clone() }
+}
+
+priv fn rows_in(s: Step, in_order: bool, any_list_order: bool) -> Wanted fails { Unreadable } {
+    if s.table.is_empty() { fail at_line(s.line, "this answer has no table") }
+    let rows: Vec<Vec<Cell>> = []
+    for row in s.table.view_of()[1..] {
+        if row.len() != s.table[0].len() { fail at_line(s.line, "a row that isn't as long as the first one") }
+        let cells: Vec<Cell> = []
+        for cell in row { cells.push(read_cell(cell)?) }
+        rows.push(move cells)
+    }
+    .Rows { columns: s.table[0].clone(), rows, in_order, any_list_order }
+}
