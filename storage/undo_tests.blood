@@ -97,8 +97,39 @@ priv fn ask_about_label(mut g: Graph) -> (u64, u64, Vec<str>) needs { std.sys.Fs
     }
 }
 
+/// Whether a label can be read into memory and is the only one there then.
+priv fn holds_only(mut g: Graph, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let _ = provide { Patience = NoRush } { learn_label(mut g, name, true)? }
+    g.labels.words == 1 && g.labels.by_name.keys_view() == [std.bytes.of_str(name)]
+}
+
 /// What is in memory about the label `T`: how many nodes have it, how far it was read, and the bits.
 priv fn label_kept(g: Graph) -> Option<(u64, u32, Vec<u64>)> { g.labels.by_name.get_cloned(std.bytes.of_str("T")).map({ move l => (l.nodes, l.next, l.bits.clone()) }) }
+
+test "labels take no more memory after an undone transaction than before" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", Sizes { label_words: 1 })?
+        defer g.close_quiet()
+        for i in 0..9 { g.apply(.Put(Node { id: "n$i", labels: [if i % 3 == 0 { "T" } else if i % 3 == 1 { "U" } else { "V" }], props: [Prop { name: "p", value: .Int(1) }] }))? }
+        assert holds_only(mut g, "T")?
+        let inside = false
+        let ended = try {
+            g.transaction() { mut t =>
+                t.write("MATCH (n:T) REMOVE n:T")?
+                inside = holds_only(mut t, "U")?
+                fail Halt.Stop
+            }?
+            false
+        } catch {
+            Halt.Stop => true
+            e => fail e
+        }
+        assert ended && inside
+        assert g.labels.words == 1 && g.labels.by_name.len() == 1
+        for (label, ids) in [("T", ["n0", "n3", "n6"]), ("U", ["n1", "n4", "n7"])] { assert g.ask(Query.everything().labelled(label))? == ids }
+        assert faults_in(mut g)? == ""
+    }
+}
 
 test "a number that was given out in an undone transaction is another node afterwards" {
     for waits in [true, false] {
