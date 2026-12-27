@@ -26,7 +26,7 @@ If both can, for example because rows are only cut in other places, keep the sam
 
 ## When Blood gets newer
 
-The files themselves come from `kv`, a package of Blood, and have versions of their own. Blood promises nothing about old files before its version 1.0. So after changing `toolchain` in `workspace.blood` and running `blood pkg update`, run `blood test samples`. If the samples can't be read, don't make new ones. capillary can stay on the older `kv` for a while: in both `package.blood` files, take it from the last tag that works, with `source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.22", path: "pkg/kv" }`.
+The files themselves come from `kv`, a package of Blood, and have versions of their own. Blood promises nothing about old files before its version 1.0. So after changing `toolchain` in `workspace.blood` and running `blood pkg update`, run `blood test samples`. If the samples can't be read, don't make new ones. capillary can stay on the older `kv` for a while: in both `package.blood` files, take it from the last tag that works, with `source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.25", path: "pkg/kv" }`.
 
 ## License of your changes
 
