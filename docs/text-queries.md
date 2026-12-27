@@ -535,6 +535,15 @@ MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
                  ^
 ```
 
+`TextError.kind` says what sort of trouble it is, for a program that does something else for each:
+
+| | |
+|---|---|
+| `Wrong` | The text makes no sense, or it doesn't fit its parameters or the graph |
+| `Unsupported` | The text can be right, but it needs something that capillary doesn't have |
+| `TooBig` | The text or its values are over one of the [limits](#limits) |
+| `OtherCall` | `read` got a text that changes something, or `write` got one that only asks |
+
 ## Ids
 
 Every node has a text as its id. `n.id`, `id(n)` and `{id: '...'}` all mean that one, and an id can't change.

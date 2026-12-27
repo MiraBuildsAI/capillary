@@ -55,12 +55,12 @@ priv enum Origin {
 }
 
 priv fn parser_for(text: str) -> Parser fails { TextError } {
-    if text.len() > MAX_TEXT { fail wrong_at(text, 0, "a text can't be longer than $MAX_TEXT bytes, but its values can be passed as parameters") }
+    if text.len() > MAX_TEXT { fail wrong_at(text, 0, "a text can't be longer than $MAX_TEXT bytes, but its values can be passed as parameters", .TooBig) }
     Parser { text: text.clone(), now: next_token(text, 0)? }
 }
 
 /// An error about this byte of the text.
-priv fn wrong(p: Parser, at: u64, why: str) -> TextError { wrong_at(p.text, at, why) }
+priv fn wrong(p: Parser, at: u64, why: str, kind: TextError.Kind = .Wrong) -> TextError { wrong_at(p.text, at, why, kind) }
 
 /// Moves on to the next token.
 priv fn advance(mut p: Parser) fails { TextError } {
@@ -105,17 +105,20 @@ priv fn is_keyword(p: Parser) -> bool { p.now.sign is .Word && KEYWORDS.any({ wo
 priv fn expected(p: Parser, wanted: str) -> TextError {
     let guess = ""
     if p.now.sign is .Word {
-        if unsupported(now_text(p)) is .Some(why) { return wrong(p, p.now.from, why) }
+        if unsupported(now_text(p)) is .Some(why) { return wrong(p, p.now.from, why, .Unsupported) }
         if !is_keyword(p) { guess = meant(now_text(p), KEYWORDS) }
     }
-    wrong(p, p.now.from, "expected $wanted, not ${now_shown(p)}$guess")
+    wrong(p, p.now.from, "expected $wanted, not ${now_shown(p)}$guess", if may_be_right(p) { .Unsupported } else { .Wrong })
 }
+
+/// Whether what comes next could be right in all of Cypher, so that it's only here that nobody expects it.
+priv fn may_be_right(p: Parser) -> bool { is_keyword(p) || p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^' | '<' | '>' | '=' | '(' | '[' | '{' | '.') || p.now.sign is .AtMost | .AtLeast | .IsNot | .Whole | .Decimal | .Text | .Param }
 
 priv fn now_shown(p: Parser) -> str { if p.now.sign is .End { "the end of the text" } else { quoted(now_text(p)) } }
 
 priv fn nest(mut p: Parser) fails { TextError } {
     p.nested += 1
-    if p.nested > MAX_NESTED { fail wrong(p, p.now.from, "brackets can't be nested more than $MAX_NESTED deep") }
+    if p.nested > MAX_NESTED { fail wrong(p, p.now.from, "brackets can't be nested more than $MAX_NESTED deep", .TooBig) }
 }
 
 /// Whether the next token can be a name.
@@ -137,7 +140,7 @@ priv fn need_param(mut p: Parser) -> u64 fails { TextError } {
     let name = name_in(p.text[p.now.from + 1..p.now.to])
     let at = p.params.find_index({ slot => slot.name == name }) ?? p.params.len()
     if at == p.params.len() {
-        if at == MAX_THINGS { fail wrong(p, p.now.from, "a text can't have more than $MAX_THINGS parameters") }
+        if at == MAX_THINGS { fail wrong(p, p.now.from, "a text can't have more than $MAX_THINGS parameters", .TooBig) }
         p.params.push(Slot { name, at: p.now.from })
     }
     advance(mut p)?
@@ -146,7 +149,7 @@ priv fn need_param(mut p: Parser) -> u64 fails { TextError } {
 
 /// Adds a node or link, and returns which one it is.
 priv fn add_thing(mut p: Parser, move thing: Thing, at: u64) -> u64 fails { TextError } {
-    if p.things.len() == MAX_THINGS { fail wrong(p, at, "a text can't have more than $MAX_THINGS nodes and links") }
+    if p.things.len() == MAX_THINGS { fail wrong(p, at, "a text can't have more than $MAX_THINGS nodes and links", .TooBig) }
     p.things.push(move thing)
     p.things.len() - 1
 }
@@ -160,10 +163,10 @@ priv fn find_thing(p: Parser, name: str) -> Option<u64> {
 priv fn need_thing(mut p: Parser, wanted: str = "the name of a node or link") -> u64 fails { TextError } {
     if !is_name(p) { fail expected(p, wanted) }
     let at = p.now.from
-    if p.each is .Some((each, _)) && name_in(now_text(p)) != each { fail wrong(p, at, "only ${quoted(each)} can be used inside this all(...)") }
+    if p.each is .Some((each, _)) && name_in(now_text(p)) != each { fail wrong(p, at, "only ${quoted(each)} can be used inside this all(...)", .Unsupported) }
     let .Some(i) = find_thing(p, name_in(now_text(p))) else { fail unknown_name(p, [], wanted) }
     if p.things[i].sort is .Walk && !(p.each is .Some((_, links)) && links == i) {
-        fail wrong(p, at, "${quoted(p.things[i].name)} stands for several links, so it can't be used here. WHERE can ask about each of them, like all(x IN ${in_text(p.things[i].name)} WHERE x.since > 2015)")
+        fail wrong(p, at, "${quoted(p.things[i].name)} stands for several links, so it can't be used here. WHERE can ask about each of them, like all(x IN ${in_text(p.things[i].name)} WHERE x.since > 2015)", .Unsupported)
     }
     advance(mut p)?
     i

@@ -28,7 +28,7 @@ priv fn read_returned(mut p: Parser, last: u64) -> Returned fails { TextError } 
         if r.names.contains(name) { fail wrong(p, place, "there are two columns called ${quoted(name)}, so give one another name with AS") }
         r.names.push(name)
         r.columns.push(column)
-        if r.columns.len() > MAX_PARTS { fail wrong(p, at, too_many_parts()) }
+        if r.columns.len() > MAX_PARTS { fail wrong(p, at, too_many_parts(), .TooBig) }
         if !take_mark(mut p, ',')? { break }
     }
     if take_word(mut p, "ORDER")? {
@@ -54,7 +54,7 @@ priv fn read_order(mut p: Parser, last: u64, mut r: Returned) fails { TextError 
         let at = p.now.from
         let named: Option<u64> = if is_name(p) && !is_before(p, '(')? { r.names.find_index({ name => name == name_in(now_text(p)) }) } else { .None }
         let by = if named is .Some(i) {
-            if is_before(p, '.')? { fail wrong(p, at, "${now_shown(p)} is the name of a column here, so give the column another name") }
+            if is_before(p, '.')? { fail wrong(p, at, "${now_shown(p)} is the name of a column here, so give the column another name", .Unsupported) }
             advance(mut p)?
             r.columns[i].clone()
         } else {
@@ -67,7 +67,7 @@ priv fn read_order(mut p: Parser, last: u64, mut r: Returned) fails { TextError 
         let down = take_word(mut p, "DESC")? || take_word(mut p, "DESCENDING")?
         if !down && !take_word(mut p, "ASC")? { let _ = take_word(mut p, "ASCENDING")? }
         r.order.push(Order { by, down })
-        if r.order.len() > MAX_PARTS { fail wrong(p, at, too_many_parts()) }
+        if r.order.len() > MAX_PARTS { fail wrong(p, at, too_many_parts(), .TooBig) }
         if !take_mark(mut p, ',')? { break }
     }
 }
@@ -75,7 +75,7 @@ priv fn read_order(mut p: Parser, last: u64, mut r: Returned) fails { TextError 
 /// Reads one column, with or without a function around it that turns many values into one.
 priv fn read_column(mut p: Parser, last: u64) -> Column fails { TextError } {
     let at = p.now.from
-    if is_mark(p, '*') { fail wrong(p, at, "* isn't supported, so name what to return, like p.name") }
+    if is_mark(p, '*') { fail wrong(p, at, "* isn't supported, so name what to return, like p.name", .Unsupported) }
     if is_name(p) && is_before(p, '(')? && tally_named(p) is .Some(tally) {
         let c = read_tally(mut p, last, tally)?
         no_math(p)?
@@ -107,14 +107,14 @@ priv fn read_tally(mut p: Parser, last: u64, tally: Tally) -> Column fails { Tex
     } else if tally is .Count && is_name(p) && is_before(p, ')')? {
         let thing = need_thing(mut p)?
         if distinct {
-            if !(p.things[thing].sort is .Node) { fail wrong(p, at, "different links can't be counted, but the nodes at their ends can") }
+            if !(p.things[thing].sort is .Node) { fail wrong(p, at, "different links can't be counted, but the nodes at their ends can", .Unsupported) }
             c = column_of(mut p, last, thing, .Id)
             c.distinct = true
         }
     } else {
         if is_name(p) && is_before(p, '(')? && tally_named(p) is .Some(_) { fail wrong(p, at, "${now_text(p)}(...) can't be inside another function") }
         c = read_plain(mut p, last)?
-        if tally is .Sum | .Average && !(c.field is .Prop(_)) { fail wrong(p, at, "only a property can be added up") }
+        if tally is .Sum | .Average && !(c.field is .Prop(_)) { fail wrong(p, at, "only a property can be added up", .Unsupported) }
         c.distinct = distinct
     }
     c.tally = .Some(tally)
@@ -125,7 +125,7 @@ priv fn read_tally(mut p: Parser, last: u64, tally: Tally) -> Column fails { Tex
 /// Reads `p.name`, `id(p)`, `labels(p)`, `type(r)`, `number(r)`, or the id of the node at an end of a link.
 priv fn read_plain(mut p: Parser, last: u64) -> Column fails { TextError } {
     let at = p.now.from
-    if !is_name(p) || is_word(p, "true") || is_word(p, "false") || is_word(p, "null") { fail wrong(p, at, "a column has to come from a node or a link, like p.name, and not ${now_shown(p)}") }
+    if !is_name(p) || is_word(p, "true") || is_word(p, "false") || is_word(p, "null") { fail wrong(p, at, "a column has to come from a node or a link, like p.name, and not ${now_shown(p)}", .Unsupported) }
     if is_before(p, '(')? {
         if is_word(p, "id") {
             if is_id_of_end(p)? {
@@ -153,18 +153,18 @@ priv fn read_plain(mut p: Parser, last: u64) -> Column fails { TextError } {
         if is_word(p, "startNode") || is_word(p, "endNode") {
             let c = read_link_end(mut p, last)?
             let place = p.now.from
-            if !take_mark(mut p, '.')? { fail wrong(p, at, "a whole node can't be a column, but its id can, like id(startNode(r))") }
-            if !is_name(p) || name_in(now_text(p)) != "id" { fail wrong(p, place, "only the id of this node can be a column. To get more of it, give it a name in the pattern") }
+            if !take_mark(mut p, '.')? { fail wrong(p, at, "a whole node can't be a column, but its id can, like id(startNode(r))", .Unsupported) }
+            if !is_name(p) || name_in(now_text(p)) != "id" { fail wrong(p, place, "only the id of this node can be a column. To get more of it, give it a name in the pattern", .Unsupported) }
             if p.dot_id is .None { p.dot_id = .Some(p.now.from) }
             advance(mut p)?
             return c
         }
-        fail wrong(p, at, unsupported_function(now_text(p)))
+        fail wrong(p, at, unsupported_function(now_text(p)), .Unsupported)
     }
     let thing = need_thing(mut p)?
     if !is_mark(p, '.') {
         let name = in_text(p.things[thing].name)
-        fail wrong(p, at, if p.things[thing].sort is .Node { "a whole node can't be a column, so write what you need of it, like id($name), labels($name) or $name.name" } else { "a whole link can't be a column, so write what you need of it, like type($name) or $name.since" })
+        fail wrong(p, at, if p.things[thing].sort is .Node { "a whole node can't be a column, so write what you need of it, like id($name), labels($name) or $name.name" } else { "a whole link can't be a column, so write what you need of it, like type($name) or $name.since" }, .Unsupported)
     }
     let spot = need_spot(mut p, thing)?
     column_of(mut p, last, thing, if spot.name is .Some(name) { .Prop(name.clone()) } else { .Id })

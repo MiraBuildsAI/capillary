@@ -29,7 +29,7 @@ priv fn complaint(mut g: Graph, text: str, params: Vec<Param> = [], options: Opt
         let _ = if CHANGES.any({ word => text.contains(word) }) { g.write(text, params, options)?.len() } else { g.read(text, params, options)?.rows.len() }
         "nothing"
     } catch {
-        TextError { why, line, column, shown } => TextError { why, line, column, shown }.to_str()
+        TextError { kind, why, line, column, shown } => TextError { kind, why, line, column, shown }.to_str()
         e => std.text.show(e)
     }
 }
@@ -59,6 +59,39 @@ test "the examples of the pages work" {
         g.read("MATCH ({id: $$id})-[:knows]->(p)-[:works_at]->({id: 'acme'}) RETURN p.id, labels(p)", [.new("id", .Text("sara"))])?
         g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) SET p.city = 'Leeds'")?
         assert first_cells(g.read("MATCH (p {city: 'Leeds'}) RETURN p.id")?) == ["ali", "mina", "sara"]
+    }
+}
+
+/// What sort of trouble a text is in, or `.None` when it's fine.
+priv fn trouble_of(mut g: Graph, text: str, writes: bool, params: Vec<Param> = []) -> Option<TextError.Kind> needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = if writes { g.write(text, params)?.len() } else { g.read(text, params)?.rows.len() }
+        .None
+    } catch {
+        TextError { kind, .. } => .Some(kind)
+        e => fail e
+    }
+}
+
+test "an error says what sort of trouble it is" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = office()?
+        defer g.close_quiet()
+        let asked: Vec<(str, TextError.Kind)> = [
+            ("MATCH (p:Person) RETURN q.name", .Wrong), ("MATCH (p:Person} RETURN p.name", .Wrong), ("MATCH (p) RETURN p.name LIMIT $$n", .Wrong), ("MATCH (p) RETURN p.name LIMIT -1", .Wrong)
+            ("CALL db.labels()", .Unsupported), ("MATCH (p) WHERE p.name =~ 'a.*' RETURN p.name", .Unsupported)
+            ("MATCH (p) RETURN p.name // ${again("x", MAX_TEXT)}", .TooBig), ("MATCH (p {name: ${again("[", 200)}", .TooBig)
+            ("CREATE (:Person {id: 'x'})", .OtherCall), ("MATCH (p) SET p.age = 1", .OtherCall)
+        ]
+        for (text, kind) in asked { assert trouble_of(mut g, text, false)? == .Some(kind) }
+        let changing: Vec<(str, TextError.Kind)> = [
+            ("MATCH (p) SET q.age = 1", .Wrong), ("CREATE (:Person {id: 'sara'})", .Wrong), ("MATCH (p {id: 'omar'}) DELETE p", .Wrong), ("CREATE (:Person {id: $$id})", .Wrong)
+            ("FOREACH (x IN [1] | CREATE (:Person {id: 'x'}))", .Unsupported)
+            ("CREATE (:Person {id: 'x', ${std.text.join(["p$i: 1" for i in 0..1001], ", ")}})", .TooBig)
+            ("MATCH (p) RETURN p.name", .OtherCall), ("EXPLAIN MATCH (p) RETURN p.name", .OtherCall)
+        ]
+        for (text, kind) in changing { assert trouble_of(mut g, text, true)? == .Some(kind) }
+        assert trouble_of(mut g, "MATCH (p) RETURN p.name", false)? is .None && trouble_of(mut g, "MERGE (:Person {id: 'sara'})", true)? is .None
     }
 }
 

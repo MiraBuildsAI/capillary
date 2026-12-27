@@ -26,15 +26,15 @@ priv enum SettingKind {
 /// Reads a text that changes a graph.
 priv fn read_change(text: str) -> WriteText fails { TextError } {
     let p = parser_for(text)?
-    if is_word(p, "EXPLAIN") { fail wrong(p, p.now.from, "EXPLAIN only works for a question, with `Graph.read`") }
+    if is_word(p, "EXPLAIN") { fail wrong(p, p.now.from, "EXPLAIN only works for a question, with `Graph.read`", .OtherCall) }
     let route: Option<Route> = .None
     if take_word(mut p, "MATCH")? { route = .Some(read_route(mut p)?) }
     let clauses: Vec<Clause> = []
     while read_clause(mut p)? is .Some(clause) { clauses.push(clause.clone()) }
     if is_word(p, "RETURN") {
-        fail wrong(p, p.now.from, if clauses.is_empty() { "this only reads the graph, so ask it with `Graph.read`" } else { "a text that changes the graph can't have a RETURN. `Graph.write` gives back every change it made" })
+        fail wrong(p, p.now.from, if clauses.is_empty() { "this only reads the graph, so ask it with `Graph.read`" } else { "a text that changes the graph can't have a RETURN. `Graph.write` gives back every change it made" }, if clauses.is_empty() { .OtherCall } else { .Unsupported })
     }
-    if is_word(p, "MATCH") { fail wrong(p, p.now.from, "MATCH has to come first, before any change") }
+    if is_word(p, "MATCH") { fail wrong(p, p.now.from, "MATCH has to come first, before any change", .Unsupported) }
     if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE can only come after MATCH") }
     if clauses.is_empty() { fail expected(p, "${if route is .Some(found) { "${more_of(found)}, " } else { "" }}CREATE, MERGE, SET, REMOVE, DELETE or DETACH DELETE") }
     if is_word(p, "ON") { fail wrong(p, p.now.from, "ON CREATE and ON MATCH have to come right after a MERGE") }
@@ -86,14 +86,14 @@ priv fn read_made_line(mut p: Parser, what: str) -> Line fails { TextError } {
     if line.links.is_empty() && !line.nodes[0].is_new { fail wrong(p, line.nodes[0].at, "${quoted(p.things[line.nodes[0].thing].name)} is there already, so there's nothing to make") }
     for node in line.nodes {
         if !node.is_new { continue }
-        let i = node.props.find_index({ prop => prop.name == "id" }) ?? fail wrong(p, node.at, "$what needs an id for a new node, like (:Person {id: 'sara'})")
+        let i = node.props.find_index({ prop => prop.name == "id" }) ?? fail wrong(p, node.at, "$what needs an id for a new node, like (:Person {id: 'sara'})", .Unsupported)
         p.things[node.thing].origin = .Node(node.props[i].value.clone())
     }
     for i in 0..line.links.len() {
         let link: view LinkPart = line.links[i]
         if link.hops is .Some(_) { fail wrong(p, link.at, "$what can't make a walk, so write each link") }
         if link.kinds.len() != 1 { fail wrong(p, link.at, "$what needs one kind for a new link, like -[:knows]->") }
-        if link.way is .Both { fail wrong(p, link.at, "$what needs a direction for a new link, like -[:knows]->") }
+        if link.way is .Both { fail wrong(p, link.at, "$what needs a direction for a new link, like -[:knows]->", if what == "MERGE" { .Unsupported } else { .Wrong }) }
         let (from, to) = if link.way is .Out { (i, i + 1) } else { (i + 1, i) }
         p.things[link.thing].origin = .Link { from: line.nodes[from].thing, kind: link.kinds[0].clone(), to: line.nodes[to].thing }
     }
@@ -102,7 +102,7 @@ priv fn read_made_line(mut p: Parser, what: str) -> Line fails { TextError } {
 
 /// The node or link that the next token names, which a change is about.
 priv fn need_changed(mut p: Parser) -> u64 fails { TextError } {
-    if is_name(p) && find_thing(p, name_in(now_text(p))) is .Some(i) && p.things[i].sort is .Walk { fail wrong(p, p.now.from, "${now_shown(p)} stands for several links, and those can't be changed together") }
+    if is_name(p) && find_thing(p, name_in(now_text(p))) is .Some(i) && p.things[i].sort is .Walk { fail wrong(p, p.now.from, "${now_shown(p)} stands for several links, and those can't be changed together", .Unsupported) }
     let thing = need_thing(mut p)?
     p.things[thing].used = true
     thing
@@ -116,14 +116,14 @@ priv fn read_settings(mut p: Parser) -> Vec<Setting> fails { TextError } {
         let thing = need_changed(mut p)?
         let what: SettingKind = if is_mark(p, ':') { read_label_change(mut p, thing, at, true)? } else if take_mark(mut p, '.')? {
             let name = need_changed_prop(mut p, thing)?
-            if p.now.sign is .PlusIs { fail wrong(p, p.now.from, "calculating isn't supported, so write the new value after =") }
+            if p.now.sign is .PlusIs { fail wrong(p, p.now.from, "calculating isn't supported, so write the new value after =", .Unsupported) }
             need_mark(mut p, '=', "= and a value")?
             .Prop { name, value: need_term(mut p)? }
         } else {
             let keep = p.now.sign is .PlusIs
             if !keep && !is_mark(p, '=') { fail expected(p, "a property, a label, = or += after ${quoted(p.things[thing].name)}") }
             advance(mut p)?
-            if !(p.now.sign is .Mark('{') | .Param) { fail wrong(p, p.now.from, "expected properties, like {age: 41}, not ${now_shown(p)}") }
+            if !(p.now.sign is .Mark('{') | .Param) { fail wrong(p, p.now.from, "expected properties, like {age: 41}, not ${now_shown(p)}", .Unsupported) }
             let props = read_props_part(mut p)?
             if p.things[thing].sort is .Node && props.find_index({ prop => prop.name == "id" }) is .Some(i) { fail wrong(p, props[i].at, fixed_id()) }
             .Props { props, keep }

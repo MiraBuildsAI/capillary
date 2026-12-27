@@ -32,8 +32,8 @@ priv struct PropPart { priv at: u64, priv name: str, priv value: Term }
 
 /// Reads a line. When it describes what to find, each name in it has to be new.
 priv fn read_line(mut p: Parser, finds: bool) -> Line fails { TextError } {
-    if is_name(p) && is_before(p, '=')? { fail wrong(p, p.now.from, "naming a whole pattern isn't supported, but each node and link in it can have a name") }
-    if is_name(p) && is_before(p, '(')? { fail wrong(p, p.now.from, unsupported_function(now_text(p))) }
+    if is_name(p) && is_before(p, '=')? { fail wrong(p, p.now.from, "naming a whole pattern isn't supported, but each node and link in it can have a name", .Unsupported) }
+    if is_name(p) && is_before(p, '(')? { fail wrong(p, p.now.from, unsupported_function(now_text(p)), .Unsupported) }
     let line = Line {}
     line.nodes.push(read_node_part(mut p, finds)?)
     while p.now.sign is .Mark('-' | '<') {
@@ -51,7 +51,7 @@ priv fn read_node_part(mut p: Parser, finds: bool) -> NodePart fails { TextError
         let place = p.now.from
         name = need_name(mut p, "a name")?
         if find_thing(p, name) is .Some(i) {
-            if finds { fail wrong(p, place, "${quoted(name)} is already in this pattern, and a question can't come back to the same node") }
+            if finds { fail wrong(p, place, "${quoted(name)} is already in this pattern, and a question can't come back to the same node", .Unsupported) }
             if !(p.things[i].sort is .Node) { fail wrong(p, place, "${quoted(name)} is a link, not a node") }
             if !is_mark(p, ')') { fail wrong(p, place, "${quoted(name)} is there already, so write just (${in_text(name)}) here. SET can change it") }
             p.things[i].used = true
@@ -60,8 +60,8 @@ priv fn read_node_part(mut p: Parser, finds: bool) -> NodePart fails { TextError
         }
     }
     let labels = read_labels_part(mut p)?
-    let props = read_props_part(mut p)?
-    if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern") }
+    let props = read_props_part(mut p, finds)?
+    if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern", .Unsupported) }
     need_mark(mut p, ')', if labels.is_empty() && props.is_empty() { "a label, properties or )" } else { ") after the node" })?
     let thing = add_thing(mut p, Thing { name, sort: .Node }, at)?
     NodePart { at, thing, is_new: true, labels, props }
@@ -71,24 +71,24 @@ priv fn read_node_part(mut p: Parser, finds: bool) -> NodePart fails { TextError
 priv fn read_labels_part(mut p: Parser) -> Vec<str> fails { TextError } {
     let labels: Vec<str> = []
     while take_mark(mut p, ':')? {
-        if is_mark(p, '!') { fail wrong(p, p.now.from, "write NOT n:Label after WHERE instead") }
+        if is_mark(p, '!') { fail wrong(p, p.now.from, "write NOT n:Label after WHERE instead", .Unsupported) }
         let label = need_name(mut p, "a label")?
         if !labels.contains(label) { labels.push(label) }
-        if labels.len() > MAX_LISTED { fail wrong(p, p.now.from, "a node can't have more than $MAX_LISTED labels in a text") }
-        if is_mark(p, '|') { fail wrong(p, p.now.from, "a node can't be asked for one of several labels here, so write n:One OR n:Other after WHERE") }
-        if is_mark(p, '&') { fail wrong(p, p.now.from, "write :One:Other to ask for both labels") }
+        if labels.len() > MAX_LISTED { fail wrong(p, p.now.from, "a node can't have more than $MAX_LISTED labels in a text", .TooBig) }
+        if is_mark(p, '|') { fail wrong(p, p.now.from, "a node can't be asked for one of several labels here, so write n:One OR n:Other after WHERE", .Unsupported) }
+        if is_mark(p, '&') { fail wrong(p, p.now.from, "write :One:Other to ask for both labels", .Unsupported) }
     }
     labels
 }
 
 /// Properties between curly brackets, if there are any.
-priv fn read_props_part(mut p: Parser) -> Vec<PropPart> fails { TextError } {
+priv fn read_props_part(mut p: Parser, finds: bool = false) -> Vec<PropPart> fails { TextError } {
     let props: Vec<PropPart> = []
-    if p.now.sign is .Param { fail wrong(p, p.now.from, "a parameter can't stand for all properties, so write each one, like {name: $$name}") }
+    if p.now.sign is .Param { fail wrong(p, p.now.from, "a parameter can't stand for all properties, so write each one, like {name: $$name}", if finds { .Wrong } else { .Unsupported }) }
     if !take_mark(mut p, '{')? || take_mark(mut p, '}')? { return props }
     loop {
         let at = p.now.from
-        if props.len() == MAX_LISTED { fail wrong(p, at, "a node or link can't have more than $MAX_LISTED properties in a text") }
+        if props.len() == MAX_LISTED { fail wrong(p, at, "a node or link can't have more than $MAX_LISTED properties in a text", .TooBig) }
         let name = need_name(mut p, "the name of a property")?
         if props.any({ prop => prop.name == name }) { fail wrong(p, at, "the property ${quoted(name)} is here twice") }
         need_mark(mut p, ':', ": and a value after ${quoted(name)}")?
@@ -114,7 +114,7 @@ priv fn read_link_part(mut p: Parser) -> LinkPart fails { TextError } {
         link.kinds = read_kinds_part(mut p)?
         if is_mark(p, '*') { link.hops = .Some(read_hops(mut p)?) }
         link.props = read_props_part(mut p)?
-        if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern") }
+        if is_word(p, "WHERE") { fail wrong(p, p.now.from, "WHERE has to come after the whole pattern", .Unsupported) }
         need_mark(mut p, ']', "] after the link")?
     }
     need_mark(mut p, '-', "a - after the link")?
@@ -129,10 +129,10 @@ priv fn read_kinds_part(mut p: Parser) -> Vec<str> fails { TextError } {
     let kinds: Vec<str> = []
     if !take_mark(mut p, ':')? { return kinds }
     loop {
-        if is_mark(p, '!') { fail wrong(p, p.now.from, "leaving out a kind of link isn't supported, so name the kinds to follow") }
+        if is_mark(p, '!') { fail wrong(p, p.now.from, "leaving out a kind of link isn't supported, so name the kinds to follow", .Unsupported) }
         let kind = need_name(mut p, "a kind of link")?
         if !kinds.contains(kind) { kinds.push(kind) }
-        if kinds.len() > MAX_LISTED { fail wrong(p, p.now.from, "a link can't have more than $MAX_LISTED kinds in a text") }
+        if kinds.len() > MAX_LISTED { fail wrong(p, p.now.from, "a link can't have more than $MAX_LISTED kinds in a text", .TooBig) }
         if !take_mark(mut p, '|')? { break }
         let _ = take_mark(mut p, ':')?
     }
@@ -155,11 +155,11 @@ priv fn read_hops(mut p: Parser) -> u64 fails { TextError } {
         let has_span = p.now.sign is .Span
         if has_span { advance(mut p)? }
         if p.now.sign is .Param { fail wrong(p, p.now.from, "the length of a walk can't be a parameter") }
-        if !has_span || !(p.now.sign is .Whole) { fail wrong(p, at, "a walk needs an upper limit, like *1..5") }
+        if !has_span || !(p.now.sign is .Whole) { fail wrong(p, at, "a walk needs an upper limit, like *1..5", .Unsupported) }
     }
     let most = if is_exact { least } else { need_hops(mut p)? }
-    if least == 0 { fail wrong(p, at, "a walk can't include the node where it starts, so begin with 1, like *1..$most") }
-    if least > 1 { fail wrong(p, at, "a walk can't leave out what is near, so begin with 1, like *1..$most, or write each link") }
+    if least == 0 { fail wrong(p, at, "a walk can't include the node where it starts, so begin with 1, like *1..$most", .Unsupported) }
+    if least > 1 { fail wrong(p, at, "a walk can't leave out what is near, so begin with 1, like *1..$most, or write each link", .Unsupported) }
     most
 }
 

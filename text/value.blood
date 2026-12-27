@@ -45,7 +45,7 @@ priv fn given_for(text: str, slots: [Slot], params: [Param]) -> Given fails { Te
 /// Fails at this place when the value can't be stored or compared.
 priv fn check_text_value(text: str, at: u64, value: Value) fails { TextError } {
     try { check_value(value)? } catch {
-        Error.BadValue { why } => fail wrong_at(text, at, why)
+        Error.BadValue { why } => fail wrong_at(text, at, why, if why.contains("another list") { .Unsupported } else { .Wrong })
         e => fail wrong_at(text, at, std.text.show(e))
     }
 }
@@ -53,7 +53,7 @@ priv fn check_text_value(text: str, at: u64, value: Value) fails { TextError } {
 /// Counts the bytes of a value that is about to be copied.
 priv fn take_value(mut given: Given, at: u64, value: Value) fails { TextError } {
     given.bytes += value_bytes(value)
-    if given.bytes > MAX_VALUES { fail wrong_at(given.text, at, "the values of one text can't take more than $MAX_VALUES bytes together") }
+    if given.bytes > MAX_VALUES { fail wrong_at(given.text, at, "the values of one text can't take more than $MAX_VALUES bytes together", .TooBig) }
 }
 
 /// Counts `n` conditions that are made for what is written here.
@@ -63,7 +63,7 @@ priv fn take_parts(mut given: Given, at: u64, n: u64) fails { TextError } {
         given.most = n
         given.most_at = at
     }
-    if given.parts > MAX_PARTS { fail wrong_at(given.text, given.most_at, too_many_parts()) }
+    if given.parts > MAX_PARTS { fail wrong_at(given.text, given.most_at, too_many_parts(), .TooBig) }
 }
 
 priv fn too_many_parts() -> str { "a question can't have more than $MAX_PARTS conditions, kinds, columns and things to sort by, and each value in a list after IN is one" }
@@ -84,7 +84,7 @@ priv fn value_for(mut given: Given, t: Term) -> Option<Value> fails { TextError 
         }
         .List(items) => {
             let values: Vec<Value> = []
-            for item in items { values.push(value_for(mut given, item)? ?? fail wrong_at(given.text, item.at, "a list can't hold null")) }
+            for item in items { values.push(value_for(mut given, item)? ?? fail wrong_at(given.text, item.at, "a list can't hold null", .Unsupported)) }
             let list: Value = .List(move values)
             check_text_value(given.text, t.at, list)?
             .Some(move list)
@@ -131,7 +131,7 @@ priv fn count_for(mut given: Given, t: Term, what: str) -> u64 fails { TextError
 priv fn need_term(mut p: Parser) -> Term fails { TextError } {
     let at = p.now.from
     let what = read_what(mut p)?
-    if p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^') { fail wrong(p, p.now.from, "calculating isn't supported, so pass the result as a parameter") }
+    if p.now.sign is .Mark('+' | '-' | '*' | '/' | '%' | '^') { fail wrong(p, p.now.from, "calculating isn't supported, so pass the result as a parameter", .Unsupported) }
     Term { at, what: move what }
 }
 
@@ -147,15 +147,15 @@ priv fn read_what(mut p: Parser) -> What fails { TextError } {
         .Text => .Fixed(.Text(need_text(mut p)?))
         .Param => .Param(need_param(mut p)?)
         .Mark('[') => need_list(mut p)?
-        .Mark('{') => fail wrong(p, at, "a map can't be a value")
+        .Mark('{') => fail wrong(p, at, "a map can't be a value", .Unsupported)
         .Word => {
             if take_word(mut p, "true")? { return .Fixed(.Bool(true)) }
             if take_word(mut p, "false")? { return .Fixed(.Bool(false)) }
             if take_word(mut p, "null")? { return .Null }
             if is_word(p, "date") && is_before(p, '(')? { return .Fixed(.Date(need_date(mut p)?)) }
             if is_word(p, "datetime") && is_before(p, '(')? { return .Fixed(.DateTime(need_moment(mut p)?)) }
-            if is_before(p, '(')? { fail wrong(p, at, unsupported_function(now_text(p))) }
-            if find_thing(p, now_text(p)) is .Some(_) { fail wrong(p, at, "a value has to be written out or be a parameter, and can't come from ${now_shown(p)}") }
+            if is_before(p, '(')? { fail wrong(p, at, unsupported_function(now_text(p)), .Unsupported) }
+            if find_thing(p, now_text(p)) is .Some(_) { fail wrong(p, at, "a value has to be written out or be a parameter, and can't come from ${now_shown(p)}", .Unsupported) }
             fail expected(p, "a value")
         }
         _ => fail expected(p, "a value")
