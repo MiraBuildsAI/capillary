@@ -334,6 +334,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `text/hostile_tests.blood` tries random and broken texts, and very long and very deep ones. `text/error_tests.blood` has every error message, and the place that it has to point at.
 
+`text/tree_tests.blood` writes what it read from random expressions back as text, with all the brackets that it means. `text/check_tests.blood` has texts that are wrong in parts of Cypher that can't run yet.
+
 `text/docs_tests.blood` runs every example in `docs/text-queries.md`.
 
 [tck](tck) runs the open tests for Cypher, and has a list of all that don't pass.

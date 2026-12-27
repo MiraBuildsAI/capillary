@@ -222,7 +222,7 @@ MATCH (a)-[r:knows]->(b) WHERE a.age > 40 AND r.since > 2015 AND b.age < 40 RETU
 | | |
 |---|---|
 | Text | `'Leeds'` or `"Leeds"`, with `\'`, `\"`, `\\`, `\n`, `\t` and `\u00e9` |
-| Whole number | `41`, `-3` |
+| Whole number | `41`, `-3`, `0x1F` |
 | Decimal number | `1.75`, `-2e3` |
 | Yes or no | `true`, `false` |
 | Date | `date('2019-05-01')` |
@@ -523,7 +523,7 @@ MATCH (p:Person) WHERE p.age > 30 RETURN q.name
                                          ^
 ```
 
-What isn't supported is refused by its name, and never guessed at:
+What isn't supported is refused by its name, and never guessed at. When a text is wrong, it says that first, even if the text also needs something that isn't supported.
 
 ```cypher
 MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
@@ -577,7 +577,7 @@ put (sam:Person {name: Sam})
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
 - Inside a list, items of different types have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, a name for a whole pattern, `shortestPath`, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
 
 ## Limits
 
