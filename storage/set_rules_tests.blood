@@ -59,6 +59,28 @@ test "nobody hears of an index for a rule that isn't finished, and the next call
     }
 }
 
+test "rules and indexes leave alone what the other call didn't finish" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", few_links())?
+        defer g.close_quiet()
+        g.apply_all(star())?
+        // The property that is called like the label must not end up in an index together with the other one.
+        g.apply(.Put(Node { id: "odd", labels: ["Person"], props: [prop("n", .Int(99)), prop("Person", .Int(1))] }))?
+        // A program was killed while it built the index of a property again.
+        let half = whole_index(PROPERTY, "n").key.view_of().to_vec()
+        let _ = put_options(mut g, IndexOptions { without: ["n"] }, [half.clone()], [])?
+        g.set_rules([.Once("Person", "n")])?
+        assert g.nodes.indexes.unfinished == [half] && g.rules() == [.Once("Person", "n")] && faults_in(mut g)? == ""
+        g.set_indexes(IndexOptions {})?
+        assert g.nodes.indexes.unfinished.is_empty() && g.rules() == [.Once("Person", "n")] && faults_in(mut g)? == ""
+        assert g.find("n", .Int(99))? == ["odd"]
+        // And one while it built the index of a rule.
+        let _ = put_options(mut g, g.indexes(), [rule_index(HeldRule { label: "Person", name: "n", is_once: true })], [])?
+        g.set_indexes(IndexOptions { without: ["m"] })?
+        assert g.nodes.indexes.unfinished.is_empty() && g.rules() == [] && hashes_in(g)?.is_empty() && faults_in(mut g)? == ""
+    }
+}
+
 /// How a call is stopped.
 @derive(Copy, Eq, Show)
 priv enum Halted { Killed, NoPower, BadDisk }
