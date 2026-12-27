@@ -543,6 +543,20 @@ A graph can also hold a property that is called `id`, from a file or from Blood 
 
 Links have no id. Several links of one kind can go from one node to the same other one, and then they have different numbers. The first one has 0, and each new one has one more than the highest that is there. `number(r)` gives the number of a link after `RETURN`. If a link has a property that is called `id`, then `r.id` is that one, like any other property.
 
+## Rules
+
+A graph can have rules, like that no two people have the same email or that everybody has a name. `Graph.set_rules` sets them from Blood. A text can't: `CREATE CONSTRAINT` and `DROP CONSTRAINT` aren't supported.
+
+A text that breaks a rule changes nothing. It fails with `ValueTaken` or `PropMissing`, like any other change. What counts is how the graph is after the whole text, so this works when everybody needs a name:
+
+```cypher
+CREATE (p:Person {id: 'sam'}) SET p.name = 'Sam'
+```
+
+```text
+put (sam:Person {name: Sam})
+```
+
 ## What is different from Neo4j
 
 - Every new node needs an id, in the text or as a parameter.
@@ -554,7 +568,7 @@ Links have no id. Several links of one kind can go from one node to the same oth
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
 - Inside a list, items of different types have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
 
 ## Limits
 
