@@ -1,0 +1,250 @@
+/// What belongs to what in an expression: each one is read, and written back with brackets around every part.
+namespace capillary
+
+/// Reads the expression that is the only column of a text, and writes it with all of its brackets.
+priv fn read_back(text: str) -> str {
+    try {
+        let t = read_tree("RETURN $text AS it", false)?
+        let .Return(give) = t.clauses[kid(t, t.whole, 0)].what else { return "no RETURN" }
+        written_back(t, t.columns[kid(t, t.gives[give].columns, 0)].expr)
+    } catch { TextError { why, line, column, .. } => "$line:$column $why" }
+}
+
+priv fn written_back(t: Tree, e: u64) -> str {
+    match form_of(t, e) {
+        .Missing => ""
+        .Null => "null"
+        .Bool(yes) => "$yes"
+        .Int(n) => "$n"
+        .Float(x) => "$x"
+        .Text(token) => t.text[t.tokens[token].from..t.tokens[token].to].clone()
+        .Param(i) => "$$${t.params[i].name}"
+        .Name(i) => t.names.list[i].clone()
+        .Thing(i) => "thing $i"
+        .List(all) => "[${std.text.join(kids_back(t, all), ", ")}]"
+        .Map(entries) => entries_back(t, entries)
+        .Prop { of: whole, name } => "(${written_back(t, whole)}.${token_name(t, name)})"
+        .Item { of: whole, key } => "(${written_back(t, whole)}[${written_back(t, key)}])"
+        .Stretch { of: whole, from, to } => "(${written_back(t, whole)}[${written_back(t, from)}..${written_back(t, to)}])"
+        .Labelled { of: whole, labels } => "(${written_back(t, whole)}${std.text.join([":${token_name(t, kid(t, labels, i))}" for i in 0..labels.n], "")})"
+        .MapOf { of: whole, entries } => "(${written_back(t, whole)} ${entries_back(t, entries)})"
+        .Or(all) => joined_back(kids_back(t, all), "OR")
+        .And(all) => joined_back(kids_back(t, all), "AND")
+        .Xor(all) => joined_back(kids_back(t, all), "XOR")
+        .Not(inner) => "(NOT ${written_back(t, inner)})"
+        .Truth(inner) => "(NOT (NOT ${written_back(t, inner)}))"
+        .Compare(parts) => {
+            let out = "("
+            for i in 0..parts.n {
+                let part = t.chained[kid(t, parts, i)]
+                if i > 0 { out.push(" ${sign_back(part.sign)} ") }
+                out.push(written_back(t, part.expr))
+            }
+            "$out)"
+        }
+        .Math(parts) => {
+            let out = ""
+            for i in 0..parts.n {
+                let part = t.chained[kid(t, parts, i)]
+                out = if i == 0 { written_back(t, part.expr) } else { "($out ${sign_back(part.sign)} ${written_back(t, part.expr)})" }
+            }
+            out
+        }
+        .Minus(inner) => "(-${bare(written_back(t, inner))})"
+        .Plus(inner) => "(+${written_back(t, inner)})"
+        .In { item, list } => "(${written_back(t, item)} IN ${written_back(t, list)})"
+        .Match { op, whole, part } => "(${written_back(t, whole)} ${words_of(op)} ${written_back(t, part)})"
+        .IsNull(inner) => "(${written_back(t, inner)} IS NULL)"
+        .CountAll => "count(*)"
+        .Call { function, args, distinct } => "${word_text(function)}(${if distinct { "DISTINCT " } else { "" }}${std.text.join(kids_back(t, args), ", ")})"
+        .CallOther { args, .. } => "${t.text[expr_at(t, e)..t.tokens[t.tokens.find_index({ token => token.from >= expr_at(t, e) && token.sign is .Mark('(') }) ?? 0].from]}(${std.text.join(kids_back(t, args), ", ")})"
+        .Case(all) => {
+            let parts = kids_back(t, all)
+            let out = "CASE ${parts[0]}"
+            let i: u64 = 1
+            while i + 1 < parts.len() {
+                out.push(" WHEN ${parts[i]} THEN ${parts[i + 1]}")
+                i += 2
+            }
+            "$out ELSE ${parts[parts.len() - 1]} END"
+        }
+        .Each(how, i) => "${word_text(how)}(${loop_back(t, t.loops[i])})"
+        .ListOf(i) => "[${loop_back(t, t.loops[i])}]"
+        .Reduce(i) => "reduce(${if t.loops[i].sum is .Some((name, start)) { "${t.names.list[name]} = ${written_back(t, start)}" } else { "" }}, ${loop_back(t, t.loops[i])})"
+        .PathsOf(i) => "[${path_back(t, t.loops[i].path)}${ends_back(t, t.loops[i])}]"
+        .Path(i) => path_back(t, i)
+        .Ask { how, clauses } => "${word_text(how)} { ${std.text.join([clause_back(t, t.clauses[kid(t, clauses, i)]) for i in 0..clauses.n], " ")} }"
+    }
+}
+
+/// After a minus, a number needs brackets, because the minus would belong to it without them. A text or a map can't be right
+/// there, so that is an error of its own.
+priv fn bare(full: str) -> str {
+    let first = full.byte(0)
+    if std.text.is_ascii_digit(first) || first == '-' || first == '\'' || first == '{' { "($full)" } else { full.clone() }
+}
+
+priv fn kids_back(t: Tree, all: Kids) -> Vec<str> { [written_back(t, kid(t, all, i)) for i in 0..all.n] }
+
+priv fn joined_back(parts: Vec<str>, word: str) -> str {
+    let out = parts[0].clone()
+    for part in parts[1..] { out = "($out $word $part)" }
+    out
+}
+
+priv fn sign_back(sign: Sign) -> str {
+    match sign {
+        .Mark(c) => {
+            let out = ""
+            out.push_scalar(c.to_u32())
+            out
+        }
+        .AtMost => "<="
+        .AtLeast => ">="
+        .IsNot => "<>"
+        _ => "?"
+    }
+}
+
+priv fn entries_back(t: Tree, entries: Kids) -> str {
+    let out: Vec<str> = []
+    for i in 0..entries.n {
+        let entry = t.entries[kid(t, entries, i)]
+        out.push(match entry.how {
+            .Written => "${token_name(t, entry.name)}: ${written_back(t, entry.value)}"
+            .Same => ".${token_name(t, entry.name)}"
+            .All => ".*"
+        })
+    }
+    "{${std.text.join(out, ", ")}}"
+}
+
+priv fn loop_back(t: Tree, l: Loop) -> str { "${t.names.list[l.name]} IN ${written_back(t, l.list)}${ends_back(t, l)}" }
+
+priv fn ends_back(t: Tree, l: Loop) -> str { "${if is_missing(t, l.filter) { "" } else { " WHERE ${written_back(t, l.filter)}" }}${if is_missing(t, l.then) { "" } else { " | ${written_back(t, l.then)}" }}" }
+
+priv fn path_back(t: Tree, i: u64) -> str {
+    let path = t.paths[i]
+    let out = ""
+    for j in 0..path.parts.n {
+        let part = kid(t, path.parts, j)
+        if j % 2 == 0 {
+            let node = t.nodes[part]
+            out.push("(${name_back(t, node.name)}${std.text.join([":${token_name(t, kid(t, node.labels, k))}" for k in 0..node.labels.n], "")}${written_back(t, node.props)})")
+        } else {
+            let link = t.links[part]
+            let hops = if link.hops is .Some(h) { "*${std.text.show(h.least ?? 0)}..${std.text.show(h.most ?? 0)}" } else { "" }
+            let inside = "[${name_back(t, link.name)}${std.text.join(["${if k == 0 { ":" } else { "|" }}${token_name(t, kid(t, link.kinds, k))}" for k in 0..link.kinds.n], "")}$hops${written_back(t, link.props)}]"
+            out.push(match link.way {
+                .Out => "-$inside->"
+                .Back => "<-$inside-"
+                .Both => "-$inside-"
+            })
+        }
+    }
+    let named = "${if path.name is .Some(name) { "${t.names.list[name]} = " } else { "" }}"
+    "$named${match path.how {
+        .Every => out
+        .Shortest => "shortestPath($out)"
+        .AllShortest => "allShortestPaths($out)"
+    }}"
+}
+
+priv fn name_back(t: Tree, name: Option<u64>) -> str { if name is .Some(i) { t.names.list[i].clone() } else { "" } }
+
+/// Only what the tests here need.
+priv fn clause_back(t: Tree, clause: Clause) -> str {
+    match clause.what {
+        .Match { paths, filter, .. } => "MATCH ${std.text.join([path_back(t, kid(t, paths, i)) for i in 0..paths.n], ", ")}${if is_missing(t, filter) { "" } else { " WHERE ${written_back(t, filter)}" }}"
+        .Return(i) => "RETURN ${std.text.join([written_back(t, t.columns[kid(t, t.gives[i].columns, j)].expr) for j in 0..t.gives[i].columns.n], ", ")}"
+        _ => "?"
+    }
+}
+
+test "every sort of expression is read as what it is" {
+    let texts: Vec<(str, str)> = [
+        // What counts more than what.
+        ("a OR b XOR c AND NOT d", "(a OR (b XOR (c AND (NOT d))))"), ("NOT a = b", "(NOT (a = b))"), ("NOT a AND b", "((NOT a) AND b)"), ("NOT NOT a", "(NOT (NOT a))"), ("NOT NOT NOT a", "(NOT a)")
+        ("a = b IS NULL", "(a = (b IS NULL))"), ("a < b <= c <> d", "(a < b <= c <> d)"), ("a IN b IN c", "((a IN b) IN c)"), ("a + 1 IN b + c", "((a + 1) IN (b + c))"), ("a IS NOT NULL", "(NOT (a IS NULL))")
+        ("a STARTS WITH b + 'x' OR a ENDS WITH b OR a CONTAINS b", "(((a STARTS WITH (b + 'x')) OR (a ENDS WITH b)) OR (a CONTAINS b))"), ("a CONTAINS b IS NULL", "((a CONTAINS b) IS NULL)")
+        ("a + b * c ^ d - e", "((a + (b * (c ^ d))) - e)"), ("a - b - c", "((a - b) - c)"), ("a / b % c * d", "(((a / b) % c) * d)"), ("a ^ b ^ c", "((a ^ b) ^ c)"), ("(a - (b - c))", "(a - (b - c))"), ("(a + b) * c", "((a + b) * c)")
+        ("-a ^ 2", "((-a) ^ 2)"), ("- - a", "(+a)"), ("-(-a)", "(-(-a))"), ("+a", "(+a)"), ("-a.b", "(-(a.b))"), ("a - -b", "(a - (-b))"), ("(a) - -1", "(a - -1)"), ("(a)-1", "(a - 1)"), ("(a) < -1", "(a < -1)"), ("a-1", "(a - 1)"), ("a - 1..2" , "expected")
+        ("a.b.c[0][1..][..2][1..2]", "((((((a.b).c)[0])[1..])[..2])[1..2])"), ("a:B:C.d", "((a:B:C).d)"), ("a.b:C", "((a.b):C)"), ("[1, 2][0]", "([1, 2][0])"), ("{a: 1}.a", "({a: 1}.a)"), ("coalesce(a, b).c", "(coalesce(a, b).c)"), ("$$a.b", "($$a.b)")
+        // Values.
+        ("0x1F", "31"), ("0o17", "15"), ("-0x10", "-16"), ("9223372036854775807", "9223372036854775807"), ("-9223372036854775808", "-9223372036854775808"), ("-0x8000000000000000", "-9223372036854775808"), (".5", "0.5"), ("-1.5e3", "-1500.0"), ("TRUE", "true"), ("[null, False]", "[null, false]")
+        ("{}", "{}"), ("{a: 1, `b c`: {``: 2}, end: 3}", "{a: 1, b c: {: 2}, end: 3}"), ("[]", "[]"), ("[[1], []]", "[[1], []]"), ("'a' + \"b\"", "('a' + \"b\")")
+        // Words that are names, functions or both.
+        ("count(*) + count(DISTINCT a) + COUNT(a)", "((count(*) + count(DISTINCT a)) + count(a))"), ("date.truncate('day', a)", "date.truncate('day', a)"), ("date.day", "(date.day)"), ("a.count", "(a.count)"), ("sum(a.sum)", "sum((a.sum))"), ("all", "all"), ("id(id)", "id(id)")
+        ("CASE WHEN a THEN 1 END", "CASE  WHEN a THEN 1 ELSE null END"), ("CASE a WHEN 1, 2 THEN 3 WHEN 4 THEN 5 ELSE 6 END", "CASE a WHEN 1 THEN  WHEN 2 THEN 3 WHEN 4 THEN 5 ELSE 6 END"), ("CASE a WHEN 1 THEN 2 END + 1", "(CASE a WHEN 1 THEN 2 ELSE null END + 1)")
+        ("all(x IN a WHERE x > 1)", "all(x IN a WHERE (x > 1))"), ("any(x IN a WHERE x) OR none(x IN a WHERE x) OR single(x IN a WHERE x)", "((any(x IN a WHERE x) OR none(x IN a WHERE x)) OR single(x IN a WHERE x))")
+        ("[x IN a]", "[x IN a]"), ("[x IN a WHERE x > 1 | x + 1]", "[x IN a WHERE (x > 1) | (x + 1)]"), ("[x IN a | [y IN x | y]]", "[x IN a | [y IN x | y]]"), ("[a IN b, c]", "expected"), ("reduce(s = 0, x IN a | s + x)", "reduce(s = 0, x IN a | (s + x))")
+        ("p {.name, .*, a, b: 1 + 2}", "(p {.name, .*, a: a, b: (1 + 2)})"), ("p {.name}.name", "((p {.name}).name)")
+        // Patterns.
+        ("[(a)-->(b) | b.x]", "[(a)-[]->(b) | (b.x)]"), ("[p = (a)<-[r:K|L*2..]-(:B {c: 1}) WHERE r | p]", "[p = (a)<-[r:K|L*2..0]-(:B{c: 1}) WHERE r | p]"), ("[(a)]", "[a]"), ("[(a), (b)]", "[a, b]")
+        ("(a)--(b)", "(a)-[]-(b)"), ("(a)<--(b)", "(a)<-[]-(b)"), ("(a)<-->(b)", "(a)-[]-(b)"), ("(a)-[*3]->()-[*..4]->()-[*]->()", "(a)-[*3..3]->()-[*1..4]->()-[*0..0]->()"), ("size([(a)-->() | 1]) > 1", "(size([(a)-[]->() | 1]) > 1)"), ("({a: 1})", "{a: 1}"), ("(:A)-->()", "(:A)-[]->()")
+        ("shortestPath((a)-[*..5]->(b))", "shortestPath((a)-[*1..5]->(b))"), ("allShortestPaths((a)-[*]-(b))", "allShortestPaths((a)-[*0..0]-(b))")
+        ("EXISTS { (a)-->(b) WHERE b.x = 1 }", "exists { MATCH (a)-[]->(b) WHERE ((b.x) = 1) }"), ("COUNT { MATCH (a) RETURN a } > 1", "(count { MATCH (a) RETURN a } > 1)"), ("exists((a)-->(b))", "exists((a)-[]->(b))")
+    ]
+    let wrong: Vec<str> = []
+    for (text, want) in texts {
+        let got = read_back(text)
+        if if want == "expected" { !got.contains(" expected ") } else { got != want } { wrong.push("$text: $got") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+/// An expression with all brackets, with only the ones that it needs, and how much the last sign counts that is outside of
+/// any bracket: from 0 for `OR` to 11 for a value.
+priv struct Bracketed { priv full: str, priv short: str, priv level: u64 }
+
+/// The expression as part of another one, where it needs brackets if its signs count less than this.
+priv fn as_part(d: Bracketed, least: u64) -> str { if d.level < least { "(${d.short})" } else { d.short.clone() } }
+
+priv fn two_parts(a: Bracketed, b: Bracketed, word: str, level: u64) -> Bracketed { Bracketed { full: "(${a.full} $word ${b.full})", short: "${as_part(a, level)} $word ${as_part(b, level + 1)}", level } }
+
+priv fn draw_bracketed(mut t: std.Tape, deep: u64) -> Bracketed {
+    let kind = if deep == 0 { 20 + t.pick(8) } else { t.pick(28) }
+    if kind >= 20 {
+        let atom = choose(mut t, ["a", "b", "c", "$$five", "[a, 1]", "{k: a}", "'x'", "null"])
+        if kind == 20 { return Bracketed { full: "-1", short: "-1", level: 9 } }
+        if kind == 21 { return Bracketed { full: "2", short: "2", level: 9 } }
+        return Bracketed { full: atom.clone(), short: atom, level: 11 }
+    }
+    let a = draw_bracketed(mut t, deep - 1)
+    let b = draw_bracketed(mut t, deep - 1)
+    match kind {
+        0 => two_parts(a, b, "OR", 0)
+        1 => two_parts(a, b, "XOR", 1)
+        2 | 3 => two_parts(a, b, "AND", 2)
+        4 => Bracketed { full: "(NOT ${a.full})", short: "NOT ${as_part(a, 4)}", level: 3 }
+        5 | 6 => {
+            // `a < b < c` is one thing, and not `(a < b) < c`.
+            let sign = choose(mut t, ["=", "<>", "<", "<=", ">", ">="])
+            let c = draw_bracketed(mut t, 0)
+            if t.pick(2) == 0 { Bracketed { full: "(${a.full} $sign ${b.full})", short: "${as_part(a, 5)} $sign ${as_part(b, 5)}", level: 4 } } else { Bracketed { full: "(${a.full} $sign ${b.full} = ${c.full})", short: "${as_part(a, 5)} $sign ${as_part(b, 5)} = ${as_part(c, 5)}", level: 4 } }
+        }
+        7 => two_parts(a, b, choose(mut t, ["IN", "STARTS WITH", "ENDS WITH", "CONTAINS"]), 5)
+        8 => if t.pick(2) == 0 { Bracketed { full: "(${a.full} IS NULL)", short: "${as_part(a, 5)} IS NULL", level: 5 } } else { Bracketed { full: "(NOT (${a.full} IS NULL))", short: "${as_part(a, 5)} IS NOT NULL", level: 5 } }
+        9 | 10 => two_parts(a, b, choose(mut t, ["+", "-"]), 6)
+        11 | 12 => two_parts(a, b, choose(mut t, ["*", "/", "%"]), 7)
+        13 => two_parts(a, b, "^", 8)
+        14 => Bracketed { full: "(-${bare(a.full)})", short: "-${as_part(a, if a.short.starts_with("'") || a.short.starts_with("{") { 12 } else { 10 })}", level: 9 }
+        15 => Bracketed { full: "(${a.full}.k)", short: "${as_part(a, 10)}.k", level: 10 }
+        16 => Bracketed { full: "(${a.full}[${b.full}])", short: "${as_part(a, 10)}[${b.short}]", level: 10 }
+        17 => Bracketed { full: "(${a.full}[${b.full}..])", short: "${as_part(a, 10)}[${b.short}..]", level: 10 }
+        18 => Bracketed { full: "coalesce(${a.full}, ${b.full})", short: "coalesce(${a.short}, ${b.short})", level: 11 }
+        _ => Bracketed { full: "[x IN ${a.full} WHERE ${b.full} | x]", short: "[x IN ${a.short} WHERE ${b.short} | x]", level: 11 }
+    }
+}
+
+test "random expressions need no more brackets than Cypher says" {
+    let proof = verify.check(name: "random_brackets", seed: 20261227, trials: 2000, shrink_replays: 300) { mut t =>
+        let d = draw_bracketed(mut t, 4)
+        // A name in brackets before a minus and a list looks like a node with a link.
+        if d.short.contains(") - [") { return true }
+        let (short, full) = (read_back(d.short), read_back(d.full))
+        if short != d.full || full != d.full { let _ = dbg((d.short.clone(), short.clone(), d.full.clone())) }
+        short == d.full && full == d.full
+    }
+    proof.assert_ok()
+}
