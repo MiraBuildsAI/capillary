@@ -1,0 +1,140 @@
+/// `samples FOLDER` makes a sample graph in a new folder, like `samples/layout-7`. Its `graph` folder is a graph as any program leaves
+/// it. The same things are there as text: the nodes and links in `content.jsonl`, and the indexes and rules in `settings.txt`.
+///
+/// The graph has something for every kind of record in `storage/keys.blood`, and some changes that are only in the log so far. It
+/// always gets the same random numbers, so the same version makes the same records again.
+namespace samples
+
+/// So many people need more than one page of nodes, and more than one row in most indexes.
+priv const PEOPLE: u64 = 1_100
+priv const CITIES: u64 = 23
+priv const GONE: u64 = 3_600
+
+priv fn prop(name: str, value: capillary.Value) -> capillary.Prop { capillary.Prop { name: name.clone(), value: value.clone() } }
+
+priv fn link(from: str, kind: str, to: str, number: u64 = 0, props: Vec<capillary.Prop> = []) -> capillary.Change { .Connect(capillary.Link { from: from.clone(), kind: kind.clone(), to: to.clone(), number, props: props.clone() }) }
+
+priv fn person(i: u64) -> capillary.Change {
+    let labels: Vec<str> = if i % 10 == 0 { ["Person", "Doctor"] } else { ["Person"] }
+    let props: Vec<capillary.Prop> = [prop("name", .Text("Name ${i * 7_919 % 900}")), prop("email", .Text("p$i@example.com")), prop("city", .Text("City ${i * 31 % CITIES}")), prop("age", .Int((i * 37 % 90).to_i64()))]
+    if i % 16 == 0 { props.push(prop("note", .Text("seen ${i / 16} times"))) }
+    // Enough people in a row have these that each property is stored in the way that's best for its type.
+    if i >= 700 && i < 900 {
+        let n = i.to_i64()
+        props.push(prop("score", .Float(n.to_f64() / 7.0)))
+        props.push(prop("joined", .Date(capillary.Date { year: (1990 + i % 40).to_u16(), month: (i % 12 + 1).to_u8(), day: (i % 28 + 1).to_u8() })))
+        // One has parts of a second, one whole seconds, and one whole minutes.
+        for (name, step) in [("moved", 1i64), ("seen", 1_000_000), ("called", 60_000_000)] { props.push(prop(name, .DateTime(capillary.DateTime { micros: n * 76_543 * step }))) }
+        props.push(prop("likes", if i % 3 == 0 { .Text("nothing") } else { .List([.Text("tea"), .Int(n)]) }))
+    }
+    .Put(capillary.Node { id: "p$i", labels, props })
+}
+
+/// Every type of value, with the ones at the ends of what fits.
+priv fn values() -> capillary.Change {
+    let day = capillary.Date { year: 2024, month: 2, day: 29 }
+    .Put(capillary.Node { id: "every type, \"quoted\" and\nin two lines: é, 日本, 🩸", labels: ["Values", "A label with spaces"], props: [
+        prop("lowest", .Int(std.i64.MIN))
+        prop("highest", .Int(std.i64.MAX))
+        prop("zero", .Int(0))
+        prop("minus zero", .Float(-0.0))
+        prop("one", .Float(1.0))
+        prop("tiny", .Float(5e-324))
+        prop("huge", .Float(-1.7976931348623157e308))
+        prop("third", .Float(0.1))
+        prop("yes", .Bool(true))
+        prop("no", .Bool(false))
+        prop("empty", .Text(""))
+        prop("odd", .Text("a\0b\tc\\d"))
+        prop("day", .Date(day))
+        prop("moment", .DateTime(capillary.DateTime { micros: -1 }))
+        prop("list", .List([.Int(1), .Float(1.0), .Text("x"), .Bool(false), .Date(day)]))
+        prop("empty list", .List([]))
+        prop("id", .Text("not the id of the node"))
+    ] })
+}
+
+/// Fills an empty graph.
+priv fn fill(mut g: capillary.Graph) needs { std.sys.Fs } fails { capillary.Error } {
+    g.set_indexes(capillary.IndexOptions { without: ["note"], pairs: [("city", "age")] })?
+    g.set_rules([.Once("Person", "email"), .Needed("Person", "name"), .Once("City", "name")])?
+    let all: Vec<capillary.Change> = [values()]
+    for i in 0..CITIES { all.push(.Put(capillary.Node { id: "c$i", labels: ["City"], props: [prop("name", .Text("City $i"))] })) }
+    for i in 0..PEOPLE / 2 { all.push(person(i)) }
+    g.apply_all(all)?
+    // Numbers of nodes that are gone aren't used again, so this leaves whole pages without any. Then the index of a label takes so much
+    // room that something can wait to go into it.
+    g.apply_all([.Put(capillary.Node { id: "gone $i" }) for i in 0..GONE])?
+    g.apply_all([.Remove { id: "gone $i" } for i in 0..GONE])?
+    all = [person(i) for i in PEOPLE / 2..PEOPLE]
+    // One value is too long for a block of nodes, and one node is too big for it although none of its values are.
+    all.push(.Put(capillary.Node { id: "book", labels: ["Book"], props: [prop("title", .Text("A long text")), prop("text", .Text("A sentence that comes again. ".repeat(40)))] }))
+    all.push(.Put(capillary.Node { id: "form", labels: ["Book"], props: [prop("field $i", .Text("The answer to question $i. ".repeat(7))) for i in 0..20] }))
+    all.push(.Put(capillary.Node { id: "nobody knows" }))
+    for i in 0..PEOPLE { all.push(link("p$i", "lives_in", "c${i * 31 % CITIES}")) }
+    // A list that is so long that it's in several pieces, and then short ones.
+    for i in 0..PEOPLE / 2 { all.push(link("p$i", "visited", "c0", 0, [prop("day", .Int((i * 13 % 2_000).to_i64()))])) }
+    for i in 0..300 { all.push(link("p$i", "knows", "p${i * 17 % 300}", i % 2, [prop("since", .Int(1990 + (i % 30).to_i64()))])) }
+    // Two between the same nodes, one that leads back to where it starts, and two with much to say.
+    all.push(link("p1", "wrote to", "p2", 1, [prop("about", .Text("the first letter"))]))
+    all.push(link("p1", "wrote to", "p2", 9_000_000_000, [prop("about", .Text("A letter that goes on and on. ".repeat(12)))]))
+    all.push(link("p3", "wrote to", "p3"))
+    all.push(link("p4", "wrote to", "p5", 0, [prop("page $i", .Text("What is on page $i of this letter. ".repeat(3))) for i in 0..24]))
+    g.apply_all(all)?
+    g.tidy()?
+    // All of this stays in the log. Each is a write of its own, so most of what it adds to indexes and takes out waits.
+    for i in 0..6 { g.apply(person(PEOPLE + i))? }
+    for i in 0..4 { g.apply(.Put(capillary.Node { id: "p${100 + i}", labels: ["Person"], props: [prop("name", .Text("Changed $i")), prop("email", .Text("new$i@example.com")), prop("city", .Text("City 3"))] }))? }
+    g.apply(link("p700", "knows", "p701", 0, [prop("since", .Int(2026))]))?
+    g.apply(link("p1100", "lives_in", "c5"))?
+    g.apply(.Disconnect { from: "p10", kind: "lives_in", to: "c${310 % CITIES}" })?
+    g.apply(.Remove { id: "p20" })?
+}
+
+/// The indexes and rules of a graph, one in each line.
+priv fn settings_of(g: capillary.Graph) -> str {
+    let out = ""
+    let options = g.indexes()
+    for name in options.without { out.push("without $name\n") }
+    for (first, second) in options.pairs { out.push("pair $first $second\n") }
+    for rule in g.rules() {
+        match rule {
+            .Once(label, name) => out.push("once $label $name\n")
+            .Needed(label, name) => out.push("needed $label $name\n")
+        }
+    }
+    out
+}
+
+/// Makes a sample in a folder that isn't there yet.
+priv fn make(folder: str) needs { std.sys.Fs } fails { capillary.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    provide { std.sys.Random.Fixed } {
+        let g = capillary.Graph.open("$folder/graph")?
+        defer g.close_quiet()
+        fill(mut g)?
+        g.save_json("$folder/content.jsonl")?
+        std.sys.write_text("$folder/settings.txt", settings_of(g))?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: samples FOLDER")
+            return 2
+        }
+        try {
+            if std.sys.Fs.exists(args[0])? {
+                std.sys.Stdio.eprintln("${args[0]} is there already. A sample never changes, so make another one.")
+                return 1
+            }
+            make(args[0])?
+            0
+        } catch {
+            std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("$path: ${std.text.show(kind)}"); 1 }
+            e => { std.sys.Stdio.eprintln(std.text.show(e)); 1 }
+        }
+    }
+}
