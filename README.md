@@ -2,7 +2,7 @@
 
 A graph database that lives inside your Blood program. It stores things and the links between them on disk, and answers questions about both. No server.
 
-> Early and experimental. Built for Blood 0.0.22. The storage format will change, and there's no way yet to open a graph that another version made. It fails with an error that says so. Save the graph with the version that made it, and load that file into a new folder.
+> Early and experimental. Built for Blood 0.0.22. There's no public version yet, so the layout of the files can still change, and then a graph from before can't be opened anymore. It fails with `OtherVersion`, and nothing in the folder changes. Save the graph with the capillary that made it, and load that file into a new folder. Indexes and rules have to be set again there.
 
 ```blood
 let g = capillary.Graph.open("people.graph")?
