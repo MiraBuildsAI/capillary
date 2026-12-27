@@ -2,7 +2,7 @@
 
 A graph database that lives inside your Blood program. It stores things and the links between them on disk, and answers questions about both. No server.
 
-> Early and experimental. Built for Blood 0.0.22. There's no public version yet, so the layout of the files can still change, and then a graph from before can't be opened anymore. It fails with `OtherVersion`, and nothing in the folder changes. Save the graph with the capillary that made it, and load that file into a new folder. Indexes and rules have to be set again there.
+> Early and experimental. Built for Blood 0.0.25, and so far only tested on Linux with x86-64. From version 0.1.0 on, a newer capillary opens the graphs of an older one. An older one refuses a graph that is too new for it, with `OtherVersion`, and changes nothing in the folder. Blood is young too, so also save what you can't lose as text now and then, with `save_json`.
 
 ```blood
 let g = capillary.Graph.open("people.graph")?
@@ -29,6 +29,46 @@ g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) SET p.city = 'Leeds'")?
 ```
 
 [docs/text-queries.md](docs/text-queries.md) has an example of everything that works, and what is different from Neo4j.
+
+## Install
+
+Put this line into your `package.blood`, between the outer brackets. It lets `kv`, the store that capillary is built on, use files. If you have a `workspace.blood`, it goes there instead.
+
+```blood
+grants: [Grant { via: ["capillary", "kv"], caps: [.Fs] }]
+```
+
+Then add capillary:
+
+```sh
+blood pkg add github:MiraBuildsAI/capillary@v0.1.0 --caps=Clock,Fs,Random,Scheduler
+```
+
+It needs the clock for questions with a time limit, random numbers for a key that each new graph gets, and the scheduler to load and repair with several cores. `blood check` looks at all of capillary and wants all four, also when your program doesn't use them.
+
+A whole program, for `main.blood` in a project called `app`:
+
+```blood
+namespace app
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln(std.text.show(e)); 1 } }
+    }
+}
+
+fn run() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { capillary.Error } {
+    let g = capillary.Graph.open("people.graph")?
+    defer g.close_quiet()
+
+    g.put("sara", "Person")?
+    g.put("ali", "Person")?
+    g.connect("sara", "knows", "ali")?
+    for id in g.ask(capillary.Query.at("sara").out("knows"))? { std.sys.Stdio.eprintln("Sara knows $id") }
+}
+```
+
+## Asking and changing
 
 `ask` gives ids. `rows` gives a table, and can filter, sort, count and group:
 
@@ -139,14 +179,7 @@ fn load() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } f
 }
 ```
 
-In the program's `package.blood`, capillary and the `kv` that it uses need these rights:
-
-```blood
-grants: [Grant { via: ["capillary", "kv"], caps: [.Fs] }]
-deps: [Dep { name: "capillary", source: .Git { url: "https://github.com/MiraBuildsAI/capillary", rev: "THE COMMIT YOU WANT" }, caps: [.Fs, .Random, .Scheduler] }]
-```
-
-Programs that never load or repair don't need `.Scheduler` or `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
+Programs that never load or repair don't need `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
 
 Make a backup while the graph is in use. It's a graph like any other, in a new folder:
 
@@ -216,7 +249,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Go on from a thing that an earlier step named, so a question is always one line of steps.
 - Remember the time zone of a moment. It can be given with one, but it's kept in UTC.
 - Lists inside lists.
-- Open a graph that another version of capillary made.
+- Open a graph that a newer capillary made, when that one stores something in another way.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
 - Run in a browser. Blood's `std.sys.MemFs` uses a lock that isn't available there.
