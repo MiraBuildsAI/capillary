@@ -133,6 +133,32 @@ test "damage in what was confirmed isn't taken for a power cut" {
     }
 }
 
+test "a log with a wrong mark stays as it is, also when its end is missing" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open_mapped("/s", kv.Config {})?
+        let path = "/s/${log_name(db.stats().wal_id)}"
+        let written = try {
+            for i in 0..3 {
+                let batch = kv.WriteBatch.new()
+                batch.put(b"k$i", "z".repeat(1_000))
+                db.write_batch_with(batch, .Stable)?
+            }
+        }
+        db.close()?
+        written?
+        let good = std.sys.Fs.read(path)?
+        for is_wrong in [false, true] {
+            let log = good.clone()
+            // This one is in the middle of the last write.
+            for i in 5 * SECTOR..6 * SECTOR { log[i] = 0 }
+            if is_wrong { log[SECTOR] = SECTOR_MARK ^ 1 }
+            std.sys.Fs.write(path, log)?
+            assert next_in("/s")? == if is_wrong { .None } else { .Some(3) }
+            assert (std.sys.Fs.read(path)? == log) == is_wrong
+        }
+    }
+}
+
 test "a graph that was closed doesn't open without its changes when the disk loses some of them" {
     for waits in [true, false] {
         provide { std.sys.MemFs, std.sys.Random.Fixed } {
