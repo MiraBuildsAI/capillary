@@ -8,8 +8,9 @@ priv struct Past {
     /// Every version of each node and of each link, and the names that say which link it is.
     priv nodes: Map<str, Vec<Node>> = Map.new()
     priv links: Map<str, Vec<Link>> = Map.new()
-    /// The indexes that it had last.
+    /// The indexes and rules that it had last.
     priv options: IndexOptions = IndexOptions {}
+    priv rules: Vec<Rule> = []
 }
 
 priv fn link_name(l: Link) -> str { "${l.from}\0${l.kind}\0${l.to}\0${l.number}" }
@@ -46,10 +47,15 @@ priv fn leave_changes(mut t: std.Tape, mut g: Graph, mut past: Past, layers: boo
     let m = empty_model()
     for _ in 0..1 + t.pick(12) {
         if t.pick(8) == 0 { g.set_indexes(draw_options(mut t, ["p", "q"]))? }
+        if t.pick(4) == 0 {
+            let wrong = change_rules(mut g, mut m, draw_rules(mut t, labels(), ["p", "q"]))?
+            if !wrong.is_empty() { fail damaged(wrong) }
+        }
         let changes = draw_changes(mut t)
         if (try g.apply_all(changes)).is_ok() { let _ = edit_model(mut m, changes) }
         note_past(mut past, m)
         past.options = g.indexes()
+        past.rules = g.rules()
         if t.pick(8) == 0 { g.tidy()? }
         if layers && t.pick(4) > 0 { try { g.db[0].flush()? } catch { e => fail .Storage { cause: e } } }
     }
@@ -65,7 +71,9 @@ priv fn judge(mut g: Graph, r: Repaired, past: Past, is_cut: bool) -> str needs 
     if r.nodes != now.nodes.len() { return "${r.nodes} nodes, and not ${now.nodes.len()}" }
     // Then nobody can know what is missing.
     let is_vague = is_cut || r.damage.any({ f => f.what.contains("changes") || f.what.contains("last ones are missing") || f.what.contains("Nothing says which tables") })
-    if g.indexes() != past.options && !is_vague && !r.lost.any({ f => f.what.contains("which properties have an index") }) && !r.unsure.any({ f => f.what.contains("Which properties have an index") }) { return "nobody said that other properties have an index" }
+    if g.indexes() != past.options && !is_vague && !r.lost.any({ f => f.what.contains("which properties have an index") }) && !r.unsure.any({ f => f.what.contains("which properties have an index") }) { return "nobody said that other properties have an index" }
+    wrong = judge_rules(g.rules(), now, r, past, is_vague)
+    if !wrong.is_empty() { return wrong }
     for n in now.nodes.values_view() {
         let old = past.nodes.lookup(n.id) ?? []
         if old.is_empty() { return "${n.id} was never there" }
@@ -88,6 +96,24 @@ priv fn judge(mut g: Graph, r: Repaired, past: Past, is_cut: bool) -> str needs 
     if gone > said && !is_vague && !r.unsure.any({ f => f.what.contains("how many nodes") }) { return "$gone nodes are missing, and nobody said so" }
     judge_links(now, r, past, is_vague)
 }
+
+/// What is wrong with the rules of the new graph. It should have all that hold in it, and the report names the others.
+priv fn judge_rules(rules: Vec<Rule>, now: Model, r: Repaired, past: Past, is_vague: bool) -> str {
+    let nodes = now.nodes.values_view().to_vec()
+    let want: Vec<Rule> = []
+    for rule in past.rules {
+        let about: About = .Rule { rule: rule.clone() }
+        let broken = who_breaks(nodes, rule)
+        if broken.is_empty() { want.push(rule.clone()) }
+        let named = [f.what.clone() for f in r.lost if f.about == about]
+        // The one of two that breaks it is the one with the higher number, and those aren't in the model.
+        if named.len() != (if broken.is_empty() { 0u64 } else { 1u64 }) && !is_vague && !says_rules(r) { return "nobody said what broke ${std.text.show(rule)}" }
+    }
+    if rules == want || is_vague || says_rules(r) { "" } else { "the rules are ${std.text.show(rules)}, and not ${std.text.show(want)}" }
+}
+
+/// Whether the report says that there may be other rules now.
+priv fn says_rules(r: Repaired) -> bool { r.lost.any({ f => f.what.contains("which rules there are") }) || r.unsure.any({ f => f.what.contains("hich rules there are") }) }
 
 /// Whether there may be a missing table that nobody knows of.
 priv fn is_blind(r: Repaired) -> bool { r.damage.any({ f => f.what.contains("Nothing says which tables") }) }
@@ -241,14 +267,18 @@ priv fn hurt_all(dir: str, sizes: Sizes, start: [u8]) -> u64 needs { std.sys.Fs 
 test "everything that is stored twice comes back" {
     // The key for ids and the counters can't be made again, but nothing else depends on them.
     let hurt: Map<str, u64> = Map.new()
-    let proof = verify.check(name: "repair_twice", seed: 87000000, trials: 300, shrink_replays: 200) { mut t =>
+    let proof = verify.check(name: "repair_twice", seed: 87000000, trials: 400, shrink_replays: 200) { mut t =>
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
             is_fine(try {
                 let sizes = tiny_sizes(mut t)
                 let past = leave_graph(mut t, "/g", sizes)?
-                let start = choose(mut t, ["h", "l", "p", "m", "L", "P", "M", "o", "O", "i", "I", "j\0", "j\x01", "g\0", "g\x01", "e", "z", "c"])
+                let there = all_records("/g", sizes)?
+                let starts: Vec<str> = [start.clone() for start in ["h", "l", "p", "m", "q", "L", "P", "M", "Q", "o", "O", "i", "I", "j\0", "j\x01", "g\0", "g\x01", "e", "z", "c"] if there.any({ r => std.bytes.starts_with(r.key, start) })]
+                if past.last.nodes.is_empty() { return true }
+                // Entries seldom wait at the end, so then it's more often one of those.
+                let waiting: Vec<str> = [start.clone() for start in starts if "LPMQ".contains(start)]
+                let start = choose(mut t, if !waiting.is_empty() && t.bool() { waiting } else { starts })
                 let n = hurt_all("/g", sizes, start)?
-                if n == 0 || past.last.nodes.is_empty() { return true }
                 hurt.insert(start.clone(), (hurt.lookup(start) ?? 0) + 1)
                 let report = Repaired {}
                 let wrong = repair_and_judge("/g", sizes, past, false, mut report)?
@@ -263,7 +293,7 @@ test "everything that is stored twice comes back" {
         }
     }
     proof.assert_ok()
-    assert hurt.len() == 18
+    assert hurt.len() == 20
 }
 
 /// A graph with more nodes than fit into one byte, in rows and blocks as long as they really are.

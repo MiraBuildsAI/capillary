@@ -5,6 +5,7 @@ namespace capillary
 priv enum Event {
     Do(Vec<Change>)
     Indexes(IndexOptions)
+    Rules(Vec<Rule>)
     Tidy
     /// The program is killed while it drops the index of this property, before or after all of that is gone.
     Dropping(str)
@@ -23,6 +24,7 @@ priv fn live_through(events: [Event], sizes: Sizes) -> Steps needs { std.sys.Fs,
                 let _ = edit_model(mut m, changes)
             }
             .Indexes(options) => g.set_indexes(options)?
+            .Rules(rules) => g.set_rules(rules)?
             .Tidy => g.tidy()?
             .Dropping(name) => drop_partly(mut g, name)?
             .Unfinished(name) => {
@@ -32,6 +34,7 @@ priv fn live_through(events: [Event], sizes: Sizes) -> Steps needs { std.sys.Fs,
         }
         note_past(mut s.past, m)
         s.past.options = g.indexes()
+        s.past.rules = g.rules()
         note_step(mut s, g)?
     }
     s
@@ -41,7 +44,7 @@ priv fn live_through(events: [Event], sizes: Sizes) -> Steps needs { std.sys.Fs,
 priv fn drop_partly(mut g: Graph, name: str) needs { std.sys.Fs } fails { Error } {
     let options = g.indexes()
     options.without.push(name.clone())
-    let _ = put_options(mut g, options, [whole_index(PROPERTY, name).key.view_of().to_vec()])?
+    let _ = put_options(mut g, options, [whole_index(PROPERTY, name).key.view_of().to_vec()], g.nodes.indexes.rules.clone())?
 }
 
 /// The key of a record in words: its tag, and the names and numbers that say what it's about.
@@ -58,7 +61,7 @@ priv fn key_words(key: [u8]) -> str {
         // A piece of a list is called by the node that its last link leads to.
         'j' => "j ${key[1]} ${numbers[0]} ${numbers[1]} ${if key[10] == 255 { "end" } else { "${std.bytes.load_u32_be(key, 10)}" }}"
         'k' => "k ${names[0]}"
-        'm' | 'M' => "$tag ${names[0]} ${names[1]}"
+        'm' | 'M' | 'q' | 'Q' => "$tag ${names[0]} ${names[1]}"
         'l' | 'p' | 'x' | 'L' | 'P' => if key.len < names[0].len() + 6 { "$tag ${names[0]}" } else { "$tag ${names[0]} ${std.bytes.load_u32_be(key, key.len - 4)}" }
         _ => tag
     }
@@ -146,6 +149,7 @@ priv fn push_notes(mut lines: Vec<str>, name: str, faults: [Fault]) {
             .Node { id } => id.clone()
             .Link { from, kind, to, number } => link_words(from, kind, to, number)
             .Kind { name: kind } => kind.clone()
+            .Rule { rule } => shown_rule(rule)
             _ => "graph"
         })
     }
@@ -545,10 +549,10 @@ test "without an index for a property its last value is gone" {
             .Do([put_person("a", [a_number("p", 3)])])
         ], sizes)?
         assert repair_without(s, "s", sizes)? == [
-            "lost: graph: It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that."
+            "lost: graph: It can't be read which rules there are and which properties have an index. Now there are no rules, all properties have an index, and no two have one together. `Graph.set_rules` and `Graph.set_indexes` change that."
         ]
         assert repair_without(s, "s @2", sizes)? == [
-            "unsure: graph: Which properties have an index may have changed after the version that can be read."
+            "unsure: graph: Which rules there are and which properties have an index may have changed after the version that can be read."
         ]
         assert repair_without(s, "n 1", sizes)? == [
             "- a T p=3"
@@ -558,14 +562,14 @@ test "without an index for a property its last value is gone" {
         assert repair_without(s, "n 1, s", sizes)? == [
             "- a T p=3"
             "+ a T p=1 w=a"
-            "lost: graph: It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that."
+            "lost: graph: It can't be read which rules there are and which properties have an index. Now there are no rules, all properties have an index, and no two have one together. `Graph.set_rules` and `Graph.set_indexes` change that."
             "unsure: a: It may have changed after the version that can be read."
         ]
         // The index of `p` is empty, but when it still counted can't be read.
         assert repair_without(s, "n 1, s @2", sizes)? == [
             "- a T p=3"
             "+ a T p=1 w=a"
-            "unsure: graph: Which properties have an index may have changed after the version that can be read."
+            "unsure: graph: Which rules there are and which properties have an index may have changed after the version that can be read."
             "unsure: a: It may have changed after the version that can be read."
         ]
     }
@@ -610,7 +614,7 @@ test "an index that isn't finished isn't up to date" {
         assert repair_without(s, "n 1, b 1, s", sizes)? == [
             "- a T p=2 w=z"
             "+ a T p=1 w=z"
-            "lost: graph: It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that."
+            "lost: graph: It can't be read which rules there are and which properties have an index. Now there are no rules, all properties have an index, and no two have one together. `Graph.set_rules` and `Graph.set_indexes` change that."
             "lost: a b c d e f g h: It can't be read. Its labels and what the indexes know are back, and other properties are lost."
             "unsure: a b c d e f g h: A number in its property \"p\" may have been a decimal one."
             "unsure: a b c d e f g h: What is back from the indexes may have changed after that."

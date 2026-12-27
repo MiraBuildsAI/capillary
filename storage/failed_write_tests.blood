@@ -11,12 +11,13 @@ priv enum Job {
     Tidy
     Load
     Indexes
+    Rules
     /// Most of the edits, one after the other.
     Transaction
 }
 
 priv fn all_jobs() -> Vec<Job> {
-    let out: Vec<Job> = [.Tidy, .Load, .Indexes, .Long, .Transaction]
+    let out: Vec<Job> = [.Tidy, .Load, .Indexes, .Rules, .Long, .Transaction]
     for number in 0..edits().len() { out.push(.Edit { number }) }
     out
 }
@@ -35,6 +36,12 @@ priv fn changes_of(job: Job) -> Option<Vec<Change>> {
     }
 }
 
+/// Whether nobody may ever see only a part of a job.
+priv fn is_whole(job: Job) -> bool { job == .Rules || changes_of(job).is_some() }
+
+/// Leaves one of the rules of the star, takes two away, and adds one that needs an index and one that doesn't.
+priv fn job_rules() -> Vec<Rule> { [.Needed("Person", "n"), .Once("Person", "m"), .Once("T", "since")] }
+
 priv fn job_options() -> IndexOptions { IndexOptions { without: ["since"], pairs: [("n", "long")] } }
 
 priv fn run_job(mut g: Graph, job: Job) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -43,14 +50,15 @@ priv fn run_job(mut g: Graph, job: Job) needs { std.sys.Fs, std.tasks.Tasks } fa
         .Tidy => g.tidy()?
         .Load => { let _ = load_file(mut g, "/rows", .Json, LoadOptions { memory: 400 }, 64) catch { LoadError { cause, .. } => fail cause } }
         .Indexes => g.set_indexes(job_options())?
+        .Rules => g.set_rules(job_rules())?
         .Transaction => g.transaction() { mut t => for changes in several_edits() { t.apply_all(changes)? } }?
     }
 }
 
 /// What is in the star after a job.
 priv fn picture_after(job: Job) -> str {
-    let m = empty_model()
-    let _ = edit_model(mut m, star())
+    let m = star_model()
+    if job == .Rules { m.rules = job_rules() }
     if changes_of(job) is .Some(changes) { let _ = edit_model(mut m, changes) }
     if job == .Load { let _ = edit_model(mut m, rows()) }
     picture(m)
@@ -77,6 +85,7 @@ priv fn takes_something(mut g: Graph, held: str) -> str needs { std.sys.Fs } fai
         ("tidy", (try g.tidy()).err())
         ("indexes", (try g.set_indexes(IndexOptions { without: ["x"] })).err())
         ("backup", (try g.back_up("/b")).err())
+        ("rules", (try g.set_rules([])).err())
     ]
     for (what, error) in tries {
         if !(error is .Some(.MaybeSaved { .. })) { return "$what: ${std.text.show(error)}" }
@@ -121,7 +130,7 @@ priv fn fail_job(job: Job, at: u64, stays: bool, how: Opening) -> Option<(str, s
     match error {
         .None => return .Some((if now == after { "" } else { "it says that it's done" }, now, false))
         // The rest is about a write that failed, and this is a read before it.
-        .Some(.NotSaved { .. } | .Storage { cause: .Io } | .Damaged { .. } | .File { .. }) => if changes_of(job).is_some() && now != before { return .Some(("something changed", now, false)) }
+        .Some(.NotSaved { .. } | .Storage { cause: .Io } | .Damaged { .. } | .File { .. }) => if is_whole(job) && now != before { return .Some(("something changed", now, false)) }
         .Some(.MaybeSaved { .. }) => return .Some((if g.in_doubt { takes_something(mut g, now)? } else { "it isn't in doubt" }, now, true))
         .Some(e) => return .Some((std.text.show(e), now, false))
     }
@@ -138,7 +147,7 @@ priv fn fault_in_job(job: Job, at: u64, stays: bool, how: Opening) -> Option<str
     let (wrong, held, in_doubt) = (fail_job(job, at, stays, how)?)?
     if !wrong.is_empty() { return .Some(wrong) }
     let left = left_behind(few_links(at))?
-    if left == held || in_doubt && (left == picture_after(job) || !changes_of(job).is_some() && !left.starts_with("$")) { return .Some("") }
+    if left == held || in_doubt && (left == picture_after(job) || !is_whole(job) && !left.starts_with("$")) { return .Some("") }
     .Some("it held\n$held\nand now\n$left")
 }
 

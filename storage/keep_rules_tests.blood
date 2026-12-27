@@ -1,0 +1,45 @@
+/// Compares what the index of a rule says about each hash with all nodes that are there.
+namespace capillary
+
+/// The nodes whose value has this hash, in the order of their numbers.
+priv fn nodes_by_hash(mut g: Graph, hash: u64) -> Vec<NodeRef> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<NodeRef> = []
+    for i in 0..40 {
+        let .Some(node) = find_node(mut g, std.bytes.of_str("m$i"))? else { continue }
+        if hash_of_value(g.nodes.id_key, g.sizes.hash_bits, stored_value(mut g, node, "p")?.0.view_of()) == hash { out.push(node) }
+    }
+    out.sort_by { a, b => a.number.cmp(b.number) }
+    out
+}
+
+/// Changes a graph at random, and looks for every hash each time. Returns what is wrong.
+priv fn hash_life(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let sizes = tiny_sizes(mut t)
+    sizes.hash_bits = 1 + t.pick(4)
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    let rule = HeldRule { label: "T", name: "p", is_once: true }
+    g.set_rules([.Once("T", "p")])?
+    for turn in 0..2 + t.pick(10) {
+        let changes: Vec<Change> = []
+        for _ in 0..=t.pick(if t.bool() { 2 } else { 12 }) { changes.push(if t.pick(5) == 0 { .Remove { id: "m${t.pick(40)}" } } else { .Put(Node { id: "m${t.pick(40)}", labels: ["T"], props: [prop("p", .Int(t.pick(90).to_i64()))] }) }) }
+        if (try g.apply_all(changes)).err() is .Some(e) && !is_refusal(e) { fail e.clone() }
+        // Looking for one doesn't get leaves into memory, and looking for many does. Then the next one finds them there.
+        for many in if t.bool() { [1u64, 1, 1] } else { [1u64, 100, 1] } {
+            for hash in 0..1u64 << sizes.hash_bits {
+                let key = std.bytes.Bytes.new()
+                key.push_u64_be(hash)
+                let there: Vec<NodeRef> = [NodeRef { number: 7 }]
+                nodes_with_hash(mut g, rule_index(rule), key.view_of(), many, mut there)?
+                let want = nodes_by_hash(mut g, hash)?
+                if there != want { return "after ${turn + 1} changes the hash $hash has ${there.len()} nodes, and not ${want.len()}" }
+            }
+        }
+    }
+    faults_in(mut g)?
+}
+
+test "the index of a rule finds every node with a hash, whatever waits and wherever its leaves end" {
+    let proof = verify.check(name: "hashes", seed: 20261228, trials: 1_500, shrink_replays: 300) { mut t => provide { std.sys.MemFs, std.sys.Random.Fixed } { is_fine(.Ok(try { hash_life(mut t)? } catch { e => std.text.show(e) })) } }
+    proof.assert_ok()
+}

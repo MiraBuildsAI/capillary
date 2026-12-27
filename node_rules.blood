@@ -1,0 +1,52 @@
+/// Rules for the nodes of a graph, like that every person has an email and no two have the same.
+namespace capillary
+
+/// Something that is true for all nodes with a label. [[Graph.set_rules]] gives a graph its rules. The first text is the
+/// label, and the second one the name of the property.
+///
+/// A property that's called `id` is one like all others here, and has nothing to do with the id of a node. Ids are different anyway.
+@derive(Eq, Show)
+pub enum Rule {
+    /// No two nodes with this label have the same value in this property, as in `.Once("Person", "email")`.
+    ///
+    /// Two values are the same when `=` in a question says so. So `1` and `1.0` are, and so are two lists with the same items in the
+    /// same order. A node without the property is fine, and so is a node without the label, whatever it has.
+    Once(str, str)
+    /// Every node with this label has this property, as in `.Needed("Person", "name")`. An empty text or list counts too.
+    Needed(str, str)
+}
+
+/// The rules that hold in this graph, sorted by their labels.
+pub fn Graph.rules(g: Graph) -> Vec<Rule> { [to_rule(r) for r in g.nodes.indexes.rules] }
+
+/// Changes which rules hold. The list replaces the one before, so an empty one removes all rules. The graph remembers them, so
+/// once is enough, but a program can also ask for the same each time it opens the graph, and then nothing happens.
+///
+/// ```blood
+/// g.set_rules([.Once("Person", "email"), .Needed("Person", "name")])?
+/// ```
+///
+/// From then on, a change that breaks a rule fails with `ValueTaken` or `PropMissing`, and nothing of it is in the graph. What
+/// counts is how the graph is after a whole call, so in one `Graph.apply_all` two people can swap their emails. That's the
+/// same for one text that `Graph.write` takes, and for each call inside of `Graph.transaction`. In a file that is loaded, every
+/// row is a change of its own, in the order of the file.
+///
+/// The graph has to keep a new rule already. Otherwise this fails with `RuleRefused`, which names a rule and some nodes that
+/// break it. To find that out it looks at every node with the label, so in a new graph it's best to do this before adding
+/// anything. After every error except `MaybeSaved` the rules from before hold as if nothing happened, and it can be tried again.
+///
+/// Only changes to nodes with the label take longer. `.Needed` costs next to nothing. For `.Once` the graph has an index with a
+/// short hash of each value, whichever indexes [[Graph.set_indexes]] chose. That takes about 12 bytes for each node on the disk.
+/// Giving a single node another value takes up to twice as long as without the rule, and loading a file up to a third longer. It
+/// doesn't matter how long the values are, or how many other nodes have the same ones.
+///
+/// A backup has the rules too, but a saved file doesn't.
+pub fn Graph.set_rules(mut g: Graph, rules: [Rule]) needs { std.sys.Fs } fails { Error } {
+    refuse_inside(g, "set_rules")?
+    let want = [held_rule(r)? for r in rules]
+    sort_rules(mut want)
+    for broken in put_rules(mut g, want, EXAMPLES, false)? { fail .RuleRefused { rule: to_rule(broken.rule), examples: broken.examples.clone() } }
+}
+
+/// How many nodes that break a rule an error names.
+priv const EXAMPLES: u64 = 5

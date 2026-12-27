@@ -12,7 +12,7 @@ priv fn noted(note: str) -> Vec<Prop> { [Prop { name: "note", value: .Text(note.
 /// `hub` has seven links or more each way, so its lists have several pieces.
 priv fn star() -> Vec<Change> {
     let out: Vec<Change> = [.Put(Node { id: "hub", labels: ["Star"] })]
-    for i in 0..8 { out.push(.Put(Node { id: "p$i", labels: ["Person"], props: [Prop { name: "n", value: .Int(i.to_i64()) }] })) }
+    for i in 0..8 { out.push(.Put(Node { id: "p$i", labels: ["Person"], props: [Prop { name: "n", value: .Int(i.to_i64()) }, Prop { name: "m", value: .Text("m$i") }, Prop { name: "same", value: .Bool(true) }] })) }
     for i in 0..7 {
         out.push(.Connect(Link { from: "hub", kind: "k", to: "p$i", props: since(2000 + i.to_i64()) }))
         out.push(.Connect(Link { from: "p$i", kind: "k", to: "hub", props: if i % 2 == 0 { noted("longer than what is kept twice") } else { [] } }))
@@ -55,10 +55,22 @@ priv fn edits() -> Vec<Vec<Change>> {
 
 priv fn empty_model() -> Model { Model { nodes: Map.new(), links: [] } }
 
+/// Rules that all of these edits keep, and the rows of a file too.
+priv fn star_rules() -> Vec<Rule> { [.Needed("Moon", "long"), .Once("Person", "n"), .Once("T", "since")] }
+
+/// The star with its rules.
+priv fn star_model() -> Model {
+    let m = empty_model()
+    m.rules = star_rules()
+    let is_there = edit_model(mut m, star())
+    if is_there { m } else { empty_model() }
+}
+
 /// Writes the star, and then one node again that has a record of its own from then on, unless its page is made again.
 priv fn seed_star(sizes: Sizes) needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let g = open_sized("/g", sizes)?
     defer g.close_quiet()
+    g.set_rules(star_rules())?
     g.apply_all(star())?
     g.apply(.Put(Node { id: "p5" }))?
     g.apply(star()[6])?
@@ -110,8 +122,7 @@ priv fn left_behind(sizes: Sizes) -> str needs { std.sys.Fs, std.sys.Random } fa
 /// Cuts the power at every disk write while these changes are made. Returns what is wrong when only a part
 /// of them is left. When there's a `text`, that has to make the same changes.
 priv fn fault_after_crash(changes: [Change], text: str, seed: u64) -> str fails { Error } {
-    let m = empty_model()
-    if !edit_model(mut m, star()) { return "the model refuses the star" }
+    let m = star_model()
     let before = picture(m)
     if !edit_model(mut m, changes) { return "the model refuses the changes" }
     let after = picture(m)
@@ -150,9 +161,9 @@ test "power loss at any disk write leaves every kind of edit whole or undone" (s
 priv fn fault_after_closing(files: u64, is_killed: bool, seed: u64) -> str fails { Error } {
     let sizes = few_links(seed)
     sizes.log_bytes = 0
-    let m = empty_model()
+    let m = star_model()
     let changes = edits()[0].clone()
-    if !edit_model(mut m, star()) || !edit_model(mut m, changes) { return "the model refuses the changes" }
+    if !edit_model(mut m, changes) { return "the model refuses the changes" }
     let whole = picture(m)
     let kept: u64 = 0
     for step in 2..400 {
@@ -251,7 +262,7 @@ priv fn is_some_of(left: str, saved: Loaded) -> bool {
     // Of rows about the same link only the last one can be left.
     if found + 6 < saved.links { return false }
     for n in saved.nodes..=nodes.len() {
-        let m = empty_model()
+        let m = Model { nodes: Map.new(), links: [], rules: star_rules() }
         if edit_model(mut m, nodes.view_of()[0..n]) && picture(m).lines() == shown { return true }
     }
     false
@@ -274,7 +285,7 @@ priv fn load_rows(sizes: Sizes) -> (Loaded, bool) needs { std.sys.Fs, std.sys.Ra
 
 test "power loss at any disk write while loading keeps whole rows, and loading again finishes" (seed: u64) {
     let text = rows_as_file()
-    let m = empty_model()
+    let m = Model { nodes: Map.new(), links: [], rules: star_rules() }
     let every_row = Loaded {}
     for row in rows() {
         if row is .Put(_) { every_row.nodes += 1 } else { every_row.links += 1 }
@@ -286,6 +297,11 @@ test "power loss at any disk write while loading keeps whole rows, and loading a
     for at in 1..=90 {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(WIDTHS[(seed + at) % 4]) } {
             std.sys.write_text("/rows", text)?
+            {
+                let g = open_sized("/g", few_links(seed))?
+                defer g.close_quiet()
+                g.set_rules(star_rules())?
+            }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
             let (saved, done) = load_rows(few_links(seed))
             std.sim.Disk.crash(seed * 100 + at)

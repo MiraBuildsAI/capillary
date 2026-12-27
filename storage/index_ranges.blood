@@ -178,6 +178,36 @@ priv fn read_range(mut g: Graph, mut r: IndexRange, down: bool, sweep: bool, wit
     true
 }
 
+/// Finds the nodes of a range where all entries have the same value, but doesn't get its leaf into memory. When something waits for
+/// a leaf, it has to be put together again after each write, and that takes far longer than looking for one value in what is stored
+/// and in what waits. Returns false when the leaf is in memory already or there are more than one, and then nothing was read.
+priv fn read_apart(mut g: Graph, r: IndexRange, mut into: Vec<NodeRef>) -> bool needs { std.sys.Fs } fails { Error } {
+    into.clear()
+    let .Some(index) = find_index(mut g, r.key.view_of())? else { return true }
+    find_near(mut g, index, .Some(r.from.view_of()), false)?
+    let leaf = g.nodes.indexes.near.row
+    if !ends_in_leaf(r, g.nodes.indexes.near) || held_place(mut g, index, leaf, false) is .Some(_) { return false }
+    let stored = fetch_index_row(mut g, index, leaf)?
+    let there: Vec<NodeRef> = []
+    find_in_leaf(stored.bytes.view_of(), r, g.next_node - 1, mut there)?
+    // The next row that is read can have the room.
+    stored.of = .Nothing
+    g.nodes.memory.plain[0] = move stored
+    let edits = edits_from(waiting_in(g, g.nodes.indexes.all[index], r.from.view_of(), .Some(r.to.view_of())))
+    merge_nodes(there, edits.entries.nodes, edits.acts, mut into)?
+    check_are_nodes(g, into)?
+    true
+}
+
+/// Adds the nodes that a leaf has in a range with an end.
+priv fn find_in_leaf(row: [u8], r: IndexRange, highest: u32, mut into: Vec<NodeRef>) fails { Error } {
+    let l = read_leaf(row)?
+    let from = entry_at(row, l, r.from.view_of(), 0)?
+    let found = Entries {}
+    read_entries(row, l, from, entry_at(row, l, r.to.view_of(), from.value)?, highest, false, mut found)?
+    std.mem.swap(mut into, mut found.nodes)
+}
+
 priv fn check_are_nodes(g: Graph, nodes: [NodeRef]) fails { Error } {
     // Most graphs never lost a node.
     if g.nodes.count + 1 < g.next_node.to_u64() { for node in nodes { if !is_node(g, node) { fail damaged("index") } } }

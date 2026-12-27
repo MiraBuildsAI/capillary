@@ -1,0 +1,138 @@
+/// Stops, breaks and refuses `Graph.set_rules` at every step. The rules from before stay in force until the new ones are whole.
+namespace capillary
+
+/// What the index of a rule has: the hash of each value, and the number of its node.
+priv fn hashes_in(g: Graph) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for r in every_record(g)? { if r.key[0] == ONCE || r.key[0] == 'Q' { out.push(r.value.clone()) } }
+    out
+}
+
+test "hashes of values have the key that is in the graph, and other ones in another graph" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let seen: Vec<Vec<Vec<u8>>> = []
+        for dir in ["/a", "/b"] {
+            for turn in 0..3 {
+                // Each time the graph has other keys for what's only in memory.
+                let g = open_sized(dir, Sizes { index_waits: 0 })?
+                defer g.close_quiet()
+                if turn == 0 { for i in 0..9 { g.apply(.Put(Node { id: "n$i", labels: ["T"], props: since(i.to_i64()) }))? } }
+                if turn == 1 { assert said_by(mut g, [.Put(Node { id: "x", labels: ["T"], props: since(4) })]) == .Some(.ValueTaken { label: "T", name: "since", value: "4", id: "x", other: "n4" }) }
+                g.set_rules([])?
+                g.set_rules([.Once("T", "since")])?
+                assert faults_in(mut g)? == ""
+                seen.push(hashes_in(g)?)
+            }
+        }
+        assert seen[0] == seen[1] && seen[1] == seen[2] && seen[3] == seen[4] && seen[4] == seen[5]
+        assert seen[0] != seen[3]
+    }
+}
+
+test "nobody hears of an index for a rule that isn't finished, and the next call begins it again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_sized("/g", few_links())?
+        defer g.close_quiet()
+        g.apply_all(star())?
+        // This is what a program leaves that was killed while it built the index.
+        let once = HeldRule { label: "Person", name: "n", is_once: true }
+        let _ = put_options(mut g, g.indexes(), [rule_index(once)], [])?
+        let _ = build_rule_index(mut g, once)?
+        assert g.rules() == [] && g.indexes() == IndexOptions {}
+        assert !hashes_in(g)?.is_empty() && faults_in(mut g)? == ""
+        // Nothing counts that it has, and changes don't go into it.
+        g.apply_all([.Put(Node { id: "twin", labels: ["Person"], props: [prop("n", .Int(3))] }), .Remove { id: "p3" }, .Put(Node { id: "p4", labels: ["Person"], props: [prop("n", .Int(3))] })])?
+        assert faults_in(mut g)? == ""
+        assert (try g.set_rules([.Once("Person", "n")])).err() is .Some(.RuleRefused { .. })
+        assert g.rules() == [] && faults_in(mut g)? == ""
+        g.apply(.Remove { id: "twin" })?
+        g.set_rules([.Once("Person", "n")])?
+        assert g.nodes.indexes.unfinished.is_empty() && faults_in(mut g)? == ""
+        // The same for one that isn't asked for again. Whichever of the two calls comes next takes it away.
+        for turn in 0..2 {
+            g.set_rules([])?
+            let _ = put_options(mut g, g.indexes(), [rule_index(once)], [])?
+            let _ = build_rule_index(mut g, once)?
+            if turn == 0 { g.set_rules([])? } else { g.set_indexes(g.indexes())? }
+            assert g.nodes.indexes.unfinished.is_empty() && hashes_in(g)?.is_empty() && faults_in(mut g)? == ""
+        }
+    }
+}
+
+/// How a call is stopped.
+@derive(Copy, Eq, Show)
+priv enum Halted { Killed, NoPower, BadDisk }
+
+/// Stops a graph at this step of getting other rules. Returns what is wrong, or `.None` when it has fewer steps.
+priv fn stop_at_step(step: u64, stop: Halted, how: Opening, want: Vec<Rule>, is_refused: bool, sizes: Sizes) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Error, std.sys.IoError } {
+    seed_star(sizes)?
+    let m = star_model()
+    let before = picture(m)
+    m.rules = sorted_model_rules(want)
+    let after = if is_refused { before } else { picture(m) }
+    let is_over: bool = true
+    let said: Option<Error> = .None
+    let is_saved = how.waits
+    {
+        let g = open_changed(sizes, how)?
+        // Then only the rules can get lost.
+        let _ = try g.sync()
+        if stop == .BadDisk { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: step, space: 0 }) } else { let _ = try std.sim.Disk.run(.Cut { at: step / 2, before: step % 2 == 0 }) }
+        said = (try g.set_rules(want)).err()
+        if !how.waits { is_saved = (try g.sync()).is_ok() }
+        if stop == .BadDisk {
+            is_over = step > 60
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let now = if g.in_doubt { "" } else { "${(try picture_of(mut g)).ok() ?? "no picture"}${(try faults_in(mut g)).ok() ?? "no check"}" }
+            if !g.in_doubt && now != (if said is .None { after } else { before }) {
+                g.close_quiet()
+                return .Some("after ${std.text.show(said)} it has $now")
+            }
+        } else if (try std.sim.Disk.run(.CutState)) is .Ok(.Cut { hit, .. }) { is_over = !hit }
+        g.close_quiet()
+    }
+    let is_known: bool = match said {
+        .None => !is_refused
+        .Some(.RuleRefused { .. }) => is_refused
+        .Some(.NotSaved { .. } | .MaybeSaved { .. } | .Storage { .. }) => true
+        .Some(_) => false
+    }
+    if !is_known { return .Some(std.text.show(said)) }
+    if stop != .BadDisk { let _ = std.sim.Disk.run(if stop == .Killed { .Cut { at: 0, before: false } } else { .CutCrash { seed: step } })? }
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    let wrong = faults_in(mut g)?
+    if !wrong.is_empty() { return .Some("it left $wrong") }
+    let now = picture_of(mut g)?
+    let can_be_old: bool = !(said is .None) || is_refused || !is_saved
+    if !(now == after && !(said is .Some(.NotSaved { .. })) || now == before && can_be_old) { return .Some("after ${std.text.show(said)} it left $now") }
+    // Whatever is left of an index doesn't hear of these.
+    g.apply_all([.Remove { id: "p1" }, .Put(Node { id: "p2", labels: ["Person"], props: [prop("n", .Int(1)), prop("m", .Text("m9"))] }), .Put(Node { id: "p9", labels: ["Person"], props: [prop("n", .Int(9)), prop("m", .Text("m2"))] })])?
+    g.set_rules(if is_refused { star_rules() } else { want })?
+    if !g.nodes.indexes.unfinished.is_empty() || g.rules() != sorted_model_rules(if is_refused { star_rules() } else { want }) { return .Some("asking again left something unfinished") }
+    let wrong_again = faults_in(mut g)?
+    if !wrong_again.is_empty() { return .Some("asking again left $wrong_again") }
+    if is_over { .None } else { .Some("") }
+}
+
+/// Tries all ways to stop, each at every fourth step, so that a few seeds try all of them. Returns what is wrong.
+priv fn stop_everywhere(want: Vec<Rule>, is_refused: bool, seed: u64) -> str fails { Error, std.sys.IoError } {
+    for (waits, flushes) in [(true, false), (true, true), (false, false), (false, true)] {
+        for stop in [Halted.Killed, Halted.NoPower, Halted.BadDisk] {
+            let step = 2 + seed % 4
+            loop {
+                let sizes = few_links(seed + step)
+                let said = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { stop_at_step(step, stop, Opening { waits, flushes }, want, is_refused, sizes)? }
+                let .Some(wrong) = said else { break }
+                if !wrong.is_empty() { return "${std.text.show(stop)} at $step, waits $waits, flushes $flushes: $wrong" }
+                step += 4
+            }
+            if waits && step < 10 { return "only $step steps" }
+        }
+    }
+    ""
+}
+
+test "stopping at any step of getting other rules leaves the old ones or the new ones, never a part" (seed: u64) { assert stop_everywhere(job_rules(), false, seed)? == "" }
+
+test "stopping at any step of refusing rules leaves the old ones" (seed: u64) { assert stop_everywhere([.Once("Person", "m"), .Once("Star", "n"), .Once("Person", "same")], true, seed)? == "" }

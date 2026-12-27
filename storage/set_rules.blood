@@ -1,0 +1,200 @@
+/// Gives a graph other rules, after a look at what is in it.
+///
+/// The index for a new rule is built as an unfinished one, as in `storage/index_options.blood`. Then the nodes are in it, and those with
+/// the same hash are next to each other, however many there are. Only when every new rule holds does one write put all of them in
+/// force and makes their indexes count. So whatever happens before that leaves the old rules, and at most some rows that nobody uses.
+/// The next call takes those out.
+namespace capillary
+
+/// A rule that some nodes break, some of those, and for each the one that has the same value.
+priv struct BrokenRule { priv rule: HeldRule, priv examples: Vec<Fault>, priv others: Vec<str> = [] }
+
+/// Puts these rules in the place of those there are. Returns the new ones that the graph breaks, each with at most `most` nodes that do. If
+/// there are any, nothing changes, or with `takes_rest` all the others are put in force. The rules have to be in order.
+priv fn put_rules(mut g: Graph, want: Vec<HeldRule>, most: u64, takes_rest: bool) -> Vec<BrokenRule> needs { std.sys.Fs } fails { Error } {
+    let now = g.nodes.indexes.rules.clone()
+    let broken: Vec<BrokenRule> = []
+    // Of what is unfinished, the first is for `Graph.set_indexes`, and the others are what is left of an earlier call.
+    let (kept, gone) = (g.nodes.indexes.unfinished.clone(), g.nodes.indexes.unfinished.clone())
+    kept.retain { key => key[0] != ONCE }
+    gone.retain { key => key[0] == ONCE }
+    if want == now && gone.is_empty() { return broken }
+    // This only reads, so it comes first.
+    for r in want {
+        if r.is_once || now.contains(r) { continue }
+        let examples = nodes_without(mut g, r, most)?
+        if examples.is_empty() { continue }
+        broken.push(BrokenRule { rule: r.clone(), examples: move examples })
+        if !takes_rest { return broken }
+    }
+    let options = g.indexes()
+    let news: Vec<HeldRule> = []
+    for r in want { if r.is_once && !now.contains(r) { news.push(r.clone()) } }
+    for r in news { if !gone.contains(rule_index(r)) { gone.push(rule_index(r)) } }
+    let written: u64 = 0
+    if !news.is_empty() {
+        written += put_options(mut g, options, join_lists(kept, gone), now)?
+        for r in news {
+            written += clear_index(mut g, rule_index(r))?
+            written += build_rule_index(mut g, r)?
+            let found = find_doubles(mut g, r, most)?
+            if found.is_empty() { continue }
+            broken.push(BrokenRule { rule: r.clone(), examples: [Fault { about: .Node { id: d.id.clone() }, what: has_double(r, d) } for d in found], others: [d.other.clone() for d in found] })
+            if !takes_rest { break }
+        }
+    }
+    let rules = if broken.is_empty() || takes_rest { want.clone() } else { now.clone() }
+    if takes_rest { rules.retain { r => !broken.any({ b => b.rule == r }) } }
+    gone.retain { key => !rules.any({ r => r.is_once && rule_index(r) == key }) }
+    for r in now { if r.is_once && !rules.contains(r) { gone.push(rule_index(r)) } }
+    if rules != now { written += put_options(mut g, options, join_lists(kept, gone), rules)? }
+    // The rules are what they will be. When this fails, the next call does it.
+    if !gone.is_empty() {
+        let _ = (try {
+            for key in gone { written += clear_index(mut g, key)? }
+            written += put_options(mut g, options, kept, rules)?
+        }).is_ok()
+    }
+    tidy(mut g, written)
+    broken
+}
+
+priv fn join_lists(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// Goes through all nodes with a label in the order of their numbers, some at a time, and reads one of their properties.
+priv struct LabelWalk {
+    priv range: IndexRange
+    priv parts: Parts
+    priv sweep: bool
+    /// Nodes from the index, and which of them `records` are about.
+    priv nodes: Entries = Entries {}
+    priv from: u64 = 0
+    priv to: u64 = 0
+    priv records: Records = Records {}
+}
+
+priv fn walk_label(mut g: Graph, r: HeldRule) -> LabelWalk needs { std.sys.Fs } fails { Error } {
+    let sweep = is_most(g, count_labelled(mut g, r.label)?)
+    LabelWalk { range: whole_index(LABEL, r.label), parts: Parts { id: true, names: [r.name.clone()] }, sweep }
+}
+
+/// Reads the next nodes, or returns false when there are no more.
+priv fn next_labelled(mut g: Graph, mut w: LabelWalk) -> bool needs { std.sys.Fs } fails { Error } {
+    w.from = w.to
+    while w.from == w.nodes.nodes.len() {
+        clear_entries(mut w.nodes)
+        w.from = 0
+        w.to = 0
+        if !read_range(mut g, mut w.range, false, w.sweep, false, std.u64.MAX, mut w.nodes)? { return false }
+    }
+    clear_records(mut w.records)
+    w.to = w.from + read_nodes(mut g, w.nodes.nodes.view_of()[w.from..], w.parts, g.sizes.bytes, w.sweep, mut w.records)?
+    true
+}
+
+/// The first nodes, by their numbers, that don't have the property that a rule says they need.
+priv fn nodes_without(mut g: Graph, r: HeldRule, most: u64) -> Vec<Fault> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Fault> = []
+    let w = walk_label(mut g, r)?
+    while out.len() < most && next_labelled(mut g, mut w)? {
+        for i in 0..w.to - w.from {
+            let read: u64 = 0
+            if out.len() == most || find_prop(node_props(record(w.records, i))?, r.name, mut read)? is .Some(_) { continue }
+            out.push(Fault { about: .Node { id: text_of(node_id(record(w.records, i))?)? }, what: lacks_prop(r) })
+        }
+    }
+    out
+}
+
+priv fn lacks_prop(r: HeldRule) -> str { "It breaks a rule: every node with the label ${quoted(r.label)} needs the property ${quoted(r.name)}, and it has none." }
+
+/// Builds the index for a rule, which has no rows yet, a part of the nodes at a time.
+priv fn build_rule_index(mut g: Graph, r: HeldRule) -> u64 needs { std.sys.Fs } fails { Error } {
+    let written: u64 = 0
+    let w = walk_label(mut g, r)?
+    w.parts.id = false
+    let has_more: bool = true
+    while has_more {
+        let p = nothing_pending(g)
+        let b = builder_for(mut g, p)
+        b.entries = no_edits(g.key)
+        let bytes: u64 = 0
+        while bytes <= g.sizes.back_bytes {
+            has_more = next_labelled(mut g, mut w)?
+            if !has_more { break }
+            for i in 0..w.to - w.from {
+                let read: u64 = 0
+                if find_prop(node_props(record(w.records, i))?, r.name, mut read)? is .Some(value) { note_once(mut b.entries, g, r, w.nodes.nodes[w.from + i], value, true)? }
+            }
+            if !b.entries.all.is_empty() { bytes = b.entries.all[0].bytes.len() + b.entries.all[0].added.len() * 8 }
+        }
+        let edits = std.mem.replace(mut b.entries, no_edits(g.key))
+        for e in move edits.all { change_index(mut g, mut b, e.key, sort_index_edits(mut e), true)? }
+        written += b.batch.byte_len()
+        commit(mut g, move b)?
+    }
+    written
+}
+
+/// A node that has the same value as another one, with a lower number.
+priv struct Double { priv node: NodeRef, priv other: str, priv id: str, priv value: str }
+
+/// The first nodes, by their numbers, that have a value which one with a lower number has too.
+priv fn find_doubles(mut g: Graph, r: HeldRule, most: u64) -> Vec<Double> needs { std.sys.Fs } fails { Error } {
+    let found: Vec<Double> = []
+    let index = rule_index(r)
+    let range = IndexRange {}
+    range.key.push_bytes(index)
+    let runs = Runs {}
+    while !range.is_over {
+        let _ = read_values(mut g, mut range, true, std.u64.MAX, mut runs)?
+        // The last one may go on in the next leaf.
+        let done = if range.is_over { runs.counts.len() } else { runs.counts.len().saturating_sub(1) }
+        for i in 0..done { if runs.counts[i] > 1 { find_same(mut g, r, index, record(runs.values, i), most, mut found)? } }
+        if done > 0 { runs = runs_from(runs, done) }
+    }
+    found
+}
+
+priv fn has_double(r: HeldRule, d: Double) -> str { "It breaks a rule: only one node with the label ${quoted(r.label)} may have the value ${d.value} in ${quoted(r.name)}, and node ${quoted(d.other)} has it too." }
+
+/// Adds the nodes with one hash that have the same value as one before them, and keeps the first `most` of all.
+priv fn find_same(mut g: Graph, r: HeldRule, index: [u8], hash: [u8], most: u64, mut found: Vec<Double>) needs { std.sys.Fs } fails { Error } {
+    let range = IndexRange { has_end: true }
+    range.key.push_bytes(index)
+    range.from.push_bytes(hash)
+    range.to = after_all(hash)
+    // Different values with this hash, and who has each first.
+    let known: Vec<(std.bytes.Bytes, str)> = []
+    let (nodes, records) = (Entries {}, Records {})
+    while !range.is_over {
+        clear_entries(mut nodes)
+        if !read_range(mut g, mut range, false, true, false, std.u64.MAX, mut nodes)? { return }
+        let at: u64 = 0
+        while at < nodes.nodes.len() {
+            clear_records(mut records)
+            let n = read_nodes(mut g, nodes.nodes.view_of()[at..], Parts { id: true, names: [r.name.clone()] }, g.sizes.bytes, true, mut records)?
+            for i in 0..n {
+                let node = nodes.nodes[at + i]
+                // All others have higher numbers.
+                if found.len() == most && found[most - 1].node.number < node.number { return }
+                let value = value_in(record(records, i), r.name)?
+                let sorted = sorted_form(value)?
+                let id = text_of(node_id(record(records, i))?)?
+                let .Some(other) = who_has(known, sorted) else {
+                    known.push((move sorted, move id))
+                    continue
+                }
+                let place = found.view_of().partition_point({ d => d.node.number < node.number })
+                let double = Double { node, other: move other, id: move id, value: short_value(value_of(value)?) }
+                try { found.insert(place, move double)? } catch { NotFound { .. } => fail damaged("index") }
+                found.truncate(most)
+            }
+            at += n
+        }
+    }
+}

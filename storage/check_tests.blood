@@ -38,6 +38,14 @@ priv fn wanted_entries(g: Graph, nodes: StoredNodes) -> Set<Vec<u8>> fails { Err
             if value.len() < 256 { value.append_copy(if n.props.find({ p => p.name == second }) is .Some(b) { start_of(sorted_value(b.value)?) } else { [255] }) }
             let _ = out.insert(wanted_entry("m$first\0$second\0", value, node))
         }
+        for rule in g.rules() {
+            let .Once(label, name) = rule else { continue }
+            let .Some(value) = ruled_value(n, label, name) else { continue }
+            let hash = std.bytes.Bytes.new()
+            // The key in memory is compared with the one in the store too.
+            hash.push_u64_be(g.nodes.id_key.hash13(sorted_value(value)?) >> 64 - g.sizes.hash_bits)
+            let _ = out.insert(wanted_entry("q$label\0$name\0", hash.view_of().to_vec(), node))
+        }
     }
     out
 }
@@ -51,6 +59,13 @@ priv fn wanted_entry(index: str, value: Vec<u8>, node: NodeRef) -> Vec<u8> {
     out.push_bytes(value)
     out.push_u32_be(node.number)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether every node keeps the rules, by looking at each with every other one.
+priv fn check_rules_hold(g: Graph, nodes: StoredNodes, mut wrong: str) fails { Error } {
+    let all: Vec<Node> = []
+    for r in nodes.records.values_view() { all.push(to_node(r)?) }
+    for rule in g.rules() { for broken in who_breaks(all, rule) { wrong.push("${broken.0} breaks ${shown_rule(rule)}\n") } }
 }
 
 /// The labels in memory know the same nodes as the store, as far as they were read.
@@ -118,11 +133,12 @@ priv fn broken_in(mut g: Graph) -> str needs { std.sys.Fs } fails { Error } {
     check_indexes(g, all, wanted_entries(g, nodes)?, mut wrong)?
     check_labels(g, nodes, mut wrong)?
     check_among(g, nodes, mut wrong)?
+    check_rules_hold(g, nodes, mut wrong)?
     let counts = check_links(g, nodes, all, mut wrong)?
     let kinds: u64 = 0
     for r in all {
         let key = r.key.view_of()
-        if !b"vzcbehnrxlpmLPMskgoiOIjy".any({ tag => tag == key[0] }) { wrong.push("an unknown record\n") }
+        if !b"vzcbehnrxlpmqLPMQskgoiOIjy".any({ tag => tag == key[0] }) { wrong.push("an unknown record\n") }
         if key[0] == 'k' {
             kinds += 1
             let at: u64 = 0
@@ -148,13 +164,14 @@ priv fn is_mapped(g: Graph) -> bool { g.log == g.db[0].stats().wal_id }
 priv fn picture(m: Model) -> str {
     let lines: Vec<str> = [std.text.show(n) for n in m.nodes.values_view()]
     for l in m.links { lines.push(std.text.show(l)) }
+    for rule in m.rules { lines.push(std.text.show(rule)) }
     lines.sort()
     std.text.join(lines, "\n")
 }
 
 /// Everything in a graph, in the same form.
 priv fn picture_of(mut g: Graph) -> str needs { std.sys.Fs } fails { Error } {
-    let m = Model { nodes: Map.new(), links: [] }
+    let m = Model { nodes: Map.new(), links: [], rules: g.rules() }
     each_node(mut g) { n => m.nodes.insert(n.id.clone(), n.clone()); .Ok(()) }?
     each_link(mut g) { l => m.links.push(l.clone()); .Ok(()) }?
     picture(m)

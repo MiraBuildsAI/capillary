@@ -45,6 +45,20 @@ priv fn note_wanted(mut c: Check, g: Graph, node: NodeRef, record: [u8]) fails {
         if c.entry.len() > start + MAX_INDEXED { c.entry.truncate(start + MAX_INDEXED) }
         note_index_entry(mut c, node, true)
     }
+    for r in g.nodes.indexes.rules {
+        if !has_label(record, r.label)? { continue }
+        let read: u64 = 0
+        let .Some(value) = find_prop(props, r.name, mut read)? else {
+            if !r.is_once { add_fault(mut c, .Node(node), lacks_prop(r)) }
+            continue
+        }
+        if !r.is_once { continue }
+        start_index_entry(mut c.entry, ONCE, r.label)
+        c.entry.push_str(r.name)
+        c.entry.push_byte(0)
+        c.entry.push_u64_be(hash_of_value(g.nodes.id_key, g.sizes.hash_bits, sorted_form(value)?.view_of()))
+        note_index_entry(mut c, node, true)
+    }
 }
 
 /// Starts an entry with the key of an index over what has this name.
@@ -65,7 +79,7 @@ priv fn note_index_entry(mut c: Check, node: NodeRef, ours: bool) {
 
 /// Reads all rows of all indexes, and what waits to go into them.
 priv fn go_through_indexes(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
-    for tag in [LABEL, PROPERTY, PAIR] {
+    for tag in INDEX_TAGS {
         let range = everything_in(tag)
         loop {
             if is_full(c) { return }
@@ -119,7 +133,11 @@ priv fn go_through_index(mut g: Graph, mut c: Check, key: [u8]) needs { std.sys.
     let known: Result<bool, Error> = try {
         if key[0] == LABEL { stored_name(key[1..key.len - 1])?; true } else {
             let (first, second) = names_in(key)?
-            if key[0] == PAIR { has_pair(g.nodes.indexes.options, first, second) } else { !is_off(g, first) }
+            match key[0] {
+                PAIR => has_pair(g.nodes.indexes.options, first, second)
+                ONCE => g.nodes.indexes.rules.contains(HeldRule { label: first, name: second, is_once: true })
+                _ => !is_off(g, first)
+            }
         }
     }
     // What has no names isn't an index, and then it's a record that nothing uses.
@@ -219,4 +237,16 @@ priv fn note_leaf_entry(mut c: Check, index: [u8], value: [u8], node: NodeRef, o
     c.entry.push_bytes(index)
     c.entry.push_bytes(value)
     note_index_entry(mut c, node, ours)
+}
+
+/// Finds nodes that have the same value although a rule says that only one may. Without all of an index it finds none, and then that's a
+/// fault already.
+priv fn look_for_doubles(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
+    for r in g.nodes.indexes.rules.clone() {
+        if !r.is_once || is_full(c) || is_near_entry_hole(c.holes, rule_index(r)) { continue }
+        match (try find_doubles(mut g, r, c.most - c.found.len())) {
+            .Ok(found) => for d in found { add_fault(mut c, .Node(d.node), has_double(r, d)) }
+            .Err(e) => if !is_damage(e) { fail e }
+        }
+    }
 }

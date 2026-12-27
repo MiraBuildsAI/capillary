@@ -40,7 +40,7 @@ priv struct Builder {
     priv indexes: Vec<NewIndex> = []
     priv waiters: Vec<NewWaiter> = []
     priv waiting: u64
-    /// How many properties and pairs of them there are in the options for indexes.
+    /// How many options for indexes and rules there are.
     priv options: u64
     /// How many blocks and rows this write may still make again because of older changes.
     priv back: u64
@@ -66,7 +66,7 @@ priv fn builder_for(mut g: Graph, p: Pending) -> Builder {
         changed_lists: g.nodes.links.changed
         cut_records: g.nodes.links.records
         waiting: g.nodes.indexes.waiting.len()
-        options: option_count(g.nodes.indexes.options, g.nodes.indexes.unfinished)
+        options: option_count(g.nodes.indexes)
         back: 1 + (p.nodes.len() + p.rows.len() + p.links.len()) / g.sizes.back_changes
         entries: std.mem.replace(mut g.nodes.edits, no_edits(g.key))
         work: std.mem.replace(mut g.nodes.work, list_work(g.key))
@@ -193,11 +193,21 @@ priv fn add_some_links(mut g: Graph, mut b: Builder, p: Pending, mut links: Edit
 priv fn add_nodes(mut g: Graph, mut b: Builder, p: Pending) needs { std.sys.Fs } fails { Error } {
     if node_edits(p).len == 0 { return }
     let news = change_nodes(mut g, mut b, p)?
-    for new in news { index_node(mut b.entries, g, NodeRef { number: new.number }, p.records.view_range(new.from, new.to), true)? }
+    for new in news { index_new_node(mut b.entries, g, new, p)? }
+    if !g.nodes.indexes.rules.is_empty() { enforce_rules(mut g, b.entries, p)? }
     add_index_edits(mut g, mut b)?
     place_nodes(mut g, mut b, p, news)?
     change_ids(mut g, mut b, p)?
     add_pages(mut b, g)
+}
+
+/// Notes what finds a node from now on. What a new version changes for the rules is noted already, together with the old one.
+@inline
+priv fn index_new_node(mut e: NodeEdits, g: Graph, new: NewNode, p: Pending) fails { Error } {
+    let node = NodeRef { number: new.number }
+    let record = p.records.view_range(new.from, new.to)
+    index_node(mut e, g, node, record, true)?
+    if new.number >= g.next_node && !g.nodes.indexes.rules.is_empty() { note_rules(mut e, g, node, b"", record)? }
 }
 
 /// Takes out what the older versions of the nodes had that waited. Returns the new versions, in the order of the nodes, without
@@ -223,6 +233,7 @@ priv fn change_nodes(mut g: Graph, mut b: Builder, p: Pending) -> Vec<NewNode> n
             }
             let node = stored[done + i]
             index_node(mut b.entries, g, node, record(records, i), false)?
+            note_rules(mut b.entries, g, node, record(records, i), if e.number == e.stored { p.records.view_range(e.from, e.to) } else { p.records.view_range(0, 0) })?
             drop_records(mut g, mut b, node)?
             if e.number != e.stored { drop_lists(mut g, mut b, p, node)? }
         }
@@ -423,7 +434,7 @@ priv fn add_counters(mut b: Builder, g: Graph, p: Pending) fails { Error } {
         drop_kind(mut b, g, KindRef { number: kind.number })
     }
     add_cuts(mut b, g)
-    let old = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.links.records, g.nodes.links.changed, g.nodes.indexes.waiting.len(), option_count(g.nodes.indexes.options, g.nodes.indexes.unfinished))
+    let old = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.links.records, g.nodes.links.changed, g.nodes.indexes.waiting.len(), option_count(g.nodes.indexes))
     let new = counters_of(b.next_node, b.next_kind, b.count, b.changed, b.id_lists, b.cut_records, b.changed_lists, b.waiting, b.options)
     if new == old { return }
     let c = std.bytes.Bytes.new()

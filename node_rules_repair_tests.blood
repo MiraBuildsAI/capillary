@@ -1,0 +1,67 @@
+/// Repairs graphs that have rules, and compares all that comes out of it.
+namespace capillary
+
+/// What the report says when nobody can read which rules there were.
+priv const NO_OPTIONS: str = "lost: graph: It can't be read which rules there are and which properties have an index. Now there are no rules, all properties have an index, and no two have one together. `Graph.set_rules` and `Graph.set_indexes` change that."
+priv const OLD_OPTIONS: str = "unsure: graph: Which rules there are and which properties have an index may have changed after the version that can be read."
+
+/// The rules of the graph that the last repair made.
+priv fn repaired_rules(sizes: Sizes) -> Vec<Rule> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized("/new", sizes)?
+    defer g.close_quiet()
+    g.rules()
+}
+
+/// Eight people with other numbers, and the same letter as each other.
+priv fn numbered_people() -> Event { .Do([put_person(["a", "b", "c", "d", "e", "f", "g", "h"][i], [a_number("p", i.to_i64()), a_text("w", "x")]) for i in 0..8]) }
+
+test "a repair keeps the rules, and says when it can't read them" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        for sizes in [exact_sizes(), waiting_sizes()] {
+            let rules: Vec<Rule> = [.Needed("T", "p"), .Once("T", "p"), .Once("U", "p")]
+            let s = live_through([
+                numbered_people()
+                .Rules([.Needed("T", "w")])
+                .Rules(rules.clone())
+                .Do([put_person("a", [a_number("p", 9)]), put_person("b", [a_number("p", 0)])])
+            ], sizes)?
+            assert repair_without(s, "", sizes)? == []
+            assert repaired_rules(sizes)? == rules
+            // The index of a rule is always made again from the nodes. A repair doesn't need it, but reads it.
+            for lost in ["q T p", "q T p @3"] {
+                assert repair_without(s, lost, sizes)? == []
+                assert repaired_rules(sizes)? == rules
+            }
+            assert repair_without(s, "s", sizes)? == [NO_OPTIONS] && repaired_rules(sizes)? == []
+            assert repair_without(s, "s @2", sizes)? == [
+                "lost: Needed(\"T\", \"w\"): The new graph goes without it, because some nodes don't have the property, like \"a\", or \"b\"."
+                OLD_OPTIONS
+            ]
+        }
+    }
+}
+
+test "a repair goes without a rule that the new graph would break, and names those who do" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let sizes = exact_sizes()
+        // Every change stays in a record of its own.
+        sizes.back = 0
+        let rules: Vec<Rule> = [.Needed("T", "w"), .Once("T", "p")]
+        let s = live_through([
+            numbered_people()
+            .Rules(rules.clone())
+            // The number of one goes on to another.
+            .Do([put_person("a", [a_number("p", 9), a_text("w", "x")])])
+            .Do([put_person("h", [a_number("p", 0), a_text("w", "x")])])
+        ], sizes)?
+        assert repair_without(s, "", sizes)? == [] && repaired_rules(sizes)? == rules
+        // An older version has the number that another one has now.
+        assert repair_without(s, "n 1 @2, p p", sizes)? == [
+            "- a T p=9 w=x"
+            "+ a T p=0 w=x"
+            "lost: Once(\"T\", \"p\"): The new graph goes without it, because some nodes have the same value, like \"a\" and \"h\"."
+            "unsure: a: It may have changed after the version that can be read."
+        ]
+        assert repaired_rules(sizes)? == [Rule.Needed("T", "w")]
+    }
+}

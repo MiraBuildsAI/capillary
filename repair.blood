@@ -47,6 +47,8 @@ priv linear struct Repair {
     priv written: u64 = 0
     priv nodes: OldNodes = OldNodes {}
     priv links: OldLinks = OldLinks {}
+    /// The rules that the old graph had.
+    priv rules: Vec<HeldRule> = []
     /// Whether it's known which indexes there were, and which of those are whole.
     priv knows_options: bool = false
     priv whole: Map<Vec<u8>, bool> = Map.new()
@@ -69,6 +71,9 @@ priv linear struct Repair {
 /// the values of properties that have an index. When one of two places can't be read, the other one is enough. Counts,
 /// labels and indexes are made again from the nodes and links. When two places don't agree, one that is surely the newest
 /// version counts first, and then the newer one. When neither is sure, the report says so under `unsure`.
+///
+/// The new graph gets the rules of the old one that hold in it. The report names the others under `lost`, each with a few nodes
+/// that break it. No node is left out because of a rule.
 ///
 /// It never makes anything up. Every node, link, label and property in the new graph was in the old one, or in an
 /// earlier state of it. Only one thing gets a new name: when it can't be read what a kind of link was called, it becomes
@@ -195,6 +200,7 @@ priv fn rescue_all(mut r: Repair, from: str, room: str) -> Repaired needs { std.
     if r.new.nodes.count == 0 && r.nodes.count != .Some(0) { fail damaged("every node") }
     rescue_links(mut r)?
     write_new_ones(mut r)?
+    rescue_rules(mut r)?
     tidy(mut r.new, r.written)
     report.nodes = r.new.nodes.count
     for kind in r.new.kinds.by_name.values_view() { report.links += kind.links }
@@ -221,20 +227,35 @@ priv fn check_old_version(mut r: Repair) needs { std.sys.Fs } fails { Error } {
     if is_silent(r.s.damage) { fail .OtherVersion { found: 1, needed: VERSION } }
 }
 
-/// Gives the new graph the same indexes.
+/// Gives the new graph the same indexes, and finds out which rules there were.
 priv fn rescue_options(mut r: Repair) needs { std.sys.Fs } fails { Error } {
     let row = std.bytes.Bytes.new()
     start_key(mut r.key, 's')
     let trust = newest_of(mut r.old, mut r.s, r.key.view_of())?
     r.knows_options = trust.is_sure
-    if fetch_sealed(mut r.old, r.key, "index", mut row)? {
-        let (o, unfinished) = options_in(row.view_of())?
+    if fetch_sealed(mut r.old, r.key, OPTIONS, mut row)? {
+        let (o, unfinished, rules) = options_in(row.view_of())?
         r.new.set_indexes(o)?
         r.p = nothing_pending(r.new)
         r.old.nodes.indexes.options = move o
         r.old.nodes.indexes.unfinished = move unfinished
-        if !trust.is_sure { add_note(mut r.unsure, .Graph, "Which properties have an index may have changed after the version that can be read.") }
-    } else if !trust.is_sure { add_note(mut r.lost, .Graph, "It can't be read which properties have an index. Now all of them do, and no two together. `Graph.set_indexes` changes that.") }
+        r.rules = move rules
+        if !trust.is_sure { add_note(mut r.unsure, .Graph, "Which rules there are and which properties have an index may have changed after the version that can be read.") }
+    } else if !trust.is_sure { add_note(mut r.lost, .Graph, "It can't be read which rules there are and which properties have an index. Now there are no rules, all properties have an index, and no two have one together. `Graph.set_rules` and `Graph.set_indexes` change that.") }
+}
+
+/// Gives the new graph all rules that hold in it, now that everything is there. Nothing is left out because of a rule.
+priv fn rescue_rules(mut r: Repair) needs { std.sys.Fs } fails { Error } {
+    for broken in put_rules(mut r.new, r.rules, EXAMPLES, true)? {
+        let what = "The new graph goes without it, because some nodes ${if broken.rule.is_once { "have the same value" } else { "don't have the property" }}, like "
+        for i in 0..broken.examples.len() {
+            if i > 0 { what.push(if i + 1 == broken.examples.len() { ", or " } else { ", " }) }
+            if broken.examples[i].about is .Node { id } { what.push(quoted(id)) }
+            if broken.rule.is_once { what.push(" and ${quoted(broken.others[i])}") }
+        }
+        what.push(".")
+        add_note(mut r.lost, .Rule { rule: to_rule(broken.rule) }, what)
+    }
 }
 
 /// Puts a node into the new graph. Returns false when one with this id is there already.

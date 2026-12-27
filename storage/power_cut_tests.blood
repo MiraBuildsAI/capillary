@@ -4,7 +4,7 @@ namespace capillary
 /// What the graph can have in it now, from the oldest to the newest. Everything up to the first one is on the disk for sure.
 priv struct History { priv states: Vec<str>, priv models: Vec<Model> }
 
-priv fn copy_model(m: Model) -> Model { Model { nodes: m.nodes.clone(), links: m.links.clone() } }
+priv fn copy_model(m: Model) -> Model { m.clone() }
 
 priv fn add_state(mut k: History, m: Model) {
     k.states.push(picture(m))
@@ -32,12 +32,27 @@ priv fn change_until_cut(mut t: std.Tape, mut g: Graph, mut k: History, how: Ope
         if (try std.sim.Disk.run(.CutState)) is .Ok(.Cut { hit, .. }) && hit { return "" }
         let last = k.models.len() - 1
         let m = copy_model(k.models[last])
-        match t.pick(15) {
+        match t.pick(16) {
             0 => if (try g.sync()).is_ok() { keep_state(mut k, last) }
             1 => if (try g.tidy()).is_ok() { keep_state(mut k, last) }
             2 => { let _ = (try g.set_indexes(draw_options(mut t, ["p", "q"]))).is_ok() }
             3 => { let _ = (try put_back(mut g, 1 + t.pick(3))).is_ok() }
-            12 | 13 | 14 => {
+            4 => {
+                let rules = draw_rules(mut t, labels(), ["p", "q"])
+                let error = (try g.set_rules(rules)).err()
+                let refused = rule_model(mut m, rules)
+                match error {
+                    .None | .Some(.MaybeSaved { .. }) => {
+                        if refused is .None { add_state(mut k, m) } else if error is .None { return "it took ${std.text.show(rules)}" }
+                        if error is .Some(_) { return "" }
+                        if how.waits { keep_state(mut k, last + 1) }
+                    }
+                    .Some(.RuleRefused { .. }) => if refused is .None { return "it refused ${std.text.show(rules)}" }
+                    .Some(.NotSaved { .. } | .Storage { .. }) => if g.rules() != k.models[last].rules { return "other rules are there, although they weren't saved" }
+                    .Some(e) => return std.text.show(e)
+                }
+            }
+            13 | 14 | 15 => {
                 let counts = t.pick(3) > 0
                 let said = ""
                 let error: Option<Error> = try {
@@ -46,7 +61,7 @@ priv fn change_until_cut(mut t: std.Tape, mut g: Graph, mut k: History, how: Ope
                             let changes = draw_changes(mut t)
                             if t.bool() { changes = [draw_long_change(mut t)] }
                             let refused = (try inside.apply_all(changes)).err()
-                            if refused is .Some(e) && !(e is .NoSuchNode { .. }) { fail e.clone() }
+                            if refused is .Some(e) && !is_refusal(e) { fail e.clone() }
                             if edit_model(mut m, changes) != (refused is .None) { said = "a transaction took or refused ${std.text.show(changes)}" }
                         }
                         if !counts { fail Error.OutOfNumbers { what: "stop" } }
@@ -70,7 +85,7 @@ priv fn change_until_cut(mut t: std.Tape, mut g: Graph, mut k: History, how: Ope
             }
             n => {
                 let changes = draw_changes(mut t)
-                if n < 7 { changes = [draw_long_change(mut t)] }
+                if n < 8 { changes = [draw_long_change(mut t)] }
                 let error = (try g.apply_all(changes)).err()
                 let is_allowed = edit_model(mut m, changes)
                 match error {
@@ -80,7 +95,7 @@ priv fn change_until_cut(mut t: std.Tape, mut g: Graph, mut k: History, how: Ope
                         if how.waits && error is .None { keep_state(mut k, last + 1) }
                     }
                     .Some(.NotSaved { .. } | .Storage { .. }) => {}
-                    .Some(.NoSuchNode { .. }) => if is_allowed { return "it refused ${std.text.show(changes)}" }
+                    .Some(.NoSuchNode { .. } | .ValueTaken { .. } | .PropMissing { .. }) => if is_allowed { return "it refused ${std.text.show(changes)}" }
                     .Some(e) => return std.text.show(e)
                 }
                 if error is .Some(.MaybeSaved { .. }) { return "" }

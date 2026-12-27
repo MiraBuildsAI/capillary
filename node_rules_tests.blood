@@ -1,0 +1,289 @@
+/// Rules for nodes the way a program uses them: what they forbid, what they don't, and what each error says.
+namespace capillary
+
+priv fn mailbox(id: str, email: str) -> Change { .Put(Node { id: id.clone(), labels: ["Person"], props: [prop("email", .Text(email.clone())), prop("name", .Text(id.clone()))] }) }
+
+priv fn person_rules() -> Vec<Rule> { [.Once("Person", "email"), .Needed("Person", "name")] }
+
+priv fn email_taken(value: str, id: str, other: str) -> Error { .ValueTaken { label: "Person", name: "email", value: "\"$value\"", id: id.clone(), other: other.clone() } }
+
+/// Three people, and a robot that has the email of one of them.
+priv fn open_people(sizes: Sizes = Sizes {}) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized("/g", sizes)?
+    errdefer g.close_quiet()
+    g.set_rules(person_rules())?
+    g.apply_all([mailbox("ali", "ali@x"), mailbox("sara", "sara@x"), .Put(Node { id: "omid", labels: ["Person"], props: [prop("name", .Text("Omid"))] }), .Put(Node { id: "r1", labels: ["Robot"], props: [prop("email", .Text("ali@x"))] })])?
+    g
+}
+
+/// What a list of changes says, or `.None` when it works.
+priv fn said_by(mut g: Graph, changes: [Change]) -> Option<Error> needs { std.sys.Fs } { (try g.apply_all(changes)).err() }
+
+test "only one node with a label may have a value, as it is after the whole list" {
+    for bits in [63u64, 1] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let g = open_people(Sizes { hash_bits: bits })?
+            defer g.close_quiet()
+            g.apply(mailbox("zoe", "zoe@x"))?
+            let before = picture_of(mut g)?
+            let refused: Vec<(Vec<Change>, str, str)> = [
+                ([mailbox("new", "ali@x")], "new", "ali")
+                // Two in the same list, and a third one that had it before.
+                ([mailbox("a", "a@x"), mailbox("b", "a@x")], "b", "a")
+                ([mailbox("b", "sara@x"), mailbox("sara", "sara@x")], "b", "sara")
+                // One that has another value, and one that had none.
+                ([mailbox("sara", "ali@x")], "sara", "ali")
+                ([mailbox("omid", "sara@x")], "omid", "sara")
+                ([mailbox("zoe", "ali@x")], "zoe", "ali")
+                // A node that is gone and comes back isn't the one that had the value before.
+                ([mailbox("b", "ali@x"), .Remove { id: "ali" }, mailbox("ali", "ali@x")], "ali", "b")
+                // Now the robot is a person too.
+                ([.Put(Node { id: "r1", labels: ["Robot", "Person"], props: [prop("email", .Text("ali@x")), prop("name", .Text("R"))] })], "r1", "ali")
+            ]
+            for (changes, id, other) in refused {
+                let taken = if other == "sara" { "sara@x" } else if id == "b" && other == "a" { "a@x" } else { "ali@x" }
+                assert said_by(mut g, changes) == .Some(email_taken(taken, id, other))
+                assert picture_of(mut g)? == before && faults_in(mut g)? == ""
+            }
+            let taken: Vec<Vec<Change>> = [
+                // They swap their emails.
+                [mailbox("ali", "sara@x"), mailbox("sara", "ali@x")]
+                [mailbox("ali", "ali@x"), mailbox("sara", "sara@x")]
+                // Twice in the list, but only once in the end.
+                [mailbox("a", "a@x"), mailbox("b", "a@x"), mailbox("a", "other@x")]
+                // The value goes on from one that is removed.
+                [mailbox("c", "ali@x"), .Remove { id: "ali" }]
+                [.Remove { id: "c" }, mailbox("c", "ali@x")]
+                // From one that isn't a person anymore, and from one that has no email anymore.
+                [.Put(Node { id: "c", props: [prop("email", .Text("ali@x"))] }), mailbox("d", "ali@x")]
+                [.Put(Node { id: "sara", labels: ["Person"], props: [prop("name", .Text("S"))] }), mailbox("e", "sara@x")]
+                // The same again changes nothing, and neither do two robots with the same email.
+                [mailbox("e", "sara@x"), mailbox("e", "sara@x")]
+                [.Put(Node { id: "r2", labels: ["Robot"], props: [prop("email", .Text("ali@x"))] })]
+            ]
+            for changes in taken {
+                assert said_by(mut g, changes) == .None
+                assert faults_in(mut g)? == ""
+            }
+        }
+    }
+}
+
+test "a property that every node with a label needs can't go missing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_people()?
+        defer g.close_quiet()
+        let missing: Error = .PropMissing { label: "Person", name: "name", id: "x" }
+        assert (try g.put("x", "Person")).err() == .Some(missing.clone())
+        // It counts before a value that's there twice, whichever comes first in the list.
+        let nameless: Change = .Put(Node { id: "x", labels: ["Person"], props: [prop("email", .Text("ali@x"))] })
+        assert said_by(mut g, [nameless.clone()]) == .Some(missing.clone())
+        assert said_by(mut g, [mailbox("y", "ali@x"), nameless.clone()]) == .Some(email_taken("ali@x", "y", "ali"))
+        assert said_by(mut g, [nameless.clone(), mailbox("y", "ali@x")]) == .Some(missing.clone())
+        // Having it is enough, and only the end of the list counts.
+        assert said_by(mut g, [.Put(Node { id: "x", labels: ["Person"] }), .Put(Node { id: "x", labels: ["Person"], props: [prop("name", .Text(""))] })]) == .None
+        assert said_by(mut g, [.Put(Node { id: "z", labels: ["Person"], props: [prop("name", .List([]))] })]) == .None
+        assert said_by(mut g, [.Put(Node { id: "w", labels: ["Person"] }), .Remove { id: "w" }]) == .None
+        assert said_by(mut g, [.Put(Node { id: "r1", labels: ["Robot", "Person"] })]) == .Some(.PropMissing { label: "Person", name: "name", id: "r1" })
+        // Of several rules the first one counts, as [[Graph.rules]] has them.
+        g.set_rules([.Needed("Fish", "b"), .Needed("Fish", "a"), .Once("Alien", "a"), .Needed("Alien", "z")])?
+        assert said_by(mut g, [labelled_node("f", ["Fish"], [])]) == .Some(.PropMissing { label: "Fish", name: "a", id: "f" })
+        assert said_by(mut g, [labelled_node("f", ["Fish", "Alien"], [])]) == .Some(.PropMissing { label: "Alien", name: "z", id: "f" })
+        assert said_by(mut g, [labelled_node("f", ["Fish", "Alien"], [prop("a", .Int(1)), prop("z", .Int(1))])]) == .Some(.PropMissing { label: "Fish", name: "b", id: "f" })
+        assert faults_in(mut g)? == ""
+    }
+}
+
+test "the same value is what = finds, for every sort of value" {
+    for sizes in [Sizes {}, Sizes { hash_bits: 1, index_bytes: 40, index_waits: 2, small_index: 0 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            g.set_rules([.Once("T", "p")])?
+            let steps = ladder()
+            for i in 0..steps.len() {
+                let value = steps[i][0].clone()
+                g.apply(.Put(Node { id: "n$i", labels: ["T"], props: [prop("p", value)] }))?
+                for same in steps[i] {
+                    assert g.find("p", same)? == ["n$i"]
+                    let error = said_by(mut g, [.Put(Node { id: "x", labels: ["T"], props: [prop("p", same.clone())] })])
+                    assert error == .Some(.ValueTaken { label: "T", name: "p", value: short_value(same), id: "x", other: "n$i" })
+                }
+            }
+            assert faults_in(mut g)? == ""
+        }
+    }
+}
+
+priv fn taken(id: str, other: str) -> str { std.text.show(email_taken("ali@x", id, other)) }
+
+priv fn nameless(id: str) -> str { std.text.show(Error.PropMissing { label: "Person", name: "name", id: id.clone() }) }
+
+/// What a text does to the people, or the error.
+priv fn writes(mut g: Graph, text: str) -> str needs { std.sys.Fs } {
+    try { "${g.write(text)?.len()}" } catch {
+        TextError { why, .. } => why
+        e => std.text.show(e)
+    }
+}
+
+test "a text keeps the rules as a whole" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_people()?
+        defer g.close_quiet()
+        let before = picture_of(mut g)?
+        for (text, error) in [
+            ("CREATE (p:Person {id: 'x', email: 'ali@x', name: 'X'})", taken("x", "ali"))
+            ("CREATE (p:Person {id: 'x'}) SET p.email = 'x'", nameless("x"))
+            ("MATCH (r {id: 'r1'}) SET r:Person", nameless("r1"))
+            ("MATCH (r {id: 'r1'}) SET r:Person, r.name = 'R'", taken("r1", "ali"))
+            ("MATCH (p {id: 'sara'}) SET p.name = null", nameless("sara"))
+            ("MATCH (p {id: 'sara'}) REMOVE p.name", nameless("sara"))
+            ("MATCH (p {id: 'sara'}) SET p = {email: 'other'}", nameless("sara"))
+            ("MATCH (p {id: 'sara'}) SET p = {email: 'ali@x', name: 'S'}", taken("sara", "ali"))
+            ("MATCH (p {id: 'sara'}) SET p += {email: 'ali@x'}", taken("sara", "ali"))
+            ("MERGE (p:Person {id: 'x'}) ON CREATE SET p.email = 'ali@x', p.name = 'X'", taken("x", "ali"))
+            ("MERGE (p:Person {id: 'sara'}) ON CREATE SET p.name = 'X' ON MATCH SET p.email = 'ali@x'", taken("sara", "ali"))
+            ("MERGE (p:Person {id: 'x'})", nameless("x"))
+            ("MATCH (p:Person) SET p.email = 'one'", std.text.show(email_taken("one", "omid", "ali")))
+        ] {
+            assert writes(mut g, text) == error
+            assert picture_of(mut g)? == before
+        }
+        for text in [
+            "CREATE (p:Person {id: 'x'}) SET p.name = 'x'"
+            "MATCH (p {id: 'ali'}) REMOVE p:Person"
+            "CREATE (p:Person {id: 'y', email: 'ali@x', name: 'Y'})"
+            "MATCH (p {id: 'y'}) SET p.email = null"
+            "MATCH (p {id: 'ali'}) SET p:Person"
+            "MERGE (p:Person {id: 'ali'}) ON CREATE SET p.email = 'no' ON MATCH SET p.email = 'new@x'"
+            "MATCH (p {id: 'ali'}) DETACH DELETE p"
+            "MATCH (p:Person) SET p.name = 'the same'"
+        ] {
+            let said = writes(mut g, text)
+            assert !said.is_empty() && said.byte(0) >= '1' && said.byte(0) <= '9'
+            assert faults_in(mut g)? == ""
+        }
+    }
+}
+
+test "inside a transaction every call keeps the rules, and one that doesn't can be caught" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = open_people()?
+        defer g.close_quiet()
+        g.transaction() { mut t =>
+            t.apply(mailbox("new", "new@x"))?
+            assert said_by(mut t, [mailbox("b", "new@x")]) == .Some(email_taken("new@x", "b", "new"))
+            assert writes(mut t, "MATCH (p {id: 'omid'}) SET p.email = 'ali@x'") == std.text.show(email_taken("ali@x", "omid", "ali"))
+            assert t.find("email", .Text("new@x"))? == ["new"] && t.rules() == [Rule.Needed("Person", "name"), Rule.Once("Person", "email")]
+            t.apply(.Remove { id: "ali" })?
+            t.apply(mailbox("b", "ali@x"))?
+        }?
+        assert g.find("email", .Text("ali@x"))? == ["b", "r1"] && faults_in(mut g)? == ""
+        // A value that only an undone transaction had is free again.
+        let ended = try {
+            g.transaction() { mut t =>
+                t.apply_all([mailbox("c", "c@x"), .Remove { id: "sara" }])?
+                t.apply(mailbox("d", "sara@x"))?
+                fail Halt.Stop
+            }?
+            false
+        } catch {
+            Halt.Stop => true
+            e => fail e
+        }
+        assert ended && faults_in(mut g)? == ""
+        assert said_by(mut g, [mailbox("d", "sara@x")]) == .Some(email_taken("sara@x", "d", "sara"))
+        assert said_by(mut g, [mailbox("d", "c@x")]) == .None && faults_in(mut g)? == ""
+    }
+}
+
+priv fn labelled_node(id: str, labels: [str], props: [Prop]) -> Change { .Put(Node { id: id.clone(), labels: labels.to_vec(), props: props.to_vec() }) }
+
+test "several rules can be about one label or one property, and a property called id is like any other" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.set_rules([.Once("A", "id"), .Once("A", "p"), .Once("B", "p"), .Needed("A", "id"), .Needed("B", "p")])?
+        assert g.rules() == [Rule.Needed("A", "id"), Rule.Once("A", "id"), Rule.Once("A", "p"), Rule.Needed("B", "p"), Rule.Once("B", "p")]
+        g.apply_all([labelled_node("a", ["A"], [prop("id", .Text("b")), prop("p", .Int(1))]), labelled_node("b", ["B"], [prop("p", .Int(1))]), labelled_node("ab", ["B", "A"], [prop("p", .Int(2)), prop("id", .Int(0))])])?
+        assert faults_in(mut g)? == ""
+        // Its own id has nothing to do with it.
+        assert said_by(mut g, [labelled_node("b2", ["A"], [prop("id", .Text("b"))])]) == .Some(.ValueTaken { label: "A", name: "id", value: "\"b\"", id: "b2", other: "a" })
+        assert said_by(mut g, [labelled_node("a2", ["A"], [])]) == .Some(.PropMissing { label: "A", name: "id", id: "a2" })
+        // Of several broken rules it's always the first one, and a missing property counts before the others.
+        assert said_by(mut g, [labelled_node("x", ["B", "A"], [prop("p", .Float(1.0)), prop("id", .Float(0.0))])]) == .Some(.ValueTaken { label: "A", name: "id", value: "0.0", id: "x", other: "ab" })
+        assert said_by(mut g, [labelled_node("x", ["B", "A"], [prop("p", .Float(1.0)), prop("id", .Int(7))])]) == .Some(.ValueTaken { label: "A", name: "p", value: "1.0", id: "x", other: "a" })
+        assert said_by(mut g, [labelled_node("x", ["B", "A"], [prop("id", .Int(0))])]) == .Some(.PropMissing { label: "B", name: "p", id: "x" })
+        assert faults_in(mut g)? == ""
+    }
+}
+
+priv fn ids_of_examples(examples: [Fault]) -> Vec<str> { [if e.about is .Node { id } { id.clone() } else { "" } for e in examples] }
+
+test "a rule that the graph breaks is refused, with the first nodes that do" {
+    for sizes in [Sizes {}, Sizes { hash_bits: 2, index_bytes: 60, index_waits: 2, small_index: 0, bytes: 40, back_bytes: 100, page_bits: 3, batch: 3 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            for i in 0..40 {
+                let n = Node { id: "n$i", labels: ["T"], props: [prop("p", .Int((i % 20).to_i64())), prop("q", .Int((i * 7).to_i64()))] }
+                if i > 11 && i % 5 == 0 { n.props.push(prop("r", .Bool(true))) }
+                g.apply(.Put(move n))?
+            }
+            g.set_rules([.Once("T", "q")])?
+            let written = g.db[0].stats().next_seq
+            assert (try g.set_rules([.Once("T", "q"), .Needed("T", "r")])).err() is .Some(.RuleRefused { rule, examples }) && rule == .Needed("T", "r") && ids_of_examples(examples) == ["n0", "n1", "n2", "n3", "n4"]
+            // Nothing was written for that.
+            assert g.db[0].stats().next_seq == written
+            let refused = (try g.set_rules([.Once("T", "p"), .Needed("T", "q")])).err()
+            assert refused is .Some(.RuleRefused { rule, examples }) && rule == .Once("T", "p") && ids_of_examples(examples) == ["n20", "n21", "n22", "n23", "n24"]
+            assert refused is .Some(.RuleRefused { examples, .. }) && examples[0].to_str() == "node \"n20\": It breaks a rule: only one node with the label \"T\" may have the value 0 in \"p\", and node \"n0\" has it too."
+            assert g.rules() == [Rule.Once("T", "q")] && faults_in(mut g)? == ""
+            assert g.nodes.indexes.unfinished.is_empty() && rows_under(g, "qT\0p\0")? == 0 && rows_under(g, "qT\0q\0")? > 0
+            assert said_by(mut g, [.Put(Node { id: "x", labels: ["T"], props: [prop("q", .Int(14))] })]) == .Some(.ValueTaken { label: "T", name: "q", value: "14", id: "x", other: "n2" })
+            for i in 20..40 { g.apply(.Remove { id: "n$i" })? }
+            g.set_rules([.Once("T", "p")])?
+            assert g.rules() == [Rule.Once("T", "p")] && faults_in(mut g)? == "" && rows_under(g, "qT\0q\0")? == 0
+            g.set_rules([])?
+            assert g.rules() == [] && faults_in(mut g)? == "" && !tags_in(g)?.contains("s") && !tags_in(g)?.contains("q")
+        }
+    }
+}
+
+test "the graph remembers its rules, and asking for the same again writes nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, Threads(2) } {
+        let want = [Rule.Needed("Person", "name"), Rule.Once("Person", "email")]
+        let written = {
+            let g = open_people()?
+            defer g.close_quiet()
+            let written = g.db[0].stats().next_seq
+            g.set_rules([.Once("Person", "email"), .Needed("Person", "name"), .Once("Person", "email")])?
+            assert g.db[0].stats().next_seq == written && g.rules() == want
+            for (rules, bad) in [([Rule.Once("", "a")], ""), ([Rule.Needed("a", "")], ""), ([Rule.Once("a", "b\0")], "b\0")] { assert (try g.set_rules(rules)).err() == .Some(.BadName { name: bad.clone() }) }
+            // Other indexes don't matter for them, and the other way around.
+            g.set_indexes(IndexOptions { without: ["email"], pairs: [("name", "email")] })?
+            assert g.rules() == want && said_by(mut g, [mailbox("x", "ali@x")]) == .Some(email_taken("ali@x", "x", "ali"))
+            g.set_rules([])?
+            assert g.indexes() == IndexOptions { without: ["email"], pairs: [("name", "email")] }
+            g.set_rules(want)?
+            assert faults_in(mut g)? == ""
+            g.db[0].stats().next_seq
+        }
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.set_rules(want)?
+        assert g.rules() == want && g.db[0].stats().next_seq == written && faults_in(mut g)? == ""
+        assert said_by(mut g, [mailbox("x", "ali@x")]) == .Some(email_taken("ali@x", "x", "ali"))
+        // A backup has them, and a saved file doesn't.
+        g.back_up("/b")?
+        let b = Graph.open("/b")?
+        defer b.close_quiet()
+        assert b.rules() == want && faults_in(mut b)? == "" && said_by(mut b, [mailbox("x", "ali@x")]) == .Some(email_taken("ali@x", "x", "ali"))
+        g.save_json("/saved")?
+        let c = Graph.open("/c")?
+        defer c.close_quiet()
+        let _ = c.load_json("/saved")?
+        assert c.rules() == [] && said_by(mut c, [mailbox("x", "ali@x")]) == .None
+    }
+}

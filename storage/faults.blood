@@ -154,14 +154,14 @@ priv fn is_record(mut g: Graph, mut c: Check, want: [u8]) -> bool needs { std.sy
 priv fn go_through_counters(mut g: Graph, mut c: Check) needs { std.sys.Fs } fails { Error } {
     let want = std.bytes.Bytes.new()
     let is_same: bool = true
-    let now = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.links.records, g.nodes.links.changed, g.nodes.indexes.waiting.len(), option_count(g.nodes.indexes.options, g.nodes.indexes.unfinished))
+    let now = counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.links.records, g.nodes.links.changed, g.nodes.indexes.waiting.len(), option_count(g.nodes.indexes))
     if now != [1u64, 1, 0, 0, 0, 0, 0, 0, 0] { for n in now { push_count(mut want, n) } }
     start_key(mut c.key, 'c')
     // A graph that was empty from the start may have none.
     if !is_record(mut g, mut c, want.view_of())? && !want.is_empty() { is_same = false }
     want.clear()
     let x: view Indexes = g.nodes.indexes
-    if option_count(x.options, x.unfinished) > 0 { push_options(mut want, x.options, x.unfinished) }
+    if option_count(x) > 0 { push_options(mut want, x.options, x.unfinished, x.rules) }
     start_key(mut c.key, 's')
     is_same = is_record(mut g, mut c, want.view_of())? && is_same
     start_key(mut c.key, 'z')
@@ -221,11 +221,11 @@ priv fn is_unknown_key(g: Graph, holes: Holes, key: [u8]) -> bool {
     if holes.count == 0 && g.nodes.indexes.unfinished.is_empty() { return false }
     let end = key.len.saturating_sub(4)
     match tag {
-        LABEL | PROPERTY | PAIR => {
+        LABEL | PROPERTY | PAIR | ONCE => {
             // What is left of an index that was never finished can't be wrong.
             g.nodes.indexes.unfinished.any({ index => std.bytes.starts_with(key, index) }) || is_near_entry_hole(holes, key)
         }
-        'L' | 'P' | 'M' => {
+        'L' | 'P' | 'M' | 'Q' => {
             // Without the index nobody looks for what waits to go into it.
             let index = key.to_vec()
             index[0] += 32
@@ -255,7 +255,7 @@ priv fn is_near_entry_hole(holes: Holes, key: [u8]) -> bool {
 /// How long the first part of a key of an index is, which all of its rows have. It's longer than the key when that isn't one.
 priv fn index_end(key: [u8]) -> u64 {
     let end = std.bytes.find_byte(key, 0, key.len, 0) + 1
-    if key[0] == PAIR && end < key.len { std.bytes.find_byte(key, end, key.len, 0) + 1 } else if key[0] == PAIR { key.len + 1 } else { end }
+    if !has_two_names(key[0]) { end } else if end < key.len { std.bytes.find_byte(key, end, key.len, 0) + 1 } else { key.len + 1 }
 }
 
 /// The link in a key from [[set_link_value_key]].
@@ -367,6 +367,7 @@ priv fn index_name(index: [u8]) -> str {
     match index[0] {
         LABEL => "the label ${names[0]}"
         PROPERTY => "the property ${names[0]}"
+        ONCE => "the rule Once(${std.text.join(names, ", ")})"
         _ => "the properties ${std.text.join(names, " and ")}"
     }
 }
@@ -387,11 +388,11 @@ priv fn thing_of_key(g: Graph, key: [u8]) -> (FaultyThing, str) {
         }
         'o' | 'i' | 'O' | 'I' | 'j' | 'g' => return (.Graph, "links")
         'k' => if (try stored_name(key[1..])) is .Ok(name) { return (.Kind(name), "it") }
-        LABEL | PROPERTY | PAIR => {
+        LABEL | PROPERTY | PAIR | ONCE => {
             let end = index_end(key)
             if end > 2 && end <= key.len && (try std.bytes.validate_utf8(key[..end])).is_ok() { return (.Index(key[..end].to_vec()), "its index") }
         }
-        'L' | 'P' | 'M' => return (.Graph, "a change to an index")
+        'L' | 'P' | 'M' | 'Q' => return (.Graph, "a change to an index")
         'b' | 'e' | 'h' => return (.Graph, "nodes")
         _ => {}
     }
@@ -461,6 +462,7 @@ priv fn name_fault(g: Graph, c: Check, f: FoundFault, ids: Map<u32, str>) -> Fau
             match key[0] {
                 LABEL => .Label { name: names[0].clone() }
                 PROPERTY => .Prop { name: names[0].clone() }
+                ONCE => .Rule { rule: .Once(names[0].clone(), names[names.len() - 1].clone()) }
                 _ => .Pair { first: names[0].clone(), second: names[names.len() - 1].clone() }
             }
         }

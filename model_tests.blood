@@ -2,13 +2,13 @@
 namespace capillary
 
 @derive(Show)
-priv struct Model { priv nodes: Map<str, Node>, priv links: Vec<Link> }
+priv struct Model { priv nodes: Map<str, Node>, priv links: Vec<Link>, priv rules: Vec<Rule> = [] }
 
 priv fn Model.apply(mut m: Model, change: Change) {
     match change {
         .Put(n) => m.nodes.insert(n.id.clone(), n.clone())
         .Remove { id } => {
-            let _ = m.nodes.remove(id)
+            let _ = m.nodes.shift_remove(id)
             let kept: Vec<Link> = []
             for l in m.links { if l.from != id && l.to != id { kept.push(l.clone()) } }
             m.links = kept
@@ -27,15 +27,135 @@ priv fn Model.cut(mut m: Model, from: str, kind: str, to: str, number: u64) {
     m.links = kept
 }
 
-/// Applies the whole list, or nothing when one of the links has no node to go to.
-priv fn edit_model(mut m: Model, changes: [Change]) -> bool {
+/// Applies the whole list, or nothing when one of the links has no node to go to or a rule is broken.
+priv fn edit_model(mut m: Model, changes: [Change]) -> bool { model_refuses(mut m, changes) is .None }
+
+/// The same, and says what [[Graph.apply_all]] should say.
+priv fn model_refuses(mut m: Model, changes: [Change]) -> Option<Error> {
     let next = m.clone()
+    // The nodes in the order in which the list comes to them, and those that aren't the same anymore because they were gone in between.
+    let (order, again): (Vec<str>, Vec<str>) = ([], [])
     for change in changes {
-        if change is .Connect(l) && !(next.nodes.contains(l.from) && next.nodes.contains(l.to)) { return false }
+        match change {
+            .Connect(l) => {
+                if !next.nodes.contains(l.from) { return .Some(.NoSuchNode { id: l.from.clone() }) }
+                if !next.nodes.contains(l.to) { return .Some(.NoSuchNode { id: l.to.clone() }) }
+            }
+            .Put(n) => if !order.contains(n.id) { order.push(n.id.clone()) }
+            .Remove { id } => if next.nodes.contains(id) {
+                if !order.contains(id) { order.push(id.clone()) }
+                again.push(id.clone())
+            }
+            _ => {}
+        }
         next.apply(change)
     }
+    if first_break(m, next, order, again) is .Some(e) { return .Some(e) }
     m = move next
-    true
+    .None
+}
+
+/// Whether `=` in a question says that two values are the same.
+priv fn is_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Int(n), .Float(x)) | (.Float(x), .Int(n)) => x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x == x.floor() && x.to_i64() == n
+        (.Float(x), .Float(y)) => x == y
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !is_equal(x[i], y[i]) { return false } }
+            true
+        }
+        _ => a == b
+    }
+}
+
+/// Whether this only says that a list of changes can't be made.
+priv fn is_refusal(e: Error) -> bool { e is .NoSuchNode { .. } || e is .ValueTaken { .. } || e is .PropMissing { .. } }
+
+/// What a node has in a property, when it also has the label.
+priv fn ruled_value(n: Node, label: str, name: str) -> Option<Value> { if n.labels.contains(label) && n.props.find({ p => p.name == name }) is .Some(p) { .Some(p.value.clone()) } else { .None } }
+
+/// The rules in their order: by the label, then those about properties that are needed, and then by the property.
+priv fn sorted_model_rules(rules: [Rule]) -> Vec<Rule> {
+    let keys: Vec<(str, bool, str)> = []
+    for rule in rules {
+        let key: (str, bool, str) = match rule {
+            .Once(label, name) => (label.clone(), true, name.clone())
+            .Needed(label, name) => (label.clone(), false, name.clone())
+        }
+        if !keys.contains(key) { keys.push(move key) }
+    }
+    keys.sort()
+    [if once { Rule.Once(label.clone(), name.clone()) } else { Rule.Needed(label.clone(), name.clone()) } for (label, once, name) in keys]
+}
+
+/// Who breaks a rule that no list of changes kept, in the order in which the nodes were added, and which node has the same value.
+priv fn who_breaks(nodes: [Node], rule: Rule) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..nodes.len {
+        match rule {
+            .Needed(label, name) => if nodes[i].labels.contains(label) && !nodes[i].props.any({ p => p.name == name }) { out.push((nodes[i].id.clone(), "")) }
+            .Once(label, name) => if ruled_value(nodes[i], label, name) is .Some(value) { for other in nodes[..i] { if ruled_value(other, label, name) is .Some(v) && is_equal(v, value) {
+                out.push((nodes[i].id.clone(), other.id.clone()))
+                break
+            } } }
+        }
+    }
+    out
+}
+
+/// The first node that breaks a rule after a list of changes. A property that is missing counts before a value that's there twice.
+priv fn first_break(m: Model, next: Model, order: [str], again: [str]) -> Option<Error> {
+    let rules = sorted_model_rules(m.rules)
+    for i in 0..order.len {
+        let .Some(n) = next.nodes.lookup(order[i]) else { continue }
+        for rule in rules { if rule is .Needed(label, name) && n.labels.contains(label) && !n.props.any({ p => p.name == name }) { return .Some(.PropMissing { label: label.clone(), name: name.clone(), id: n.id }) } }
+        for rule in rules {
+            let .Once(label, name) = rule else { continue }
+            let .Some(value) = ruled_value(n, label, name) else { continue }
+            // One that had it before and one that got it earlier in the list count before this one.
+            if had_it(m, again, n.id, label, name, value) { continue }
+            let other = next.nodes.keys_view().to_vec().find({ id => id != n.id && had_it(m, again, id, label, name, value) && has_it(next, id, label, name, value) })
+            for id in order[..i] { if other is .None && has_it(next, id, label, name, value) { other = .Some(id.clone()) } }
+            if other is .Some(id) { return .Some(.ValueTaken { label: label.clone(), name: name.clone(), value: short_value(value), id: n.id, other: id }) }
+        }
+    }
+    .None
+}
+
+priv fn has_it(m: Model, id: str, label: str, name: str, value: Value) -> bool { m.nodes.lookup(id) is .Some(n) && ruled_value(n, label, name) is .Some(v) && is_equal(v, value) }
+
+priv fn had_it(m: Model, again: [str], id: str, label: str, name: str, value: Value) -> bool { !again.any({ other => other == id }) && has_it(m, id, label, name, value) }
+
+/// Asks the model for other rules. Returns what [[Graph.set_rules]] should say when it refuses them.
+priv fn rule_model(mut m: Model, rules: [Rule]) -> Option<(Rule, Vec<(str, str)>)> {
+    let want = sorted_model_rules(rules)
+    let all = m.nodes.values_view().to_vec()
+    for is_once in [false, true] { for rule in want {
+        let broken = who_breaks(all, rule)
+        if (rule is .Once(_, _)) != is_once || broken.is_empty() { continue }
+        broken.truncate(5)
+        return .Some((rule.clone(), broken))
+    } }
+    m.rules = want
+    .None
+}
+
+/// Gives a graph and its model other rules. Returns what is wrong when they don't agree about that.
+priv fn change_rules(mut g: Graph, mut m: Model, rules: [Rule]) -> str needs { std.sys.Fs } fails { Error } {
+    let before = m.rules.clone()
+    let said = (try g.set_rules(rules)).err()
+    let want = rule_model(mut m, rules)
+    let is_right: bool = match said {
+        .None => want is .None
+        .Some(.RuleRefused { rule, examples }) => want is .Some((other, broken)) && rule == other && examples.len() == broken.len() && {
+            let is_right: bool = true
+            for i in 0..broken.len() { is_right = is_right && examples[i].about == (About.Node { id: broken[i].0.clone() }) && (broken[i].1.is_empty() || examples[i].what.contains(quoted(broken[i].1))) }
+            is_right
+        }
+        .Some(e) => fail e.clone()
+    }
+    if is_right && g.rules() == (if want is .None { m.rules } else { before }) { "" } else { "asking for ${std.text.show(rules.to_vec())} said ${std.text.show(said)} and left ${std.text.show(g.rules())}, but the model says ${std.text.show(want)}" }
 }
 
 priv fn ids() -> Vec<str> {
@@ -121,10 +241,20 @@ priv fn draw_options(mut t: std.Tape, names: [str]) -> IndexOptions {
     o
 }
 
+/// Up to three rules for the labels and properties that random graphs have.
+priv fn draw_rules(mut t: std.Tape, labels: [str], names: [str]) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for _ in 0..t.pick(4) {
+        let (label, name) = (choose(mut t, labels), choose(mut t, names))
+        out.push(if t.pick(4) == 0 { .Needed(label, name) } else { .Once(label, name) })
+    }
+    out
+}
+
 /// So small that lists are cut and joined all the time, and sometimes only because of how many links they
 /// have. Pages have up to 16 numbers, and there's room in memory for all of them, for a few or for none.
 priv fn tiny_sizes(mut t: std.Tape) -> Sizes {
-    Sizes { batch: 1 + t.pick(4), first_batch: 1 + t.pick(3), dense: choose(mut t, [0u64, 1, 3, 100]), links: 1 + t.pick(3), pieces: 1 + t.pick(3), weighs: t.pick(4) > 0, in_blocks: t.pick(4) > 0, look: 1 + t.pick(3), long_look: t.pick(6), entries: 1 + t.pick(20), gap: t.pick(4), run: 1 + t.pick(3), in_place: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), spare: t.pick(3), bytes: 1 + t.pick(200), piece: 1 + t.pick(16), piece_bytes: if t.pick(3) == 0 { MANY_BYTES } else { 1 + t.pick(200) }, list_bytes: choose(mut t, [1u64, 20, 60, 200, 8_192]), long_list: choose(mut t, [0u64, 10, 40, 2_048]), long_prop: choose(mut t, [0u64, 3, 12, 128]), big_link: choose(mut t, [0u64, 8, 30, 2_048]), chunk_bits: t.pick(3), waiting: 1 + t.pick(30), few_nodes: choose(mut t, [0u64, 0, 4096]), few_looks: t.pick(4), node_entries: 1 + t.pick(8), index_bytes: choose(mut t, [1u64, 40, 150, 4_096]), index_waits: t.pick(5), small_index: choose(mut t, [0u64, 40, 512]), indexes: t.pick(8), label_words: t.pick(4), by_index: choose(mut t, [Option<bool>.None, .Some(true), .Some(true), .Some(false)]), few_sorted: 1 + t.pick(3), from_end: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), page_bits: t.pick(5), block_bytes: choose(mut t, [1u64, 60, 150, 16_384]), long_value: choose(mut t, [0u64, 3, 12, 256]), big_node: choose(mut t, [0u64, 15, 40, 2048]), list_ids: 1 + t.pick(5), direct: choose(mut t, [0u64, 1, 2, 4, 100]), back_bytes: choose(mut t, [0u64, 30, 100, 10_000]), back: choose(mut t, [0u64, 1, 2, 4, 4, 20]), back_changes: 1 + t.pick(8), back_once: choose(mut t, [0u64, 30, 100, 10_000]), memory: choose(mut t, [0u64, 3000, 6000, 20_000, 128_000_000]), log_bytes: choose(mut t, [0u64, 200, 65_536]), first_level: choose(mut t, [1u64, 3000, 67_108_864]) }
+    Sizes { batch: 1 + t.pick(4), first_batch: 1 + t.pick(3), dense: choose(mut t, [0u64, 1, 3, 100]), links: 1 + t.pick(3), pieces: 1 + t.pick(3), weighs: t.pick(4) > 0, in_blocks: t.pick(4) > 0, look: 1 + t.pick(3), long_look: t.pick(6), entries: 1 + t.pick(20), gap: t.pick(4), run: 1 + t.pick(3), in_place: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), spare: t.pick(3), bytes: 1 + t.pick(200), piece: 1 + t.pick(16), piece_bytes: if t.pick(3) == 0 { MANY_BYTES } else { 1 + t.pick(200) }, list_bytes: choose(mut t, [1u64, 20, 60, 200, 8_192]), long_list: choose(mut t, [0u64, 10, 40, 2_048]), long_prop: choose(mut t, [0u64, 3, 12, 128]), big_link: choose(mut t, [0u64, 8, 30, 2_048]), chunk_bits: t.pick(3), waiting: 1 + t.pick(30), few_nodes: choose(mut t, [0u64, 0, 4096]), few_looks: t.pick(4), node_entries: 1 + t.pick(8), index_bytes: choose(mut t, [1u64, 40, 150, 4_096]), index_waits: t.pick(5), small_index: choose(mut t, [0u64, 40, 512]), indexes: t.pick(8), label_words: t.pick(4), by_index: choose(mut t, [Option<bool>.None, .Some(true), .Some(true), .Some(false)]), few_sorted: 1 + t.pick(3), from_end: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), page_bits: t.pick(5), block_bytes: choose(mut t, [1u64, 60, 150, 16_384]), long_value: choose(mut t, [0u64, 3, 12, 256]), big_node: choose(mut t, [0u64, 15, 40, 2048]), list_ids: 1 + t.pick(5), direct: choose(mut t, [0u64, 1, 2, 4, 100]), back_bytes: choose(mut t, [0u64, 30, 100, 10_000]), back: choose(mut t, [0u64, 1, 2, 4, 4, 20]), back_changes: 1 + t.pick(8), back_once: choose(mut t, [0u64, 30, 100, 10_000]), memory: choose(mut t, [0u64, 3000, 6000, 20_000, 128_000_000]), log_bytes: choose(mut t, [0u64, 200, 65_536]), first_level: choose(mut t, [1u64, 3000, 67_108_864]), hash_bits: choose(mut t, [1u64, 2, 63]) }
 }
 
 /// Every answer the graph gives, compared with the model's.
@@ -178,8 +308,8 @@ priv fn random_run(mut t: std.Tape, mut m: Model, sizes: Sizes, config: kv.Confi
         let changes = draw_changes(mut t)
         // Linking to a missing node refuses the whole list, in the graph and in the model.
         let refused: Option<Error> = (try g.apply_all(changes)).err()
-        if refused is .Some(e) && !(e is .NoSuchNode { .. }) { fail e.clone() }
-        if edit_model(mut m, changes) != (refused is .None) { return "refused ${std.text.show(changes)}" }
+        let want = model_refuses(mut m, changes)
+        if want != refused { return "${std.text.show(refused)} and not ${std.text.show(want)} after ${std.text.show(changes)}" }
         wrong = trouble(mut g, m)?
         if !wrong.is_empty() { return "$wrong\nafter ${std.text.show(changes)}" }
         if t.pick(5) == 0 {
@@ -188,6 +318,12 @@ priv fn random_run(mut t: std.Tape, mut m: Model, sizes: Sizes, config: kv.Confi
             if g.indexes() != sorted_options(options)? { return "${std.text.show(g.indexes())} instead of ${std.text.show(options)}" }
             wrong = trouble(mut g, m)?
             if !wrong.is_empty() { return "$wrong\nafter ${std.text.show(options)}" }
+        }
+        if t.pick(4) == 0 {
+            let rules = draw_rules(mut t, labels(), ["p", "q"])
+            wrong = change_rules(mut g, mut m, rules)?
+            if wrong.is_empty() { wrong = trouble(mut g, m)? }
+            if !wrong.is_empty() { return "$wrong\nafter ${std.text.show(rules)}" }
         }
         // Nobody sees when changes are put back into their blocks, all of them or some.
         if t.pick(4) > 0 { continue }
@@ -220,6 +356,7 @@ priv fn random_life(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random }
         g.apply_all(all)?
     }
     g.set_indexes(IndexOptions {})?
+    g.set_rules([])?
     let left = tags_in(g)?
     if left == "vz" || left == "cvz" || left == "cevz" { faults_in(mut g)? } else { "an empty graph still has $left" }
 }

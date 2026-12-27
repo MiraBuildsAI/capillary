@@ -56,8 +56,9 @@ priv fn random_changes(mut t: std.Tape, mut g: Graph, mut m: Model, counts: bool
     for _ in 0..t.pick(5) {
         let changes = draw_changes(mut t)
         let refused: Option<Error> = (try g.apply_all(changes)).err()
-        if refused is .Some(e) && !(e is .NoSuchNode { .. }) { fail e.clone() }
-        if edit_model(mut m, changes) != (refused is .None) { said = "refused ${std.text.show(changes)}" }
+        if refused is .Some(e) && !is_refusal(e) { fail e.clone() }
+        let want = model_refuses(mut m, changes)
+        if want != refused { said = "${std.text.show(refused)} and not ${std.text.show(want)} after ${std.text.show(changes)}" }
         if t.pick(3) == 0 { continue }
         let wrong = trouble_inside(mut g, m)?
         if !wrong.is_empty() {
@@ -78,6 +79,8 @@ priv fn random_transactions(mut t: std.Tape, mut m: Model, sizes: Sizes, config:
             // A usual change in between.
             let changes = draw_changes(mut t)
             if edit_model(mut m, changes) != (try g.apply_all(changes)).is_ok() { return "refused ${std.text.show(changes)}" }
+            wrong = change_rules(mut g, mut m, draw_rules(mut t, labels(), ["p", "q"]))?
+            if !wrong.is_empty() { return wrong }
         }
         let next = m.clone()
         let counts = t.bool()
@@ -135,6 +138,10 @@ priv fn questions_inside(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Ran
     defer g.close_quiet()
     let o = Oracle { m: Model { nodes: Map.new(), links: [] }, steps: p.steps.clone() }
     if t.bool() { g.set_indexes(draw_options(mut t, ["p", "n", "pp"]))? }
+    if t.bool() {
+        o.m.rules = sorted_model_rules(draw_rules(mut t, labels(), ["p", "n", "pp"]))
+        g.set_rules(o.m.rules)?
+    }
     if !edit(mut t, p, mut g, mut o.m)? { return "edit" }
     for _ in 0..4 {
         let said = ask_something(mut t, mut g, o, p)?
@@ -190,8 +197,7 @@ priv fn drop_it(move g: Graph, why: str) -> Option<str> needs { std.sys.Fs } {
 /// What is wrong when the disk fails at one step of a transaction, or at every step from there on. `.None` when it has fewer steps
 /// than that.
 priv fn fault_in_transaction(at: u64, stays: bool, counts: bool, sizes: Sizes) -> Option<str> needs { std.sys.Fs, std.sys.Random, Breaker } fails { Error } {
-    let m = empty_model()
-    let _ = edit_model(mut m, star())
+    let m = star_model()
     let before = picture(m)
     let nodes = m.nodes.len()
     Breaker.allow_links(true)
@@ -346,6 +352,7 @@ test "some things can't be done inside a transaction" {
             assert (try t.back_up("/b")).err() == .Some(.InTransaction { what: "back_up" })
             assert (try t.check()).err() == .Some(.InTransaction { what: "check" })
             assert (try t.set_indexes(IndexOptions { without: ["p"] })).err() == .Some(.InTransaction { what: "set_indexes" })
+            assert (try t.set_rules([.Once("T", "p")])).err() == .Some(.InTransaction { what: "set_rules" })
             assert (try t.load_json("/rows")).err() is .Some(LoadError { cause: .InTransaction { .. }, .. })
             assert (try t.transaction() { mut again => again.put("c", "T")? }).err() == .Some(.InTransaction { what: "another transaction" })
         }?

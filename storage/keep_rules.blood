@@ -1,0 +1,266 @@
+/// Makes sure that every change keeps the rules of [[Graph.set_rules]].
+///
+/// [[Rule.Once]] has an index of its own, over the nodes with that label which have that property. It's a tree like all others, but
+/// in the place of the value it has eight bytes with a hash of the sorted form of the whole value. So it only takes one look to
+/// find another node with the same value, whatever the values are, however long they are and however many nodes with other
+/// labels have it too. The hash has the key that's in the graph, so nobody who chooses values can make many of them the same. When two
+/// are, the values themselves are compared.
+///
+/// A write already puts together what it adds to indexes and takes out. For such a rule that's only what is about nodes whose value
+/// changes, so it looks for the hashes that it adds. When another node has one of those too, or when some node lacks a property, it goes
+/// through everything again to find out who breaks which rule first.
+namespace capillary
+
+/// A rule in memory.
+@derive(Eq)
+priv struct HeldRule { priv label: str, priv name: str, priv is_once: bool }
+
+priv fn held_rule(r: Rule) -> HeldRule fails { Error } {
+    let out = match r {
+        .Once(label, name) => HeldRule { label: label.clone(), name: name.clone(), is_once: true }
+        .Needed(label, name) => HeldRule { label: label.clone(), name: name.clone(), is_once: false }
+    }
+    check_name(out.label)?
+    check_name(out.name)?
+    out
+}
+
+priv fn to_rule(r: HeldRule) -> Rule { if r.is_once { .Once(r.label.clone(), r.name.clone()) } else { .Needed(r.label.clone(), r.name.clone()) } }
+
+/// Rules for the same label are together.
+priv fn order_of_rules(a: HeldRule, b: HeldRule) -> Ordering { if a.label != b.label { a.label.cmp(b.label) } else if a.is_once != b.is_once { a.is_once.cmp(b.is_once) } else { a.name.cmp(b.name) } }
+
+/// Puts rules in order, each only once.
+priv fn sort_rules(mut rules: Vec<HeldRule>) {
+    rules.sort_by { a, b => order_of_rules(a, b) }
+    rules.dedup()
+}
+
+/// The place of the first rule for this label, or where that would be.
+priv fn first_rule(rules: [HeldRule], label: [u8]) -> u64 { rules.partition_point({ r => std.bytes.cmp(r.label, label) is .Less }) }
+
+/// What the keys of the index for a rule start with.
+priv fn rule_index(r: HeldRule) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    set_rule_index(mut key, r)
+    key.into_vec()
+}
+
+priv fn set_rule_index(mut key: std.bytes.Bytes, r: HeldRule) {
+    set_index_name(mut key, ONCE, r.label)
+    key.push_str(r.name)
+    key.push_byte(0)
+}
+
+/// What the index for a rule has for a value, by its sorted form.
+priv fn hash_of_value(key: std.crypto.SipKey, bits: u64, sorted: [u8]) -> u64 { key.hash13(sorted) >> 64 - bits }
+
+/// Notes what changes for the rules when a node gets another record. The old one is empty when the node wasn't there, and the new one when
+/// it goes. A value that stays the same isn't noted.
+priv fn note_rules(mut e: NodeEdits, g: Graph, node: NodeRef, old: [u8], new: [u8]) fails { Error } {
+    if g.nodes.indexes.rules.is_empty() { return }
+    if old.len > 0 { note_side_of_rules(mut e, g, node, old, new, false)? }
+    if new.len > 0 { note_side_of_rules(mut e, g, node, new, old, true)? }
+}
+
+/// The part that is about one of the two records.
+priv fn note_side_of_rules(mut e: NodeEdits, g: Graph, node: NodeRef, record: [u8], other: [u8], put: bool) fails { Error } {
+    let rules: [HeldRule] = g.nodes.indexes.rules
+    let labels = node_labels(record)?
+    let props = node_props(record)?
+    let at: u64 = 0
+    while at < labels.len {
+        let label = read_sized(labels, mut at)?
+        for i in first_rule(rules, label)..rules.len {
+            if !std.bytes.eq(rules[i].label, label) { break }
+            let read: u64 = 0
+            let value = find_prop(props, rules[i].name, mut read)?
+            if value is .Some(v) { if rules[i].is_once && !has_same_value(other, rules[i], v)? { note_once(mut e, g, rules[i], node, v, put)? } } else if put && !rules[i].is_once { e.lacks = true }
+        }
+    }
+}
+
+/// Whether a node with this record, if there's one, also has the label of a rule, and the same value.
+priv fn has_same_value(record: [u8], r: HeldRule, value: [u8]) -> bool fails { Error } {
+    if record.len == 0 || !has_label(record, r.label)? { return false }
+    let read: u64 = 0
+    let .Some(other) = find_prop(node_props(record)?, r.name, mut read)? else { return false }
+    std.bytes.eq(other, value) || std.bytes.eq(sorted_form(other)?, sorted_form(value)?)
+}
+
+/// Notes the entry of a node with this value in the index for a rule.
+priv fn note_once(mut e: NodeEdits, g: Graph, r: HeldRule, node: NodeRef, value: [u8], put: bool) fails { Error } {
+    set_rule_index(mut e.key, r)
+    e.piece.clear()
+    let at: u64 = 0
+    push_sorted(mut e.piece, value, mut at)?
+    let hash = hash_of_value(g.nodes.id_key, g.sizes.hash_bits, e.piece.view_of())
+    e.piece.clear()
+    e.piece.push_u64_be(hash)
+    note_entry(mut e, node, put)
+}
+
+/// Fails when a write that adds and takes out all of this breaks a rule.
+priv fn enforce_rules(mut g: Graph, e: NodeEdits, p: Pending) needs { std.sys.Fs } fails { Error } {
+    let is_doubtful = e.lacks
+    for i in 0..e.all.len() {
+        if is_doubtful { break }
+        if e.all[i].key[0] == ONCE { is_doubtful = has_same_hash(mut g, e.all[i])? }
+    }
+    if !is_doubtful { return }
+    if find_broken(mut g, e, p)? is .Some(broken) { fail broken }
+}
+
+/// For more hashes than this it's worth to get leaves of the index into memory.
+priv const FEW_HASHES: u64 = 8
+
+/// Whether some node gets a hash that another one has too.
+priv fn has_same_hash(mut g: Graph, x: IndexEdits) -> bool needs { std.sys.Fs } fails { Error } {
+    if x.added.is_empty() { return false }
+    let taken = sorted_edits(x.taken)
+    let added = sorted_edits(x.added)
+    let last = std.u64.MAX
+    let there: Vec<NodeRef> = []
+    for edit in added {
+        let place = edit >> 32
+        if place == last { return true }
+        last = place
+        nodes_with_hash(mut g, x.key, x.bytes.view_range(x.values.spans[place].from, x.values.spans[place].to), added.len(), mut there)?
+        // One that gets another value with the same hash is among those that are added.
+        if there.any({ node => !has_edit(taken, place << 32 | node.number.to_u64()) }) { return true }
+    }
+    false
+}
+
+priv fn sorted_edits(edits: Vec<u64>) -> Vec<u64> {
+    let out = edits.clone()
+    if out.len() > 1 { out.sort_u64() }
+    out
+}
+
+priv fn has_edit(edits: Vec<u64>, edit: u64) -> bool { (try edits.binary_search(edit)).is_ok() }
+
+/// The nodes in the store that the index for a rule has with this hash, in the order of their numbers. `many` is how many hashes
+/// somebody looks for before anything is written again.
+priv fn nodes_with_hash(mut g: Graph, index: [u8], hash: [u8], many: u64, mut into: Vec<NodeRef>) needs { std.sys.Fs } fails { Error } {
+    let range = IndexRange { has_end: true }
+    range.key.push_bytes(index)
+    range.from.push_bytes(hash)
+    range.to = after_all(hash)
+    if many <= FEW_HASHES && read_apart(mut g, range, mut into)? { return }
+    let found = Entries {}
+    while !range.is_over && read_range(mut g, mut range, false, false, false, std.u64.MAX, mut found)? {}
+    std.mem.swap(mut into, mut found.nodes)
+}
+
+/// The first node in a call that breaks a rule, as an error, or `.None` when only hashes are the same. A property that is missing
+/// counts before a value that's there twice.
+@cold
+priv fn find_broken(mut g: Graph, e: NodeEdits, p: Pending) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let edits = node_edits(p)
+    let rules = g.nodes.indexes.rules.clone()
+    let places: Map<u32, u64> = Map.new()
+    // The place of the first one in the call, and what it breaks.
+    let first = edits.len
+    let broken: Option<Error> = .None
+    for i in 0..edits.len {
+        if edits[i].number == 0 { continue }
+        places.insert(edits[i].number, i)
+        if first < edits.len { continue }
+        if missing_prop(rules, p.records.view_range(edits[i].from, edits[i].to))? is .Some(cause) {
+            first = i
+            broken = .Some(cause)
+        }
+    }
+    for r in rules {
+        if !r.is_once { continue }
+        let .Some(at) = e.places.index_of_slice_opt(rule_index(r)) else { continue }
+        if find_double(mut g, e.all[e.places.values_view()[at]], r, p, places, first)? is .Some((place, cause)) {
+            first = place
+            broken = .Some(cause)
+        }
+    }
+    broken
+}
+
+/// The first property that a node with this record needs and doesn't have, as an error.
+priv fn missing_prop(rules: [HeldRule], record: [u8]) -> Option<Error> fails { Error } {
+    let labels = node_labels(record)?
+    let props = node_props(record)?
+    let at: u64 = 0
+    let first = rules.len
+    while at < labels.len {
+        let label = read_sized(labels, mut at)?
+        for i in first_rule(rules, label)..first {
+            if !std.bytes.eq(rules[i].label, label) { break }
+            let read: u64 = 0
+            if !rules[i].is_once && find_prop(props, rules[i].name, mut read)? is .None {
+                first = i
+                break
+            }
+        }
+    }
+    if first == rules.len { return .None }
+    .Some(.PropMissing { label: rules[first].label.clone(), name: rules[first].name.clone(), id: text_of(node_id(record)?)? })
+}
+
+/// Finds the first node in the call that gets a value which another one has, if it comes before the place `before`. That's one that has
+/// it already, or one that gets it earlier in the same call.
+priv fn find_double(mut g: Graph, x: IndexEdits, r: HeldRule, p: Pending, places: Map<u32, u64>, before: u64) -> Option<(u64, Error)> needs { std.sys.Fs } fails { Error } {
+    let taken = sorted_edits(x.taken)
+    // For each new entry the place of its hash and the one of its node in the call.
+    let news: Vec<(u64, u64)> = []
+    for edit in x.added { news.push((edit >> 32, places.lookup((edit & 0xffff_ffff).to_u32()) ?? fail damaged("index"))) }
+    news.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let edits = node_edits(p)
+    let out: Option<(u64, Error)> = .None
+    let first = before
+    let there: Vec<NodeRef> = []
+    let from: u64 = 0
+    while from < news.len() {
+        let hash = news[from].0
+        let to = from
+        while to < news.len() && news[to].0 == hash { to += 1 }
+        // Different values with this hash, and who has each.
+        let known: Vec<(std.bytes.Bytes, str)> = []
+        nodes_with_hash(mut g, x.key, x.bytes.view_range(x.values.spans[hash].from, x.values.spans[hash].to), news.len(), mut there)?
+        for node in there { if !has_edit(taken, hash << 32 | node.number.to_u64()) { known.push(stored_value(mut g, node, r.name)?) } }
+        for i in from..to {
+            let place = news[i].1
+            if place >= first { break }
+            let record = p.records.view_range(edits[place].from, edits[place].to)
+            let value = value_in(record, r.name)?
+            let sorted = sorted_form(value)?
+            let id = text_of(node_id(record)?)?
+            if who_has(known, sorted) is .Some(other) {
+                first = place
+                out = .Some((place, value_taken(r, value, id, other)?))
+                break
+            }
+            known.push((move sorted, move id))
+        }
+        from = to
+    }
+    out
+}
+
+/// Who has this value, by its sorted form.
+priv fn who_has(known: [(std.bytes.Bytes, str)], sorted: std.bytes.Bytes) -> Option<str> {
+    for (value, id) in known { if std.bytes.eq(value, sorted) { return .Some(id.clone()) } }
+    .None
+}
+
+/// The stored value of a property that the index says is there.
+priv fn value_in(record: [u8], name: str) -> [u8] from { record } fails { Error } {
+    let read: u64 = 0
+    find_prop(node_props(record)?, name, mut read)? ?? fail damaged("index")
+}
+
+/// The sorted form of a property of a node in the store, and the id of that.
+priv fn stored_value(mut g: Graph, node: NodeRef, name: str) -> (std.bytes.Bytes, str) needs { std.sys.Fs } fails { Error } {
+    let found = Records {}
+    let _ = read_nodes(mut g, [node], Parts { id: true, names: [name.clone()] }, std.u64.MAX, false, mut found)?
+    (sorted_form(value_in(record(found, 0), name)?)?, text_of(node_id(record(found, 0))?)?)
+}
+
+priv fn value_taken(r: HeldRule, stored: [u8], id: str, other: str) -> Error fails { Error } { .ValueTaken { label: r.label.clone(), name: r.name.clone(), value: short_value(value_of(stored)?), id: id.clone(), other: other.clone() } }

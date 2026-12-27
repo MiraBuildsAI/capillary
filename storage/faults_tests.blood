@@ -126,6 +126,7 @@ priv fn small_sizes() -> Sizes { Sizes { page_bits: 3, block_bytes: 150, long_va
 priv fn fill_whole(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     g.apply_all(whole_graph())?
     g.set_indexes(IndexOptions { without: ["w"], pairs: [("age", "d")] })?
+    g.set_rules([.Once("T", "age"), .Needed("U0", "w")])?
     for id in ["n1", "n2"] { g.apply(.Put(Node { id: id.clone(), labels: ["T"], props: [Prop { name: "long", value: .Text("a text that has a record of its own when long") }, Prop { name: "other", value: .Text("x".repeat(30)) }] }))? }
     g.apply(.Connect(Link { from: "n2", kind: "k1", to: "n5", props: [Prop { name: "note", value: .Text("y".repeat(80)) }] }))?
 }
@@ -139,7 +140,7 @@ test "a record that is missing or damaged is one fault" {
         defer g.close_quiet()
         fill_whole(mut g)?
         let tags = tags_in(g)?
-        assert tags == "IObceghijklmoprsvxyz" && said_of(mut g)? == ""
+        assert tags == "IOQbceghijklmopqrsvxyz" && said_of(mut g)? == ""
         let all = every_record(g)?
         for r in all {
             for damaged in [false, true] {
@@ -154,6 +155,7 @@ test "a record that is missing or damaged is one fault" {
                     'l' => "About.Label"
                     'p' => "About.Prop"
                     'm' => "About.Pair"
+                    'q' | 'Q' => "About.Rule"
                     _ => "About.Graph"
                 })
                 g.db[0].put(r.key, r.value)?
@@ -229,6 +231,63 @@ test "the check says what doesn't fit together" {
         for i in 0..cases.len() { assert half_done("/g$i", cases[i].0, cases[i].1)? == cases[i].2 }
     }
 }
+
+/// The people `a`, `b` and `c` with a rule, and some changes of which its index doesn't know. Returns what the check says.
+priv fn half_ruled(changes: [Change], sizes: Sizes) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    {
+        let g = open_sized("/g", sizes)?
+        defer g.close_quiet()
+        g.set_rules([.Once("T", "since")])?
+        for i in 0..3 { g.apply(.Put(Node { id: std.text.from_utf8_lossy(b"abc"[i..i + 1]), labels: ["T"], props: since(i.to_i64() + 1) }))? }
+        let before = every_record(g)?
+        g.apply_all(changes)?
+        for r in every_record(g)? { if r.key[0] == ONCE { let _ = try g.db[0].delete(r.key) } }
+        for r in before { if r.key[0] == ONCE { let _ = try g.db[0].put(r.key, r.value) } }
+    }
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    said_of(mut g)?
+}
+
+test "the check compares the index of a rule with the nodes" {
+    let cases: Vec<(Vec<Change>, str)> = [
+        ([.Put(Node { id: "d", labels: ["T"], props: since(4) })], "node \"d\": The index of the rule Once(\"T\", \"since\") leaves it out.")
+        ([.Remove { id: "a" }], "rule Once(\"T\", \"since\"): Its index leads to a node that's gone.")
+        ([.Put(Node { id: "a", labels: ["U"], props: since(1) })], "node \"a\": The index of the rule Once(\"T\", \"since\") has it, but shouldn't.")
+        ([.Put(Node { id: "a", labels: ["T"], props: since(9) })], "node \"a\": The index of the rule Once(\"T\", \"since\") has another value for it.")
+    ]
+    for (changes, want) in cases {
+        for index_bytes in [4_096u64, 1] {
+            let said = provide { std.sys.MemFs, std.sys.Random.Fixed } { half_ruled(changes, Sizes { page_bits: 3, back: 0, index_waits: 0, index_bytes })? }
+            assert said == want
+        }
+    }
+}
+
+test "the check finds nodes that break a rule" {
+    for bits in [63u64, 1] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let g = open_sized("/g", Sizes { hash_bits: bits })?
+            defer g.close_quiet()
+            for i in 0..9 { g.apply(.Put(Node { id: "n$i", labels: ["T"], props: if i == 7 { [] } else { since([1i64, 2, 3, 2, 5, 2, 1, 0, 9][i]) } }))? }
+            // Nothing looks whether they hold.
+            let rules: Vec<HeldRule> = [HeldRule { label: "T", name: "since", is_once: false }, HeldRule { label: "T", name: "since", is_once: true }]
+            let _ = put_options(mut g, g.indexes(), [], rules)?
+            assert g.check(1)?.len() == 1
+            let once = rules[1].clone()
+            let missing = "node \"n7\": It breaks a rule: every node with the label \"T\" needs the property \"since\", and it has none."
+            // Without the index nobody can find two with the same value.
+            assert said_of(mut g)? == "$missing\nrule Once(\"T\", \"since\"): Its index is missing."
+            let _ = build_rule_index(mut g, once)?
+            assert said_of(mut g)? == std.text.join([missing.clone(), double_line("n3", "2", "n1"), double_line("n5", "2", "n1"), double_line("n6", "1", "n0")], "\n")
+            assert g.check(3)?.len() == 3
+            g.apply_all([.Remove { id: "n3" }, .Remove { id: "n5" }, .Remove { id: "n7" }])?
+            assert said_of(mut g)? == double_line("n6", "1", "n0")
+        }
+    }
+}
+
+priv fn double_line(id: str, value: str, other: str) -> str { "node \"$id\": It breaks a rule: only one node with the label \"T\" may have the value $value in \"since\", and node \"$other\" has it too." }
 
 test "an id leads to one node, and a node has one id" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
