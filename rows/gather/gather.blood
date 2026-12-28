@@ -93,19 +93,42 @@ priv fn add_to_groups(mut d: Desk, mut s: Station, c: Course, keys: [u64], sums:
     let n = to - from
     busy(mut d.work, 16 * n)?
     let groups: Vec<u32> = Vec.filled(n, 0u32)
-    if keys.len > 0 {
-        let hashes = row_hashes(d.salt, columns, keys, from, n)
+    if keys.len == 1 && has_small(columns[keys[0]], from, to) {
+        let numbers = columns[keys[0]].numbers.view_of()[from..to]
+        if s.set.small.is_empty() { s.set.small = Vec.filled(SMALL_NUMBERS, 0u32) }
         for i in 0..n {
-            let (group, is_new) = row_number(mut s.set, columns, keys, from + i, hashes[i])?
-            groups.items.set(i, group.to_u32())
-            if !is_new { continue }
-            let room = SET_ROOM + sums_room(c, sums) + row_room(columns, keys, from + i)
-            hold(mut d.work, room)?
-            for k in 0..sums.n { add_sum_group(mut s.sums[k], c.sums[sums.from + k]) }
-            s.kept += 1
+            let known: u32 = s.set.small[small_place(numbers[i])]
+            if known == 0 {
+                known = group_of(mut d, mut s, c, keys, sums, columns, from + i, hash_on(d.salt, 0, numbers[i]))? + 1
+                s.set.small.items.set(small_place(numbers[i]), known)
+            }
+            groups.items.set(i, known - 1)
         }
+    } else if keys.len > 0 {
+        let hashes = row_hashes(d.salt, columns, keys, from, n)
+        for i in 0..n { groups.items.set(i, group_of(mut d, mut s, c, keys, sums, columns, from + i, hashes[i])?) }
     }
     for k in 0..sums.n { add_to_sums(mut d, mut s.sums[k], c, c.sums[sums.from + k], columns, groups, from, to)? }
+}
+
+/// Whether all of these rows have a small whole number.
+priv fn has_small(s: Series, from: u64, to: u64) -> bool {
+    if !(s.kind is .Int) || !s.nulls.is_empty() { return false }
+    let highest: u64 = 0
+    for bits in s.numbers.view_of()[from..to] { highest = std.num.max(highest, small_place(bits)) }
+    highest < SMALL_NUMBERS
+}
+
+/// The group of a row, which may be a new one.
+@inline
+priv fn group_of(mut d: Desk, mut s: Station, c: Course, keys: [u64], sums: Kids, columns: [Series], at: u64, hash: u64) -> u32 fails { Error } {
+    let (group, is_new) = row_number(mut s.set, columns, keys, at, hash)?
+    if is_new {
+        hold(mut d.work, SET_ROOM + sums_room(c, sums) + row_room(columns, keys, at))?
+        for k in 0..sums.n { add_sum_group(mut s.sums[k], c.sums[sums.from + k]) }
+        s.kept += 1
+    }
+    group.to_u32()
 }
 
 // Sorting.
