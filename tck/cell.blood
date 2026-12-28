@@ -235,45 +235,44 @@ priv fn props_text(props: [Entry], after_name: bool, any_order: bool) -> str {
     "${if after_name { " " } else { "" }}${entries_text(props, any_order)}"
 }
 
-/// What capillary answered. Whole nodes, links, paths and maps can't be in an answer yet.
-priv fn cell_of(value: Option<capillary.Value>) -> Cell {
-    let .Some(known) = value else { return .Null }
-    match known {
+/// What capillary answered.
+priv fn cell_of(cell: capillary.Cell) -> Cell {
+    match cell {
+        .Null => .Null
         .Text(text) => .Text(text.clone())
         .Int(n) => .Int(n)
         .Float(x) => .Float(x)
         .Bool(yes) => .Bool(yes)
         .Date(day) => .Text(day.to_str())
         .DateTime(moment) => .Text(moment.to_str())
-        .List(items) => .List([cell_of(.Some(item.clone())) for item in items])
+        .List(items) => .List([cell_of(item) for item in items])
+        .Map(entries) => .Map([Entry { name: entry.name.clone(), value: cell_of(entry.value) } for entry in entries])
+        .Node(node) => node_cell(node.view())
+        .Link(link) => link_cell(link.view())
+        .Path(path) => {
+            let way = path.view()
+            let steps: Vec<PathStep> = []
+            for i in 0..way.links.len() { steps.push(PathStep { link: link_cell(way.links[i]), node: node_cell(way.nodes[i + 1]), is_back: way.links[i].from != way.nodes[i].id }) }
+            .Path { start: node_cell(way.nodes[0]), steps }
+        }
     }
 }
 
-/// The value for a parameter, or what it is that capillary can't take as one yet.
-priv fn param_of(name: str, cell: Cell) -> capillary.Param fails { NoParam } {
-    if cell is .Null { return capillary.Param.null(name) }
-    capillary.Param.new(name, value_of(cell)?)
-}
+priv fn node_cell(node: capillary.Node) -> Cell { .Node { labels: node.labels.clone(), props: prop_entries(node.props) } }
 
-@derive(Eq, Show)
-priv struct NoParam { priv why: str }
+priv fn link_cell(link: capillary.Link) -> Cell { .Link { kind: link.kind.clone(), props: prop_entries(link.props) } }
 
-priv fn value_of(cell: Cell) -> capillary.Value fails { NoParam } {
+priv fn prop_entries(props: [capillary.Prop]) -> Vec<Entry> { [Entry { name: p.name.clone(), value: cell_of(capillary.Cell.of(p.value.clone())) } for p in props] }
+
+/// The value for a parameter. No case has a node, a link or a path as one.
+priv fn param_cell(cell: Cell) -> capillary.Cell {
     match cell {
+        .Null | .Node { .. } | .Link { .. } | .Path { .. } => .Null
         .Bool(yes) => .Bool(yes)
         .Int(n) => .Int(n)
         .Float(x) => .Float(x)
         .Text(text) => .Text(text.clone())
-        .List(items) => {
-            let values: Vec<capillary.Value> = []
-            for item in items {
-                if item is .List(_) { fail NoParam { why: "a parameter can't hold a list in a list" } }
-                values.push(value_of(item)?)
-            }
-            .List(move values)
-        }
-        .Null => fail NoParam { why: "a parameter can't hold a list with null in it" }
-        .Map(_) => fail NoParam { why: "a parameter can't be a map" }
-        .Node { .. } | .Link { .. } | .Path { .. } => fail NoParam { why: "a parameter can't be a node, a link or a path" }
+        .List(items) => .List([param_cell(item) for item in items])
+        .Map(entries) => .Map([capillary.Cell.Entry { name: entry.name.clone(), value: param_cell(entry.value) } for entry in entries])
     }
 }

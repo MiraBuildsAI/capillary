@@ -5,7 +5,7 @@ capillary understands a small part of Cypher, the language of Neo4j. A text beco
 ```blood
 let old = g.read("MATCH (p:Person) WHERE p.age > $$min RETURN p.name, p.age ORDER BY p.age", [.new("min", .Int(30))])?
 assert old.columns == ["p.name", "p.age"]
-assert old.rows == [[.Some(.Text("Ali")), .Some(.Int(35))], [.Some(.Text("Sara")), .Some(.Int(41))]]
+assert old.rows == [[.Text("Ali"), .Int(35)], [.Text("Sara"), .Int(41)]]
 
 g.write("MERGE (p:Person {id: 'mina'}) SET p.age = 30")?
 ```
@@ -324,7 +324,7 @@ MATCH (p:Person) WHERE p.city = $city OR p.id IN $ids RETURN p.name
 | Ali |
 | Mina |
 
-Parameters can stand for values and for the numbers after `SKIP` and `LIMIT`. They can't stand for labels, kinds or names. `Param.null("name")` stands for `null`.
+Parameters can stand for values and for the numbers after `SKIP` and `LIMIT`. They can't stand for labels, kinds or names. `Param.null("name")` stands for `null`. A parameter takes a `Cell`, the same as an answer has, so what one text gives can go into the next one.
 
 ## Changing
 

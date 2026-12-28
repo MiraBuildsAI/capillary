@@ -1,0 +1,136 @@
+/// What a text can calculate with, take as a parameter, and answer.
+namespace capillary
+
+/// How deep lists and maps can sit inside each other, counting the outermost. Whatever goes through a cell can rely on that, so
+/// it can call itself for each part.
+pub const MAX_CELL_DEPTH: u64 = 100
+
+/// One cell of a [[Table]], or the value of a [[Param]].
+///
+/// It's a [[Value]] or anything else that a text can have. `==` tells `Int(1)` and `Float(1.0)` apart, but a text treats them as
+/// the same number.
+@derive(Eq, Show)
+pub enum Cell {
+    /// Nothing is known here, or nothing is there.
+    Null
+    Text(str)
+    /// A whole number, always exact.
+    Int(i64)
+    /// A decimal number. What a text calculates can also be infinite or "not a number".
+    Float(f64)
+    Bool(bool)
+    Date(Date)
+    DateTime(DateTime)
+    /// Can hold anything, also other lists.
+    List(Vec<Cell>)
+    /// In an answer, the entries are sorted by their names, and each name is there once.
+    Map(Vec<Cell.Entry>)
+    Node(Box<Node>)
+    Link(Box<Link>)
+    Path(Box<Path>)
+}
+
+/// A named value in a map.
+@derive(Eq, Show, std.Json)
+pub struct Cell.Entry { pub name: str, pub value: Cell }
+
+/// A way through the graph: its nodes, and the link from each of them to the next, which can point either way. So there's always one
+/// node more than links.
+@derive(Eq, Show, std.Json)
+pub struct Path { pub nodes: Vec<Node>, pub links: Vec<Link> }
+
+/// The cell that holds this value.
+pub fn Cell.of(move value: Value) -> Cell {
+    match move value {
+        .Text(text) => .Text(move text)
+        .Int(n) => .Int(n)
+        .Float(x) => .Float(x)
+        .Bool(yes) => .Bool(yes)
+        .Date(day) => .Date(day)
+        .DateTime(moment) => .DateTime(moment)
+        .List(items) => {
+            let out = Vec.with_capacity<Cell>(items.len())
+            for item in move items { out.push(Cell.of(move item)) }
+            .List(move out)
+        }
+    }
+}
+
+/// The value that a node or a link would hold for this, or `.None` for `null` and for what they can't hold: maps, nodes, links,
+/// paths, and lists with any of these or with another list in them.
+pub fn Cell.to_value(c: Cell) -> Option<Value> {
+    .Some(match c {
+        .Text(text) => .Text(text.clone())
+        .Int(n) => .Int(n)
+        .Float(x) => .Float(x)
+        .Bool(yes) => .Bool(yes)
+        .Date(day) => .Date(day)
+        .DateTime(moment) => .DateTime(moment)
+        .List(items) => {
+            let values = Vec.with_capacity<Value>(items.len())
+            for item in items {
+                if item is .List(_) { return .None }
+                values.push(item.to_value()?)
+            }
+            .List(move values)
+        }
+        .Null | .Map(_) | .Node(_) | .Link(_) | .Path(_) => return .None
+    })
+}
+
+/// The cell for a stored value, or null when there is none.
+@inline
+priv fn stored_cell(stored: [u8]) -> Cell fails { Error } {
+    if stored.len == 0 { return .Null }
+    let at: u64 = 1
+    if stored[0] == TEXT { .Text(text_of(read_sized(stored, mut at)?)?) } else if stored[0] == INT { .Int(stored_int(stored, mut at)?) } else { Cell.of(value_of(stored)?) }
+}
+
+/// What JSON has in the place of a cell.
+@derive(std.Json)
+priv enum JsonCell { Null, Text(str), Int(i64), Float(f64), Bool(bool), Date(Date), DateTime(DateTime), List(Vec<Cell>), Map(Vec<Cell.Entry>), Node(Node), Link(Link), Path(Path) }
+
+impl std.Json for Cell {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Null => std.json.put_str(mut out, mut at, "Null")
+            .Text(text) => put_cell(mut out, mut at, "Text", text)
+            .Int(n) => put_cell(mut out, mut at, "Int", n)
+            .Float(n) => put_cell(mut out, mut at, "Float", n)
+            .Bool(yes) => put_cell(mut out, mut at, "Bool", yes)
+            .Date(day) => put_cell(mut out, mut at, "Date", day)
+            .DateTime(moment) => put_cell(mut out, mut at, "DateTime", moment)
+            .List(items) => put_cell(mut out, mut at, "List", items)
+            .Map(entries) => put_cell(mut out, mut at, "Map", entries)
+            .Node(node) => put_cell(mut out, mut at, "Node", node.view())
+            .Link(link) => put_cell(mut out, mut at, "Link", link.view())
+            .Path(path) => put_cell(mut out, mut at, "Path", path.view())
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Cell fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Cell fails { std.json.Bad } {
+        let read: JsonCell = std.Json.from_json_at(bytes, mut at, depth)?
+        match move read {
+            .Null => .Null
+            .Text(text) => .Text(move text)
+            .Int(n) => .Int(n)
+            .Float(n) => .Float(n)
+            .Bool(yes) => .Bool(yes)
+            .Date(day) => .Date(day)
+            .DateTime(moment) => .DateTime(moment)
+            .List(items) => .List(move items)
+            .Map(entries) => .Map(move entries)
+            .Node(node) => .Node(Box.new(move node))
+            .Link(link) => .Link(Box.new(move link))
+            .Path(path) => .Path(Box.new(move path))
+        }
+    }
+    fn absent() -> Cell fails { std.json.Bad } { std.Json.absent()? }
+}
+
+/// `{"Int":{"0":41}}`, like every other enum in JSON.
+priv fn put_cell<T: std.Json>(mut out: [u8], mut at: u64, name: str, value: T) {
+    std.json.put(mut out, mut at, "{\"$name\":{\"0\":")
+    std.Json.to_json(value, mut out, mut at)
+    std.json.put(mut out, mut at, "}}")
+}
