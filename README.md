@@ -298,7 +298,7 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `load/stretches_tests.blood` loads the same files with 1, 2, 3 and 8 threads. The graph has to be the same, byte for byte, and a wrong line has to give the same error.
 
-`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `Graph.check` has to find nothing, and `storage/check_tests.blood`, a second checker that is written another way, goes through everything in the store and checks every rule of the layout.
+`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `Graph.check` has to find nothing, and `storage/layout_tests.blood`, a second checker that is written another way, goes through everything in the store and checks every rule of the layout.
 
 `storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, putting back, merging, loading, closing and changing with text, and checks that nothing is lost or left half done.
 
