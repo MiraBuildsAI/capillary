@@ -208,33 +208,9 @@ priv fn each_pair(x: [u64], y: [u64], is_so: (u64, u64) -> bool) -> Vec<u64> {
     numbers
 }
 
-/// `item IN list`
-priv fn items_in_lists(mut d: Desk, c: Course, at: u64, items: Lane, lists: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
-    let states: Vec<u8> = Vec.with_capacity(p.n)
-    for j in 0..p.n {
-        let all = match peek(lists, j) {
-            .Null => { states.push(IS_UNKNOWN); continue }
-            .List(all) => all
-            other => fail wrong_at(c.text, at, "IN needs a list, and this is ${peek_text(other)}")
-        }
-        take_bytes(mut d, f, p, j, size_at(lists.of, spot_in(lists, j)), 0)?
-        let item = peek(items, j)
-        let state = IS_FALSE
-        for other in all {
-            let same = equal_peeks(item, peek_cell(other))
-            if same is .None { state = IS_UNKNOWN }
-            if same is .Some(true) {
-                state = IS_TRUE
-                break
-            }
-        }
-        states.push(state)
-    }
-    state_series(states)
-}
-
 /// `whole STARTS WITH part` and the two like it. What isn't a text has no beginning, so then it's unknown.
 priv fn parts_of_texts(mut d: Desk, op: TextOp, wholes: Lane, parts: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TooWide } {
+    if op is .StartsWith | .EndsWith && wholes.of.kind is .Text && wholes.step == 1 && parts.step == 0 && lane_nulls(wholes, p.n).is_empty() && peek(parts, 0) is .Text(part) && part.len <= LIGHT { return ends_of_texts(op is .EndsWith, wholes, part, p.n) }
     let states: Vec<u8> = Vec.with_capacity(p.n)
     for j in 0..p.n {
         if peek(wholes, j) is .Text(whole) && peek(parts, j) is .Text(part) {
@@ -248,6 +224,30 @@ priv fn parts_of_texts(mut d: Desk, op: TextOp, wholes: Lane, parts: Lane, f: Fr
         } else { states.push(IS_UNKNOWN) }
     }
     state_series(states)
+}
+
+/// Whether many texts begin or end with the same short one.
+priv fn ends_of_texts(at_end: bool, wholes: Lane, part: [u8], n: u64) -> Series {
+    let numbers: Vec<u64> = Vec.filled(n, 0u64)
+    let out = numbers.items.slice_mut(0, n)
+    let bytes = wholes.of.bytes.view_of()
+    let from = text_from(wholes.of, wholes.from)
+    let ends = wholes.of.ends.view_of()[wholes.from..wholes.from + n]
+    // The first 8 bytes are compared as one number, and the others only when those are the same.
+    let few = std.num.min(part.len, 8)
+    let mask: u64 = if few == 8 { std.u64.MAX } else { (1 << (few * 8)) - 1 }
+    let first: u64 = 0
+    for i in 0..few { first |= part[i].to_u64() << (i * 8) }
+    for j in 0..n {
+        let to = ends[j]
+        if to - from >= part.len {
+            let at = if at_end { to - part.len } else { from }
+            let is_so = if at + 8 <= bytes.len { std.bytes.load_u64_le(bytes, at) & mask == first && (part.len <= 8 || std.bytes.eq(bytes[at..at + part.len], part)) } else { std.bytes.eq(bytes[at..at + part.len], part) }
+            if is_so { out[j] = 1 }
+        }
+        from = to
+    }
+    number_series(.Bool, move numbers, [])
 }
 
 priv fn null_tests(l: Lane, n: u64) -> Series {

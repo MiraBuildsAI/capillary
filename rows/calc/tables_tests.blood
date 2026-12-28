@@ -1,0 +1,44 @@
+/// Looking for values in long lists.
+namespace capillary
+
+test "a long list gives the same with a table and without one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        for seed in 0u64..150 {
+            let t = std.tape.fresh(seed)
+            // Mostly of a few values, so that many of them are there. With a list in it, there's no table.
+            let some: Vec<Cell> = [random_value(mut t, choose(mut t, [Sort2.Number, .Text, .Truth])) for _ in 0..20]
+            if t.pick(4) == 0 { some.push(.List([.Int(1), .Null])) }
+            if t.bool() { some = [cell.clone() for cell in some if !(cell is .Null)] }
+            let list: Vec<Cell> = [choose(mut t, some) for _ in 0..16 + t.pick(100)]
+            let items: Vec<Cell> = [if t.bool() { choose(mut t, some) } else { random_value(mut t, choose(mut t, SORTS2.to_vec())) } for _ in 0..1 + t.pick(60)]
+            let wanted = std.text.join([cell_said(two_simply("IN", item, .List(list.clone())) ?? .Null) for item in items], " | ")
+            let params: Vec<Param> = [.new("items", .List(items.clone())), .new("list", .List(list.clone()))]
+            for question in [
+                "UNWIND $$items AS x RETURN x IN $$list AS y"
+                "WITH $$list AS list, $$items AS items UNWIND items AS x WITH x, list WHERE true RETURN x IN list AS y"
+                "WITH [x IN $$items | x IN $$list] AS all UNWIND all AS y RETURN y"
+            ] {
+                g.sizes.batch = choose(mut t, [1u64, 7, 8, 9, 30, 1024])
+                g.sizes.bytes = choose(mut t, [1u64, 1000, 4_000_000])
+                assert said(mut g, question, params) == wanted
+            }
+        }
+    }
+}
+
+test "many rows can share a long list" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        for batch in [1u64, 3, 1024] {
+            g.sizes.batch = batch
+            assert said(mut g, "WITH range(1, 500) AS list UNWIND range(1, 2000) AS x WITH x, list WHERE NOT x IN list RETURN count(*), min(x), size(collect(list)[0])") == "1500, 501, 500"
+            assert said(mut g, "UNWIND [1, 2] AS a WITH a, [a] + range(1, 100) AS list UNWIND range(1, 3) AS x WITH x, a, list ORDER BY x, a DESC RETURN x, list[0] + size(list)") == "1, 103 | 1, 102 | 2, 103 | 2, 102 | 3, 103 | 3, 102"
+            assert said(mut g, "UNWIND [1, 2] AS a WITH a, range(a, 100) AS list UNWIND range(1, 3) AS x WITH list, count(*) AS n, collect(x) AS xs RETURN size(list), n, xs") == "100, 3, [1, 2, 3] | 99, 3, [1, 2, 3]"
+            assert said(mut g, "UNWIND [1, 2] AS a WITH a, range(a, 100) AS list UNWIND range(1, 3) AS x RETURN DISTINCT list[0], size(list)") == "1, 100 | 2, 99"
+            assert said(mut g, "UNWIND [1, null, 2] AS a WITH a, CASE WHEN a > 0 THEN range(a, 100) ELSE a END AS list UNWIND [1, 2] AS x WITH collect(list) AS all RETURN [l IN all | size(l)]") == "[100, 100, 99, 99]"
+        }
+    }
+}

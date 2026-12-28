@@ -1,0 +1,166 @@
+/// Looking for a value in a long list: with a table, when the same list is there for many rows.
+namespace capillary
+
+/// The items of a list, by their hash.
+priv struct ListTable {
+    /// The formula with the `IN`, when its list is the same for all rows.
+    priv whose: u64 = NO_FORMULA
+    priv set: RowSet = RowSet {}
+    /// Whether null is among the items. Then nobody knows that a value isn't there.
+    priv has_null: bool = false
+    /// Whether only texts, numbers and other single values are in the list. The others can have null inside of them.
+    priv is_plain: bool = true
+    /// The list itself, when another batch may have the same one.
+    priv items: Vec<Cell> = []
+}
+
+/// Shorter lists are faster without a table, and so are those that only a few rows look at.
+priv const MANY_ITEMS: u64 = 16
+priv const MANY_ROWS: u64 = 8
+
+/// How much memory a table for so many items takes.
+priv fn table_room(items: u64) -> u64 { items.saturating_mul(SET_ROOM + ITEM_ROOM) }
+
+/// Takes the memory for the table of a list that is the same for all rows. The first row that needs it does so, whether the table is made
+/// then or later, so that this doesn't depend on the size of a batch. Returns false when the table would be too large.
+priv fn need_table(mut d: Desk, mut o: Onces, e: u64, items: u64, f: Frame, p: Picked) -> bool {
+    if table_room(items) > d.work.max_bytes / 8 { return false }
+    if o.at[e] > 0 { return true }
+    take_inside(mut d, f.rows, row_in(p, 0), Toll { high: table_room(items), kept: table_room(items) })
+    // There's nothing to look at for others, but it's forgotten together with everything else that was worked out once.
+    o.all.push(Series {})
+    o.whose.push(e)
+    o.at.items.set(e, o.all.len())
+    true
+}
+
+priv fn list_table(mut d: Desk, whose: u64, all: [Cell]) -> ListTable needs { Patience } fails { Error } {
+    let out = ListTable { whose }
+    let items = Series {}
+    for item in all {
+        busy(mut d.work, 16)?
+        match peek_cell(item) {
+            .Null => out.has_null = true
+            .List(_) | .Map(_) | .Drawn(_) => {
+                out.is_plain = false
+                return out
+            }
+            // Nothing is equal to this, not even itself.
+            .Float(x) if x.is_nan() => {}
+            value => push_peek(mut items, value)?
+        }
+    }
+    let columns = [move items]
+    let hashes = row_hashes(d.salt, columns, [0], 0, columns[0].len)
+    for i in 0..columns[0].len {
+        busy(mut d.work, 16)?
+        let _ = row_number(mut out.set, columns, [0], i, hashes[i])?
+    }
+    out
+}
+
+/// Whether these rows have a value that is in the table, which has to be a plain one.
+priv fn states_in(t: ListTable, salt: Salt, items: Lane, from: u64, to: u64, mut out: Vec<u8>) {
+    let missing = if t.has_null { IS_UNKNOWN } else { IS_FALSE }
+    let is_empty = !t.has_null && t.set.hashes.is_empty()
+    if items.of.kind is .Int && items.step == 1 && lane_nulls(items, to).is_empty() && !t.set.keys.is_empty() {
+        for j in from..to {
+            let n = items.of.numbers[items.from + j]
+            out.push(if is_in_set(t.set, items.of, items.from + j, hash_on(salt, 0, n)) { IS_TRUE } else { missing })
+        }
+        return
+    }
+    for j in from..to {
+        let item = peek(items, j)
+        let is_there = match item {
+            .Null => { out.push(if is_empty { IS_FALSE } else { IS_UNKNOWN }); continue }
+            .List(_) | .Map(_) | .Drawn(_) => false
+            .Float(x) if x.is_nan() => false
+            _ => is_in_set(t.set, items.of, spot_in(items, j), hash_on(salt, 0, peek_mark(salt, item)))
+        }
+        out.push(if is_there { IS_TRUE } else { missing })
+    }
+}
+
+/// `item IN list`, for the formula `e`. `is_once` says that the list is the same for all rows of the text.
+priv fn items_in_lists(mut d: Desk, mut o: Onces, c: Course, e: u64, at: u64, item: Worked, list: Worked, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let is_once = list is .Known(_) | .Param(_) | .Once(_)
+    let has_table = false
+    if is_once && peek(lane_of(list, c, o, f), 0) is .List(all) && all.len >= MANY_ITEMS {
+        let n = all.len
+        has_table = need_table(mut d, mut o, e, n, f, p)
+    }
+    let known = o.tables.find_index({ table => table.whose == e })
+    // The table of the rows before these. They often have the same list, because all of them come from the same row.
+    let recent = o.recent.find_index({ table => table.whose == e })
+    let last: Option<ListTable> = if recent is .Some(i) { .Some(o.recent.swap_remove(i) ?? ListTable {}) } else { .None }
+    let (items, lists) = (lane_of(item, c, o, f), lane_of(list, c, o, f))
+    let states: Vec<u8> = Vec.with_capacity(p.n)
+    let made: Option<ListTable> = .None
+    let (start, end): (u64, u64) = (0, 0)
+    while end < p.n {
+        start = end
+        let all = match peek(lists, start) {
+            .Null => { states.push(IS_UNKNOWN); end += 1; continue }
+            .List(all) => all
+            other => fail wrong_at(c.text, at, "IN needs a list, and this is ${peek_text(other)}")
+        }
+        // Up to here, the rows have the same list.
+        end = if lists.step == 0 { p.n } else { same_until(lists, start, p.n) }
+        made = .None
+        if known is .None && all.len >= MANY_ITEMS && end - start >= MANY_ROWS && (if is_once { has_table } else { table_room(all.len) <= d.work.bytes_left }) {
+            // Comparing the two lists is much faster than making the table again.
+            made = if (if last is .Some(table) { has_same_items(table.items, all) } else { false }) { std.mem.take(mut last) } else { .Some(list_table(mut d, e, all)?) }
+        }
+        let is_plain = if known is .Some(i) { o.tables[i].is_plain } else if made is .Some(table) { table.is_plain } else { false }
+        // As many visits as going through the whole list, because that's how it is for a single row.
+        let size = size_at(lists.of, spot_in(lists, start))
+        if d.counts || !is_plain { for j in start..end { take_bytes(mut d, f, p, j, size, 0)? } }
+        if !is_plain {
+            for j in start..end { states.push(state_among(all, peek(items, j))) }
+            continue
+        }
+        if known is .Some(i) { states_in(o.tables[i], d.salt, items, start, end, mut states) } else if made is .Some(table) { states_in(table, d.salt, items, start, end, mut states) }
+    }
+    if made is .Some(table) {
+        if is_once { o.tables.push(move table) } else if peek(lists, start) is .List(all) && table_room(all.len) <= d.work.max_bytes / 8 {
+            if table.items.is_empty() { table.items = all.to_vec() }
+            o.recent.push(move table)
+        }
+    }
+    state_series(states)
+}
+
+/// Whether two lists have the very same items. When this says no, they can still be equal.
+priv fn has_same_items(a: [Cell], b: [Cell]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let is_same = match (a[i], b[i]) {
+            (.Int(x), .Int(y)) => x == y
+            (.Text(x), .Text(y)) => x == y
+            _ => a[i] == b[i]
+        }
+        if !is_same { return false }
+    }
+    true
+}
+
+/// The same, by going through the list.
+priv fn state_among(all: [Cell], item: Peek) -> u8 {
+    let state = IS_FALSE
+    for other in all {
+        let same = equal_peeks(item, peek_cell(other))
+        if same is .Some(true) { return IS_TRUE }
+        if same is .None { state = IS_UNKNOWN }
+    }
+    state
+}
+
+/// Up to which row the values are the same one, not only equal.
+priv fn same_until(l: Lane, j: u64, n: u64) -> u64 {
+    let end = j + 1
+    if l.of.places.is_empty() { return end }
+    let place = cell_place(l.of, spot_in(l, j))
+    while end < n && cell_place(l.of, spot_in(l, end)) == place { end += 1 }
+    end
+}
