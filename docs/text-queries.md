@@ -577,7 +577,7 @@ put (sam:Person {name: Sam})
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
 - Inside a list, items of different types have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, subqueries, a name for a whole pattern, `shortestPath`, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, `XOR`, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
 
 ## Limits
 
