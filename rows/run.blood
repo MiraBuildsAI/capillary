@@ -12,6 +12,8 @@ priv struct Sheet {
     priv tolls: Vec<Toll> = []
     /// What rows after the last one took that are gone.
     priv tail: Toll = Toll {}
+    /// How many bytes were in it when it came in front of a step.
+    priv bytes: u64 = 0
 }
 
 /// One step, with the rows in front of it.
@@ -77,6 +79,16 @@ priv const MOST_IN_SHEETS: u64 = 67_108_864
 
 /// Runs a course and gives back its table. `asked` has the question for each of its walks.
 priv fn run_course(mut g: Graph, c: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let r = runner_for(mut g, c, params, moment, options)?
+    let wants = drive(mut r, c)?
+    if wants is .None { return move r.table }
+    let flow = Flow { runner: move r, course: c.clone(), wants }
+    while flow.wants is .Some(step) { flow = walk_for(mut g, move flow, step, asked)? }
+    move flow.runner.table
+}
+
+/// Everything ready for the first step.
+priv fn runner_for(mut g: Graph, c: Course, params: [Param], moment: DateTime, options: Options) -> Runner needs { Patience } fails { Error, TextError } {
     let work = work_for(g, options)
     let dice = dice_for(mut g)
     let size = std.num.max(work.sizes.batch, 1)
@@ -87,11 +99,7 @@ priv fn run_course(mut g: Graph, c: Course, params: [Param], move asked: Vec<Que
         at: c.steps.len() - 1
     }
     open_stations(mut r, c)?
-    let wants = drive(mut r, c)?
-    if wants is .None { return move r.table }
-    let flow = Flow { runner: move r, course: c.clone(), wants }
-    while flow.wants is .Some(step) { flow = walk_for(mut g, move flow, step, asked)? }
-    move flow.runner.table
+    r
 }
 
 /// Lets the steps work until one of them needs rows that a walk has to find, and returns which step that walk is. When everything is
@@ -131,7 +139,8 @@ priv fn drive(mut r: Runner, c: Course) -> Option<u64> needs { Patience } fails 
 /// Puts the rows of a step in front of the next one, or into the table after the last one.
 priv fn pass_on(mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { Patience } fails { Error } {
     if at == c.steps.len() - 1 { return fill_table(mut r, c, sheet)? }
-    r.waiting += sheet_bytes(sheet)
+    sheet.bytes = sheet.columns.fold(0u64) { n, column => n + series_bytes(column) }
+    r.waiting += sheet.bytes
     r.at = c.steps[at].next
     r.stations[r.at].sheet = move sheet
     r.stations[r.at].done = 0
@@ -171,15 +180,19 @@ priv fn row_count(mut r: Runner, c: Course, formula: u64, what: str) -> u64 need
     fail wrong_at(c.text, c.formulas[formula].at, "$what needs a whole number that isn't below zero, and this is ${if value is .Int(n) { "$n" } else { number_text(value) }}")
 }
 
-/// Ends all steps before this one, up to the one that began with a single row.
+/// Ends all steps before this one, up to the one that began with a single row, and gives back what they kept.
 priv fn end_before(mut r: Runner, c: Course, at: u64) {
     let i = at
     while c.steps[i].before.n > 0 {
         i = c.kids[c.steps[i].before.from]
         r.stations[i].is_over = true
-        r.waiting = r.waiting.saturating_sub(sheet_bytes(r.stations[i].sheet))
-        r.stations[i].sheet = Sheet {}
+        let _ = take_sheet(mut r, i)
+        free(mut r.desk.work, r.stations[i].held)
+        r.stations[i].held = 0
+        r.stations[i].set = RowSet {}
+        r.stations[i].sums = []
         r.stations[i].store = []
+        r.stations[i].order = []
     }
 }
 
@@ -200,12 +213,10 @@ priv fn dice_for(mut g: Graph) -> RowDice {
     RowDice { key: std.crypto.SipKey.from_bytes(key) }
 }
 
-priv fn sheet_bytes(s: Sheet) -> u64 { s.columns.fold(0u64) { n, column => n + series_bytes(column) } }
-
 /// Takes everything that waits in front of a step.
 priv fn take_sheet(mut r: Runner, at: u64) -> Sheet {
     let sheet = std.mem.replace(mut r.stations[at].sheet, Sheet {})
-    r.waiting = r.waiting.saturating_sub(sheet_bytes(sheet))
+    r.waiting -= sheet.bytes
     sheet
 }
 
@@ -254,18 +265,17 @@ priv fn next_sheet(mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { P
             continue
         }
         if r.stations[at].done >= r.stations[at].sheet.rows {
-            let sheet = std.mem.replace(mut r.stations[at].sheet, Sheet {})
+            let sheet = take_sheet(mut r, at)
             r.stations[at].done = 0
             // Everything before this is done, so what is still owed counts now.
             settle_toll(mut r.desk, after_toll(r.stations[at].owed, sheet.tail))?
             r.stations[at].owed = Toll {}
-            r.waiting = r.waiting.saturating_sub(sheet_bytes(sheet))
             return .None
         }
         match c.steps[at].what {
             .Group { .. } | .Sort(_) => {
-                r.waiting = r.waiting.saturating_sub(sheet_bytes(r.stations[at].sheet))
-                take_in(mut r.desk, mut r.stations[at], c, c.steps[at].what)?
+                let sheet = take_sheet(mut r, at)
+                take_in(mut r.desk, mut r.stations[at], c, c.steps[at].what, sheet)?
                 return .None
             }
             .Join => return .Some(take_sheet(mut r, at))

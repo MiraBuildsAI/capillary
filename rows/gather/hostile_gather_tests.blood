@@ -43,10 +43,33 @@ test "steps, groups and sorting stay inside the memory" {
             ("UNWIND range(1, 300000) AS x WITH x % 7 AS k, count(*) AS n RETURN count(k)", "7")
             ("UNWIND range(1, 1000) AS x WITH $$long + x AS s RETURN max(size(s))", "100004")
             ("UNWIND range(1, 1000) AS x RETURN size(max($$long + x))", "100003")
+            ("UNWIND range(1, 20000) AS x WITH x, count(*) AS n LIMIT 1 RETURN x UNION ALL UNWIND range(1, 20000) AS x WITH x, count(*) AS n LIMIT 1 RETURN x", "1 | 1")
         ] {
             let got = said(mut g, question, [.new("long", text.clone())], Options { max_bytes: 3_000_000 })
             if got != want { dbg("$question: $got") }
             assert got == want
+        }
+    }
+}
+
+priv layer NoRest: Patience { fn check() fails { Error } {} }
+
+test "nothing waits or is kept when the steps are done" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Patience = NoRest } {
+        let g = town()?
+        defer g.close_quiet()
+        for text in [
+            "UNWIND range(1, 5000) AS x WITH x, 'a' + x AS y WITH x, y, x + 1 AS z WHERE z % 2 = 0 RETURN count(y), sum(x)"
+            "UNWIND range(1, 5000) AS x WITH x, 'a' + x AS y LIMIT 3 WITH x, y, x + 1 AS z RETURN y, z"
+            "UNWIND range(1, 5000) AS x WITH x ORDER BY -x LIMIT 7 UNWIND [x, 'b'] AS y RETURN y LIMIT 5"
+            "UNWIND range(1, 5000) AS x WITH x % 900 AS k, collect(x) AS all LIMIT 4 RETURN k, size(all)"
+            "UNWIND range(1, 5000) AS x WITH DISTINCT x % 900 AS k LIMIT 4 RETURN k UNION UNWIND range(1, 5000) AS k WITH k ORDER BY k SKIP 2 LIMIT 2 RETURN k"
+        ] {
+            let .Rows(course) = read_question(text)?.how else { fail Error.BadQuery { why: "it needs steps" } }
+            let r = runner_for(mut g, course, [], moment_now(), Options {})?
+            assert drive(mut r, course)? is .None
+            assert r.waiting == 0
+            assert r.stations.all({ station => station.held == 0 })
         }
     }
 }
