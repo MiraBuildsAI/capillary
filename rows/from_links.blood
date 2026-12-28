@@ -1,0 +1,332 @@
+/// Gives rows to the steps of a text when a walk goes through a large part of the graph.
+///
+/// Otherwise each link that a walk follows becomes a place that waits, all places are sorted by their nodes, and every row reads a record for
+/// each name. That's best for a few of them. Here the values of the nodes come from [[NodeColumn]], and those of the last links from the
+/// strips in the row that they are in. So the rows can go on right from there, in the order of the lists.
+namespace capillary
+
+/// Where a column of the rows gets its values.
+@derive(Copy)
+priv enum ValueFrom {
+    /// The node where the walk ends, and one that it left a mark for: the place of the mark. Then comes which of the node columns it is.
+    End(u64)
+    Marked { mark: u64, column: u64 }
+    /// A property of the last link, by its place in [[Lookup.of_link]].
+    LastLink(u64)
+}
+
+priv struct Lookup {
+    /// Whether the columns were looked at, and whether all of them can be answered like this.
+    priv is_ready: bool = false
+    priv is_on: bool = false
+    priv from: Vec<ValueFrom> = []
+    priv nodes: Vec<NodeColumn> = []
+    priv of_link: Vec<str> = []
+    /// How many bytes the node columns take, and how many they may.
+    priv held: u64 = 0
+    priv most: u64 = 0
+}
+
+/// Which part of the memory that is left the node columns may take.
+priv const COLUMNS_PART: u64 = 4
+
+/// Whether the rows of a walk that ends at its first nodes come from node columns. Then nobody reads records for them.
+priv fn needs_columns(plan: Plan, s: Sizes) -> bool { plan.output.shape is .Flow && !plan.early && s.in_blocks && plan.stages.len() == 1 && plan.output.parts.all({ p => p.field is .Prop(_) | .Id }) }
+
+/// Finds out where each column gets its values, when nobody did yet. Returns whether rows can come from there.
+priv fn is_looked_up(plan: Plan, work: Work, mut l: Lookup) -> bool {
+    if l.is_ready { return l.is_on }
+    l.is_ready = true
+    if plan.early || !work.sizes.in_blocks || plan.output.parts.is_empty() { return false }
+    // Whether each mark is a link, and only the last one of those will do.
+    let links: Vec<bool> = []
+    for i in 0..plan.stages.len() {
+        for _ in 0..plan.stages[i].names { links.push(false) }
+        if plan.stages[i].hop is .Some(hop) && hop.named { links.push(true) }
+    }
+    let last = plan.stages.len() - 1
+    let last_link: u64 = if last > 0 && plan.stages[last - 1].hop is .Some(hop) && hop.named { width_at(plan, last) } else { 0 }
+    for p in plan.output.parts {
+        if p.carried is .Some(_) || !(p.field is .Prop(_) | .Id) { return false }
+        let name: Option<str> = if p.field is .Prop(prop) { .Some(prop.clone()) } else { .None }
+        if p.source > 0 && links[p.source - 1] {
+            let .Some(prop) = name else { return false }
+            if p.source != last_link { return false }
+            l.from.push(.LastLink(place_or_new(mut l.of_link, move prop)))
+            continue
+        }
+        let column = l.nodes.find_index({ c => c.name == name }) ?? l.nodes.len()
+        if column == l.nodes.len() { l.nodes.push(NodeColumn { name: move name }) }
+        l.from.push(if p.source == 0 { .End(column) } else { .Marked { mark: p.source - 1, column } })
+    }
+    l.most = work.bytes_left / COLUMNS_PART
+    l.is_on = true
+    true
+}
+
+priv fn place_or_new(mut names: Vec<str>, move name: str) -> u64 {
+    if names.find_index({ n => n == name }) is .Some(at) { return at }
+    names.push(move name)
+    names.len() - 1
+}
+
+/// Forgets the node columns, because they would take too much memory. Everything goes through records from then on.
+priv fn stop_looking_up(mut work: Work, mut l: Lookup) {
+    free(mut work, l.held)
+    l.held = 0
+    l.nodes.clear()
+    l.is_on = false
+}
+
+/// How many rows can go into the sheet of a walk before anyone looks whether that's enough. They can't take much more than the room for them.
+priv fn rows_left(f: Flow) -> u64 {
+    let longest = 8 * f.lookup.from.len()
+    for from in f.lookup.from { if from is .End(column) | .Marked { column, .. } { longest += f.lookup.nodes[column].longest } }
+    std.num.clamp(f.room.saturating_sub(f.bytes) / longest, 1, std.num.max(f.size.saturating_sub(f.sheet.rows), 1))
+}
+
+/// Makes room for a whole batch in an empty sheet.
+priv fn ready_sheet(mut f: Flow) { for i in 0..f.lookup.from.len() { if f.lookup.from[i] is .End(column) | .Marked { column, .. } { make_room_for(mut f.sheet.columns[i], f.lookup.nodes[column], f.size) } } }
+
+/// How many bytes the values of a series from this row on take.
+priv fn bytes_from(s: Series, row: u64) -> u64 {
+    let n = 8 * (s.len - row)
+    if s.kind is .Text { return n + s.bytes.len() - text_from(s, row) }
+    if s.kind is .Cells { for i in row..s.len { n += size_at(s, i) } }
+    n
+}
+
+/// Adds the places in `passed` to the rows of a walk, without records for them. Returns `.None` when that isn't possible, and otherwise
+/// whether the steps need more.
+priv fn add_known_rows(mut g: Graph, plan: Plan, mut work: Work, mut f: Flow, batch: Batch, passed: [u64]) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
+    if !batch.is_sweep || batch.has_records || !is_looked_up(plan, work, mut f.lookup) || !f.lookup.of_link.is_empty() { return .None }
+    let nodes: Vec<NodeRef> = []
+    for from in f.lookup.from {
+        nodes.clear()
+        let column = add_nodes_of(mut nodes, batch, from, passed)?
+        if !know_nodes(mut g, mut work, mut f.lookup.nodes[column], nodes, f.lookup.most, mut f.lookup.held)? {
+            stop_looking_up(mut work, mut f.lookup)
+            return .None
+        }
+    }
+    spend(mut work, visits_for(plan, batch) * passed.len)?
+    let is_plain = passed.all({ j => batch.ways[j] == 1 })
+    let places: Vec<u64> = []
+    let done: u64 = 0
+    // How many ways of the next place are done.
+    let ways: u64 = 0
+    while done < passed.len {
+        let most = rows_left(f)
+        let n = std.num.min(most, passed.len - done)
+        if !is_plain {
+            places.clear()
+            while places.len() < most && done < passed.len {
+                places.push(passed[done])
+                ways += 1
+                if ways == batch.ways[passed[done]] {
+                    ways = 0
+                    done += 1
+                }
+            }
+            n = places.len()
+        }
+        let some: [u64] = if is_plain { passed[done..done + n] } else { places.view_of() }
+        let before = f.bytes
+        if f.sheet.rows == 0 { ready_sheet(mut f) }
+        for i in 0..f.lookup.from.len() {
+            nodes.clear()
+            let column = add_nodes_of(mut nodes, batch, f.lookup.from[i], some)?
+            add_values_of(mut f.sheet.columns[i], f.lookup.nodes[column], g.sizes.page_bits, nodes)?
+            f.bytes += bytes_from(f.sheet.columns[i], f.sheet.rows)
+        }
+        if is_plain { done += n }
+        f.sheet.rows += n
+        busy(mut work, f.bytes - before)?
+        if has_batch(f) && !send_found(mut work, mut f)? { return .Some(false) }
+    }
+    .Some(true)
+}
+
+/// Adds the node that a column is about for each of these places, and returns which node column has its values.
+priv fn add_nodes_of(mut nodes: Vec<NodeRef>, batch: Batch, from: ValueFrom, places: [u64]) -> u64 fails { Error } {
+    match from {
+        .End(column) => {
+            for j in places { nodes.push(batch.nodes[j]) }
+            column
+        }
+        .Marked { mark, column } => {
+            for j in places { nodes.push(marked_node(batch, j, mark + 1)?) }
+            column
+        }
+        .LastLink(_) => 0
+    }
+}
+
+/// Whether the rows of a walk can come right from the lists that this hop follows.
+priv fn ends_with_lists(plan: Plan, i: u64, hop: Hop, batch: Batch) -> bool {
+    plan.output.shape is .Flow && batch.is_sweep && !plan.early && i + 2 == plan.stages.len() && hop.hops is .None && plan.after is .None && !plan.stages[i + 1].tests.any({ t => needs_record(t) || needs_links(t) })
+}
+
+/// The values of the links in the row that the walk is at.
+priv struct RowOfLinks {
+    /// Which row this is, as in [[ListScan.rows]], and whether all values are in there.
+    priv row: u64 = 0
+    priv is_direct: bool = false
+    priv values: Vec<Series> = []
+    priv held: u64 = 0
+}
+
+/// Follows the last links of the places that passed stage `i`, and gives a row to the steps for each of them. Returns false when those need
+/// no more, and `.None` when it can't do this.
+priv fn add_from_links(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, passed: [u64]) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
+    let f = w.answer.flow.pop() ?? return .Some(false)
+    if !is_looked_up(plan, w.work, mut f.lookup) {
+        w.answer.flow.push(move f)
+        return .None
+    }
+    if !know_marked(mut g, mut w.work, mut f.lookup, batch, passed)? {
+        w.answer.flow.push(move f)
+        return .None
+    }
+    let near = near_places(plan, batch, passed)
+    let last: view Stage = plan.stages[i + 1]
+    let costs = visits_for(plan, Batch { is_counted: last.looks })
+    let block = Block {}
+    let r = RowOfLinks {}
+    let goes_on = true
+    for back in [false, true] {
+        if hop.way is .Out && back || hop.way is .Back && !back { continue }
+        let lists = scan_lists(g, hop.kinds, back, true)
+        block.row = 0
+        r.row = 0
+        while goes_on && next_list(mut g, mut lists, near.nodes)? is .Some(found) {
+            read_found(mut g, mut w.work, hop, near.nodes, mut lists, found, true, mut block)?
+            let visits: u64 = 0
+            for part in block.parts {
+                let places = near.first[part.at + 1] - near.first[part.at]
+                visits += (part.to - part.from) * (places - 1 + if last.looks { places } else { 0 })
+            }
+            if !last.tests.is_empty() { test_others(g, mut w.work, last.tests, mut block)? }
+            for part in block.parts { visits += (part.to - part.from) * (near.first[part.at + 1] - near.first[part.at]) * costs }
+            if f.lookup.is_on && read_link_values(mut w.work, row_at(g, lists, found.place), lists.rows, f.lookup.of_link, mut r)? && know_ends(mut g, mut w.work, mut f.lookup, block.others)? {
+                spend(mut w.work, visits)?
+                goes_on = add_rows_of(mut w.work, mut f, batch, near, block, r, g.sizes.page_bits)?
+            } else {
+                if found.place != OWN { keep_row(mut g, mut lists)? }
+                let place = if found.place == OWN { OWN } else { lists.place }
+                if hop.named { for k in 0..block.numbers.len() { block.numbers.items.set(k, link_number(row_at(g, lists, place).bytes.view_of(), row_at(g, lists, place).list, row_at(g, lists, place).block, block.numbers[k])) } }
+                await_block(g, plan, mut w, i, hop, batch, near, block, back)?
+            }
+        }
+    }
+    free(mut w.work, block.held + block.copied + r.held)
+    w.answer.flow.push(move f)
+    .Some(goes_on)
+}
+
+/// Reads the values that columns need of all links in a row. Returns false when some of them are in records of their own.
+priv fn read_link_values(mut work: Work, row: HeldRow, number: u64, names: [str], mut r: RowOfLinks) -> bool fails { Error } {
+    if r.row == number { return r.is_direct }
+    r.row = number
+    r.values.clear()
+    r.is_direct = names.len == 0 || has_no_big(row)
+    if !r.is_direct { return false }
+    let bytes = row.bytes.view_of()
+    let long: Vec<u32> = []
+    let taken: u64 = 0
+    for name in names {
+        let strip: Option<u64> = if row.list.has_props { strip_called(bytes, row.block, name)? } else { .None }
+        r.values.push(if strip is .Some(place) { strip_values(bytes, row.block, place, mut long)? } else { null_series(row.list.links) })
+        taken += series_bytes(r.values[r.values.len() - 1])
+    }
+    hold_most(mut work, mut r.held, taken)?
+    r.is_direct = long.is_empty()
+    r.is_direct
+}
+
+/// Reads the pages of the nodes that some links lead to, when a column is about those. Returns false when they take too much memory.
+priv fn know_ends(mut g: Graph, mut work: Work, mut l: Lookup, others: [NodeRef]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    for from in l.from {
+        if from is .End(column) && !know_nodes(mut g, mut work, mut l.nodes[column], others, l.most, mut l.held)? {
+            stop_looking_up(mut work, mut l)
+            return false
+        }
+    }
+    true
+}
+
+/// The same for the nodes that the walk left a mark for before these places, and for those at the places.
+priv fn know_marked(mut g: Graph, mut work: Work, mut l: Lookup, batch: Batch, places: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let nodes: Vec<NodeRef> = []
+    for from in l.from {
+        let .Marked { mark, column } = from else { continue }
+        nodes.clear()
+        for j in places { nodes.push(node_before(batch, j, mark)?) }
+        if !know_nodes(mut g, mut work, mut l.nodes[column], nodes, l.most, mut l.held)? {
+            stop_looking_up(mut work, mut l)
+            return false
+        }
+    }
+    true
+}
+
+/// The node of a mark that a place has, or gets when the walk leaves it.
+@inline
+priv fn node_before(batch: Batch, place: u64, mark: u64) -> NodeRef fails { Error } { if mark < batch.width { marked_node(batch, place, mark + 1)? } else { batch.nodes[place] } }
+
+/// Adds a row for every link in a block and every way to it. Returns false when the steps need no more.
+priv fn add_rows_of(mut work: Work, mut f: Flow, batch: Batch, near: Near, block: Block, r: RowOfLinks, page_bits: u64) -> bool needs { Patience } fails { Error } {
+    let runs: Vec<Run> = []
+    let rows: u64 = 0
+    let most = rows_left(f)
+    for part in block.parts {
+        if part.from == part.to { continue }
+        for p in near.first[part.at]..near.first[part.at + 1] {
+            for _ in 0..near.ways[p] {
+                let from = part.from
+                while from < part.to {
+                    let to = std.num.min(part.to, from + most - rows)
+                    runs.push(Run { from, to, place: near.places[p], ways: 1 })
+                    rows += to - from
+                    from = to
+                    if rows < most { continue }
+                    add_runs(mut work, mut f, batch, block, r, runs, rows, page_bits)?
+                    if has_batch(f) && !send_found(mut work, mut f)? { return false }
+                    runs.clear()
+                    rows = 0
+                    most = rows_left(f)
+                }
+            }
+        }
+    }
+    if rows == 0 { return true }
+    add_runs(mut work, mut f, batch, block, r, runs, rows, page_bits)?
+    !has_batch(f) || send_found(mut work, mut f)?
+}
+
+/// Adds so many rows for these links, one column after the other. A run has some links of one place.
+priv fn add_runs(mut work: Work, mut f: Flow, batch: Batch, block: Block, r: RowOfLinks, runs: [Run], rows: u64, page_bits: u64) needs { Patience } fails { Error } {
+    let is_joined = true
+    for k in 1..runs.len { is_joined = is_joined && runs[k].from == runs[k - 1].to }
+    let all = [Run { from: runs[0].from, to: runs[runs.len - 1].to, place: 0, ways: 1 }]
+    let joined: [Run] = if is_joined { all } else { runs }
+    let before = f.bytes
+    if f.sheet.rows == 0 { ready_sheet(mut f) }
+    for i in 0..f.lookup.from.len() {
+        match f.lookup.from[i] {
+            .End(column) => for run in joined { add_values_of(mut f.sheet.columns[i], f.lookup.nodes[column], page_bits, block.others.view_of()[run.from..run.to])? }
+            .Marked { mark, column } => for run in runs { repeat_value_of(mut f.sheet.columns[i], f.lookup.nodes[column], page_bits, node_before(batch, run.place, mark)?, run.to - run.from)? }
+            .LastLink(at) => for run in joined { add_in_slots(mut f.sheet.columns[i], r.values[at], block.numbers.view_of()[run.from..run.to])? }
+        }
+        f.bytes += bytes_from(f.sheet.columns[i], f.sheet.rows)
+    }
+    f.sheet.rows += rows
+    busy(mut work, f.bytes - before)?
+}
+
+/// Adds the values that these slots have, which are in order.
+priv fn add_in_slots(mut s: Series, values: Series, slots: [u64]) fails { Error } {
+    let (first, last) = (slots[0], slots[slots.len - 1])
+    if last - first == slots.len - 1 { return append_part(mut s, values, first, last + 1)? }
+    for slot in slots { push_at(mut s, values, slot)? }
+}

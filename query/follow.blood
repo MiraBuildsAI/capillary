@@ -6,32 +6,37 @@ priv fn leave_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
     if i + 2 == plan.stages.len() && plan.shortcut is .Some(s) && s.at_links { return bundle_links(mut g, plan, s, mut w, i, hop, batch, passed)? }
     if w.waiting[i + 1].sums > 0 { return carry_along(mut g, plan, mut w, i, hop, batch, passed)? }
     let near = near_places(plan, batch, passed)
-    let is_new = leads_to_new(plan, i, hop)
-    let marks: Vec<Mark> = []
     let block = Block {}
     for back in [false, true] {
         if hop.way is .Out && back || hop.way is .Back && !back { continue }
         let lists = scan_lists(g, hop.kinds, back, batch.is_sweep)
         block.row = 0
         while next_block(mut g, mut w.work, hop, near.nodes, mut lists, mut block)? {
-            let again: u64 = 0
-            for part in block.parts {
-                if part.from == part.to { continue }
-                let others = block.others.view_of()[part.from..part.to]
-                for p in near.first[part.at]..near.first[part.at + 1] {
-                    let ways = near.ways[p]
-                    marks_after(plan, i, batch, near.places[p], mut marks)
-                    if hop.named {
-                        for k in part.from..part.to { let _ = await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(.Link(block_link(block, part, near.nodes, back, k))), block.others[k], ways, is_new)? }
-                    } else { await_all(mut w.waiting[i + 1], mut w.work, marks, others, ways, is_new, g.next_node)? }
-                }
-                again += others.len * (near.first[part.at + 1] - near.first[part.at] - 1)
-            }
-            // Following a link from several places is as much work as following several links.
-            if again > 0 { spend(mut w.work, again)? }
+            await_block(g, plan, mut w, i, hop, batch, near, block, back)?
         }
     }
     free(mut w.work, block.held + block.copied)
+}
+
+/// Lets the ends of all links in a block wait for the next stage, once for each place that they were followed from.
+priv fn await_block(g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, near: Near, block: Block, back: bool) needs { Patience } fails { Error } {
+    let is_new = leads_to_new(plan, i, hop)
+    let marks: Vec<Mark> = []
+    let again: u64 = 0
+    for part in block.parts {
+        if part.from == part.to { continue }
+        let others = block.others.view_of()[part.from..part.to]
+        for p in near.first[part.at]..near.first[part.at + 1] {
+            let ways = near.ways[p]
+            marks_after(plan, i, batch, near.places[p], mut marks)
+            if hop.named {
+                for k in part.from..part.to { let _ = await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(.Link(block_link(block, part, near.nodes, back, k))), block.others[k], ways, is_new)? }
+            } else { await_all(mut w.waiting[i + 1], mut w.work, marks, others, ways, is_new, g.next_node)? }
+        }
+        again += others.len * (near.first[part.at + 1] - near.first[part.at] - 1)
+    }
+    // Following a link from several places is as much work as following several links.
+    if again > 0 { spend(mut w.work, again)? }
 }
 
 /// Every place comes once, so what a name or one single list leads to is different for each of them.
@@ -49,6 +54,7 @@ priv fn marks_after(plan: Plan, i: u64, batch: Batch, j: u64, mut marks: Vec<Mar
 
 /// Follows the links of the places that passed stage `i`.
 priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if ends_with_lists(plan, i, hop, batch) && g.sizes.in_blocks && add_from_links(mut g, plan, mut w, i, hop, batch, passed)? is .Some(goes_on) { return goes_on }
     if !plan.early && g.sizes.in_blocks && hop.hops is .None {
         leave_together(mut g, plan, mut w, i, hop, batch, passed)?
         return true

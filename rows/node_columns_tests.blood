@@ -1,0 +1,165 @@
+/// Compares the values that come from strips with those from records, for properties of every kind in larger graphs than those of the
+/// other random tests. So the strips have every form that there is.
+namespace capillary
+
+/// What the values of a property look like.
+@derive(Copy)
+priv struct Habit { priv sort: u64, priv missing: u64, priv different: u64, priv low: i64 }
+
+priv fn random_habit(mut t: std.Tape) -> Habit {
+    Habit { sort: t.pick(12), missing: choose(mut t, [0u64, 0, 1, 8, 15]), different: choose(mut t, [1u64, 3, 200, 70_000]), low: choose(mut t, [0i64, -3, 1_000_000, -5_000_000_000]) }
+}
+
+/// The next value of a property, or `.None` when it's missing.
+priv fn next_value(mut t: std.Tape, h: Habit) -> Option<Value> {
+    if t.pick(16) < h.missing { return .None }
+    let n = t.pick(h.different).to_i64()
+    .Some(match h.sort {
+        0 | 1 => .Int(h.low + n)
+        2 => .Float((h.low + n).to_f64() * 0.5)
+        3 => .Bool(n % 2 == 1)
+        4 => .Date(day_of(DateTime { micros: n * DAY_MICROS }))
+        5 => .DateTime(DateTime { micros: h.low * 1_000_000 + n * 3_600_000_000 })
+        6 => .DateTime(DateTime { micros: h.low * 1000 + n })
+        7 => .Text("t$n")
+        8 => .Text(["", "é", "a", "ünd$n", ""][(n % 5).to_u64()].clone())
+        9 => .List([.Int(n), .Text("x")])
+        10 => .Text(if n % 9 == 0 { "long$n ".repeat(20 + (n % 80).to_u64()) } else { "$n" })
+        _ => match n % 5 { 0 => .Int(n), 1 => .Float(n.to_f64() + 0.5), 2 => .Text("m$n"), 3 => .Bool(true), _ => .List([]) }
+    })
+}
+
+/// A graph whose nodes and links have the properties `v` and `w`, some of them changed or gone again.
+priv fn fill_with_habits(mut t: std.Tape, mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let habits: Vec<Habit> = [random_habit(mut t) for _ in 0..4]
+    let n = 1 + t.pick(120)
+    for round in 0..2 {
+        let changes: Vec<Change> = []
+        for i in 0..n {
+            // The second time, only some of them change.
+            if round == 1 && t.pick(6) > 0 { continue }
+            let node = Node { id: "n$i", labels: if t.bool() { ["L"] } else { [] } }
+            if next_value(mut t, habits[0]) is .Some(value) { node.props.push(Prop { name: "v", value }) }
+            if next_value(mut t, habits[1]) is .Some(value) { node.props.push(Prop { name: "w", value }) }
+            changes.push(.Put(move node))
+        }
+        for _ in 0..t.pick(if round == 0 { 3 * n } else { 10 }) {
+            let l = Link { from: "n${t.pick(n)}", kind: if t.pick(4) == 0 { "j" } else { "k" }, to: "n${t.pick(1 + t.pick(n))}", number: t.pick(3) }
+            if next_value(mut t, habits[2]) is .Some(value) { l.props.push(Prop { name: "v", value }) }
+            if next_value(mut t, habits[3]) is .Some(value) { l.props.push(Prop { name: "w", value }) }
+            changes.push(.Connect(move l))
+        }
+        g.apply_all(changes)?
+    }
+    let gone: Vec<Change> = []
+    for i in 0..n { if t.pick(12) == 0 { gone.push(.Remove { id: "n$i" }) } }
+    g.apply_all(gone)?
+}
+
+/// Texts that need a value for each node or link. A walk alone can answer all of them.
+priv const VALUES_OF_ALL: [str; 12] = [
+    "MATCH (a) RETURN a.id, a.v, a.w"
+    "MATCH (a) WHERE a:L RETURN a.w, a.w AS again, a.none"
+    "MATCH (a)-[r:k]->(b) RETURN a.v, r.v, b.v, b.w"
+    "MATCH (a)<-[r]-(b) RETURN r.w, r.v, a.id"
+    "MATCH (a)-[r]-(b) RETURN a.w, r.none, b.id"
+    "MATCH (a)-[:k]->(b) RETURN b.v"
+    "MATCH (a)-[:k|j]->(b) RETURN a.v, b.v"
+    "MATCH (a)-[r:k]->(b:L) WHERE a:L RETURN a.id, r.w, b.id"
+    "MATCH (a)-[r {number: 1}]->(b) RETURN r.v, a.w"
+    "MATCH (a)-->()-[r]->(c) RETURN a.v, r.v, c.w"
+    "MATCH (a)-[q]->(b)-->(c) RETURN a.id, b.v, c.v"
+    "MATCH ()-[r]->() WHERE r.v IS NOT NULL RETURN r.v, r.w"
+]
+
+/// Every row of a table as a line, in an order that says nothing.
+priv fn table_lines(table: Table) -> Vec<str> {
+    sorted_lines([std.text.show(row) for row in table.rows])
+}
+
+/// The first text for which steps get other values than a walk alone, if there's one.
+priv fn other_values(mut t: std.Tape, mut rows: u64) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let sizes = if t.pick(3) == 0 { tiny_sizes(mut t) } else { Sizes { page_bits: choose(mut t, [3u64, 6, 10]), block_bytes: choose(mut t, [300u64, 8_192]), batch: choose(mut t, [7u64, 1024]) } }
+    // Without a store, the last changes are in a log, and with one they are where they belong.
+    let g = open_sized("/v", sizes)?
+    defer g.close_quiet()
+    fill_with_habits(mut t, mut g)?
+    for text in VALUES_OF_ALL {
+        let want = read_question(text)?.run(mut g)?
+        let options = if t.pick(4) == 0 { Options { max_bytes: 1_000 << t.pick(12) } } else { Options {} }
+        let got = try { read_question(text, .Steps)?.run(mut g, [], options)? } catch {
+            Error.TooManyBytes { .. } if options.max_bytes < 10_000_000 => continue
+            e => fail e
+        }
+        rows += got.rows.len()
+        let (a, b) = (table_lines(want), table_lines(got))
+        if a != b {
+            let at = a.find_index({ line => !b.contains(line) }) ?? 0
+            return .Some("$text\n${a.len()} rows, not ${b.len()}\n${a.get_cloned(at) ?? "-"}\n${b.get_cloned(at) ?? "-"}")
+        }
+    }
+    .None
+}
+
+test "values from strips are those of the records" {
+    let rows: u64 = 0
+    let proof = verify.check(name: "other_values", seed: 41, trials: 150, shrink_replays: 60) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let wrong = other_values(mut t, mut rows)?
+                if wrong is .Some(text) { dbg(text.clone()) }
+                wrong is .None
+            } catch {
+                TextError { kind, why, line, column, shown } => {
+                    dbg(TextError { kind, why, line, column, shown }.to_str())
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    assert dbg(rows) > 100_000
+}
+
+test "a link to a node that is gone is damage" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = open_sized("/v", Sizes {})?
+        defer g.close_quiet()
+        g.write("CREATE (:A {id: 'a', v: 1})-[:k]->(b:B {id: 'b', v: 2}), (:B {id: 'c', v: 3})")?
+        let text = "MATCH (a:A)-[:k]->(b) RETURN b.v + 1"
+        assert g.read(text)?.rows == [[.Int(3)]]
+        let b = find_node(mut g, "b")? ?? NodeRef { number: 1 }
+        set_bit(mut g.nodes.pages[0].gone, b.number.to_u64() - 1)
+        g.nodes.pages[0].lost = 1
+        let after: Option<Table> = try g.read(text)
+        assert after is .None
+    }
+}
+
+test "values that take too much memory come from records" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        // Nothing stays in memory, so a row with links is gone once a page of nodes was read.
+        let g = open_sized("/v", Sizes { page_bits: 3, memory: 0 })?
+        defer g.close_quiet()
+        let changes: Vec<Change> = [.Put(Node { id: "n$i", props: [Prop { name: "v", value: .Text("text $i ".repeat(12)) }] }) for i in 0..200]
+        for i in 0..150 { changes.push(.Connect(Link { from: "n${i % 40}", kind: "k", to: "n${i * 7 % 200}", number: 5 + i % 3, props: [Prop { name: "v", value: .Int(i.to_i64()) }] })) }
+        g.apply_all(changes)?
+        let text = "MATCH (a)-[r:k]->(b) RETURN a.id, r.v, b.v"
+        let want = table_lines(read_question(text)?.run(mut g)?)
+        let right: u64 = 0
+        let max: u64 = 2_000
+        while max < 400_000 {
+            let got: Option<Table> = try read_question(text, .Steps)?.run(mut g, [], Options { max_bytes: max })
+            if got is .Some(table) {
+                assert table_lines(table) == want
+                right += 1
+            }
+            max += max / 10
+        }
+        assert want.len() == 150 && right > 15
+    }
+}

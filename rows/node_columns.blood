@@ -1,0 +1,218 @@
+/// The values of a property for whole pages of nodes, for a walk that comes to a large part of all nodes, and to most of them many times.
+///
+/// A page is read when the walk comes to one of its nodes for the first time. From then on, a value there is one look at a list.
+namespace capillary
+
+priv struct NodeColumn {
+    /// The property, or `.None` for the ids.
+    priv name: Option<str>
+    /// The values in each page, with one for every number that was given out, and what is known about the page.
+    priv pages: Vec<Series> = []
+    priv states: Vec<PageState> = []
+    /// How many of the pages aren't [[PageState.Known]].
+    priv open: u64 = 0
+    /// What all pages have in common that are there, or `.Cells` when they are different. One with only nulls has the kind of the others.
+    priv kind: SeriesKind = .Nulls
+    priv has_nulls: bool = false
+    /// How many bytes the longest value takes besides its place.
+    priv longest: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum PageState {
+    Unknown
+    Known
+    /// Some of its numbers have no node.
+    Holey
+}
+
+/// Reads the pages of these nodes that aren't there yet. Returns false when they would take more than `most` bytes, or more than there
+/// are. `held` is what all columns take.
+priv fn know_nodes(mut g: Graph, mut work: Work, mut c: NodeColumn, nodes: [NodeRef], most: u64, mut held: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    for _ in c.states.len()..g.nodes.pages.len() {
+        c.states.push(.Unknown)
+        c.pages.push(Series {})
+        c.open += 1
+    }
+    if c.open == 0 { return true }
+    for node in nodes {
+        let page = node.number.to_u64().wrapping_sub(1) >> g.sizes.page_bits
+        if page < c.states.len() && c.states[page] == .Known { continue }
+        // A link that leads nowhere.
+        if !is_node(g, node) { fail damaged("node") }
+        if c.states[page] == .Holey { continue }
+        let room = std.num.min(most.saturating_sub(held), work.bytes_left)
+        let .Some(values) = page_values(mut g, mut work, c.name, page, room)? else { return false }
+        let bytes = series_bytes(values) + PIECE_ROOM
+        if bytes > room { return false }
+        hold(mut work, bytes)?
+        held += bytes
+        busy(mut work, bytes)?
+        if may_be_heavy(values) || values.kind is .Text { for i in 0..values.len { c.longest = std.num.max(c.longest, if values.kind is .Text { values.ends[i] - text_from(values, i) } else { size_at(values, i) }) } }
+        place_values(mut c, page, move values)
+        if g.nodes.pages[page].lost > 0 { c.states[page] = .Holey } else {
+            c.states[page] = .Known
+            c.open -= 1
+        }
+    }
+    true
+}
+
+/// Puts the values of a page into a column.
+priv fn place_values(mut c: NodeColumn, page: u64, move values: Series) {
+    if values.kind is .Nulls { if !(c.kind is .Nulls | .Cells) { let _ = take_kind(mut values, c.kind) } } else if c.kind is .Nulls {
+        c.kind = values.kind
+        if !(c.kind is .Cells) { for i in 0..c.pages.len() { if c.states[i] != .Unknown { let _ = take_kind(mut c.pages[i], c.kind) } } }
+    } else if values.kind != c.kind { c.kind = .Cells }
+    c.has_nulls = c.has_nulls || values.kind is .Nulls || !values.nulls.is_empty()
+    c.pages[page] = move values
+}
+
+/// The values of a property in a page, or `.None` when they take more than `most` bytes.
+priv fn page_values(mut g: Graph, mut work: Work, name: Option<str>, page: u64, most: u64) -> Option<Series> needs { std.sys.Fs, Patience } fails { Error } {
+    let given = given_out(g.sizes, page, g.next_node)
+    let cut = g.nodes.pages[page].cut.to_u64()
+    if cut == 0 { return .Some(null_series(given)) }
+    let part = page_size(g.sizes) / cut
+    if cut == 1 { return block_values(mut g, mut work, name, page, 0, given, most)? }
+    let out = Series {}
+    for at in 0..cut {
+        if at * part >= given { break }
+        let .Some(values) = block_values(mut g, mut work, name, page, at, std.num.min(part, given - at * part), most)? else { return .None }
+        if series_bytes(out) + series_bytes(values) > most { return .None }
+        append_part(mut out, values, 0, values.len)?
+    }
+    .Some(move out)
+}
+
+/// The same for the first `n` numbers of one block.
+priv fn block_values(mut g: Graph, mut work: Work, name: Option<str>, page: u64, at: u64, n: u64, most: u64) -> Option<Series> needs { std.sys.Fs, Patience } fails { Error } {
+    let first = (page << g.sizes.page_bits) + at * (page_size(g.sizes) / g.nodes.pages[page].cut.to_u64())
+    let from = first & (page_size(g.sizes) - 1)
+    // Nodes that have a record of their own, by their slots.
+    let own: Vec<u32> = []
+    let has_block = false
+    let p: view Page = g.nodes.pages[page]
+    for i in 0..n { if !is_gone(p, from + i) { if bit_in(p.changed, from + i) { own.push(i.to_u32()) } else { has_block = true } } }
+    if !has_block && own.is_empty() { return .Some(null_series(n)) }
+    let values = null_series(n)
+    if has_block {
+        let place = hold_block(mut g, page, at, true)?
+        values = held_values(g.nodes.memory.rows[place], g.nodes.pages[page], name, from, n, mut own)?
+    }
+    if own.is_empty() { return .Some(move values) }
+    own.sort()
+    with_records(mut g, mut work, name, first, move values, own, most)?
+}
+
+/// The values in a block that is in memory. Nodes that have theirs somewhere else go to `own`.
+priv fn held_values(row: HeldRow, p: Page, name: Option<str>, from: u64, n: u64, mut own: Vec<u32>) -> Series fails { Error } {
+    let bytes = row.bytes.view_of()
+    let b: view NodeBlock = row.block
+    let long: Vec<u32> = []
+    let strip: Option<u64> = if name is .Some(prop) { strip_called(bytes, b, prop)? } else { .Some(ID_STRIP) }
+    let values = if strip is .Some(place) { strip_values(bytes, b, place, mut long)? } else { null_series(b.slots) }
+    if b.slots > n { values = rows_between(values, 0, n) }
+    for _ in values.len..n { push_null(mut values) }
+    let has_odd = p.lost > 0 || p.changes > 0
+    for slot in long { if slot.to_u64() < n && !(has_odd && (is_gone(p, from + slot.to_u64()) || bit_in(p.changed, from + slot.to_u64()))) { own.push(slot) } }
+    let shapes: view Strip = b.strips[SHAPE_STRIP]
+    if shapes.low >= SHAPES && b.slots >= n { return values }
+    for slot in 0..n {
+        if has_odd && (is_gone(p, from + slot) || bit_in(p.changed, from + slot)) { continue }
+        let shape = shape_at(bytes, b, slot)
+        if shape == NO_NODE { fail damaged("node") }
+        if shape == BIG_NODE && name is .Some(_) { own.push(slot.to_u32()) }
+    }
+    values
+}
+
+/// Puts the values of the nodes in these slots into a series, from their records.
+priv fn with_records(mut g: Graph, mut work: Work, name: Option<str>, first: u64, move values: Series, own: [u32], most: u64) -> Option<Series> needs { std.sys.Fs, Patience } fails { Error } {
+    let needs = if name is .Some(prop) { Parts { names: [prop.clone()] } } else { Parts { id: true } }
+    let nodes: Vec<NodeRef> = [NodeRef { number: (first + 1).to_u32() + slot } for slot in own]
+    let out = Series {}
+    let next: u64 = 0
+    let done: u64 = 0
+    while done < nodes.len() {
+        let records = Records {}
+        let n = read_nodes(mut g, nodes.view_of()[done..], needs, read_ahead(work), true, mut records)?
+        let held = records.bytes.len()
+        hold(mut work, held)?
+        busy(mut work, held)?
+        for k in 0..n {
+            let slot = own[done + k].to_u64()
+            if slot > next { append_part(mut out, values, next, slot)? }
+            next = slot + 1
+            let read: u64 = 0
+            if name is .Some(prop) { push_stored(mut out, find_prop(node_props(record(records, k))?, prop, mut read)? ?? b"")? } else { push_text_bytes(mut out, node_id(record(records, k))?)? }
+        }
+        free(mut work, held)
+        done += n
+        if series_bytes(out) > most { return .None }
+    }
+    if next < values.len { append_part(mut out, values, next, values.len)? }
+    .Some(move out)
+}
+
+/// Gets an empty series ready for so many values of a column.
+priv fn make_room_for(mut s: Series, c: NodeColumn, n: u64) {
+    match c.kind {
+        .Nulls | .Cells => {}
+        .Text => s.ends.reserve(n)
+        _ => s.numbers.reserve(n)
+    }
+}
+
+/// Adds the value of each of these nodes, whose pages are all there.
+priv fn add_values_of(mut s: Series, c: NodeColumn, page_bits: u64, nodes: [NodeRef]) fails { Error } {
+    if c.kind is .Nulls {
+        for _ in nodes { push_null(mut s) }
+        return
+    }
+    let last = (1u64 << page_bits) - 1
+    if c.kind is .Cells || s.kind != c.kind && !take_kind(mut s, c.kind) {
+        for node in nodes {
+            let i = node.number.to_u64() - 1
+            push_at(mut s, c.pages[i >> page_bits], i & last)?
+        }
+        return
+    }
+    if c.has_nulls {
+        for k in 0..nodes.len {
+            let i = nodes[k].number.to_u64() - 1
+            if bit_at(c.pages[i >> page_bits].nulls, i & last) { mark_bit(mut s.nulls, s.len + k) }
+        }
+    }
+    if c.kind is .Text {
+        for node in nodes {
+            let i = node.number.to_u64() - 1
+            s.bytes.push_bytes(text_at(c.pages[i >> page_bits], i & last))
+            s.ends.push(s.bytes.len())
+        }
+    } else {
+        for node in nodes {
+            let i = node.number.to_u64() - 1
+            s.numbers.push(c.pages[i >> page_bits].numbers[i & last])
+        }
+    }
+    s.len += nodes.len
+}
+
+/// Adds the value of one node `n` times.
+priv fn repeat_value_of(mut s: Series, c: NodeColumn, page_bits: u64, node: NodeRef, n: u64) fails { Error } {
+    let i = node.number.to_u64() - 1
+    let slot = i & (1 << page_bits) - 1
+    let page: view Series = c.pages[i >> page_bits]
+    if is_null_at(page, slot) || page.kind is .Text | .Cells {
+        for _ in 0..n { push_at(mut s, page, slot)? }
+        return
+    }
+    let bits = page.numbers[slot]
+    if s.kind != page.kind && !take_kind(mut s, page.kind) {
+        for _ in 0..n { append_cell(mut s, number_cell(page.kind, bits), 0) }
+        return
+    }
+    for _ in 0..n { s.numbers.push(bits) }
+    s.len += n
+}

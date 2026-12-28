@@ -1,0 +1,114 @@
+/// Turns the strip of a property into a series, without a record for each node or link.
+namespace capillary
+
+/// The strip of a property in a block of nodes or a row of links, if anything there has one.
+priv fn strip_called(row: [u8], b: NodeBlock, name: str) -> Option<u64> fails { Error } {
+    for at in NAMED..b.strips.len() {
+        let inside = b.strips[at].name.from
+        if std.bytes.eq(read_sized(row, mut inside)?, name) { return .Some(at) }
+    }
+    .None
+}
+
+/// The values that all slots have in the strip at this place. A slot without one has null. So does one whose value is in a record of
+/// its own, and that slot goes to `long`.
+priv fn strip_values(row: [u8], b: NodeBlock, place: u64, mut long: Vec<u32>) -> Series fails { Error } {
+    let s: view Strip = b.strips[place]
+    match s.form {
+        NUMBERS => ranked_values(row, s, b.slots)?
+        CODES => coded_values(row, b, s, mut long)?
+        TEXTS => text_values(row, b, place, s)?
+        VALUES => {
+            let out = Series {}
+            for slot in 0..b.slots { add_or_note(mut out, value_at(row, s.at, s, slot)?, slot, mut long)? }
+            out
+        }
+        _ => few_values(row, b, s, mut long)?
+    }
+}
+
+/// Adds a stored value, or null when it's missing or long.
+priv fn add_or_note(mut s: Series, stored: [u8], slot: u64, mut long: Vec<u32>) fails { Error } {
+    if stored.len == 0 || stored[0] != LONG { return push_stored(mut s, stored)? }
+    long.push(slot.to_u32())
+    push_null(mut s)
+}
+
+priv fn few_values(row: [u8], b: NodeBlock, s: Strip, mut long: Vec<u32>) -> Series fails { Error } {
+    let out = Series {}
+    let width = slot_width(b.slots)
+    for i in 0..s.count {
+        let slot = packed_number(row, s.at, width, i)
+        if slot < out.len || slot >= b.slots { fail damaged("property") }
+        while out.len < slot { push_null(mut out) }
+        add_or_note(mut out, value_at(row, s.at + s.count * width, s, i)?, slot, mut long)?
+    }
+    while out.len < b.slots { push_null(mut out) }
+    out
+}
+
+/// Numbers, days and moments.
+@overflow(wrap)
+priv fn ranked_values(row: [u8], s: Strip, n: u64) -> Series fails { Error } {
+    let numbers = Vec.filled(n, 0u64)
+    let all = numbers.items.slice_mut(0, n)
+    unpack_numbers(mut all, row[s.at..], s.width)
+    let nulls: Vec<u64> = []
+    if s.gaps { for i in 0..n { if all[i] == 0 { mark_bit(mut nulls, i) } } }
+    // What a number stands for has its highest bit turned, as in [[rank_of]]. That's the same as adding it.
+    let low = s.low - gap_of(s) * s.step + (if s.tag == INT || s.tag == MOMENT { 1u64 << 63 } else { 0 })
+    if s.step == 1 { for x in mut all { x += low } } else { for x in mut all { x = low + x * s.step } }
+    let kind: SeriesKind = match s.tag {
+        INT => .Int
+        FLOAT => .Float
+        DATE => .Day
+        MOMENT => .Moment
+        _ => fail damaged("property")
+    }
+    if kind is .Float { for x in mut all { x = decimal_of(x).to_bits() } }
+    if kind is .Day | .Moment { for i in 0..n { if !bit_at(nulls, i) { check_time(kind, all[i])? } } }
+    number_series(kind, move numbers, move nulls)
+}
+
+/// Fails for what can't be a day or a moment.
+priv fn check_time(kind: SeriesKind, bits: u64) fails { Error } {
+    if kind is .Moment {
+        if !is_in_years(DateTime { micros: bits.to_i64() }) { fail damaged("value") }
+        return
+    }
+    if bits >> 9 > 9999 { fail damaged("date") }
+    try { check_date(day_from(bits))? } catch { _ => fail damaged("value") }
+}
+
+priv fn coded_values(row: [u8], b: NodeBlock, s: Strip, mut long: Vec<u32>) -> Series fails { Error } {
+    let list = Series {}
+    let far: Vec<u32> = []
+    // With gaps, 0 stands for a missing value.
+    if s.gaps { push_null(mut list) }
+    for i in s.first..s.first + s.count { add_or_note(mut list, row[b.listed[i].from..b.listed[i].to], list.len, mut far)? }
+    let codes = Vec.with_capacity<u32>(b.slots)
+    for slot in 0..b.slots {
+        let code = packed_number(row, s.at, s.width, slot)
+        if code >= list.len { fail damaged("property") }
+        codes.push(code.to_u32())
+    }
+    if !far.is_empty() { for slot in 0..b.slots { if far.contains(codes[slot]) { long.push(slot.to_u32()) } } }
+    gathered(list, 0, codes)
+}
+
+priv fn text_values(row: [u8], b: NodeBlock, place: u64, s: Strip) -> Series fails { Error } {
+    let out = Series { kind: .Text, len: b.slots, ends: Vec.with_capacity(b.slots) }
+    let end: u64 = 0
+    for slot in 0..b.slots {
+        let to = packed_number(row, s.at, s.width, slot)
+        if to < end || to > s.end - s.values { fail damaged("property") }
+        // Only the shape says whether an empty text is there.
+        if to == end && s.gaps && !has_strip(row, b, place, slot) { mark_bit(mut out.nulls, slot) }
+        out.ends.push(to)
+        end = to
+    }
+    let texts = row[s.values..s.values + end]
+    if !std.bytes.is_ascii(texts) { for slot in 0..b.slots { std.bytes.validate_utf8(texts[(if slot == 0 { 0 } else { out.ends[slot - 1] })..out.ends[slot]]) catch { _ => fail damaged("text") } } }
+    out.bytes.push_bytes(texts)
+    out
+}
