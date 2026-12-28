@@ -24,12 +24,11 @@ priv fn read_question(text: str, road: Road = .Best) -> ReadText fails { TextErr
         if is_change(clause.what) { fail wrong_at(c.tree.text, clause.at, "${shown_at(c.tree, clause.at)} changes the graph, and this can only read it. `Graph.write` can change it", .OtherCall) }
     }
     if road is .Best && clause_at(c, 0).what is .Match { .. } {
-        let walk: Option<AsQuery> = try { .Some(query_from(mut c)?) } catch {
-            TextError { kind: .Unsupported, .. } => .None
+        try { return query_from(mut c)? } catch {
+            // The steps start again with what was read.
+            TextError { kind: .Unsupported, .. } => c.each = .None
             other => fail other
         }
-        if move walk is .Some(found) { return ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, how: .Walk(found) } }
-        c.each = .None
         for thing in mut c.things { thing.used = false }
     }
     c.sets_apart = true
@@ -39,8 +38,8 @@ priv fn read_question(text: str, road: Road = .Best) -> ReadText fails { TextErr
     ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, road, how: .Rows(move course) }
 }
 
-/// The [[Query]] that says the same as a `MATCH` with a `RETURN`. Fails when there's none.
-priv fn query_from(mut c: Checker) -> AsQuery fails { TextError } {
+/// The [[Query]] that says the same as a `MATCH` with a `RETURN`. Fails when there's none, and then somebody else can still use `c`.
+priv fn query_from(mut c: Checker) -> ReadText fails { TextError } {
     let whole = c.tree.whole
     let .Match { optional: false, paths, filter } = clause_at(c, 0).what else { fail unsupported_clause(c, clause_at(c, 0)) }
     // Most texts that need steps say so here.
@@ -50,9 +49,14 @@ priv fn query_from(mut c: Checker) -> AsQuery fails { TextError } {
     let route = route_from(mut c, paths, filter)?
     let returned = returned_from(mut c, c.tree.gives[give], route.stops[route.stops.len() - 1].thing)?
     refuse_big(c)?
-    let walk = AsQuery { slots: c.tree.params.clone(), things: c.things.clone(), route, returned, ready: .None }
-    if walk.slots.is_empty() { walk.ready = .Some(question_for(c.tree.text, walk, [])?) }
-    walk
+    let walk = AsQuery { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, returned, ready: .None }
+    if walk.slots.is_empty() { walk.ready = try { .Some(question_for(c.tree.text, walk, [])?) } catch {
+        e => {
+            c.things = std.mem.take(mut walk.things)
+            fail e
+        }
+    } }
+    ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, how: .Walk(walk) }
 }
 
 priv fn clause_at(c: Checker, i: u64) -> Clause { c.tree.clauses[kid(c.tree, c.tree.whole, i)] }

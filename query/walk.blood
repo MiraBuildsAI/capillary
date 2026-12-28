@@ -32,13 +32,13 @@ priv struct Batch {
 
 priv struct Walk {
     /// The places in front of each stage.
-    priv waiting: Vec<Waiting>
+    priv waiting: Vec<Waiting> = []
     /// How many may wait there.
-    priv room: Vec<u64>
+    priv room: Vec<u64> = []
     /// Nodes from which one search goes several hops. Only when it doesn't matter which one found what. No stage
     /// adds to it before the search for the one before it has begun.
-    priv pool: Vec<NodeRef>
-    priv answer: Answer
+    priv pool: Vec<NodeRef> = []
+    priv answer: Answer = Answer {}
     priv work: Work
 }
 
@@ -61,29 +61,22 @@ priv fn answer_cells(mut g: Graph, q: Query, options: Options) -> Vec<Vec<Cell>>
     out
 }
 
-/// What a walk leaves behind.
-priv struct Walked { priv kept: Vec<Kept>, priv work: Work, priv flow: Vec<Flow> }
-
 priv fn walk(mut g: Graph, q: Query, shape: Shape, options: Options, is_table: bool = false) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
-    walk_on(mut g, q, shape, false, work_for(g, options), [], is_table)?.kept
+    let w = Walk { work: work_for(g, options) }
+    walk_on(mut g, q, shape, false, is_table, mut w)?
 }
 
-/// Goes through the graph with what `work` still allows. The rows of a [[Shape.Flow]] go to the steps in `flow`, and `stops` says that
-/// those may have enough soon.
-priv fn walk_on(mut g: Graph, q: Query, shape: Shape, stops: bool, move work: Work, move flow: Vec<Flow>, is_table: bool = true) -> Walked needs { std.sys.Fs, Patience } fails { Error } {
+/// Goes through the graph with a new walk, as far as its `work` allows. The rows of a [[Shape.Flow]] go to the steps in its answer, and
+/// `stops` says that those may have enough soon.
+priv fn walk_on(mut g: Graph, q: Query, shape: Shape, stops: bool, is_table: bool, mut w: Walk) -> Vec<Kept> needs { std.sys.Fs, Patience } fails { Error } {
     let plan = plan_for(g, q, shape)?
     plan.output.is_table = is_table
     plan.early = plan.early || stops
     know_names(mut g, mut plan)?
     if g.sizes.weighs { weigh_ends(g, mut plan) }
-    plan = choose_end(mut g, move plan, mut work)?
-    let answer = Answer { flow: move flow }
-    if plan.output.end <= plan.output.skip || add_from_index(mut g, mut plan, mut work, mut answer.groups)? {
-        let kept = finish(mut g, plan, mut work, move answer)?
-        return Walked { kept, work, flow: [] }
-    }
+    plan = choose_end(mut g, move plan, mut w.work)?
+    if plan.output.end <= plan.output.skip || add_from_index(mut g, mut plan, mut w.work, mut w.answer.groups)? { return finish(mut g, plan, mut w)? }
     note_parts(mut plan, g.sizes)
-    let w = Walk { waiting: [], room: [], pool: [], answer: move answer, work: move work }
     for _ in plan.stages {
         w.waiting.push(Waiting { width: width_at(plan, w.waiting.len()), sums: sums_at(plan, w.waiting.len()) })
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
@@ -92,11 +85,7 @@ priv fn walk_on(mut g: Graph, q: Query, shape: Shape, stops: bool, move work: Wo
     if !is_done && start(mut g, mut plan, mut w)? {
         for i in 1..plan.stages.len() { if !drain(mut g, plan, mut w, i)? { break } }
     }
-    answer = std.mem.replace(mut w.answer, Answer {})
-    let left = std.mem.take(mut answer.flow)
-    let kept = finish(mut g, plan, mut w.work, move answer)?
-    let Walk { work: rest, .. } = move w
-    Walked { kept, work: rest, flow: left }
+    finish(mut g, plan, mut w)?
 }
 
 /// How many marks a walk has left when it comes to stage `i`.
