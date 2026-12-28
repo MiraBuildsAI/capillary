@@ -340,4 +340,4 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 ## License
 
-[MITNC-1.0](LICENSE), by MiraBuildsAI. It gives everyone the freedoms of MIT, except Anthropic and its affiliates. Because it leaves someone out, it's "source available" and not open source by the official definition.
+[MIT](LICENSE), by MiraBuildsAI.
