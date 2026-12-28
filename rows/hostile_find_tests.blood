@@ -1,0 +1,104 @@
+/// Texts that go on with what a walk finds, where that's far more than fits in the memory or in the time.
+namespace capillary
+
+/// Everybody knows everybody, so the number of ways grows with every step. Each node has a long text too.
+priv fn tangle(n: u64) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = Graph.open("tangle")?
+    errdefer g.close_quiet()
+    let all: Vec<Change> = [.Put(Node { id: "n$i", labels: ["Person"], props: [prop("x", .Int(i.to_i64())), prop("long", .Text("$i ${"a".repeat(10_000)}"))] }) for i in 0..n]
+    for i in 0..n { for j in 0..n { if i != j { all.push(link("n$i", "knows", "n$j", [prop("since", .Int((2000 + (i + j) % 25).to_i64()))])) } } }
+    g.apply_all(all)?
+    g
+}
+
+test "steps after a walk stay inside the limits" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = tangle(60)?
+        defer g.close_quiet()
+        let wrong = ""
+        for (text, options, want) in [
+            ("MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) UNWIND [1] AS y RETURN count(*)", Options { max_visits: 100_000 }, "Error.TooManyVisits { max: 100000 }")
+            ("MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) RETURN a.x + f.x AS y, count(*)", Options { max_visits: 100_000 }, "Error.TooManyVisits { max: 100000 }")
+            ("MATCH (a)-->(b)-->(c)-->(d) WHERE a.x + d.x < 0 RETURN a.x", Options { max_visits: 100_000 }, "Error.TooManyVisits { max: 100000 }")
+            ("MATCH (a)-->(b) RETURN collect(a.long)", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
+            ("MATCH (a)-->(b) RETURN DISTINCT a.long + b.x", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
+            ("MATCH (a)-->(b) RETURN a.long + b.x AS s ORDER BY s", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
+            ("MATCH (a)-->(b) UNWIND [1, 2] AS y RETURN a.long, y", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
+            // What isn't needed anymore doesn't count.
+            ("MATCH (a)-->(b) RETURN sum(size(a.long + b.x))", Options { max_bytes: 3_000_000 }, "35416520")
+            ("MATCH (a)-->(b) WHERE a.x > b.x WITH a.x - b.x AS y RETURN max(y), count(*)", Options { max_bytes: 3_000_000 }, "59, 1770")
+            ("MATCH (a)-->(b)-->(c) WITH a.x + c.x AS y WHERE y > 100 RETURN count(y)", Options { max_bytes: 3_000_000 }, "9927")
+            // With enough rows, the walk stops. All ways would be 12 million.
+            ("MATCH (a)-->(b)-->(c)-->(d) RETURN a.x - a.x AS y LIMIT 3", Options { max_visits: 1000 }, "0 | 0 | 0")
+            ("MATCH (a)-->(b)-->(c)-->(d) WITH a.x - a.x AS y WHERE y = 0 RETURN y LIMIT 1", Options { max_visits: 1000 }, "0")
+            ("MATCH (a)-->(b)-->(c)-->(d) UNWIND [1, 2] AS y WITH y LIMIT 3 RETURN sum(y)", Options { max_visits: 1000 }, "4")
+            ("MATCH (a)-->(b)-->(c)-->(d) RETURN a.x / 0 AS y LIMIT 0", Options { max_visits: 1000 }, "")
+            ("MATCH (a)-->(b)-->(c)-->(d) RETURN a.x / 0 AS y", Options { max_visits: 1_000_000 }, "1:40 a whole number can't be divided by zero")
+        ] {
+            let got = said(mut g, text, [], options)
+            if got != want { wrong.push("$text\n    gives ${got[0..got.floor_char_boundary(200)]}\n    not   $want\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+test "steps after a walk look at the clock" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let g = tangle(60)?
+        defer g.close_quiet()
+        for text in [
+            "MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) UNWIND [1] AS y RETURN count(*)"
+            "MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) RETURN a.x + f.x AS y, count(*)"
+            "MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) WHERE a.x + f.x < 0 RETURN a.x"
+            "MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) WITH a.x AS y WHERE y < 0 RETURN y LIMIT 1"
+            "MATCH (a)-->(b)-->(c)-->(d) RETURN max(size(a.long + d.x))"
+            "MATCH (a)-->(b)-->(c)-->(d) WHERE a.long CONTAINS 'b' + d.x RETURN a.x"
+            "MATCH (a) UNWIND range(1, 1000000000000) AS y RETURN sum(a.x + y)"
+            "MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) RETURN a.x + 1 AS x UNION RETURN 1 AS x"
+        ] {
+            let start = std.sys.Clock.now()
+            let failed: Option<Table> = try { .Some(g.read_within(text, std.time.millis(20))?) } catch {
+                Error.OutOfTime { .. } => .None
+                e => fail e
+            }
+            let millis = (std.sys.Clock.now() - start) / 1_000_000
+            if millis > 200 || failed is .Some(_) { dbg("$text took $millis ms") }
+            assert failed is .None && millis < 2000
+        }
+    }
+}
+
+test "steps after a walk notice a damaged record" {
+    let texts = [
+        "MATCH (p) WHERE p.age > 30 RETURN p.name + '!' AS x ORDER BY x", "MATCH (p)-[r:knows]->(q) WHERE p.age > q.age RETURN p.name, r.since + 1, q.name ORDER BY q.name", "MATCH (p)-[r]->(q) RETURN size(p.tags) AS n, type(r) AS t, count(*) + 0 AS k ORDER BY n, t"
+        "MATCH (p:Person) WITH p.city AS city, collect(p.name) AS names RETURN city, names ORDER BY city", "MATCH (p)-[r*1..2]->(q) RETURN toUpper(p.name) AS x, q.id AS y ORDER BY x, y", "MATCH (p) RETURN labels(p) AS l, id(p) AS i, p.city AS c ORDER BY i"
+    ]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        // Without any memory, each record is read again.
+        let g = village(Sizes { memory: 0 })?
+        defer g.close_quiet()
+        let want = [said(mut g, text) for text in texts]
+        let (right, noticed, others) = (0u64, 0u64, 0u64)
+        let seed: u64 = 5
+        for r in every_record(g)? {
+            for how in 0..6u64 {
+                let bytes: Vec<u8> = r.value.clone()
+                if how < 2 { bytes.truncate(if how == 0 { bytes.len().saturating_sub(1) } else { bytes.len() / 2 }) } else if !bytes.is_empty() { bytes.items.set(strip_pick(mut seed, bytes.len()), strip_pick(mut seed, 256).to_u8()) }
+                g.db[0].put(r.key, bytes)?
+                for i in 0..texts.len {
+                    let got = said(mut g, texts[i])
+                    if got == want[i] { right += 1 } else if got.starts_with("Error.Damaged") { noticed += 1 } else {
+                        // A record that is too short can't be right. One with another byte can be.
+                        if how < 2 { dbg("${std.text.show(r.key)}: ${texts[i]}: $got") }
+                        assert how >= 2
+                        others += 1
+                    }
+                }
+            }
+            g.db[0].put(r.key, r.value)?
+        }
+        dbg("$right $noticed $others")
+        assert right > 350 && noticed > 35
+        for i in 0..texts.len { assert said(mut g, texts[i]) == want[i] }
+    }
+}

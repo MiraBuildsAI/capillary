@@ -71,9 +71,24 @@ priv fn check_road(mut g: Graph, q: Query, want: Table, text: str, tail: str, pa
     .None
 }
 
-/// How many texts a [[Query]] could say.
+/// What is wrong with an answer that has to stay inside a limit, if anything. It's the right one, or an error that says so.
+priv fn check_limit(mut t: std.Tape, mut g: Graph, q: Query, want: Table, text: str, params: Vec<Param>, mut taken: Taken) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    let road = choose(mut t, [Road.Best, .Steps, .ParamsApart, .Bare])
+    let options = if t.bool() { Options { max_visits: 1 + t.pick(1 << t.pick(9)) } } else { Options { max_bytes: 1 + t.pick(1 << (4 + t.pick(14))) } }
+    let got = try { read_question(text, road)?.run(mut g, params, options)? } catch {
+        Error.TooManyVisits { .. } | Error.TooManyBytes { .. } => {
+            taken.stopped += 1
+            return .None
+        }
+        e => fail e
+    }
+    taken.inside += 1
+    if agree(q, got.rows, want.rows) { .None } else { .Some("$road with ${std.text.show(options)}: ${std.text.show(got.rows)}") }
+}
+
+/// How many texts a [[Query]] could say and how many it couldn't, how many rows they gave, and what limits did.
 @derive(Copy)
-priv struct Taken { priv walks: u64 = 0, priv others: u64 = 0, priv rows: u64 = 0 }
+priv struct Taken { priv walks: u64 = 0, priv others: u64 = 0, priv rows: u64 = 0, priv stopped: u64 = 0, priv inside: u64 = 0 }
 
 priv fn random_roads(mut t: std.Tape, mut taken: Taken) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
     let p = draw_palette(mut t)
@@ -97,6 +112,7 @@ priv fn random_roads(mut t: std.Tape, mut taken: Taken) -> Option<str> needs { s
         for road in [Road.Best, .Steps, .ParamsApart, .Bare] {
             if check_road(mut g, q, want, text, tail, page, pen.params, road)? is .Some(wrong) { return .Some("$text$tail\n${std.text.show(pen.params)}\n$wrong\n${std.text.show(o.m)}") }
         }
+        for _ in 0..3 { if check_limit(mut t, mut g, q, want, text, pen.params, mut taken)? is .Some(wrong) { return .Some("$text\n${std.text.show(pen.params)}\n$wrong\n${std.text.show(o.m)}") } }
         taken.rows += want.rows.len()
     }
     .None
@@ -123,5 +139,6 @@ test "every road gives the same" {
         }
     }
     proof.assert_ok()
-    let _ = dbg("${taken.walks} by a walk, ${taken.others} not, ${taken.rows} rows")
+    let _ = dbg("${taken.walks} by a walk, ${taken.others} not, ${taken.rows} rows, ${taken.stopped} stopped by a limit, ${taken.inside} not")
+    assert taken.walks > 1000 && taken.others > 20 && taken.rows > 1500 && taken.stopped > 500 && taken.inside > 500
 }
