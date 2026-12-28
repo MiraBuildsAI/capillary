@@ -30,6 +30,16 @@ test "functions add up rows, for all of them or for each group" {
             ("UNWIND [1, 2] AS a UNWIND [1, 1, 2] AS b RETURN a, count(DISTINCT b), collect(DISTINCT b * a)", "1, 2, [1, 2] | 2, 2, [2, 4]")
             ("UNWIND range(1, 4) AS x RETURN percentileCont(x, 0.5), percentileDisc(x, 0.5), percentileDisc(x, 0), percentileCont(x, 1), percentileCont(x, 0.1)", "2.5, 2, 1, 4.0, 1.3")
             ("UNWIND [2, 4, 4, 4, 5, 5, 7, 9] AS x RETURN stDevP(x)", "2.0"), ("UNWIND [1, 3] AS x RETURN stDev(x) * stDev(x)", "2.0000000000000004"), ("UNWIND [1] AS x RETURN stDev(x), stDevP(x)", "0.0, 0.0")
+            // Texts of the same length that start and end alike, and numbers that are small, large, or the same as a decimal one.
+            ("UNWIND ['aaaaaaaa1bbbbbbbb', 'aaaaaaaa2bbbbbbbb', '', 'a', 'aaaaaaaa1bbbbbbbb', '', 'ab', 'a'] AS x RETURN size(x) AS n, x = 'aaaaaaaa2bbbbbbbb' AS y, count(*)", "17, false, 2 | 17, true, 1 | 0, false, 2 | 1, false, 2 | 2, false, 1")
+            ("UNWIND ['aaaaaaaa1bbbbbbbb', 'aaaaaaaa2bbbbbbbb', '', 'a', 'aaaaaaaa1bbbbbbbb', '', 'ab', 'a'] AS x WITH x, count(*) AS n RETURN collect(n)", "[2, 1, 2, 2, 1]")
+            ("UNWIND [-1024, 4095, -1, 4095, -1024, 0] AS x WITH x, count(*) AS n RETURN collect([x, n])", "[[-1024, 2], [4095, 2], [-1, 1], [0, 1]]")
+            ("UNWIND [-1025, 4096, -1, 4096, -1025, 0] AS x WITH x, count(*) AS n RETURN collect([x, n])", "[[-1025, 2], [4096, 2], [-1, 1], [0, 1]]")
+            ("UNWIND ['', null, 'a', '', null, null] AS x WITH x, count(*) AS n RETURN collect([x, n])", "[['', 2], [null, 3], ['a', 1]]")
+            ("UNWIND [[1, 2], [2.0, 3], [1]] AS l UNWIND l AS x WITH x, count(*) AS n RETURN collect([x, n])", "[[1, 2], [2, 2], [3, 1]]")
+            // Of two that are equal, the first one stays, and what isn't finite wins over everything else.
+            ("UNWIND [0.0, -0.0] AS x RETURN toString(min(x)), toString(max(x))", "'0.0', '0.0'"), ("UNWIND [0.0 / 0, -(0.0 / 0), sqrt(-1)] AS x RETURN count(DISTINCT x)", "1"), ("UNWIND [1, 1.0, 1] AS x RETURN toString(min(x)), toString(max(x))", "'1', '1'")
+            ("UNWIND [1.0 / 0, 1, 1e308] AS x RETURN sum(x), avg(x)", "Infinity, Infinity"), ("UNWIND [1.0 / 0, 1, -1.0 / 0] AS x RETURN sum(x), avg(x)", "NaN, NaN")
             // Around such a function there can be more.
             ("UNWIND range(1, 4) AS x RETURN x % 2 AS r, 10 * sum(x) + r AS y", "1:58 nothing here is called \"r\"")
             ("UNWIND range(1, 4) AS x WITH x % 2 AS r, x RETURN r, 10 * sum(x) + r AS y, size(collect(x)) AS n", "1, 41, 2 | 0, 60, 2")
@@ -73,6 +83,11 @@ test "rows are sorted by anything" {
         let g = town()?
         defer g.close_quiet()
         assert all_ask(mut g, [
+            // Texts that start alike, and many more rows than the first ones that are needed.
+            ("UNWIND ['abcdefghz', 'abcdefgha', 'abcdefgh', 'abcdefghb'] AS x RETURN right(x, 1) ORDER BY x", "'h' | 'a' | 'b' | 'z'")
+            ("UNWIND range(1, 9000) AS x WITH x * 7919 % 9001 AS y RETURN y ORDER BY y DESC LIMIT 3", "9000 | 8999 | 8998"), ("UNWIND range(1, 9000) AS x WITH x * 7919 % 9001 AS y RETURN y ORDER BY y LIMIT 3", "1 | 2 | 3")
+            ("UNWIND range(1, 9000) AS x WITH x * 7919 % 9001 AS y RETURN y % 10 AS a, y ORDER BY a DESC, y LIMIT 3", "9, 9 | 9, 19 | 9, 29"), ("UNWIND range(1, 9000) AS x WITH x * 7919 % 9001 AS y RETURN y % 10 AS a, y ORDER BY a, y DESC LIMIT 3", "0, 9000 | 0, 8990 | 0, 8980")
+            ("UNWIND [{i: 1, x: 0.0}, {i: 2, x: -0.0}, {i: 3, x: 0.0}, {i: 4, x: -1.0}] AS r RETURN r.i ORDER BY r.x", "4 | 1 | 2 | 3")
             ("UNWIND [3, 1, 2] AS x RETURN x ORDER BY x", "1 | 2 | 3"), ("UNWIND [3, 1, 2] AS x RETURN x ORDER BY x DESC", "3 | 2 | 1"), ("UNWIND [3, null, 2] AS x RETURN x ORDER BY x", "2 | 3 | null"), ("UNWIND [3, null, 2] AS x RETURN x ORDER BY x DESC", "null | 3 | 2")
             ("UNWIND ['b', 'a', '', 'ab'] AS x RETURN x ORDER BY x", "'' | 'a' | 'ab' | 'b'"), ("UNWIND [true, false, null] AS x RETURN x ORDER BY x", "false | true | null"), ("UNWIND [0.5, -1.5, 0.0 / 0, 1 / 0.0, -1 / 0.0] AS x RETURN x ORDER BY x", "-Infinity | -1.5 | 0.5 | Infinity | NaN")
             ("UNWIND [1, 'a', null, 1.5, true, [1], {a: 1}, 0.0 / 0, date('2020-01-01')] AS x RETURN x ORDER BY x", "{a: 1} | [1] | date('2020-01-01') | 'a' | true | 1 | 1.5 | NaN | null")
