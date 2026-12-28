@@ -585,7 +585,8 @@ For texts that come from other people:
 
 - `read` can't change anything, and parameters can't change a text.
 - A text can have up to 100,000 bytes, 20 brackets inside each other, 1,000 nodes and links, 1,000 parameters, and 1,000 labels, kinds or properties in one place. A question can have 100 steps, and 1,000 conditions and columns, where each value in a list after `IN` counts as one. All values together can take 64 MB, and a parameter that is used twice counts twice.
-- Nothing else is limited unless you say so. Set all three of these limits: how much a question may look at, how much memory it may use, and how long it may take.
+- Lists and maps can be inside each other up to 100 deep, in a text, in a parameter and in an answer.
+- A question or a change can use 1 GB of memory, unless you say otherwise. Nothing else is limited then. Set all three of these limits: how much a question may look at, how much memory it may use, and how long it may take.
 
 ```blood
 let limits = capillary.Options { max_visits: 100_000, max_bytes: 64_000_000 }
