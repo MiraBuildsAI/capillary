@@ -1,0 +1,54 @@
+/// Finds the groups of rows without a hash, when a single column says which one it is and its value came by before.
+namespace capillary
+
+/// How many whole numbers count as small, and how many of those are below zero.
+priv const SMALL_NUMBERS: u64 = 5120
+priv const BELOW_ZERO: u64 = 1024
+
+/// The place of a small number among all of them. For any other number it's too high.
+@inline(always)
+@overflow(wrap)
+priv fn small_place(bits: u64) -> u64 { bits + BELOW_ZERO }
+
+/// Whether all of these rows have a small whole number.
+priv fn has_small(s: Series, from: u64, to: u64) -> bool {
+    if !(s.kind is .Int) || !s.nulls.is_empty() { return false }
+    let highest: u64 = 0
+    for bits in s.numbers.view_of()[from..to] { highest = std.num.max(highest, small_place(bits)) }
+    highest < SMALL_NUMBERS
+}
+
+/// Small numbers have a table with the group of each, plus 1.
+priv fn find_small_groups(mut d: Desk, mut s: Station, c: Course, keys: [u64], sums: Kids, columns: [Series], from: u64, mut groups: Vec<u32>) fails { Error } {
+    if s.set.small.is_empty() { s.set.small = Vec.filled(SMALL_NUMBERS, 0u32) }
+    let numbers = columns[keys[0]].numbers.view_of()[from..from + groups.len()]
+    for i in 0..numbers.len {
+        let place = small_place(numbers[i])
+        let known: u32 = s.set.small[place]
+        if known == 0 {
+            known = group_of(mut d, mut s, c, keys, sums, columns, from + i, hash_on(d.salt, 0, numbers[i]))? + 1
+            s.set.small.items.set(place, known)
+        }
+        groups.items.set(i, known - 1)
+    }
+}
+
+/// Texts have a table too, by their marks. A short one has a mark of its own, and longer ones are compared. When two of them want the same
+/// place there, the last one gets it.
+priv fn find_text_groups(mut d: Desk, mut s: Station, c: Course, keys: [u64], sums: Kids, columns: [Series], from: u64, mut groups: Vec<u32>) fails { Error } {
+    let texts: view Series = columns[keys[0]]
+    let bytes = texts.bytes.view_of()
+    for i in 0..groups.len() {
+        if s.kept * 4 >= s.set.texts.len() && s.set.texts.len() < MOST_TEXTS { s.set.texts = more_texts(s.set.texts) }
+        let mark = text_mark(bytes, Span { from: text_from(texts, from + i), to: texts.ends[from + i] })
+        let place = mark_place(mark, s.set.texts.len())
+        let known = s.set.texts[place]
+        if known.mark == mark && (mark < LONG_MARK || is_same_at(s.set.keys[0], known.group.to_u64(), texts, from + i)) {
+            groups.items.set(i, known.group)
+            continue
+        }
+        let group = group_of(mut d, mut s, c, keys, sums, columns, from + i, hash_on(d.salt, 0, d.salt.texts.hash13(bytes[text_from(texts, from + i)..texts.ends[from + i]])))?
+        s.set.texts.items.set(place, KnownText { mark, group })
+        groups.items.set(i, group)
+    }
+}
