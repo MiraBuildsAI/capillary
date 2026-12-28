@@ -17,9 +17,8 @@ priv fn convert(mut d: Desk, mut out: Series, call: Call, a: Peek, f: Frame, p: 
         (.ToInteger, .Bool(yes)) => push_int(mut out, if yes { 1 } else { 0 })
         (.ToInteger, .Float(x)) => push_int(mut out, whole_from(call, x)?)
         (.ToInteger, .Text(text)) => {
-            let written = whole_text(text)
-            let whole: Option<i64> = try std.num.parse_i64(if written.starts_with("+") { "${written[1..]}" } else { written })
-            if whole is .Some(n) { push_int(mut out, n) } else if number_said(written) is .Some(x) && x.is_finite() { push_int(mut out, whole_from(call, x)?) } else { push_null(mut out) }
+            let written = whole_text(std.bytes.trim_ascii(text))
+            if whole_said(written) is .Some(n) { push_int(mut out, n) } else if number_said(written) is .Some(x) && x.is_finite() { push_int(mut out, whole_from(call, x)?) } else { push_null(mut out) }
         }
         (.ToFloat, .Int(n)) => push_float(mut out, n.to_f64())
         (.ToFloat, .Text(text)) => if number_said(whole_text(std.bytes.trim_ascii(text))) is .Some(x) { push_float(mut out, x) } else { push_null(mut out) }
@@ -52,8 +51,27 @@ priv fn whole_from(call: Call, x: f64) -> i64 fails { TextError } {
     x.trunc().to_i64()
 }
 
+/// The whole number that a text says, if it says one that fits. It can be written like in Cypher, so `1_000` and `0x1F` are fine too.
+priv fn whole_said(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let sign: u64 = if b.len > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    let digits = text[sign..].clone()
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { return .None }
+    let base = base_at(digits, 0)
+    let end: Option<u64> = if base == 10 { .Some(digits_end(digits, 0)) } else { try other_digits_end(digits, 0, base) }
+    if end != .Some(digits.len()) { return .None }
+    whole_number(digits, sign == 1 && b[0] == '-')
+}
+
 /// The number that a text says, if it says one.
-priv fn number_said(text: str) -> Option<f64> {
+priv fn number_said(given: str) -> Option<f64> {
+    if given.contains("_") {
+        // Between two digits it means nothing, and it can't be anywhere else.
+        let b: [u8] = given
+        for i in 0..b.len { if b[i] == '_' && !(i > 0 && std.text.is_ascii_digit(b[i - 1]) && i + 1 < b.len && std.text.is_ascii_digit(b[i + 1])) { return .None } }
+        return number_said(given.replace("_", ""))
+    }
+    let text: view str = given
     let digits: [u8] = text
     if digits.len == 0 { return .None }
     let sign: u64 = if digits[0] == '-' || digits[0] == '+' { 1 } else { 0 }
