@@ -314,7 +314,7 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `backup_tests.blood` changes a graph and its backups by turns and compares each with its own copy. It also lets every single step of a backup fail, and cuts the power there.
 
-`repair_tests.blood` damages the files of random graphs and repairs them. Whatever is in the new graph has to be from the old one, and the report has to name everything that isn't as it was. `repair_history_tests.blood` does the same with graphs of which older versions are left, and `repair_sweep_tests.blood` damages each record and each block in turn. `repair_exact_tests.blood` has small graphs that lost a few records, and says exactly what has to come out. `repair_disk_tests.blood` lets every step of a repair fail and cuts the power there, and `repair_rules_tests.blood` tries records that don't fit together or can't be true.
+`repair_tests.blood` damages the files of random graphs and repairs them. Whatever is in the new graph has to be from the old one, and the report has to name everything that isn't as it was. `repair/history_tests.blood` does the same with graphs of which older versions are left, and `repair/sweep_tests.blood` damages each record and each block in turn. `repair/exact_tests.blood` has small graphs that lost a few records, and says exactly what has to come out. `repair/disk_tests.blood` lets every step of a repair fail and cuts the power there, and `repair/rules_tests.blood` tries records that don't fit together or can't be true.
 
 `storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that only `Graph.check` notices.
 
