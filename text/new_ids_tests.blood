@@ -1,0 +1,113 @@
+/// Nodes that a text makes without an id.
+namespace capillary
+
+/// What a text changed, with the made-up ids as the words from `names`, in the order in which they come.
+priv fn changed_said(mut g: Graph, text: str, names: [str]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let changes = try { g.write(text)? } catch {
+        TextError { why, line, column, .. } => return "$line:$column $why"
+        e => return std.text.show(e)
+    }
+    let out = changes_text(changes)
+    let i: u64 = 0
+    for change in changes {
+        let .Put(n) = change else { continue }
+        if n.id.len() != 20 { continue }
+        out = out.replace(n.id, names[i])
+        i += 1
+    }
+    out.trim().clone()
+}
+
+/// The ids of all nodes with this label.
+priv fn ids_with(mut g: Graph, label: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { g.ask(Query.all(label))? }
+
+test "a node without an id gets a new one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = village()?
+        defer g.close_quiet()
+        let all: Vec<(str, Vec<str>, str)> = [
+            ("CREATE (:Note {about: 'tea'})", ["x"], "put (x:Note {about: tea})")
+            ("CREATE ()", ["x"], "put (x:)")
+            ("CREATE (a:Note)-[:next]->(b:Note), (b)-[:next {n: 1}]->(a) SET a.n = 1, b:Last", ["x", "y"], "put (x:Note {n: 1})\nput (y:Note:Last)\nconnect (x)-[:next]->(y)\nconnect (y)-[:next {n: 1}]->(x)")
+            // Each row makes its own.
+            ("MATCH (p:Person)-[:knows]->(q {id: 'b'}) CREATE (p)-[:sent]->(m:Mail {n: 1})-[:to]->(q) SET m.n = 2", ["x", "y"], "put (x:Mail {n: 2})\nput (y:Mail {n: 2})\nconnect (a)-[:sent]->(x)\nconnect (x)-[:to]->(b)\nconnect (c)-[:sent]->(y)\nconnect (y)-[:to]->(b)")
+            // Two ways lead from the first to the last one, but only the ends have names.
+            ("MATCH ({id: 'a'})-->()-->(e:Firm) CREATE (m:Way) MERGE (m)-[:ends]->(e) SET m.n = 1", ["x"], "put (x:Way {n: 1})\nconnect (x)-[:ends]->(e)")
+            ("CREATE (a:Gone {n: 1}) DELETE a", [], "nothing")
+            ("MATCH (p:Nobody) CREATE (:Note)", [], "nothing")
+            ("CREATE (a:Note) MERGE (a)-[:about]->(b:Person {id: 'a'}) ON MATCH SET a.n = 1 ON CREATE SET a.n = 2", [], "1:37 there's already a node with the id \"a\", but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first")
+        ]
+        for (text, names, want) in all { assert "$text\n${changed_said(mut g, text, names)}" == "$text\n$want" }
+        // Nothing of a text that failed is there.
+        assert changed_said(mut g, "CREATE (a:Way) CREATE (a)-[:about]->(:Way {id: 'n'}) DELETE a", []).contains("still has links")
+        assert ids_with(mut g, "Way")?.len() == 1 && ids_with(mut g, "Gone")?.is_empty()
+    }
+}
+
+test "a new id is later than all before, and 20 letters long" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = Graph.open("ids")?
+        defer g.close_quiet()
+        let last = ""
+        // The clock stands still and goes back too.
+        for millis in [0u64, 0, 1, 1_766_000_000_000, 1_766_000_000_000, 1_766_000_000_000, 1_765_000_000_000, 0, 1_766_000_000_001, 1_766_100_000_000, 218_340_105_584_895] {
+            let id = new_id(mut g, millis)
+            assert id.len() == 20 && id > last
+            for c in id.chars() { assert ID_DIGITS.contains(std.text.from_scalar(c)) }
+            last = id
+        }
+        assert last[..8] == "zzzzzzzz"
+        // When all digits are used up, the time goes on.
+        for (before, after) in [(NewId { millis: 5, high: 0, low: SIX_DIGITS - 1 }, "00000005000001000000"), (NewId { millis: 5, high: SIX_DIGITS - 1, low: SIX_DIGITS - 1 }, "00000006000000000000"), (NewId { millis: 61, high: SIX_DIGITS - 1, low: SIX_DIGITS - 2 }, "0000000zzzzzzzzzzzzz")] {
+            g.last_id = .Some(before)
+            assert new_id(mut g, 5) == after
+        }
+    }
+}
+
+/// The id that comes next, as long as the clock stands still.
+priv fn next_id(mut g: Graph) -> str {
+    let last = g.last_id
+    let id = new_id(mut g, 0)
+    g.last_id = last
+    id
+}
+
+test "a new id never belongs to a node that is there" {
+    // The clock and the random numbers are the same each time, so every time the graph is opened it makes up the same ids.
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let seen: Set<str> = Set.new()
+        for round in 0..4u64 {
+            let g = Graph.open("again")?
+            defer g.close_quiet()
+            // The third text makes a node with the id that comes next, and in the second one the same text needs another one then.
+            for text in ["CREATE (:Note)", "CREATE (:Note {id: '#'}), (:Note)", "CREATE (:Note {id: '#'})", "CREATE (:Note)-[:next]->(:Note)"] {
+                for change in g.write(text.replace("#", next_id(mut g)))? { if change is .Put(n) { assert seen.insert(n.id.clone()) } }
+            }
+            let next = next_id(mut g)
+            assert changed_said(mut g, "CREATE (:Note), (:Note {id: '$next'})", []) == "1:17 this makes the node \"$next\" a second time. CREATE runs once for each row that MATCH finds"
+            assert ids_with(mut g, "Note")?.len() == 6 * (round + 1) && seen.len() == 6 * (round + 1)
+        }
+    }
+}
+
+test "many new nodes stay inside the limits" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = tangle(60)?
+        defer g.close_quiet()
+        for (text, options, want) in [
+            ("MATCH ()-->()-->() CREATE (:Note)", Options { max_bytes: 5_000_000 }, "Error.TooManyBytes { max: 5000000 }")
+            ("MATCH ()-->()-->() CREATE (a:Note)-[:next]->(b:Note)", Options { max_bytes: 5_000_000 }, "Error.TooManyBytes { max: 5000000 }")
+            ("MATCH ()-->()-->()-->()-->() CREATE (:Note)", Options { max_visits: 100_000 }, "Error.TooManyVisits { max: 100000 }")
+        ] {
+            let got = try { "${g.write(text, [], options)?.len()} changes" } catch {
+                TextError { why, .. } => why
+                e => std.text.show(e)
+            }
+            assert "$text $got" == "$text $want"
+        }
+        // Everything is counted before it's there, so a little more than what it takes is enough.
+        assert g.write("MATCH (:Person)-->() CREATE (a:Note {n: 1})-[:next]->(b:Note)", [], Options { max_bytes: 12_000_000 })?.len() == 3 * 3540
+        assert ids_with(mut g, "Note")?.len() == 2 * 3540
+    }
+}

@@ -12,7 +12,7 @@ g.write("MERGE (p:Person {id: 'mina'}) SET p.age = 30")?
 
 In Blood, `$$` in a text stands for one `$`.
 
-`read` needs `std.sys.Fs` and `std.sys.Clock`, because a text can ask for the time. `write` needs `std.sys.Fs`.
+`read` and `write` need `std.sys.Fs` and `std.sys.Clock`. A text can ask for the time, and [new ids](#ids) have it in them.
 
 `read` only reads. It refuses a text that changes something, before it runs. `write` makes the changes, all of them or none, and gives back a list of what it changed.
 
@@ -477,7 +477,7 @@ Parameters can stand for values and for the numbers after `SKIP` and `LIMIT`. Th
 
 Under each change is what `write` gives back, in short.
 
-`CREATE` makes nodes and links. Every node needs an id that nobody else has. Several patterns can follow each other, with commas between them.
+`CREATE` makes nodes and links. You can choose the id of a node, when nobody else has it. Several patterns can follow each other, with commas between them.
 
 ```cypher
 CREATE (n:Person {id: 'nora', name: 'Nora'})-[:knows {since: 2024}]->(p:Person {id: 'paul'}), (p)-[:knows]->(n)
@@ -488,6 +488,14 @@ put (nora:Person {name: Nora})
 put (paul:Person)
 connect (nora)-[:knows {since: 2024}]->(paul)
 connect (paul)-[:knows]->(nora)
+```
+
+A node without an id gets a new one, like `0V9qQrPZ3kXw81LmTyBd`. After a `MATCH`, each row makes a node of its own:
+
+```blood
+let made = g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) CREATE (p)-[:got]->(:Letter {about: 'tea'})")?
+let letters = [node.id.clone() for change in made if change is .Put(node)]
+assert letters.len() == 2 && letters[0].len() == 20 && letters[0] < letters[1]
 ```
 
 `MERGE` finds its whole pattern, or else makes everything in it that is new to the text. When it finds it, nothing changes:
@@ -711,6 +719,8 @@ MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
 
 Every node has a text as its id. `n.id`, `id(n)` and `{id: '...'}` all mean that one, and an id can't change.
 
+An id that `CREATE` makes up has 20 letters and digits. The first 8 say when it was made, in milliseconds, so nodes that were made later come later when they are sorted by their ids. The other 12 are random. It never belongs to a node that is there already. Several new ids in the same millisecond follow each other, so they are no secrets.
+
 A graph can also hold a property that is called `id`, from a file or from Blood code. While some node has one, a question with `n.id` could mean either. It's refused then, with the advice to write `id(n)`. A text can't read or change that property. `SET n = {...}` would take it away, so it's refused for a node that has one, and `SET n += {...}` works.
 
 Links have no id. Several links of one kind can go from one node to the same other one, and then they have different numbers. The first one has 0, and each new one has one more than the highest that is there. `number(r)` gives the number of a link after `RETURN`. If a link has a property that is called `id`, then `r.id` is that one, like any other property.
@@ -731,7 +741,7 @@ put (sam:Person {name: Sam})
 
 ## What is different from Neo4j
 
-- Every new node needs an id, in the text or as a parameter.
+- `MERGE` needs an id for each new node, in the text or as a parameter. `CREATE` doesn't.
 - `MERGE` fails when only a part of its pattern is there. Neo4j makes all of it then, also what is there already.
 - A question can go over the same link twice. In `(a)-[:knows]-(b)-[:knows]-(c)`, `c` can be `a` again.
 - `*1..3` gives each node that it reaches once, and not once for every way.

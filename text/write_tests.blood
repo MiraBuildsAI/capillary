@@ -2,6 +2,9 @@
 /// what each of them does.
 namespace capillary
 
+/// The id of a node that the graph has to make up.
+priv const ANY_ID: str = "*"
+
 /// A node in a line. `id` is empty when it's a name from before.
 priv struct Dot { priv name: str, priv id: str, priv labels: Vec<str>, priv props: Vec<Prop> }
 
@@ -43,7 +46,7 @@ priv struct Tie { priv from: str, priv kind: str, priv to: str, priv number: u64
 priv struct Bindings { priv nodes: Map<str, str>, priv links: Map<str, Tie> }
 
 /// The model while a text changes it, with the nodes and links that it deleted.
-priv struct Slate { priv m: Model, priv gone: Vec<str>, priv cut: Vec<Link> }
+priv struct Slate { priv m: Model, priv gone: Vec<str>, priv cut: Vec<Link>, priv made_up: u64 = 0 }
 
 priv fn draw_few_props(mut t: std.Tape, p: Palette) -> Vec<Prop> {
     let out: Vec<Prop> = []
@@ -52,7 +55,7 @@ priv fn draw_few_props(mut t: std.Tape, p: Palette) -> Vec<Prop> {
     out
 }
 
-priv fn draw_chain(mut t: std.Tape, p: Palette, mut cast: Cast) -> Chain {
+priv fn draw_chain(mut t: std.Tape, p: Palette, mut cast: Cast, is_merge: bool) -> Chain {
     let chain = Chain { dots: [], bonds: [] }
     let fresh: Vec<str> = []
     for i in 0..1 + t.pick(3) {
@@ -60,7 +63,7 @@ priv fn draw_chain(mut t: std.Tape, p: Palette, mut cast: Cast) -> Chain {
         let known: Vec<str> = cast.nodes.clone()
         known.append_move(fresh.clone())
         if !known.is_empty() && t.pick(3) > 0 { chain.dots.push(Dot { name: choose(mut t, known), id: "", labels: [], props: [] }) } else {
-            let dot = Dot { name: "b${known.len()}", id: draw_new_id(mut t, mut cast), labels: [], props: draw_few_props(mut t, p) }
+            let dot = Dot { name: "b${known.len()}", id: if !is_merge && t.pick(3) == 0 { ANY_ID } else { draw_new_id(mut t, mut cast) }, labels: [], props: draw_few_props(mut t, p) }
             for label in labels() { if t.pick(3) == 0 { dot.labels.push(label.clone()) } }
             fresh.push(dot.name.clone())
             chain.dots.push(move dot)
@@ -104,12 +107,12 @@ priv fn draw_tweak(mut t: std.Tape, p: Palette, cast: Cast) -> Tweak {
 priv fn draw_deed(mut t: std.Tape, p: Palette, mut cast: Cast) -> Deed {
     let way = t.pick(8)
     if way < 2 || cast.nodes.is_empty() {
-        let chains: Vec<Chain> = [draw_chain(mut t, p, mut cast)]
-        if t.pick(3) == 0 { chains.push(draw_chain(mut t, p, mut cast)) }
+        let chains: Vec<Chain> = [draw_chain(mut t, p, mut cast, false)]
+        if t.pick(3) == 0 { chains.push(draw_chain(mut t, p, mut cast, false)) }
         return .Create(move chains)
     }
     if way < 4 {
-        let chain = draw_chain(mut t, p, mut cast)
+        let chain = draw_chain(mut t, p, mut cast, true)
         let made: Vec<Tweak> = [draw_tweak(mut t, p, cast) for _ in 0..t.pick(2)]
         let found: Vec<Tweak> = [draw_tweak(mut t, p, cast) for _ in 0..t.pick(2)]
         return .Merge { chain, made, found }
@@ -146,7 +149,7 @@ priv fn chain_text(mut t: std.Tape, mut pen: Pen, chain: Chain) -> str {
         let dot = chain.dots[i].clone()
         out.push("(${dot.name}")
         for label in dot.labels { out.push(":$label") }
-        out.push("${props_text(mut t, mut pen, dot.id, dot.props)})")
+        out.push("${props_text(mut t, mut pen, if dot.id == ANY_ID { "" } else { dot.id }, dot.props)})")
     }
     out
 }
@@ -200,7 +203,13 @@ priv fn deed_text(mut t: std.Tape, mut pen: Pen, deed: Deed) -> str {
 priv fn known_id(b: Bindings, name: str) -> str { b.nodes.lookup(name) ?? "" }
 
 /// Notes what the new names of nodes in a chain stand for.
-priv fn bind(mut b: Bindings, chain: Chain) { for dot in chain.dots { if !dot.id.is_empty() { b.nodes.insert(dot.name.clone(), dot.id.clone()) } } }
+priv fn bind(mut s: Slate, mut b: Bindings, chain: Chain) {
+    for dot in chain.dots {
+        if dot.id.is_empty() { continue }
+        if dot.id == ANY_ID { s.made_up += 1 }
+        b.nodes.insert(dot.name.clone(), if dot.id == ANY_ID { "$ANY_ID${s.made_up}" } else { dot.id.clone() })
+    }
+}
 
 /// The link that a bond in a chain draws, without its number.
 priv fn drawn_link(b: Bindings, chain: Chain, i: u64) -> Link {
@@ -331,11 +340,11 @@ priv fn do_tweak(mut s: Slate, b: Bindings, tweak: Tweak) -> bool {
 priv fn do_deed(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, deed: Deed) -> bool {
     match deed {
         .Create(chains) => for chain in chains {
-            bind(mut b, chain)
+            bind(mut s, mut b, chain)
             if !make_chain(steps, mut s, mut b, chain, false) { return false }
         }
         .Merge { chain, made, found } => {
-            bind(mut b, chain)
+            bind(mut s, mut b, chain)
             let is_there = is_chain_there(steps, s, mut b, chain)
             if !is_there && !make_chain(steps, mut s, mut b, chain, true) { return false }
             for tweak in (if is_there { found } else { made }) { if !do_tweak(mut s, b, tweak) { return false } }
@@ -480,22 +489,66 @@ priv fn more_in(a: str, b: str) -> str {
 priv fn calm(m: Model) -> str {
     let out = empty_model()
     m.nodes.for_each { id, n =>
-        let copy = n.clone()
-        copy.props.sort_by { a, b => a.name.cmp(b.name) }
-        copy.labels.sort()
-        out.nodes.insert(id.clone(), copy)
+        out.nodes.insert(id.clone(), calm_node(n))
     }
-    for l in m.links {
-        let copy = l.clone()
-        copy.props.sort_by { a, b => a.name.cmp(b.name) }
-        out.links.push(copy)
-    }
+    for l in m.links { out.links.push(calm_link(l)) }
     picture(out)
 }
 
-priv fn calm_or_not(m: Option<Model>) -> str { if m is .Some(known) { calm(known) } else { "refused" } }
+priv fn calm_node(n: Node) -> Node {
+    let copy = n.clone()
+    copy.props.sort_by { a, b => a.name.cmp(b.name) }
+    copy.labels.sort()
+    copy
+}
 
-priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+priv fn calm_link(l: Link) -> Link {
+    let copy = l.clone()
+    copy.props.sort_by { a, b => a.name.cmp(b.name) }
+    copy
+}
+
+priv fn calm_or_not(m: Option<Model>, before: Model) -> str { if m is .Some(known) { calm(without_new_ids(known, before)) } else { "refused" } }
+
+/// The same graph, where each node that wasn't there before and has a made-up id gets one that says what it is and what is around it.
+priv fn without_new_ids(m: Model, before: Model) -> Model {
+    let names: Map<str, str> = Map.new()
+    m.nodes.for_each { id, _ => names.insert(id.clone(), if !before.nodes.contains(id) && (id.starts_with(ANY_ID) || id.len() == 20) { ANY_ID.clone() } else { id.clone() }) }
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    // Each round looks one link further.
+    for _ in 0..4 {
+        let next: Map<str, str> = Map.new()
+        names.for_each { id, name =>
+            if !name.starts_with(ANY_ID) { next.insert(id.clone(), name.clone()) } else {
+                let around: Vec<str> = []
+                for l in m.links {
+                    if l.from == id { around.push("to ${names.lookup(l.to) ?? ""} ${props_said(l)}") }
+                    if l.to == id { around.push("from ${names.lookup(l.from) ?? ""} ${props_said(l)}") }
+                }
+                around.sort()
+                let about = "$name ${if m.nodes.lookup(id) is .Some(n) { std.text.show(Node { id: "", ..calm_node(n) }) } else { "" }} ${std.text.join(around, ", ")}"
+                next.insert(id.clone(), "$ANY_ID${key.hash24(std.bytes.of_str(about))}")
+            }
+        }
+        names = next
+    }
+    let out = empty_model()
+    let all: Vec<(str, Node)> = []
+    m.nodes.for_each { id, n => all.push((names.lookup(id) ?? "", n.clone())) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    // Two that are the same still are two.
+    for i in 0..all.len() {
+        let id = if i > 0 && all[i].0 == all[i - 1].0 { "${all[i].0} $i" } else { all[i].0.clone() }
+        out.nodes.insert(id.clone(), Node { id, labels: all[i].1.labels.clone(), props: all[i].1.props.clone() })
+    }
+    for l in m.links { out.links.push(Link { from: names.lookup(l.from) ?? "", to: names.lookup(l.to) ?? "", ..l.clone() }) }
+    out.links.sort_by { a, b => std.text.show(calm_link(a)).cmp(std.text.show(calm_link(b))) }
+    out
+}
+
+priv fn props_said(l: Link) -> str { let c = calm_link(l); "${c.kind} ${c.number} ${std.text.show(c.props)}" }
+
+priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let p = draw_palette(mut t)
     let g = open_sized("/g", if t.pick(4) > 0 { tiny_sizes(mut t) } else { Sizes {} })?
     defer g.close_quiet()
@@ -509,7 +562,7 @@ priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> need
         let pen = Pen {}
         let (text, wanted) = draw_writing(mut t, p, o, mut pen)
         let said = "$text\n${std.text.show(pen.params)}\n${std.text.show(o.m)}"
-        let first = calm_or_not(wanted.outcomes[0])
+        let first = calm_or_not(wanted.outcomes[0], o.m)
         let changes: Option<Vec<Change>> = try { .Some(g.write(text, pen.params)?) } catch {
             TextError { why, .. } => {
                 if wanted.is_all && !wanted.outcomes.any({ outcome => outcome is .None }) { return .Some("refused: $why\n$said") }
@@ -520,15 +573,19 @@ priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> need
         if changes is .Some(list) {
             let copy = o.m.clone()
             if !edit_model(mut copy, list) { return .Some("changes that don't work: ${std.text.show(list)}\n$said") }
-            let got = calm(copy)
-            if wanted.is_all && !wanted.outcomes.any({ outcome => calm_or_not(outcome) == got }) { return .Some("got: ${more_in(got, first)}\nnot: ${more_in(first, got)}\n$said") }
-            if list.is_empty() != (calm(o.m) == got) { return .Some("${list.len()} changes\n$said") }
+            let got = calm(without_new_ids(copy, o.m))
+            if wanted.is_all && !wanted.outcomes.any({ outcome => calm_or_not(outcome, o.m) == got }) { return .Some("got: ${more_in(got, first)}\nnot: ${more_in(first, got)}\n$said") }
+            if list.is_empty() != (calm(o.m) == calm(copy)) { return .Some("${list.len()} changes\n$said") }
             o.m = copy
             counts[if list.is_empty() { 1 } else { 0 }] += 1
         } else { counts[2] += 1 }
         if picture_of(mut g)? != picture(o.m) { return .Some("another graph\n$said") }
         let wrong = faults_in(mut g)?
         if !wrong.is_empty() { return .Some("$wrong\n$said") }
+        // The model of a question only knows the ids that these tests choose.
+        let new: Vec<Change> = [.Remove { id: id.clone() } for id in o.m.nodes.keys_view() if id.len() == 20]
+        g.apply_all(new)?
+        if !edit_model(mut o.m, new) { return .Some("edit") }
     }
     .None
 }
