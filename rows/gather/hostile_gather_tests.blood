@@ -1,0 +1,117 @@
+/// Texts with many steps, columns, groups or rows, which would take all memory or all time there is.
+namespace capillary
+
+test "steps, groups and sorting stay inside the memory" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        let text: Cell = .Text("a".repeat(100_000))
+        let doubled = "UNWIND ['ab'] AS s"
+        for _ in 0..60 { doubled.push(" WITH s + s AS s") }
+        let nested = "WITH [1] AS s"
+        for _ in 0..60 { nested.push(" WITH [s, s] AS s") }
+        let crossed = "WITH 1 AS x"
+        for i in 0..12 { crossed.push(" UNWIND range(1, 1000) AS x$i") }
+        for question in [
+            "$doubled RETURN size(s)"
+            "$nested RETURN size(s)"
+            "$crossed WITH DISTINCT * RETURN count(*)"
+            "UNWIND range(1, 1000000000000) AS x RETURN collect(x)"
+            "UNWIND range(1, 1000000000000) AS x RETURN size(collect(DISTINCT x))"
+            "UNWIND range(1, 1000000000000) AS x RETURN count(DISTINCT x)"
+            "UNWIND range(1, 1000000000000) AS x RETURN sum(DISTINCT x)"
+            "UNWIND range(1, 1000000000000) AS x RETURN percentileDisc(x, 0.5)"
+            "UNWIND range(1, 1000000000000) AS x RETURN DISTINCT x"
+            "UNWIND range(1, 1000000000000) AS x RETURN x, count(*)"
+            "UNWIND range(1, 1000000000000) AS x RETURN x % 10, collect($$long + x)"
+            "UNWIND range(1, 1000000000000) AS x RETURN x % 100000 AS k, max($$long + x)"
+            "UNWIND range(1, 1000000000000) AS x RETURN x ORDER BY -x"
+            "UNWIND range(1, 1000000000000) AS x RETURN x ORDER BY -x LIMIT 1000000000"
+            "UNWIND range(1, 1000000000000) AS x RETURN x ORDER BY $$long + x LIMIT 100000"
+            "UNWIND range(1, 1000000000000) AS x RETURN x UNION RETURN 1 AS x"
+            "RETURN 1 AS x UNION ALL UNWIND range(1, 1000000000000) AS x RETURN x"
+            "UNWIND range(1, 1000) AS x WITH collect($$long) AS all UNWIND range(1, 1000) AS y RETURN all"
+        ] {
+            let got = said(mut g, question, [.new("long", text.clone())], Options { max_bytes: 20_000_000 })
+            if got != "Error.TooManyBytes { max: 20000000 }" { dbg("${question[0..question.floor_char_boundary(100)]}: ${got[0..got.floor_char_boundary(100)]}") }
+            assert got == "Error.TooManyBytes { max: 20000000 }"
+        }
+        // What isn't needed anymore doesn't count, and only the best rows are kept.
+        for (question, want) in [
+            ("UNWIND range(1, 300000) AS x WITH x WHERE x % 2 = 0 RETURN sum(x)", "22500150000")
+            ("UNWIND range(1, 300000) AS x RETURN x ORDER BY -x LIMIT 2", "300000 | 299999")
+            ("UNWIND range(1, 300000) AS x WITH x % 7 AS k, count(*) AS n RETURN count(k)", "7")
+            ("UNWIND range(1, 1000) AS x WITH $$long + x AS s RETURN max(size(s))", "100004")
+            ("UNWIND range(1, 1000) AS x RETURN size(max($$long + x))", "100003")
+        ] {
+            let got = said(mut g, question, [.new("long", text.clone())], Options { max_bytes: 3_000_000 })
+            if got != want { dbg("$question: $got") }
+            assert got == want
+        }
+    }
+}
+
+test "steps, groups and sorting look at the clock" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let g = town()?
+        defer g.close_quiet()
+        let list: Cell = .List([.Int((x * 7919 % 1_000_000).to_i64()) for x in 0..1_000_000])
+        let texts: Cell = .List([.Text("${x * 7919 % 300_000} and more letters than fit") for x in 0..300_000])
+        for question in [
+            "UNWIND range(1, 1000000000000000) AS x RETURN count(*)"
+            "UNWIND range(1, 1000000000000000) AS x WITH x WHERE x < 0 RETURN x"
+            "UNWIND range(1, 1000000000000000) AS x WITH x SKIP 1000000000000000 RETURN x"
+            "UNWIND range(1, 1000000000000000) AS x WITH DISTINCT x % 3 AS x WHERE x > 5 RETURN x"
+            "UNWIND range(1, 1000000000000000) AS x RETURN x % 100 AS k, sum(x), max(x), count(DISTINCT x % 5)"
+            "UNWIND range(1, 1000000000000000) AS x RETURN x ORDER BY x % 1000 LIMIT 10"
+            "UNWIND range(1, 1000000000000000) AS x UNWIND range(1, 1000000000000000) AS y WITH y LIMIT 1000000000000000 RETURN max(y)"
+            "UNWIND $$list AS x RETURN x ORDER BY x % 1000, -x"
+            "UNWIND $$list AS x RETURN DISTINCT [x] AS y ORDER BY y"
+            "UNWIND $$list AS x RETURN percentileCont(x, 0.3), collect(DISTINCT x), stDev(x)"
+            "UNWIND $$texts AS x WITH x ORDER BY x DESC RETURN count(DISTINCT x)"
+            "UNWIND $$texts AS x WITH x AS k, collect(x) AS all RETURN k, all"
+        ] {
+            let start = std.sys.Clock.now()
+            let failed: Option<Table> = try { .Some(g.read_within(question, std.time.millis(20), [.new("list", list.clone()), .new("texts", texts.clone())])?) } catch {
+                Error.OutOfTime { .. } => .None
+                e => fail e
+            }
+            let millis = (std.sys.Clock.now() - start) / 1_000_000
+            if millis > 200 || failed is .Some(_) { dbg("$question took $millis ms") }
+            assert failed is .None && millis < 2000
+        }
+    }
+}
+
+test "a text can have thousands of steps and columns" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        let steps = "WITH 0 AS x"
+        for _ in 0..5_000 { steps.push(" WITH x + 1 AS x") }
+        assert said(mut g, "$steps RETURN x", [], Options {}) == "5000"
+        let lists = "WITH 0 AS x"
+        for _ in 0..3_000 { lists.push(" UNWIND [x] AS y WITH y AS x") }
+        assert said(mut g, "$lists RETURN x", [], Options {}) == "0"
+        let groups = "UNWIND [1, 2, 2] AS x"
+        for _ in 0..3_000 { groups.push(" WITH x, count(*) AS n") }
+        assert said(mut g, "$groups RETURN x, n", [], Options {}) == "1, 1 | 2, 1"
+        let sorted = "UNWIND [2, 1, 3] AS x"
+        for _ in 0..3_000 { sorted.push(" WITH x ORDER BY x") }
+        assert said(mut g, "$sorted RETURN x", [], Options {}) == "1 | 2 | 3"
+        let parts: Vec<str> = ["RETURN ${i % 3} AS x" for i in 0..3_000]
+        assert said(mut g, std.text.join(parts, " UNION "), [], Options {}) == "0 | 1 | 2"
+        let columns = std.text.join(["x + $i AS c$i" for i in 0..4_000], ", ")
+        let table = g.read("UNWIND [1, 2] AS x WITH $columns RETURN *")?
+        assert table.columns.len() == 4_000 && table.rows.len() == 2
+        // `*` gives the names in order, and `c999` is the last one.
+        assert table.columns[3_999] == "c999" && cell_said(table.rows[1][3_999]) == "1001"
+        let sums = std.text.join(["sum(x + $i) AS c$i" for i in 0..3_000], ", ")
+        let summed = g.read("UNWIND [1, 2] AS x RETURN $sums")?
+        assert summed.rows.len() == 1 && cell_said(summed.rows[0][2_999]) == "6001"
+        let keys = std.text.join(["x % ${i + 1} AS k$i" for i in 0..3_000], ", ")
+        assert g.read("UNWIND range(1, 5) AS x RETURN $keys, count(*) ORDER BY k7, k2999 DESC")?.rows.len() == 5
+        let long = g.read("UNWIND range(1, 1000000) AS x WITH collect(x) AS all UNWIND all AS y RETURN count(y), size(collect(y))")?
+        assert cell_said(long.rows[0][0]) == "1000000" && cell_said(long.rows[0][1]) == "1000000"
+    }
+}

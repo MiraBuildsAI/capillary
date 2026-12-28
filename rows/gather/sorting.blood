@@ -1,0 +1,147 @@
+/// Sorting rows by the values of some of their columns.
+namespace capillary
+
+/// Column `at`, the largest first when it's `down`.
+@derive(Copy)
+priv struct RowKey { priv at: u64, priv down: bool }
+
+/// Puts rows in order. Rows that are equal stay in the order that they came in, so the last column can go first, and then each one before it.
+priv fn sorted_rows(mut w: Work, columns: [Series], keys: [RowKey], n: u64) -> Vec<u32> needs { Patience } fails { Error } {
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    for i in 0..keys.len { sort_once(mut w, columns[keys[keys.len - 1 - i].at], keys[keys.len - 1 - i].down, mut order)? }
+    order
+}
+
+/// Sorts by one column.
+priv fn sort_once(mut w: Work, s: Series, down: bool, mut order: Vec<u32>) needs { Patience } fails { Error } {
+    match s.kind {
+        .Nulls => return
+        .Text | .Cells => return sort_by_look(mut w, s, down, mut order)?
+        _ => {}
+    }
+    let n = order.len()
+    // Numbers that sort like the values do, when they are compared without a sign.
+    let ranks: Vec<u64> = Vec.with_capacity(n)
+    let turn: u64 = if down { std.u64.MAX } else { 0 }
+    if s.kind is .Float { for i in order { ranks.push(float_rank(s.numbers[i.to_u64()]) ^ turn) } } else { for i in order { ranks.push(s.numbers[i.to_u64()] ^ 1 << 63 ^ turn) } }
+    if !s.nulls.is_empty() {
+        // They go last, or first when the largest is first.
+        for j in 0..n { if bit_at(s.nulls, order[j].to_u64()) { ranks.items.set(j, 0) } }
+    }
+    sort_ranks(mut w, mut ranks, mut order)?
+    if s.nulls.is_empty() { return }
+    let (known, unknown): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in order { if bit_at(s.nulls, i.to_u64()) { unknown.push(i) } else { known.push(i) } }
+    if down {
+        for i in known { unknown.push(i) }
+        order = move unknown
+    } else {
+        for i in unknown { known.push(i) }
+        order = move known
+    }
+}
+
+/// The place of a decimal number among all others, as a number without a sign. -0.0 is at the same place as 0.0, and "not a number" is last.
+@inline(always)
+priv fn float_rank(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if x.is_nan() { return std.u64.MAX }
+    if x == 0.0 { return 1 << 63 }
+    if bits >> 63 == 1 { ~bits } else { bits | 1 << 63 }
+}
+
+/// Sorts numbers byte by byte, and takes along the rows that they belong to. A byte that is the same everywhere needs no look.
+priv fn sort_ranks(mut w: Work, mut ranks: Vec<u64>, mut order: Vec<u32>) needs { Patience } fails { Error } {
+    let n = ranks.len()
+    if n < 2 { return }
+    if n < 64 { return insert_ranks(mut ranks, mut order) }
+    let (all, any): (u64, u64) = (std.u64.MAX, 0)
+    for rank in ranks {
+        all &= rank
+        any |= rank
+    }
+    let (more_ranks, more_order): (Vec<u64>, Vec<u32>) = (Vec.filled(n, 0u64), Vec.filled(n, 0u32))
+    for byte in 0..8 {
+        let by = 8 * byte
+        if (all ^ any) >> by & 255 == 0 { continue }
+        busy(mut w, 8 * n)?
+        let starts: [u32; 256] = [0; 256]
+        for rank in ranks { starts[rank >> by & 255] += 1 }
+        let at: u32 = 0
+        for start in mut starts {
+            let count = start
+            start = at
+            at += count
+        }
+        {
+            let (from, to) = (ranks.view_of()[..n], more_ranks.items.slice_mut(0, n))
+            let (rows, new_rows) = (order.view_of()[..n], more_order.items.slice_mut(0, n))
+            for i in 0..n {
+                let b = from[i] >> by & 255
+                let place = starts[b].to_u64()
+                starts[b] += 1
+                to[place] = from[i]
+                new_rows[place] = rows[i]
+            }
+        }
+        std.mem.swap(mut ranks, mut more_ranks)
+        std.mem.swap(mut order, mut more_order)
+    }
+}
+
+/// The same for a few.
+priv fn insert_ranks(mut ranks: Vec<u64>, mut order: Vec<u32>) {
+    for i in 1..ranks.len() {
+        let (rank, row) = (ranks[i], order[i])
+        let j = i
+        while j > 0 && ranks[j - 1] > rank {
+            ranks.items.set(j, ranks[j - 1])
+            order.items.set(j, order[j - 1])
+            j -= 1
+        }
+        ranks.items.set(j, rank)
+        order.items.set(j, row)
+    }
+}
+
+/// Sorts texts and mixed values by comparing them.
+priv fn sort_by_look(mut w: Work, s: Series, down: bool, mut order: Vec<u32>) needs { Patience } fails { Error } {
+    let l = Lane { of: s }
+    if s.kind is .Text && s.nulls.is_empty() {
+        // Most texts already differ in their first eight bytes.
+        let firsts: Vec<(u64, u32)> = [(first_bytes(text_at(s, i.to_u64())), i) for i in order]
+        firsts.sort_by { a, b =>
+            let found = if a.0 != b.0 { a.0.cmp(b.0) } else {
+                let (x, y) = (text_at(s, a.1.to_u64()), text_at(s, b.1.to_u64()))
+                busy(mut w, std.num.min(x.len, y.len))?
+                std.bytes.cmp(x, y)
+            }
+            busy(mut w, 0)?
+            if down { found.reverse() } else { found }
+        }?
+        order = [first.1 for first in firsts]
+        return
+    }
+    order.sort_by { a, b =>
+        busy(mut w, std.num.min(size_at(s, a.to_u64()), size_at(s, b.to_u64())))?
+        let found = order_peeks(peek(l, a.to_u64()), peek(l, b.to_u64()))
+        if down { found.reverse() } else { found }
+    }?
+}
+
+/// The first eight bytes as a number that sorts like the text does. Zeros stand for bytes that aren't there.
+@inline
+priv fn first_bytes(text: [u8]) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 { out = out << 8 | (if i < text.len { text[i].to_u64() } else { 0 }) }
+    out
+}
+
+/// How two rows compare by these columns.
+priv fn compare_rows(a: [Series], i: u64, b: [Series], j: u64, keys: [RowKey]) -> Ordering {
+    for key in keys {
+        let order = order_peeks(peek(Lane { of: a[key.at] }, i), peek(Lane { of: b[key.at] }, j))
+        if order != .Equal { return if key.down { order.reverse() } else { order } }
+    }
+    .Equal
+}

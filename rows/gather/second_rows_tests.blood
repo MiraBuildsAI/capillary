@@ -1,0 +1,509 @@
+/// A second version of all the clauses, which sends one row after the other through them. Random texts have to give the same with both.
+namespace capillary
+
+/// One clause. After it, its columns are called `x0`, `x1` and so on.
+priv enum SlowClause {
+    Unwind(Slow)
+    Give(SlowGive)
+}
+
+/// `WITH` or `RETURN`.
+priv struct SlowGive {
+    /// How many names there are before this.
+    priv before: u64
+    priv columns: Vec<Slow>
+    /// So many of the first columns are written as `*`.
+    priv stars: u64 = 0
+    /// For each column, whether it adds up rows. What it adds up comes in `sums`.
+    priv adds: Vec<bool> = []
+    priv sums: Vec<SlowSum> = []
+    priv distinct: bool = false
+    priv order: Vec<(Slow, bool)> = []
+    priv skip: Option<i64> = .None
+    priv limit: Option<i64> = .None
+    priv filter: Option<Slow> = .None
+}
+
+/// Something like `sum(DISTINCT x0 + 1)`, or `count(*)`.
+priv struct SlowSum { priv name: str, priv distinct: bool, priv of: Option<Slow>, priv shown: str }
+
+// Working it out.
+
+/// What a clause knows while the rows go through.
+priv struct SlowState {
+    priv skip: u64 = 0
+    priv left: u64 = std.u64.MAX
+    priv seen: Vec<Vec<Cell>> = []
+    priv groups: Vec<SlowGroup> = []
+    /// Rows to sort: what to sort by, the row, and the names that could be seen before.
+    priv waiting: Vec<(Vec<Cell>, Vec<Cell>, Vec<Cell>)> = []
+}
+
+/// The first row of a group, its keys, and all values for each sum.
+priv struct SlowGroup { priv first: Vec<Cell>, priv keys: Vec<Cell>, priv values: Vec<Vec<Cell>> }
+
+/// Sends a row to a clause. Returns false when that clause needs no more of them.
+priv fn send_row(clauses: Vec<SlowClause>, mut states: Vec<SlowState>, at: u64, move row: Vec<Cell>, mut out: Vec<Vec<Cell>>) -> bool fails { GoesWrong } {
+    if at == clauses.len() {
+        out.push(move row)
+        return true
+    }
+    match clauses[at] {
+        .Unwind(list) => {
+            let items = match simply(list, mut row)? { .Null => return true, .List(items) => items, _ => fail GoesWrong {} }
+            for item in items {
+                let next = row.clone()
+                next.push(item.clone())
+                if !send_row(clauses, mut states, at + 1, move next, mut out)? { return false }
+            }
+            true
+        }
+        .Give(give) => {
+            if states[at].left == 0 { return false }
+            if give.adds.contains(true) {
+                add_row_simply(give, mut states[at], move row)?
+                return true
+            }
+            let new: Vec<Cell> = []
+            for column in give.columns { new.push(simply(column, mut row)?) }
+            go_on(clauses, mut states, at, give, move new, move row, mut out)?
+        }
+    }
+}
+
+/// `DISTINCT`, `ORDER BY` and the rest, once a row has its new columns. `old` has the names from before.
+priv fn go_on(clauses: Vec<SlowClause>, mut states: Vec<SlowState>, at: u64, give: SlowGive, move new: Vec<Cell>, move old: Vec<Cell>, mut out: Vec<Vec<Cell>>) -> bool fails { GoesWrong } {
+    if give.distinct {
+        if states[at].seen.any({ other => order_rows(other, new) == 0 }) { return true }
+        states[at].seen.push(new.clone())
+    }
+    let seen = names_now(give, new, old)
+    if give.order.is_empty() { return give_on(clauses, mut states, at, give, move new, move seen, mut out)? }
+    let keys: Vec<Cell> = []
+    for (key, _) in give.order { keys.push(simply(key, mut seen)?) }
+    states[at].waiting.push((move keys, move new, move seen))
+    true
+}
+
+/// What can be seen after the columns: the new names, and the old ones that didn't get a new meaning.
+priv fn names_now(give: SlowGive, new: Vec<Cell>, old: Vec<Cell>) -> Vec<Cell> {
+    let out = new.clone()
+    if !give.distinct && !give.adds.contains(true) { for i in new.len()..std.num.max(old.len(), new.len()) { out.push(old[i].clone()) } }
+    out
+}
+
+/// `SKIP`, `LIMIT` and `WHERE`, and then the next clause.
+priv fn give_on(clauses: Vec<SlowClause>, mut states: Vec<SlowState>, at: u64, give: SlowGive, move new: Vec<Cell>, move seen: Vec<Cell>, mut out: Vec<Vec<Cell>>) -> bool fails { GoesWrong } {
+    if states[at].skip > 0 {
+        states[at].skip -= 1
+        return true
+    }
+    if states[at].left == 0 { return false }
+    if states[at].left != std.u64.MAX { states[at].left -= 1 }
+    let goes_on = true
+    if if give.filter is .Some(filter) { truth_of(simply(filter, mut seen)?)? == .Some(true) } else { true } { goes_on = send_row(clauses, mut states, at + 1, move new, mut out)? }
+    goes_on && states[at].left > 0
+}
+
+/// No other row comes to this clause or to any before it.
+priv fn end_rows(clauses: Vec<SlowClause>, mut states: Vec<SlowState>, at: u64, mut out: Vec<Vec<Cell>>) fails { GoesWrong } {
+    if at == clauses.len() { return }
+    if clauses[at] is .Give(give) && states[at].left > 0 {
+        let goes_on = true
+        if give.adds.contains(true) {
+            if states[at].groups.is_empty() && !give.adds.contains(false) { states[at].groups.push(SlowGroup { first: [.Null for _ in 0..give.before], keys: [], values: [[] for _ in give.sums] }) }
+            // All sums are done before the first group goes on.
+            let ready: Vec<(Vec<Cell>, Vec<Cell>)> = []
+            for group in std.mem.take(mut states[at].groups) {
+                let row = group.first.clone()
+                for i in 0..give.sums.len() { row.push(sum_simply(give.sums[i].name, group.values[i])?) }
+                ready.push((move row, group.keys.clone()))
+            }
+            for (row, keys) in ready {
+                if !goes_on { break }
+                let new: Vec<Cell> = []
+                let k: u64 = 0
+                for i in 0..give.columns.len() {
+                    if give.adds[i] { new.push(simply(give.columns[i], mut row.clone())?) } else {
+                        new.push(keys[k].clone())
+                        k += 1
+                    }
+                }
+                goes_on = go_on(clauses, mut states, at, give, move new, [], mut out)?
+            }
+        }
+        if !give.order.is_empty() {
+            let sorted: Vec<(Vec<Cell>, Vec<Cell>, Vec<Cell>)> = []
+            for row in std.mem.take(mut states[at].waiting) {
+                // Behind all that come before it or are equal.
+                let place = sorted.len()
+                sorted.push(row.clone())
+                while place > 0 && order_keys(sorted[place].0, sorted[place - 1].0, give.order) < 0 {
+                    sorted.swap(place, place - 1)
+                    place -= 1
+                }
+            }
+            for row in sorted { if goes_on { goes_on = give_on(clauses, mut states, at, give, row.1.clone(), row.2.clone(), mut out)? } }
+        }
+    }
+    end_rows(clauses, mut states, at + 1, mut out)?
+}
+
+priv fn add_row_simply(give: SlowGive, mut state: SlowState, move row: Vec<Cell>) fails { GoesWrong } {
+    let keys: Vec<Cell> = []
+    for i in 0..give.columns.len() { if !give.adds[i] { keys.push(simply(give.columns[i], mut row)?) } }
+    let values: Vec<Option<Cell>> = []
+    for sum in give.sums { values.push(if sum.of is .Some(of) { .Some(simply(of, mut row)?) } else { .None }) }
+    let g = state.groups.find_index({ group => order_rows(group.keys, keys) == 0 }) ?? state.groups.len()
+    if g == state.groups.len() { state.groups.push(SlowGroup { first: row.clone(), keys: move keys, values: [[] for _ in give.sums] }) }
+    for i in 0..give.sums.len() {
+        let .Some(value) = values[i] else {
+            state.groups[g].values[i].push(.Bool(true))
+            continue
+        }
+        if value is .Null { continue }
+        if give.sums[i].distinct && state.groups[g].values[i].any({ other => order_simply(other, value) == 0 }) { continue }
+        if !(give.sums[i].name is "count" | "min" | "max" | "collect") && !is_num(value) { fail GoesWrong {} }
+        state.groups[g].values[i].push(value.clone())
+    }
+}
+
+/// The result of a function that adds up rows. Numbers whose sum depends on their order stay out of these tests, see [[is_tame]].
+priv fn sum_simply(name: str, values: Vec<Cell>) -> Cell fails { GoesWrong } {
+    match name {
+        "count" => .Int(values.len().to_i64())
+        "collect" => .List(values.clone())
+        "min" | "max" => {
+            let best: Cell = .Null
+            for value in values { if best is .Null || order_simply(value, best) == (if name == "min" { -1 } else { 1 }) { best = value.clone() } }
+            best
+        }
+        "sum" => {
+            if values.any({ value => value is .Float(_) }) { return .Float(float_sum(values)) }
+            // In two halves, so that it can go over the edge and come back.
+            let (high, low): (i64, i64) = (0, 0)
+            for value in values {
+                if value is .Int(n) {
+                    high += n >> 32
+                    low += n & 0xffffffff
+                }
+            }
+            high += low >> 32
+            if high < -2147483648 || high > 2147483647 { fail GoesWrong {} }
+            .Int(high << 32 | low & 0xffffffff)
+        }
+        "avg" => if values.is_empty() { .Null } else { .Float(float_sum(values) / values.len().to_f64()) }
+        "percentileDisc" | "percentileCont" => {
+            if values.is_empty() { return .Null }
+            let sorted: Vec<Cell> = []
+            for value in values {
+                let place = sorted.len()
+                sorted.push(value.clone())
+                while place > 0 && order_simply(sorted[place], sorted[place - 1]) < 0 {
+                    sorted.swap(place, place - 1)
+                    place -= 1
+                }
+            }
+            // The share is always one half.
+            let n = sorted.len()
+            if name == "percentileDisc" { return sorted[(n + 1) / 2 - 1].clone() }
+            if n % 2 == 1 { .Float(as_float(sorted[n / 2])) } else { .Float(as_float(sorted[n / 2 - 1]) * 0.5 + as_float(sorted[n / 2]) * 0.5) }
+        }
+        _ => fail GoesWrong {}
+    }
+}
+
+priv fn float_sum(values: Vec<Cell>) -> f64 {
+    let out = 0.0
+    for value in values { out += as_float(value) }
+    out
+}
+
+/// -1, 0 or 1 for the order of two values in `ORDER BY`. Equal means the same group.
+priv fn order_simply(a: Cell, b: Cell) -> i64 {
+    let (x, y) = (order_of_type(a), order_of_type(b))
+    if x != y { return if x < y { -1 } else { 1 } }
+    match (a, b) {
+        (.List(p), .List(q)) => {
+            for i in 0..std.num.min(p.len(), q.len()) {
+                let side = order_simply(p[i], q[i])
+                if side != 0 { return side }
+            }
+            return if p.len() < q.len() { -1 } else if p.len() > q.len() { 1 } else { 0 }
+        }
+        (.Map(p), .Map(q)) => {
+            if p.len() != q.len() { return if p.len() < q.len() { -1 } else { 1 } }
+            for i in 0..p.len() { if p[i].name != q[i].name { return if p[i].name < q[i].name { -1 } else { 1 } } }
+            for i in 0..p.len() {
+                let side = order_simply(p[i].value, q[i].value)
+                if side != 0 { return side }
+            }
+            return 0
+        }
+        (.Null, .Null) => return 0
+        _ => {}
+    }
+    let (odd, other) = (is_nan_cell(a), is_nan_cell(b))
+    if odd || other { return if odd && other { 0 } else if odd { 1 } else { -1 } }
+    side_of(a, b) ?? 0
+}
+
+priv fn is_nan_cell(c: Cell) -> bool { if c is .Float(x) { x.is_nan() } else { false } }
+
+priv fn order_of_type(c: Cell) -> u64 { match c { .Map(_) => 0, .List(_) => 1, .Text(_) => 2, .Bool(_) => 3, .Int(_) | .Float(_) => 4, _ => 5 } }
+
+priv fn order_rows(a: Vec<Cell>, b: Vec<Cell>) -> i64 {
+    for i in 0..a.len() {
+        let side = order_simply(a[i], b[i])
+        if side != 0 { return side }
+    }
+    0
+}
+
+priv fn order_keys(a: Vec<Cell>, b: Vec<Cell>, order: Vec<(Slow, bool)>) -> i64 {
+    for i in 0..a.len() {
+        let side = order_simply(a[i], b[i])
+        if side != 0 { return if order[i].1 { -side } else { side } }
+    }
+    0
+}
+
+// Making some up.
+
+/// Whether sums over this value come out the same in any order, and exactly.
+priv fn is_tame(e: Slow) -> bool {
+    if e.what is .Two("/") | .Two("^") | .Two("%") | .Call("sqrt") | .Known(.List(_)) | .Known(.Map(_)) { return false }
+    if e.what is .Known(.Float(x)) && !(x.abs() < 100.0 && x * 2.0 == (x * 2.0).trunc()) { return false }
+    if e.what is .Known(.Int(n)) && (n < -100 || n > 100) { return false }
+    e.parts.all({ part => is_tame(part) })
+}
+
+/// Puts the shown functions in for the names from `from` on.
+priv fn with_sums(e: Slow, sums: Vec<SlowSum>, from: u64) -> Slow {
+    if e.what is .Name(i) && i >= from && i < from + sums.len() { return Slow { what: .Shown(sums[i - from].shown.clone(), i) } }
+    Slow { what: e.what.clone(), parts: [with_sums(part, sums, from) for part in e.parts] }
+}
+
+/// The names that can't be used here never fit.
+priv fn hidden(names: Vec<Sort2>, all: Vec<Slow>) -> Vec<Sort2> { [if all.any({ e => if e.what is .Name(j) { j == i } else { false } }) { names[i] } else { Sort2.Hidden } for i in 0..names.len()] }
+
+/// `names` says of which sort the names are, before and after the clause. Whole numbers of any size can be a limit, and tame ones can be added up.
+priv fn random_give(mut t: std.Tape, mut names: Vec<Sort2>, is_last: bool, n: u64) -> SlowGive {
+    let give = SlowGive { before: names.len(), columns: [] }
+    let after: Vec<Sort2> = []
+    let grouped = t.pick(3) == 0
+    if t.pick(4) == 0 && !names.is_empty() && (n == 0 || n > names.len()) {
+        give.stars = names.len()
+        for i in 0..names.len() {
+            give.columns.push(Slow { what: .Name(i) })
+            give.adds.push(false)
+            after.push(names[i])
+        }
+    }
+    if grouped {
+        for i in 0..1 + t.pick(2) {
+            let name = choose(mut t, ["count", "count", "sum", "avg", "min", "max", "collect", "collect", "percentileDisc", "percentileCont"])
+            let distinct = t.pick(3) == 0
+            let of: Option<Slow> = .None
+            if !(name == "count" && t.bool()) {
+                let is_number = !(name is "count" | "min" | "max" | "collect")
+                let e = random_said(mut t, if is_number { .Number } else { .Any }, t.pick(3), mut names)
+                // What a name stands for isn't known here, so what is added up says itself what it is.
+                if is_number && !(is_tame(e) && !uses_name(e)) { e = Slow { what: .Known(.Int(t.pick(5).to_i64() - 2)) } }
+                if is_number && t.bool() && names.contains(.Tame) { e = Slow { what: .Name(names.find_index({ sort => sort == .Tame }) ?? 0) } }
+                of = .Some(move e)
+            }
+            let shown = if of is .Some(e) { "${name}(${if distinct { "DISTINCT " } else { "" }}${said_text(e, names.len())}${if name.starts_with("percentile") { ", 0.5" } else { "" }})" } else { "count(*)" }
+            give.sums.push(SlowSum { name, distinct: distinct && of is .Some(_), of: move of, shown })
+        }
+    }
+    let count = if n > 0 { n - give.columns.len() } else { 1 + t.pick(3) }
+    let tame = names.find_index({ sort => sort == .Tame })
+    for i in 0..count {
+        if give.columns.len() >= 7 && n == 0 { break }
+        let adds = grouped && (i == count - 1 && !give.adds.contains(true) || t.bool())
+        give.adds.push(adds)
+        if adds { continue_with(mut give, Slow { what: .Known(.Null) }) } else if t.bool() && !names.is_empty() {
+            let old = if tame is .Some(place) && t.bool() { place } else { t.pick(names.len()) }
+            continue_with(mut give, Slow { what: .Name(old) })
+        } else {
+            let sort = choose(mut t, [Sort2.Number, .Text, .Truth, .List, .Map])
+            continue_with(mut give, random_said(mut t, sort, t.pick(4), mut names))
+            after.push(sort)
+            continue
+        }
+        after.push(if give.columns[give.columns.len() - 1].what is .Name(old) { names[old] } else { .Any })
+    }
+    if grouped {
+        // Around the functions, only the columns that say what a group is can be used.
+        let keys = [give.columns[i].clone() for i in 0..give.columns.len() if !give.adds[i]]
+        let seen = hidden(names, keys)
+        for sum in give.sums { seen.push(if sum.name is "min" | "max" { .Any } else if sum.name == "collect" { .List } else { .Number }) }
+        for i in 0..give.columns.len() {
+            if !give.adds[i] { continue }
+            let e = Slow { what: .Name(names.len() + t.pick(give.sums.len())) }
+            if t.pick(3) == 0 { e = two_of(choose(mut t, ["+", "=", "<"]), move e, random_said(mut t, choose(mut t, [Sort2.Number, .List]), t.pick(3), mut seen)) }
+            give.columns[i] = with_sums(e, give.sums, names.len())
+        }
+        // What isn't in the text can't go wrong.
+        for i in 0..give.sums.len() { if !give.columns.any({ e => shows(e, names.len() + i) }) { give.sums[i] = SlowSum { name: "count", distinct: false, of: .None, shown: "" } } }
+    }
+    give.distinct = t.pick(4) == 0
+    let seen = after.clone()
+    if !give.distinct && !grouped { for i in after.len()..std.num.max(names.len(), after.len()) { seen.push(names[i]) } }
+    if t.pick(3) == 0 { for _ in 0..1 + t.pick(2) { give.order.push((random_said(mut t, .Any, t.pick(3), mut seen), t.bool())) } }
+    if t.pick(4) == 0 { give.skip = .Some(t.pick(4).to_i64()) }
+    if t.pick(4) == 0 { give.limit = .Some(t.pick(6).to_i64()) }
+    if !is_last && t.pick(3) == 0 { give.filter = .Some(random_said(mut t, .Truth, 1 + t.pick(3), mut seen)) }
+    names = move after
+    give
+}
+
+priv fn continue_with(mut give: SlowGive, move e: Slow) { give.columns.push(move e) }
+
+priv fn uses_name(e: Slow) -> bool { e.what is .Name(_) || e.parts.any({ part => uses_name(part) }) }
+
+priv fn shows(e: Slow, sum: u64) -> bool { (if e.what is .Shown(_, i) { i == sum } else { false }) || e.parts.any({ part => shows(part, sum) }) }
+
+priv fn give_text(give: SlowGive) -> str {
+    let before = give.before
+    let columns: Vec<str> = if give.stars > 0 { ["*"] } else { [] }
+    for i in give.stars..give.columns.len() { columns.push("${said_text(give.columns[i], if give.adds[i] { before + give.sums.len() } else { before })} AS x$i") }
+    let out = "${if give.distinct { "DISTINCT " } else { "" }}${std.text.join(columns, ", ")}"
+    let n = give.columns.len()
+    let seen = if give.distinct || give.adds.contains(true) { n } else { std.num.max(before, n) }
+    if !give.order.is_empty() { out.push(" ORDER BY ${std.text.join(["${said_text(key, seen)}${if down { " DESC" } else { "" }}" for (key, down) in give.order], ", ")}") }
+    if give.skip is .Some(skip) { out.push(" SKIP $skip") }
+    if give.limit is .Some(limit) { out.push(" LIMIT $limit") }
+    if give.filter is .Some(filter) { out.push(" WHERE ${said_text(filter, seen)}") }
+    out
+}
+
+/// A text of several clauses, and what the simple version says to it.
+priv fn random_clauses(mut t: std.Tape) -> Puzzle {
+    let params: Vec<Param> = []
+    let text = ""
+    let all: Vec<Vec<Cell>> = []
+    let is_wrong = false
+    let (parts, is_whole) = (if t.pick(4) == 0 { 2 + t.pick(2) } else { 1u64 }, t.bool())
+    let width: u64 = 0
+    for part in 0..parts {
+        if part > 0 { text.push(if is_whole { " UNION ALL " } else { " UNION " }) }
+        let clauses: Vec<SlowClause> = []
+        let names: Vec<Sort2> = []
+        // It always starts with some rows, and one column has small numbers that can be added up.
+        for k in 0..1 + t.pick(2) {
+            let sort = if k == 0 && t.bool() { Sort2.Tame } else { choose(mut t, SORTS2.to_vec()) }
+            let list: Cell = .List([if sort is .Tame { choose(mut t, [Cell.Int(1), .Int(2), .Int(-3), .Float(0.5), .Float(2.0), .Null]) } else { random_value(mut t, sort) } for _ in 0..1 + t.pick(8)])
+            text.push("UNWIND $$p${params.len()} AS x$k ")
+            params.push(.new("p${params.len()}", list.clone()))
+            clauses.push(.Unwind(Slow { what: .Known(move list) }))
+            names.push(sort)
+        }
+        for _ in 0..t.pick(3) {
+            if t.pick(4) == 0 && names.len() < 6 {
+                let list = random_said(mut t, .List, 1 + t.pick(2), mut names)
+                text.push("UNWIND ${said_text(list, names.len())} AS x${names.len()} ")
+                clauses.push(.Unwind(move list))
+                names.push(.Any)
+                continue
+            }
+            let give = random_give(mut t, mut names, false, 0)
+            text.push("WITH ${give_text(give)} ")
+            clauses.push(.Give(move give))
+        }
+        let last = random_give(mut t, mut names, true, width)
+        width = names.len()
+        text.push("RETURN ${give_text(last)}")
+        clauses.push(.Give(move last))
+        let states: Vec<SlowState> = []
+        for clause in clauses {
+            states.push(SlowState {})
+            let i = states.len() - 1
+            if clause is .Give(give) {
+                if give.skip is .Some(skip) { states[i].skip = skip.to_u64() }
+                if give.limit is .Some(limit) { states[i].left = limit.to_u64() }
+            }
+        }
+        try {
+            // A step that needs no rows stops everything before it, also what would go wrong there.
+            if first_needed(states) is .Some(at) { end_rows(clauses, mut states, at, mut all)? } else {
+                let _ = send_row(clauses, mut states, 0, [], mut all)?
+                end_rows(clauses, mut states, 0, mut all)?
+            }
+        } catch { GoesWrong {} => is_wrong = true }
+        if is_wrong { break }
+    }
+    if parts > 1 && !is_whole {
+        let some: Vec<Vec<Cell>> = []
+        for row in all { if !some.any({ other => order_rows(other, row) == 0 }) { some.push(row.clone()) } }
+        all = move some
+    }
+    Puzzle { text, params, wanted: if is_wrong { "an error" } else { std.text.join([std.text.join([cell_said(cell) for cell in row], ", ") for row in all], " | ") } }
+}
+
+/// The last clause that takes no rows at all.
+priv fn first_needed(states: Vec<SlowState>) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..states.len() { if states[i].left == 0 { out = .Some(i) } }
+    out
+}
+
+test "random clauses give the same as the simple version" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        // How many gave rows, nothing at all, an error while it ran, and one before that.
+        let counts: [u64; 4] = [0, 0, 0, 0]
+        let wrong = ""
+        for seed in 0u64..3000 {
+            let t = std.tape.fresh(seed)
+            let puzzle = random_clauses(mut t)
+            g.sizes.batch = choose(mut t, [1u64, 2, 3, 7, 1024])
+            g.sizes.bytes = choose(mut t, [1u64, 1000, 100_000, 4_000_000])
+            let got = said(mut g, puzzle.text, puzzle.params)
+            let is_error = got.starts_with("1:")
+            if is_error && (try ReadText.parse(puzzle.text)).is_err() {
+                counts[3] += 1
+                continue
+            }
+            counts[if is_error { 2 } else if got == "" { 1 } else { 0 }] += 1
+            if if puzzle.wanted == "an error" { !is_error } else { got != puzzle.wanted } {
+                wrong.push("\nseed $seed: ${puzzle.text}\nwith ${[cell_said(p.value) for p in puzzle.params]}\ngot    $got\nwanted ${puzzle.wanted}\n")
+                if wrong.len() > 5000 { break }
+            }
+        }
+        dbg("${counts[0]} ${counts[1]} ${counts[2]} ${counts[3]}$wrong")
+        assert wrong == ""
+        assert counts[0] > 500 && counts[2] > 100
+    }
+}
+
+test "a limit gives the same for any size of a batch in all clauses" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        // How many gave rows, too many visits and too many bytes.
+        let counts: [u64; 3] = [0, 0, 0]
+        let wrong = ""
+        for seed in 0u64..1500 {
+            let t = std.tape.fresh(seed)
+            let puzzle = random_clauses(mut t)
+            let options = if t.bool() { Options { max_visits: 1 + t.pick(1 + t.pick(400)) } } else { Options { max_bytes: 50 + t.pick(1 << 6 + t.pick(11)) } }
+            let first: str = ""
+            for batch in [1u64, 1024, 1 + t.pick(8)] {
+                g.sizes.batch = batch
+                g.sizes.bytes = choose(mut t, [1u64, 1000, 4_000_000])
+                let got = said(mut g, puzzle.text, puzzle.params, options)
+                if batch == 1 {
+                    counts[if got.starts_with("Error.TooManyVisits") { 1 } else if got.starts_with("Error.TooManyBytes") { 2 } else { 0 }] += 1
+                    first = got
+                } else if got != first { wrong.push("\nseed $seed, batches of $batch rows, ${std.text.show(options)}: ${puzzle.text}\nwith ${[cell_said(p.value) for p in puzzle.params]}\ngot    $got\nwanted $first\n") }
+            }
+            if wrong.len() > 5000 { break }
+        }
+        dbg("${counts[0]} ${counts[1]} ${counts[2]}$wrong")
+        assert wrong == ""
+        assert counts[1] > 100 && counts[2] > 100
+    }
+}

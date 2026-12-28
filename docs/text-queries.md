@@ -373,7 +373,7 @@ RETURN [x IN range(1, 5) WHERE x % 2 = 1 | x * x] AS squares, any(x IN [1, 2] WH
 
 | Functions | |
 |---|---|
-| Texts | `toUpper`, `toLower`, `trim`, `lTrim`, `rTrim`, `replace`, `split`, `substring`, `left`, `right`, `reverse`, `size`, `isEmpty` |
+| Texts | `toUpper` or `upper`, `toLower` or `lower`, `trim` or `btrim`, `lTrim`, `rTrim`, `replace`, `split`, `substring`, `left`, `right`, `reverse`, `size` or `char_length`, `isEmpty` |
 | Numbers | `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`, `log10`, `e`, `pi`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin` |
 | Lists and maps | `size`, `isEmpty`, `head`, `last`, `tail`, `reverse`, `range`, `keys`, `properties`, `coalesce` |
 | Other types | `toInteger`, `toFloat`, `toString`, `toBoolean`, `date`, `datetime` |
@@ -381,7 +381,58 @@ RETURN [x IN range(1, 5) WHERE x % 2 = 1 | x * x] AS squares, any(x IN [1, 2] WH
 
 `date()`, `datetime()` and `timestamp()` without a value give the moment when the text began, the same in all of its rows. `d.year` is a part of a day or a moment. There's `year`, `quarter`, `month`, `week`, `weekYear`, `day`, `dayOfWeek`, `dayOfQuarter` and `ordinalDay`, and a moment also has `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epochSeconds` and `epochMillis`.
 
-Whatever needs a node or a link can't be calculated with yet.
+Nothing of this works together with a `MATCH` yet, and neither do the [steps](#steps) below.
+
+## Steps
+
+A text can have several steps, and each one goes on with the rows of the one before. `WITH` says what the next step can see. After it, `WHERE` keeps some of the rows, and `ORDER BY`, `SKIP` and `LIMIT` work like after `RETURN`:
+
+```cypher
+UNWIND range(1, 10) AS x WITH x, x * x AS square WHERE square > 20 RETURN x, square ORDER BY square DESC LIMIT 3
+```
+
+| x | square |
+|---|---|
+| 10 | 100 |
+| 9 | 81 |
+| 8 | 64 |
+
+Everything in `WITH` needs a name, with `AS` or because it is one already. `WITH *` keeps all names. `WHERE` comes last, so it only sees the rows that `LIMIT` leaves.
+
+A column with one of these functions turns many rows into one, and every other column says what to group by:
+
+| | |
+|---|---|
+| `count`, `sum`, `avg`, `min`, `max` | Leave out `null` |
+| `collect` | A list of all values that aren't `null` |
+| `stDev`, `stDevP` | How far apart the numbers are |
+| `percentileDisc(x, 0.9)`, `percentileCont(x, 0.9)` | The value that 90% of the numbers don't go over. `percentileCont` can also give one between two of them |
+
+```cypher
+// $sold = [{what: 'tea', cups: 2}, {what: 'coffee', cups: 1}, {what: 'tea', cups: 4}]
+UNWIND $sold AS s WITH s.what AS what, sum(s.cups) AS cups, collect(s.cups) AS each RETURN what, cups, each, 100 * cups / 7 AS percent ORDER BY what
+```
+
+| what | cups | each | percent |
+|---|---|---|---|
+| coffee | 1 | [1] | 14 |
+| tea | 6 | [2, 4] | 85 |
+
+`DISTINCT` in the brackets, as in `count(DISTINCT x)`, takes equal values only once. It works in all of them.
+
+`UNION` puts the rows of several texts under each other, and leaves out the ones that are there already. `UNION ALL` keeps all of them. Every part needs the same columns:
+
+```cypher
+UNWIND [1, 2] AS x RETURN x UNION UNWIND [2, 3] AS x RETURN x
+```
+
+| x |
+|---|
+| 1 |
+| 2 |
+| 3 |
+
+`UNWIND`, `WITH` and `collect` keep the order of the rows. Groups come in the order in which their first rows did.
 
 ## Parameters
 
@@ -649,9 +700,13 @@ put (sam:Person {name: Sam})
 - `MATCH` takes one line of nodes and links, and a name can be in it only once.
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
 - In a condition after `MATCH`, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
+- An error is better here than a wrong answer: `toInteger(1e300)` fails, where Neo4j gives the largest whole number. So does `sum` when whole numbers don't fit in 64 bits, where Neo4j goes on with a decimal number.
+- `toString` of a list or a map fails.
+- `DISTINCT` and groups see one value in all that is no number, like `0.0 / 0`. Neo4j sees a new one in each row.
+- `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.
 - A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND` or calculating together with `MATCH`, `collect`, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, [calculating](#calculating) and [steps](#steps) together with `MATCH`, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
 
 ## Limits
 

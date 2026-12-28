@@ -1,0 +1,167 @@
+/// A set of rows, for groups and for `DISTINCT`: each row that is new gets the next number.
+///
+/// Two rows are the same when their values are at the same place in the order of all values, so null is the same as null here, and 1 the
+/// same as 1.0. The first one of them stays.
+namespace capillary
+
+priv struct RowSet {
+    /// The values, a series for each column.
+    priv keys: Vec<Series> = []
+    /// The hash of each row. Two rows are only compared when these are equal.
+    priv hashes: Vec<u64> = []
+    /// The number of a row plus 1, or 0 when a slot is free. The hash says where to look first.
+    priv slots: Vec<u32> = []
+}
+
+/// Four numbers that nobody knows, and a key for texts. So nobody can choose values that all have the same hash.
+@derive(Copy)
+priv struct Salt { priv a: u64, priv b: u64, priv c: u64, priv d: u64, priv texts: std.crypto.SipKey }
+
+priv fn salt_from(key: std.crypto.SipKey) -> Salt { Salt { a: key.hash13([1u8, 77]), b: key.hash13([2u8, 77]) | 1, c: key.hash13([3u8, 77]), d: key.hash13([4u8, 77]) | 1, texts: key } }
+
+@inline(always)
+priv fn folded(x: u64, by: u64) -> u64 {
+    let product = x.mul_wide(by)
+    product.lo ^ product.hi
+}
+
+/// The hash of a row, going on from the columns before this value.
+@inline(always)
+priv fn hash_on(s: Salt, before: u64, bits: u64) -> u64 { folded(folded(bits ^ s.a, s.b) ^ before ^ s.c, s.d) }
+
+// What the hash of a value begins with, so that values of different types mostly have different ones.
+priv const NULL_BITS: u64 = 0x5EED_0000_0000_0001
+priv const FLOAT_MARK: u64 = 0x5EED_0000_0000_0002
+priv const BOOL_MARK: u64 = 0x5EED_0000_0000_0004
+priv const DAY_MARK: u64 = 0x5EED_0000_0000_0008
+priv const MOMENT_MARK: u64 = 0x5EED_0000_0000_0010
+priv const LIST_MARK: u64 = 0x5EED_0000_0000_0020
+priv const MAP_MARK: u64 = 0x5EED_0000_0000_0040
+priv const DRAWN_MARK: u64 = 0x5EED_0000_0000_0080
+
+/// The same bits for all numbers that are equal.
+@inline(always)
+priv fn float_mark(x: f64) -> u64 {
+    if x >= -TWO_63 && x < TWO_63 && x.trunc() == x { return x.to_i64().to_u64() }
+    if x.is_nan() { FLOAT_MARK } else { x.to_bits() ^ FLOAT_MARK }
+}
+
+priv fn peek_mark(s: Salt, p: Peek) -> u64 {
+    match p {
+        .Null => NULL_BITS
+        .Int(n) => n.to_u64()
+        .Float(x) => float_mark(x)
+        .Bool(yes) => if yes { BOOL_MARK + 1 } else { BOOL_MARK }
+        .Date(day) => day_bits(day) ^ DAY_MARK
+        .DateTime(moment) => moment.micros.to_u64() ^ MOMENT_MARK
+        .Text(text) => s.texts.hash13(text)
+        .List(items) => {
+            let out = LIST_MARK ^ items.len
+            for item in items { out = hash_on(s, out, peek_mark(s, peek_cell(item))) }
+            out
+        }
+        .Map(entries) => {
+            let out = MAP_MARK ^ entries.len
+            for entry in entries { out = hash_on(s, hash_on(s, out, s.texts.hash13(entry.name)), peek_mark(s, peek_cell(entry.value))) }
+            out
+        }
+        .Drawn(cell) => match cell {
+            .Node(node) => s.texts.hash13(node.view().id) ^ DRAWN_MARK
+            .Link(link) => s.texts.hash13(link.view().from) ^ DRAWN_MARK
+            _ => DRAWN_MARK
+        }
+    }
+}
+
+/// Adds the hashes of some values to those of the columns before them.
+priv fn hash_more(s: Salt, of: Series, from: u64, mut hashes: Vec<u64>) {
+    let n = hashes.len()
+    let out = hashes.items.slice_mut(0, n)
+    match of.kind {
+        .Int if of.nulls.is_empty() => {
+            let numbers = of.numbers.view_of()[from..from + n]
+            for i in 0..n { out[i] = hash_on(s, out[i], numbers[i]) }
+        }
+        .Text => for i in 0..n { out[i] = hash_on(s, out[i], if bit_at(of.nulls, from + i) { NULL_BITS } else { s.texts.hash13(text_at(of, from + i)) }) }
+        _ => {
+            let l = Lane { of, from }
+            for i in 0..n { out[i] = hash_on(s, out[i], peek_mark(s, peek(l, i))) }
+        }
+    }
+}
+
+/// Whether two values are the same for a group.
+@inline
+priv fn is_same_at(a: Series, i: u64, b: Series, j: u64) -> bool {
+    if a.kind is .Int && b.kind is .Int { return a.numbers[i] == b.numbers[j] && bit_at(a.nulls, i) == bit_at(b.nulls, j) || bit_at(a.nulls, i) && bit_at(b.nulls, j) }
+    if a.kind is .Text && b.kind is .Text {
+        let (x, y) = (bit_at(a.nulls, i), bit_at(b.nulls, j))
+        return x && y || !x && !y && std.bytes.eq(text_at(a, i), text_at(b, j))
+    }
+    order_peeks(peek(Lane { of: a, from: i }, 0), peek(Lane { of: b, from: j }, 0)) == .Equal
+}
+
+/// The number of row `at`, which gets the next one when it's new. The second value says whether it is. Only the columns in `which` count.
+@inline
+priv fn row_number(mut set: RowSet, columns: [Series], which: [u64], at: u64, hash: u64) -> (u64, bool) fails { Error } {
+    if set.slots.len() < set.hashes.len() * 2 + 2 { widen_rows(mut set) }
+    let last = set.slots.len() - 1
+    let slot = hash & last
+    loop {
+        let n = set.slots[slot].to_u64()
+        if n == 0 { break }
+        if set.hashes[n - 1] == hash {
+            let is_same = true
+            for k in 0..which.len { is_same = is_same && is_same_at(set.keys[k], n - 1, columns[which[k]], at) }
+            if is_same { return (n - 1, false) }
+        }
+        slot = slot + 1 & last
+    }
+    if set.keys.is_empty() { for _ in 0..which.len { set.keys.push(Series {}) } }
+    for k in 0..which.len { push_at(mut set.keys[k], columns[which[k]], at)? }
+    set.hashes.push(hash)
+    set.slots.items.set(slot, set.hashes.len().to_u32())
+    (set.hashes.len() - 1, true)
+}
+
+/// Whether the value of row `at` is in a set of single values.
+priv fn is_in_set(set: RowSet, of: Series, at: u64, hash: u64) -> bool {
+    if set.slots.is_empty() { return false }
+    let last = set.slots.len() - 1
+    let slot = hash & last
+    loop {
+        let n = set.slots[slot].to_u64()
+        if n == 0 { return false }
+        if set.hashes[n - 1] == hash && is_same_at(set.keys[0], n - 1, of, at) { return true }
+        slot = slot + 1 & last
+    }
+}
+
+@inline(never)
+priv fn widen_rows(mut set: RowSet) {
+    let n = std.num.max(set.slots.len() * 2, 16)
+    let slots: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..set.hashes.len() {
+        let slot = set.hashes[i] & n - 1
+        while slots[slot] != 0 { slot = slot + 1 & n - 1 }
+        slots.items.set(slot, (i + 1).to_u32())
+    }
+    set.slots = move slots
+}
+
+/// What a row in a set takes, without its values.
+priv const SET_ROOM: u64 = 32
+
+/// What the values of a row take when they are kept.
+priv fn row_room(columns: [Series], which: [u64], at: u64) -> u64 {
+    let out: u64 = 0
+    for k in which { out += ITEM_ROOM + cell_bytes(Lane { of: columns[k] }, at) }
+    out
+}
+
+/// The hashes of `n` rows from `from` on.
+priv fn row_hashes(salt: Salt, columns: [Series], which: [u64], from: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n, 0u64)
+    for k in which { hash_more(salt, columns[k], from, mut out) }
+    out
+}

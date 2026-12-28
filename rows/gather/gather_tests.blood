@@ -1,0 +1,105 @@
+/// `WITH`, groups, `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT` and `UNION`.
+namespace capillary
+
+/// Fails with every text whose answer is another one.
+priv fn all_ask(mut g: Graph, all: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let wrong: Vec<str> = []
+    for (text, wanted) in all {
+        let got = said(mut g, text)
+        if got != wanted { wrong.push("$text gives $got and not $wanted") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "functions add up rows, for all of them or for each group" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        assert all_ask(mut g, [
+            ("UNWIND range(1, 5) AS x RETURN count(*), count(x), sum(x), min(x), max(x), avg(x), collect(x)", "5, 5, 15, 1, 5, 3.0, [1, 2, 3, 4, 5]")
+            ("UNWIND [] AS x RETURN count(*), count(x), sum(x), min(x), max(x), avg(x), collect(x), stDev(x)", "0, 0, 0, null, null, null, [], null")
+            ("UNWIND [] AS x RETURN x, count(*)", "")
+            ("UNWIND [1, null, 2, null] AS x RETURN count(*), count(x), sum(x), min(x), avg(x), collect(x)", "4, 2, 3, 1, 1.5, [1, 2]")
+            ("UNWIND range(1, 7) AS x RETURN x % 3 AS r, count(*), sum(x), collect(x)", "1, 3, 12, [1, 4, 7] | 2, 2, 7, [2, 5] | 0, 2, 9, [3, 6]")
+            ("UNWIND [1, 1.5, 2] AS x RETURN sum(x), avg(x), max(x)", "4.5, 1.5, 2")
+            ("UNWIND ['b', 'a', 3, 'c', true] AS x RETURN min(x), max(x)", "'a', 3"), ("UNWIND [[1, 2], [1], 'a', 1.5] AS x RETURN min(x), max(x)", "[1], 1.5")
+            // In a group, null is the same as null, and NaN the same as NaN.
+            ("UNWIND [null, 1, null, 1.0, 0.0 / 0, 0.0 / 0, 'a'] AS x RETURN x, count(*)", "null, 2 | 1, 2 | NaN, 2 | 'a', 1")
+            ("UNWIND [[1, null], [1, null], [1, 2]] AS x RETURN x, count(*) AS n", "[1, null], 2 | [1, 2], 1"), ("UNWIND [{a: 1}, {a: 1.0}, {b: 1}] AS x RETURN x, count(*) AS n", "{a: 1}, 2 | {b: 1}, 1")
+            ("UNWIND [3, 1, 3, 2, 1, null] AS x RETURN count(DISTINCT x), sum(DISTINCT x), collect(DISTINCT x), avg(DISTINCT x)", "3, 6, [3, 1, 2], 2.0")
+            ("UNWIND [1, 2] AS a UNWIND [1, 1, 2] AS b RETURN a, count(DISTINCT b), collect(DISTINCT b * a)", "1, 2, [1, 2] | 2, 2, [2, 4]")
+            ("UNWIND range(1, 4) AS x RETURN percentileCont(x, 0.5), percentileDisc(x, 0.5), percentileDisc(x, 0), percentileCont(x, 1), percentileCont(x, 0.1)", "2.5, 2, 1, 4.0, 1.3")
+            ("UNWIND [2, 4, 4, 4, 5, 5, 7, 9] AS x RETURN stDevP(x)", "2.0"), ("UNWIND [1, 3] AS x RETURN stDev(x) * stDev(x)", "2.0000000000000004"), ("UNWIND [1] AS x RETURN stDev(x), stDevP(x)", "0.0, 0.0")
+            // Around such a function there can be more.
+            ("UNWIND range(1, 4) AS x RETURN x % 2 AS r, 10 * sum(x) + r AS y", "1:58 nothing here is called \"r\"")
+            ("UNWIND range(1, 4) AS x WITH x % 2 AS r, x RETURN r, 10 * sum(x) + r AS y, size(collect(x)) AS n", "1, 41, 2 | 0, 60, 2")
+            ("UNWIND range(1, 4) AS x RETURN sum(x) + sum(x) AS a, count(*) = 4 AS b", "20, true"), ("UNWIND [1, 2] AS x RETURN count(x) + 1 AS n ORDER BY n + count(*)", "3")
+            ("UNWIND [1, 1, 2] AS x RETURN {x: x, n: count(*)} AS m", "1:34 this can be different in each of the rows that are added up here, so make it a column of its own too")
+            ("UNWIND [1, 2] AS x RETURN [y IN collect(x) | y * 2] AS l", "[2, 4]"), ("RETURN count(*), count(null), sum(null), collect(null)", "1, 0, 0, []")
+        ]) == ""
+    }
+}
+
+test "what adds up rows says what's wrong" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        assert all_ask(mut g, [
+            ("UNWIND [1, 'a'] AS x RETURN sum(x)", "1:33 sum(...) needs numbers, and this is a text"), ("UNWIND [1, 'a'] AS x RETURN avg(x)", "1:33 avg(...) needs numbers, and this is a text")
+            ("UNWIND [9223372036854775807, 1] AS x RETURN sum(x)", "1:45 this sum is too large for a whole number, which has 64 bits. A decimal number like 1.0 can be larger")
+            ("UNWIND [9223372036854775807, 1] AS x RETURN avg(x)", "4.611686018427388E18")
+            ("UNWIND [1] AS x RETURN percentileCont(x, 2)", "1:42 percentileCont(...) needs a number from 0 to 1 here, and this is 2"), ("UNWIND [1, 2] AS x RETURN sum(count(x))", "1:31 count(...) can't be inside another function")
+        ]) == ""
+    }
+}
+
+test "WITH decides what the next clause can see" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        assert all_ask(mut g, [
+            ("WITH 1 AS a, 2 AS b WITH b AS a, a AS b RETURN a, b", "2, 1"), ("WITH 1 AS a WITH a, a + 1 AS b WITH *, b * 2 AS c RETURN *", "1, 2, 4"), ("WITH 2 AS b, 1 AS a RETURN *", "1, 2"), ("WITH 1 AS a, 2 AS b RETURN *, a + b AS c", "1, 2, 3")
+            ("UNWIND range(1, 6) AS x WITH x WHERE x % 2 = 0 RETURN collect(x)", "[2, 4, 6]"), ("UNWIND [1, null, 3] AS x WITH x WHERE x > 1 RETURN x", "3"), ("UNWIND range(1, 6) AS x WITH x % 3 AS r, count(*) AS n, max(x) AS m WHERE m > 4 RETURN r, n", "2, 2 | 0, 2")
+            // The filter comes after the limit, and it can see what was there before.
+            ("UNWIND range(1, 6) AS x WITH x LIMIT 3 WHERE x > 1 RETURN x", "2 | 3"), ("UNWIND range(1, 4) AS x WITH x * 2 AS y WHERE x > 2 RETURN y", "6 | 8"), ("UNWIND range(1, 4) AS x WITH x * 2 AS y WHERE y > 4 AND x < 4 RETURN y", "6")
+            ("WITH 1 AS a WITH 2 AS b RETURN a", "1:32 nothing here is called \"a\""), ("WITH 0 AS x UNWIND [1] AS y WITH x, y WHERE x <> 0 AND 1 / x > 2 RETURN x", "")
+            ("UNWIND [1, 2] AS x WITH collect(x) AS l UNWIND l AS y WITH y, l RETURN y, l", "1, [1, 2] | 2, [1, 2]"), ("WITH 5 AS x WITH x AS y, x AS z, x RETURN x, y, z", "5, 5, 5"), ("WITH 1 AS a, 2 AS b, 3 AS c WITH c, a RETURN a, c", "1, 3")
+        ]) == ""
+    }
+}
+
+test "rows are sorted by anything" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        assert all_ask(mut g, [
+            ("UNWIND [3, 1, 2] AS x RETURN x ORDER BY x", "1 | 2 | 3"), ("UNWIND [3, 1, 2] AS x RETURN x ORDER BY x DESC", "3 | 2 | 1"), ("UNWIND [3, null, 2] AS x RETURN x ORDER BY x", "2 | 3 | null"), ("UNWIND [3, null, 2] AS x RETURN x ORDER BY x DESC", "null | 3 | 2")
+            ("UNWIND ['b', 'a', '', 'ab'] AS x RETURN x ORDER BY x", "'' | 'a' | 'ab' | 'b'"), ("UNWIND [true, false, null] AS x RETURN x ORDER BY x", "false | true | null"), ("UNWIND [0.5, -1.5, 0.0 / 0, 1 / 0.0, -1 / 0.0] AS x RETURN x ORDER BY x", "-Infinity | -1.5 | 0.5 | Infinity | NaN")
+            ("UNWIND [1, 'a', null, 1.5, true, [1], {a: 1}, 0.0 / 0, date('2020-01-01')] AS x RETURN x ORDER BY x", "{a: 1} | [1] | date('2020-01-01') | 'a' | true | 1 | 1.5 | NaN | null")
+            // Two keys, and equal rows stay as they were.
+            ("UNWIND [[1, 'b'], [2, 'a'], [1, 'a'], [2, 'b']] AS p RETURN p[0] AS a, p[1] AS b ORDER BY a DESC, b", "2, 'a' | 2, 'b' | 1, 'a' | 1, 'b'"), ("UNWIND range(1, 6) AS x RETURN x ORDER BY x % 2", "2 | 4 | 6 | 1 | 3 | 5"), ("UNWIND range(1, 6) AS x RETURN x ORDER BY x % 2 DESC", "1 | 3 | 5 | 2 | 4 | 6")
+            // Old names, new names, and the same name for something else.
+            ("UNWIND [1, 2, 3] AS x RETURN -x AS y ORDER BY x DESC", "-3 | -2 | -1"), ("UNWIND [1, 2, 3] AS x RETURN -x AS x ORDER BY x", "-3 | -2 | -1"), ("UNWIND [1, 2, 3] AS x WITH -x AS y ORDER BY y + x, x DESC RETURN y", "-3 | -2 | -1")
+            ("UNWIND [2, 1, 2, 3] AS x RETURN x, count(*) AS n ORDER BY n DESC, x", "2, 2 | 1, 1 | 3, 1"), ("UNWIND [2, 1, 2, 3] AS x RETURN x ORDER BY count(*) DESC, x", "1:44 to sort by this, it has to come after RETURN too"), ("UNWIND [2, 1, 2, 3] AS x RETURN DISTINCT x ORDER BY x DESC", "3 | 2 | 1")
+            ("UNWIND [2, 1, 3] AS x RETURN x ORDER BY x SKIP 1 LIMIT 1", "2"), ("UNWIND [] AS x RETURN x ORDER BY x", ""), ("UNWIND [2, 1, 3] AS x RETURN x ORDER BY x LIMIT 0", ""), ("UNWIND [2, 1, 3] AS x RETURN x ORDER BY x SKIP 9", ""), ("UNWIND [2, 1, 3] AS x WITH x ORDER BY x LIMIT 2 RETURN collect(x)", "[1, 2]")
+            ("UNWIND [3, 1, 2] AS x WITH x ORDER BY x RETURN collect(x) AS l", "[1, 2, 3]"), ("UNWIND range(1, 5) AS x RETURN x SKIP 1 + 1 LIMIT toInteger('2')", "3 | 4"), ("UNWIND range(1, 5) AS x RETURN x LIMIT 9223372036854775807", "1 | 2 | 3 | 4 | 5")
+            ("RETURN 1 AS x SKIP -1", "1:20 SKIP needs a whole number that isn't below zero"), ("RETURN 1 AS x LIMIT 1.5", "1:21 LIMIT needs a whole number that isn't below zero")
+            ("RETURN 1 AS x SKIP 1 - 2", "1:20 SKIP needs a whole number that isn't below zero, and this is -1"), ("RETURN 1 AS x LIMIT head([1.5])", "1:21 LIMIT needs a whole number that isn't below zero"), ("RETURN 1 AS x LIMIT head([])", "1:21 LIMIT needs a whole number that isn't below zero, and this is null")
+            ("UNWIND [1, 1 / 0] AS x RETURN x LIMIT 0", ""), ("UNWIND [2, 1, 0] AS x RETURN 2 / x AS y LIMIT 2", "1 | 2")
+        ]) == ""
+    }
+}
+
+test "equal rows come once, and UNION puts answers together" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        assert all_ask(mut g, [
+            ("UNWIND [1, 2, 1, null, 1.0, null, 'a', 'a', 0.0 / 0, 0.0 / 0] AS x RETURN DISTINCT x", "1 | 2 | null | 'a' | NaN"), ("UNWIND [1, 2, 3, 4] AS x RETURN DISTINCT x % 2 AS a, x % 2 = 0 AS b", "1, false | 0, true"), ("UNWIND [2, 1, 2] AS x WITH DISTINCT x RETURN sum(x)", "3")
+            ("UNWIND [-0.0, 0.0, 0] AS x RETURN DISTINCT x", "-0.0"), ("UNWIND [[1], [1.0], [1, 2]] AS x RETURN DISTINCT x", "[1] | [1, 2]"), ("UNWIND [1, 1, 2] AS x RETURN DISTINCT x SKIP 1", "2"), ("UNWIND [3, 3, 1, 1, 2] AS x WITH DISTINCT x LIMIT 2 RETURN x", "3 | 1")
+            ("RETURN 1 AS x UNION RETURN 2 AS x UNION RETURN 1 AS x", "1 | 2"), ("RETURN 1 AS x UNION ALL RETURN 2 AS x UNION ALL RETURN 1 AS x", "1 | 2 | 1"), ("RETURN 1 AS a, 2 AS b UNION RETURN 2 AS b, 1 AS a", "1, 2"), ("RETURN 1 AS a, 2 AS b UNION ALL RETURN 3 AS b, 4 AS a", "1, 2 | 4, 3")
+            ("UNWIND [2, 1] AS x RETURN x ORDER BY x UNION ALL UNWIND [3, 2] AS x RETURN x LIMIT 1", "1 | 2 | 3"), ("RETURN 1 AS x UNION ALL UNWIND [] AS x RETURN x", "1"), ("RETURN 1 AS x UNION RETURN 2 AS y", "1:21 every part of a UNION needs the same columns")
+            ("UNWIND range(1, 3) AS x RETURN x LIMIT 1 UNION ALL RETURN count(*) AS x", "1 | 1"), ("WITH 1 AS a, 1 AS b RETURN a, b, a AS c UNION ALL RETURN 1 AS c, 2 AS b, 3 AS a", "1, 1, 1 | 3, 2, 1")
+        ]) == ""
+    }
+}

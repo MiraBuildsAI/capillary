@@ -1,0 +1,350 @@
+/// The functions that make one value out of many rows: `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev` and `percentileCont`.
+namespace capillary
+
+/// What to add up. `of` is a column, or [[NO_FORMULA]] for `count(*)`.
+@derive(Copy)
+priv struct RowSum {
+    priv function: Word
+    priv of: u64
+    /// The second column of `percentileCont` and `percentileDisc`.
+    priv share: u64 = NO_FORMULA
+    priv distinct: bool = false
+    /// Where it is in the text, and where its value and the share are.
+    priv at: u64
+    priv of_at: u64
+    priv share_at: u64 = 0
+}
+
+/// What is known so far for each group. Only the lists that a function needs are in use.
+priv struct SumState {
+    /// How many values there were.
+    priv counts: Vec<u64> = []
+    /// Exact sums, for `sum` and `avg`.
+    priv totals: Vec<Total> = []
+    /// The sum of what isn't finite, like infinity.
+    priv odd: Vec<f64> = []
+    /// The smallest or the largest value, and how many bytes it takes.
+    priv best: Vec<Cell> = []
+    /// The mean so far and the sum of the squares of what is away from it, for `stDev`.
+    priv means: Vec<f64> = []
+    priv squares: Vec<f64> = []
+    /// The share that `percentileCont` looks for.
+    priv shares: Vec<f64> = []
+    /// All values, and the group of each.
+    priv items: Series = Series {}
+    priv from: Vec<u32> = []
+    /// The values that were there already in each group, with `DISTINCT`.
+    priv seen: RowSet = RowSet {}
+}
+
+/// What a function keeps for each group, about, without the values themselves.
+priv fn sum_room(sum: RowSum) -> u64 {
+    match sum.function {
+        .Count | .PercentileCont | .PercentileDisc => 16
+        .Min | .Max | .StDev | .StDevP => 40
+        .Collect => PIECE_ROOM + ITEM_ROOM
+        _ => 128
+    }
+}
+
+/// The same for some of them together.
+priv fn sums_room(c: Course, sums: Kids) -> u64 {
+    let out: u64 = 0
+    for i in 0..sums.n { out += sum_room(c.sums[sums.from + i]) }
+    out
+}
+
+/// Makes room for a new group.
+priv fn add_sum_group(mut s: SumState, sum: RowSum) {
+    match sum.function {
+        .Count => s.counts.push(0)
+        .Sum | .Avg => {
+            s.totals.push(Total {})
+            s.odd.push(0.0)
+        }
+        .Min | .Max => s.best.push(.Null)
+        .StDev | .StDevP => {
+            s.counts.push(0)
+            s.means.push(0.0)
+            s.squares.push(0.0)
+        }
+        .PercentileCont | .PercentileDisc => s.shares.push(-1.0)
+        _ => {}
+    }
+}
+
+/// Whether nothing about these values can go wrong and none of them has to be counted on its own, so that many rows can go together.
+priv fn is_easy(sum: RowSum, columns: [Series]) -> bool {
+    if sum.of == NO_FORMULA { return true }
+    let kind = columns[sum.of].kind
+    match sum.function {
+        .Count => true
+        .Sum | .Avg | .StDev | .StDevP => kind is .Int | .Float | .Nulls
+        .Min | .Max => !(kind is .Cells)
+        .Collect => !(kind is .Cells)
+        _ => false
+    }
+}
+
+/// How many bytes one row can add at most, when [[is_easy]] is true for it.
+priv fn easy_room(sum: RowSum, columns: [Series], n: u64) -> u64 {
+    let known = if sum.distinct { n.saturating_mul(SET_ROOM + 2 * ITEM_ROOM + (if columns[sum.of].kind is .Text { 32 } else { 0 })) + columns[sum.of].bytes.len() } else { 0 }
+    known + match sum.function {
+        .Sum | .Avg if columns[sum.of].kind is .Float => n.saturating_mul(MORE_ROOM + RANGE_ROOM)
+        // For a moment, the old one and the new one are there.
+        .Min | .Max => columns[sum.of].bytes.len() + 2 * PIECE_ROOM
+        .Collect => n.saturating_mul(ITEM_ROOM + (if columns[sum.of].kind is .Text { 32 } else { 0 })) + columns[sum.of].bytes.len()
+        _ => 0
+    }
+}
+
+/// Adds the rows from `from` up to `to` to their groups, which are in `groups`.
+priv fn add_to_sums(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, columns: [Series], groups: [u32], from: u64, to: u64) needs { Patience } fails { Error, TextError } {
+    if sum.of == NO_FORMULA {
+        for i in from..to { s.counts.items.set(groups[i - from].to_u64(), s.counts[groups[i - from].to_u64()] + 1) }
+        return
+    }
+    let of: view Series = columns[sum.of]
+    if sum.distinct {
+        // Only those go on that weren't there before in their group.
+        let new = new_in_groups(mut d, mut s, of, groups, from, to)?
+        if new.is_empty() { return }
+        if new.len() < to - from {
+            let once = RowSum { of: 0, share: 1, distinct: false, ..sum }
+            let some = [gathered(of, from, new), if sum.share == NO_FORMULA { Series {} } else { gathered(columns[sum.share], from, new) }]
+            return add_to_sums(mut d, mut s, c, once, some, [groups[i.to_u64()] for i in new], 0, new.len())?
+        }
+    }
+    match sum.function {
+        .Count => for i in from..to { if !is_null_at(of, i) { s.counts.items.set(groups[i - from].to_u64(), s.counts[groups[i - from].to_u64()] + 1) } }
+        .Sum | .Avg => add_to_totals(mut d, mut s, c, sum, of, groups, from, to)?
+        .Min | .Max => keep_best_of(mut d, mut s, sum.function is .Max, of, groups, from, to)?
+        .StDev | .StDevP => for i in from..to {
+            if is_null_at(of, i) { continue }
+            let g = groups[i - from].to_u64()
+            let x = need_number(c, sum, peek(Lane { of }, i))?
+            s.counts.items.set(g, s.counts[g] + 1)
+            let away = x - s.means[g]
+            s.means.items.set(g, s.means[g] + away / s.counts[g].to_f64())
+            s.squares.items.set(g, s.squares[g] + away * (x - s.means[g]))
+        }
+        _ => collect_rows(mut d, mut s, c, sum, columns, groups, from, to)?
+    }
+}
+
+/// Which of these values are new in their groups, counted from `from`. Null never is.
+priv fn new_in_groups(mut d: Desk, mut s: SumState, of: Series, groups: [u32], from: u64, to: u64) -> Vec<u32> needs { Patience } fails { Error } {
+    let out: Vec<u32> = []
+    let n = to - from
+    busy(mut d.work, 16 * n)?
+    let owners = [Series { kind: .Int, len: n, numbers: [g.to_u64() for g in groups] }, rows_between(of, from, to)]
+    let hashes = row_hashes(d.salt, owners, [0, 1], 0, n)
+    for i in 0..n {
+        if is_null_at(owners[1], i) { continue }
+        let (_, is_new) = row_number(mut s.seen, owners, [0, 1], i, hashes[i])?
+        if !is_new { continue }
+        hold(mut d.work, SET_ROOM + row_room(owners, [0, 1], i))?
+        out.push(i.to_u32())
+    }
+    out
+}
+
+/// The number, or the error for anything else.
+priv fn need_number(c: Course, sum: RowSum, p: Peek) -> f64 fails { TextError } {
+    if !(p is .Int(_) | .Float(_)) { fail wrong_at(c.text, sum.of_at, "${word_text(sum.function)}(...) needs numbers, and this is ${peek_text(p)}") }
+    float_of(p)
+}
+
+priv fn add_to_totals(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, of: Series, groups: [u32], from: u64, to: u64) fails { Error, TextError } {
+    if of.kind is .Int && of.nulls.is_empty() {
+        for i in from..to {
+            let g = groups[i - from].to_u64()
+            add_whole(mut s.totals[g], of.numbers[i].to_i64(), 1)
+            s.totals[g].count += 1
+        }
+        return
+    }
+    let l = Lane { of }
+    for i in from..to {
+        let g = groups[i - from].to_u64()
+        match peek(l, i) {
+            .Null => {}
+            .Int(n) => {
+                add_whole(mut s.totals[g], n, 1)
+                s.totals[g].count += 1
+            }
+            .Float(x) => {
+                s.totals[g].decimals.any = true
+                s.totals[g].count += 1
+                if x.is_finite() { add_decimal(mut d.work, mut s.totals[g], x, 1)? } else { s.odd.items.set(g, s.odd[g] + x) }
+            }
+            other => { let _ = need_number(c, sum, other)? }
+        }
+    }
+}
+
+/// Keeps the smallest or the largest value. Of two that are equal, the first one stays.
+priv fn keep_best_of(mut d: Desk, mut s: SumState, largest: bool, of: Series, groups: [u32], from: u64, to: u64) needs { Patience } fails { Error } {
+    let l = Lane { of }
+    if s.best.len() == 1 && to - from > 1 && !(of.kind is .Cells) {
+        // Without groups, only the best of all these has to be copied.
+        let best: Option<u64> = .None
+        for i in from..to {
+            let value = peek(l, i)
+            if value is .Null { continue }
+            if best is .Some(b) {
+                let order = order_peeks(value, peek(l, b))
+                if if largest { order != .Greater } else { order != .Less } { continue }
+            }
+            best = .Some(i)
+        }
+        return if best is .Some(i) { keep_best_of(mut d, mut s, largest, of, [0], i, i + 1)? }
+    }
+    for i in from..to {
+        let value = peek(l, i)
+        if value is .Null { continue }
+        let g = groups[i - from].to_u64()
+        let best = peek_cell(s.best[g])
+        if !(best is .Null) {
+            let order = order_peeks(value, best)
+            if if largest { order != .Greater } else { order != .Less } { continue }
+        }
+        let size = cell_bytes(l, i)
+        if size > 0 {
+            busy(mut d.work, size)?
+            hold(mut d.work, size)?
+        }
+        let old = cell_size(s.best[g])
+        if old > 0 { free(mut d.work, old) }
+        s.best[g] = cell_from(value)?
+    }
+}
+
+/// Keeps every value that isn't null, for `collect` and the two functions about percentiles.
+priv fn collect_rows(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, columns: [Series], groups: [u32], from: u64, to: u64) needs { Patience } fails { Error, TextError } {
+    let of: view Series = columns[sum.of]
+    if of.nulls.is_empty() && !(of.kind is .Nulls | .Cells) && sum.function is .Collect {
+        let bytes = (to - from) * ITEM_ROOM
+        if of.kind is .Text { for i in from..to { bytes += cell_bytes(Lane { of }, i) } }
+        hold(mut d.work, bytes)?
+        append_part(mut s.items, of, from, to)?
+        for i in from..to { s.from.push(groups[i - from]) }
+        return
+    }
+    let l = Lane { of }
+    for i in from..to {
+        let value = peek(l, i)
+        if value is .Null { continue }
+        let g = groups[i - from].to_u64()
+        if !(sum.function is .Collect) {
+            let _ = need_number(c, sum, value)?
+            if s.shares[g] < 0.0 { s.shares.items.set(g, share_from(c, sum, peek(Lane { of: columns[sum.share] }, i))?) }
+        }
+        if of.kind is .Cells && nests_over(of.cells[cell_place(of, i)], MAX_CELL_DEPTH - 1) { fail wrong_at(c.text, sum.at, too_nested_text(), .TooBig) }
+        let size = cell_bytes(l, i)
+        busy(mut d.work, size)?
+        hold(mut d.work, ITEM_ROOM + size)?
+        push_at(mut s.items, of, i)?
+        s.from.push(groups[i - from])
+    }
+}
+
+/// The second value of `percentileCont(x, 0.9)`.
+priv fn share_from(c: Course, sum: RowSum, p: Peek) -> f64 fails { TextError } {
+    if p is .Int(_) | .Float(_) && float_of(p) >= 0.0 && float_of(p) <= 1.0 { return float_of(p) }
+    fail wrong_at(c.text, sum.share_at, "${word_text(sum.function)}(...) needs a number from 0 to 1 here, and this is ${if p is .Int(_) | .Float(_) { peek_words(p) } else { peek_text(p) }}")
+}
+
+/// The result for every group, in their order.
+priv fn sum_column(mut d: Desk, move s: SumState, c: Course, sum: RowSum, n: u64) -> Series needs { Patience } fails { Error, TextError } {
+    let out = Series {}
+    match sum.function {
+        .Count => return number_series(.Int, move s.counts, [])
+        .Min | .Max => for cell in move s.best {
+            let size = cell_size(cell)
+            push_cell_of(mut out, move cell, size)?
+        }
+        .Sum => for g in 0..n {
+            if !s.totals[g].decimals.any {
+                if !is_short(s.totals[g]) { fail wrong_at(c.text, sum.at, "this sum is too large for a whole number, which has 64 bits. A decimal number like 1.0 can be larger") }
+                push_int(mut out, s.totals[g].low.to_i64())
+            } else { push_float(mut out, if s.odd[g] == 0.0 { decimal_sum(s.totals[g]) } else { s.odd[g] }) }
+        }
+        .Avg => for g in 0..n { if s.totals[g].count == 0 { push_null(mut out) } else { push_float(mut out, if s.odd[g] == 0.0 { decimal_sum(s.totals[g]) / s.totals[g].count.to_f64() } else { s.odd[g] }) } }
+        .StDev | .StDevP => for g in 0..n {
+            if s.counts[g] == 0 {
+                push_null(mut out)
+                continue
+            }
+            let by = if sum.function is .StDev { s.counts[g].saturating_sub(1) } else { s.counts[g] }
+            push_float(mut out, if by == 0 { 0.0 } else { (s.squares[g] / by.to_f64()).sqrt() })
+        }
+        .Collect => return lists_of(mut d, move s, n)?
+        _ => return percentiles_of(mut d, move s, sum.function is .PercentileCont, n)?
+    }
+    out
+}
+
+/// A list for each group, with the values in the order that they came in.
+priv fn lists_of(mut d: Desk, move s: SumState, n: u64) -> Series needs { Patience } fails { Error } {
+    if !(s.items.kind is .Cells) {
+        // For a moment, every text is there twice.
+        let twice = s.items.bytes.len()
+        hold(mut d.work, twice)?
+        turn_to_cells(mut s.items)
+        free(mut d.work, twice)
+    }
+    let cells = if s.items.places.is_empty() { std.mem.take(mut s.items.cells) } else { [s.items.cells[place.to_u64()].clone() for place in s.items.places] }
+    let out = Series { kind: .Cells }
+    if n == 1 {
+        let list = Cell.List(move cells)
+        let size = cell_size(list)
+        append_cell(mut out, move list, size)
+        return out
+    }
+    let counts: Vec<u64> = Vec.filled(n, 0u64)
+    for g in s.from { counts.items.set(g.to_u64(), counts[g.to_u64()] + 1) }
+    let lists: Vec<Vec<Cell>> = [Vec.with_capacity(count) for count in counts]
+    let i: u64 = 0
+    for cell in move cells {
+        lists[s.from[i].to_u64()].push(move cell)
+        i += 1
+        busy(mut d.work, 0)?
+    }
+    for list in move lists {
+        let made = Cell.List(move list)
+        let size = cell_size(made)
+        append_cell(mut out, move made, size)
+    }
+    out
+}
+
+/// For each group, the value that so many of its numbers aren't above. `percentileCont` can be between two of them.
+priv fn percentiles_of(mut d: Desk, move s: SumState, between: bool, n: u64) -> Series needs { Patience } fails { Error } {
+    let out = Series {}
+    // Sorted by their group, and then by themselves.
+    let columns = [Series { kind: .Int, len: s.from.len(), numbers: [g.to_u64() for g in s.from] }, std.mem.replace(mut s.items, Series {})]
+    let order = sorted_rows(mut d.work, columns, [RowKey { at: 0, down: false }, RowKey { at: 1, down: false }], s.from.len())?
+    let at: u64 = 0
+    let l = Lane { of: columns[1] }
+    for g in 0..n {
+        let start = at
+        while at < order.len() && s.from[order[at].to_u64()].to_u64() == g { at += 1 }
+        let count = at - start
+        if count == 0 {
+            push_null(mut out)
+            continue
+        }
+        if !between {
+            let place = (s.shares[g] * count.to_f64()).ceil().to_u64()
+            push_peek(mut out, peek(l, order[start + std.num.max(place, 1) - 1].to_u64()))?
+            continue
+        }
+        let place = s.shares[g] * (count - 1).to_f64()
+        let below = place.floor()
+        let low = float_of(peek(l, order[start + below.to_u64()].to_u64()))
+        let high = float_of(peek(l, order[start + place.ceil().to_u64()].to_u64()))
+        push_float(mut out, if place == below { low } else { low * (below + 1.0 - place) + high * (place - below) })
+    }
+    out
+}

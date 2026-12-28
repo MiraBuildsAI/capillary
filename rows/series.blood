@@ -21,6 +21,8 @@ priv struct Series {
     priv cells: Vec<Cell> = []
     /// How many bytes each cell takes besides its own place. It's empty when none is over [[LIGHT]].
     priv sizes: Vec<u64> = []
+    /// Which of the cells each row has, when several rows share a large one. Otherwise it's empty, and each row has its own.
+    priv places: Vec<u32> = []
 }
 
 /// Whatever takes no more bytes than this isn't counted on its own. A text can't have more than so many parts anyway, and each of
@@ -60,10 +62,14 @@ priv fn mark_bit(mut bits: Vec<u64>, i: u64) {
 priv fn is_null_at(s: Series, i: u64) -> bool {
     match s.kind {
         .Nulls => true
-        .Cells => s.cells[i] is .Null
+        .Cells => s.cells[cell_place(s, i)] is .Null
         _ => bit_at(s.nulls, i)
     }
 }
+
+/// Which of the cells a row has.
+@inline(always)
+priv fn cell_place(s: Series, i: u64) -> u64 { if s.places.is_empty() { i } else { s.places[i].to_u64() } }
 
 /// Where the text of a row begins.
 @inline(always)
@@ -77,7 +83,7 @@ priv fn text_at(s: Series, i: u64) -> [u8] from { s } { s.bytes.view_of()[text_f
 priv fn size_at(s: Series, i: u64) -> u64 {
     let size: u64 = match s.kind {
         .Text => s.ends[i] - text_from(s, i)
-        .Cells => if s.sizes.is_empty() { 0 } else { s.sizes[i] }
+        .Cells => if s.sizes.is_empty() { 0 } else { s.sizes[cell_place(s, i)] }
         _ => 0
     }
     if size > LIGHT { size } else { 0 }
@@ -87,12 +93,33 @@ priv fn size_at(s: Series, i: u64) -> u64 {
 priv fn may_be_heavy(s: Series) -> bool { !s.sizes.is_empty() || s.kind is .Text && s.bytes.len() > LIGHT }
 
 /// How many bytes a series takes.
-priv fn series_bytes(s: Series) -> u64 { s.sizes.fold(8 * (s.nulls.len() + s.numbers.len() + s.ends.len()) + s.bytes.len() + ITEM_ROOM * s.cells.len()) { n, size => n + size } }
+priv fn series_bytes(s: Series) -> u64 { s.sizes.fold(8 * (s.nulls.len() + s.numbers.len() + s.ends.len()) + s.bytes.len() + ITEM_ROOM * s.cells.len() + 4 * s.places.len()) { n, size => n + size } }
+
+/// The same, without what several copies of a row would share.
+priv fn shared_bytes(s: Series) -> u64 { if s.sizes.is_empty() { series_bytes(s) } else { ITEM_ROOM * s.len } }
+
+// Every text, list and map that isn't very small has a piece of memory of its own. What that costs on top was measured, and it's counted
+// too. Otherwise a million lists with one number each would take three times as much as the limit allows.
+
+/// A list or a map without what is in it.
+priv const PIECE_ROOM: u64 = 80
+
+/// What a text of this length takes besides its place as a cell. A short one fits in there.
+@inline
+priv fn text_room(len: u64) -> u64 { if len <= 23 { 0 } else { len + 32 } }
+
+/// What a list with this many items takes, without what those take besides their places.
+@inline
+priv fn list_room(n: u64) -> u64 { if n == 0 { 0 } else { n.saturating_mul(ITEM_ROOM).saturating_add(PIECE_ROOM) } }
+
+/// The same for a map.
+@inline
+priv fn map_room(n: u64) -> u64 { if n == 0 { 0 } else { PIECE_ROOM + ENTRY_ROOM * n } }
 
 /// How many bytes a cell takes besides its own place.
 priv fn cell_size(c: Cell) -> u64 {
     match c {
-        .Text(text) => text.len()
+        .Text(text) => text_room(text.len())
         .List(items) => items_size(items)
         .Map(entries) => entries_size(entries)
         .Node(node) => node_size(node.view())
@@ -103,14 +130,14 @@ priv fn cell_size(c: Cell) -> u64 {
 }
 
 priv fn items_size(items: [Cell]) -> u64 {
-    let n = ITEM_ROOM * items.len
+    let n = list_room(items.len)
     for item in items { n += cell_size(item) }
     n
 }
 
 priv fn entries_size(entries: [Cell.Entry]) -> u64 {
-    let n = ENTRY_ROOM * entries.len
-    for entry in entries { n += entry.name.len() + cell_size(entry.value) }
+    let n = map_room(entries.len)
+    for entry in entries { n += text_room(entry.name.len()) + cell_size(entry.value) }
     n
 }
 
@@ -123,18 +150,18 @@ priv fn nests_over(c: Cell, most: u64) -> bool {
     }
 }
 
-/// An entry of a map, without its name and what its value takes.
+/// An entry of a map, without what its name and its value take besides their places.
 priv const ENTRY_ROOM: u64 = 56
 
-priv fn node_size(node: Node) -> u64 { 96 + node.id.len() + node.labels.fold(0u64) { n, label => n + 24 + label.len() } + props_size(node.props) }
+priv fn node_size(node: Node) -> u64 { 96 + text_room(node.id.len()) + node.labels.fold(PIECE_ROOM) { n, label => n + 24 + text_room(label.len()) } + props_size(node.props) }
 
-priv fn link_size(link: Link) -> u64 { 128 + link.from.len() + link.kind.len() + link.to.len() + props_size(link.props) }
+priv fn link_size(link: Link) -> u64 { 144 + text_room(link.from.len()) + text_room(link.kind.len()) + text_room(link.to.len()) + props_size(link.props) }
 
-priv fn path_size(path: Path) -> u64 { path.nodes.fold(0u64) { n, node => n + node_size(node) } + path.links.fold(0u64) { n, link => n + link_size(link) } }
+priv fn path_size(path: Path) -> u64 { path.nodes.fold(2 * PIECE_ROOM) { n, node => n + node_size(node) } + path.links.fold(0u64) { n, link => n + link_size(link) } }
 
 priv fn props_size(props: [Prop]) -> u64 {
-    let n = ENTRY_ROOM * props.len
-    for prop in props { n += prop.name.len() + value_room(prop.value) }
+    let n = map_room(props.len)
+    for prop in props { n += text_room(prop.name.len()) + value_room(prop.value) }
     n
 }
 
@@ -145,6 +172,7 @@ priv fn push_null(mut s: Series) {
     match s.kind {
         .Nulls => {}
         .Cells => {
+            if !s.places.is_empty() { s.places.push(s.cells.len().to_u32()) }
             s.cells.push(.Null)
             if !s.sizes.is_empty() { s.sizes.push(0) }
         }
@@ -180,7 +208,7 @@ priv fn push_float(mut s: Series, x: f64) { push_bits(mut s, .Float, x.to_bits()
 /// Adds a text, which has to be whole characters.
 @inline
 priv fn push_text_bytes(mut s: Series, text: [u8]) fails { Error } {
-    if !(s.kind is .Text) && !take_kind(mut s, .Text) { return append_cell(mut s, .Text(text_of(text)?), text.len) }
+    if !(s.kind is .Text) && !take_kind(mut s, .Text) { return append_cell(mut s, .Text(text_of(text)?), text_room(text.len)) }
     s.bytes.push_bytes(text)
     s.ends.push(s.bytes.len())
     s.len += 1
@@ -212,8 +240,9 @@ priv fn push_cell_of(mut s: Series, move cell: Cell, size: u64) fails { Error } 
 
 /// Adds a cell to a series of cells.
 priv fn append_cell(mut s: Series, move cell: Cell, size: u64) {
-    if size > LIGHT && s.sizes.is_empty() { for _ in 0..s.len { s.sizes.push(0) } }
+    if size > LIGHT && s.sizes.is_empty() { for _ in 0..s.cells.len() { s.sizes.push(0) } }
     if size > LIGHT || !s.sizes.is_empty() { s.sizes.push(size) }
+    if !s.places.is_empty() { s.places.push(s.cells.len().to_u32()) }
     s.cells.push(move cell)
     s.len += 1
 }
@@ -248,8 +277,13 @@ priv fn take_kind(mut s: Series, kind: SeriesKind) -> bool {
 priv fn turn_to_cells(mut s: Series) {
     let old = std.mem.replace(mut s, Series { kind: .Cells })
     s.cells.reserve(old.len + 1)
+    if !(old.kind is .Text) && old.nulls.is_empty() {
+        for i in 0..old.len { s.cells.push(number_cell(old.kind, if old.kind is .Nulls { 0 } else { old.numbers[i] })) }
+        s.len = old.len
+        return
+    }
     for i in 0..old.len {
-        let size: u64 = if old.kind is .Text { old.ends[i] - text_from(old, i) } else { 0 }
+        let size = if old.kind is .Text { text_room(old.ends[i] - text_from(old, i)) } else { 0 }
         append_cell(mut s, if is_null_at(old, i) { .Null } else if old.kind is .Text { .Text(whole_text(text_at(old, i))) } else { number_cell(old.kind, old.numbers[i]) }, size)
     }
 }
@@ -263,9 +297,7 @@ priv fn gathered(s: Series, from: u64, pick: [u32]) -> Series {
     match s.kind {
         .Nulls => return out
         .Cells => {
-            out.cells.reserve(pick.len)
-            for i in pick { out.cells.push(s.cells[from + i.to_u64()].clone()) }
-            if !s.sizes.is_empty() { for i in pick { out.sizes.push(s.sizes[from + i.to_u64()]) } }
+            share_cells(mut out, s, pick.len, { j => from + pick[j].to_u64() })
             return out
         }
         .Text => {
@@ -289,12 +321,37 @@ priv fn gathered(s: Series, from: u64, pick: [u32]) -> Series {
     out
 }
 
+/// Copies the cells of `n` rows. When some of them are large, rows one after the other that have the same one get one copy together.
+priv fn share_cells(mut out: Series, s: Series, n: u64, row_at: u64 -> u64) {
+    if s.sizes.is_empty() {
+        out.cells.reserve(n)
+        for j in 0..n { out.cells.push(s.cells[cell_place(s, row_at(j))].clone()) }
+        return
+    }
+    let last = std.u64.MAX
+    for j in 0..n {
+        let place = cell_place(s, row_at(j))
+        if place == last {
+            if out.places.is_empty() { for i in 0..j { out.places.push(i.to_u32()) } }
+        } else {
+            out.cells.push(s.cells[place].clone())
+            out.sizes.push(s.sizes[place])
+            last = place
+        }
+        if !out.places.is_empty() { out.places.push((out.cells.len() - 1).to_u32()) }
+    }
+}
+
 /// The rows of a series from `from` up to `to`.
 priv fn rows_between(s: Series, from: u64, to: u64) -> Series {
     let out = Series { kind: s.kind, len: to - from }
     match s.kind {
         .Nulls => return out
         .Cells => {
+            if !s.places.is_empty() {
+                share_cells(mut out, s, to - from, { j => from + j })
+                return out
+            }
             out.cells = s.cells.slice(from, to)
             if !s.sizes.is_empty() { out.sizes = s.sizes.slice(from, to) }
             return out
@@ -342,9 +399,11 @@ priv fn append_part(mut s: Series, more: Series, from: u64, to: u64) fails { Err
     match s.kind {
         .Nulls => {}
         .Cells => {
-            if !more.sizes.is_empty() && s.sizes.is_empty() { for _ in 0..s.len { s.sizes.push(0) } }
-            if !s.sizes.is_empty() { for i in from..to { s.sizes.push(if more.sizes.is_empty() { 0 } else { more.sizes[i] }) } }
-            for i in from..to { s.cells.push(more.cells[i].clone()) }
+            for i in from..to {
+                let place = cell_place(more, i)
+                append_cell(mut s, more.cells[place].clone(), if more.sizes.is_empty() { 0 } else { more.sizes[place] })
+            }
+            return
         }
         .Text => {
             let start = text_from(more, from)
@@ -354,7 +413,7 @@ priv fn append_part(mut s: Series, more: Series, from: u64, to: u64) fails { Err
         }
         _ => for bits in more.numbers.view_of()[from..to] { s.numbers.push(bits) }
     }
-    if !(s.kind is .Cells) && !more.nulls.is_empty() { for i in from..to { if bit_at(more.nulls, i) { mark_bit(mut s.nulls, s.len + i - from) } } }
+    if !more.nulls.is_empty() { for i in from..to { if bit_at(more.nulls, i) { mark_bit(mut s.nulls, s.len + i - from) } } }
     s.len += to - from
 }
 
@@ -364,7 +423,7 @@ priv fn push_at(mut s: Series, more: Series, i: u64) fails { Error } {
     match more.kind {
         .Nulls => push_null(mut s)
         .Text => push_text_bytes(mut s, text_at(more, i))?
-        .Cells => push_cell_of(mut s, more.cells[i].clone(), if more.sizes.is_empty() { 0 } else { more.sizes[i] })?
+        .Cells => push_cell_of(mut s, more.cells[cell_place(more, i)].clone(), if more.sizes.is_empty() { 0 } else { more.sizes[cell_place(more, i)] })?
         kind => push_bits(mut s, kind, more.numbers[i])
     }
 }

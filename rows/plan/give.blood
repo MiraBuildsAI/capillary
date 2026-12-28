@@ -1,0 +1,146 @@
+/// Turns `WITH` and `RETURN` into steps: the columns, groups, `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT` and `WHERE`.
+namespace capillary
+
+/// Adds the steps, and returns where each column is after them. That only counts after `RETURN`, because after `WITH` everything has a name.
+priv fn plan_give(mut p: Planner, c: Checker, give: Give, is_return: bool, time: u64) -> Vec<u64> fails { TextError } {
+    let columns: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.columns, j)] for j in 0..give.columns.n]
+    let stars: Vec<u64> = [kid(c.tree, give.stars, j) for j in 0..give.stars.n]
+    // Where each column is: what `*` stands for first.
+    let places: Vec<u64> = []
+    if columns.any({ column => column.has_sum }) { places = plan_groups(mut p, c, give, stars, columns, time)? } else {
+        for thing in stars { places.push(star_place(p, c, thing, give)?) }
+        for place in plan_columns(mut p, c, [column.expr for column in columns])? { places.push(place) }
+    }
+    // Nobody may take these away before the clause is done.
+    let own: Vec<u64> = [hold_own(mut p, place) for place in places]
+    if give.order.n == 0 || give.distinct { forget_summed(mut p) }
+    drop_old(mut p, time)
+    if give.distinct {
+        let all: Vec<u64> = [p.spots[thing].at for thing in own]
+        all.sort()
+        all.dedup()
+        add_step(mut p, .Distinct(add_list_of(mut p, all)))
+    }
+    if !is_return || give.order.n > 0 {
+        for j in 0..columns.len() {
+            let place = p.spots[own[stars.len() + j]].at
+            if p.spots[columns[j].thing].at == place && p.spots[columns[j].thing].level == 0 { continue }
+            release(mut p, columns[j].thing)
+            hold_thing(mut p, columns[j].thing, place, time)
+        }
+    }
+    if give.order.n > 0 { plan_order(mut p, c, give, time)? }
+    if !is_missing(c.tree, give.skip) || !is_missing(c.tree, give.limit) {
+        add_step(mut p, .Cut { skip: formula_from(mut p, c, give.skip)?, limit: formula_from(mut p, c, give.limit)? })
+    }
+    if !is_missing(c.tree, give.filter) {
+        add_step(mut p, .Keep(formula_from(mut p, c, give.filter)?))
+        drop_old(mut p, time + 2)
+    }
+    if is_return { return [p.spots[thing].at for thing in own] }
+    for thing in own { release(mut p, thing) }
+    drop_old(mut p, time + 3)
+    []
+}
+
+/// Where something that `*` stands for is now.
+priv fn star_place(p: Planner, c: Checker, thing: u64, give: Give) -> u64 fails { TextError } {
+    let spot = p.spots[thing]
+    if spot.at == NO_FORMULA { fail unsupported_at(c, give.star ?? 0, "* stands for ${quoted(c.things[thing].name)} here, and that can't be used yet") }
+    spot.at
+}
+
+/// Sorts the rows.
+priv fn plan_order(mut p: Planner, c: Checker, give: Give, time: u64) fails { TextError } {
+    let all: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.order, j)] for j in 0..give.order.n]
+    let own: Vec<u64> = [hold_own(mut p, place) for place in plan_columns(mut p, c, [key.expr for key in all])?]
+    forget_summed(mut p)
+    drop_old(mut p, time + 1)
+    let keys: Vec<u64> = []
+    for j in 0..all.len() {
+        keys.push(p.spots[own[j]].at)
+        keys.push(if all[j].down { 1 } else { 0 })
+    }
+    add_step(mut p, .Sort(add_list_of(mut p, keys)))
+    for thing in own { release(mut p, thing) }
+    drop_old(mut p, time + 1)
+}
+
+/// Puts the rows into groups. The columns that add up nothing say which rows belong together.
+priv fn plan_groups(mut p: Planner, c: Checker, give: Give, stars: [u64], columns: [ColumnPart], time: u64) -> Vec<u64> fails { TextError } {
+    // Every function that adds up rows, also in what to sort by.
+    let calls: Vec<u64> = []
+    for column in columns { if column.has_sum { find_sums(c, column.expr, mut calls) } }
+    for j in 0..give.order.n { find_sums(c, c.tree.columns[kid(c.tree, give.order, j)].expr, mut calls) }
+    let asked: Vec<u64> = [column.expr for column in columns if !column.has_sum]
+    let of: Vec<u64> = []
+    for call in calls { if form_of(c.tree, call) is .Call { args, .. } { for i in 0..args.n { of.push(kid(c.tree, args, i)) } } }
+    let n = asked.len()
+    asked.append_move(move of)
+    let made = plan_columns(mut p, c, asked)?
+    let keys: Vec<u64> = []
+    for thing in stars { keys.push(star_place(p, c, thing, give)?) }
+    for i in 0..n { keys.push(made[i]) }
+    let next = n
+    let from = p.course.sums.len()
+    for call in calls {
+        let sum = RowSum { function: .Count, of: NO_FORMULA, at: expr_at(c.tree, call), of_at: 0 }
+        if form_of(c.tree, call) is .Call { function, args, distinct } {
+            sum.function = function
+            sum.distinct = distinct
+            sum.of = made[next]
+            sum.of_at = expr_at(c.tree, kid(c.tree, args, 0))
+            if args.n > 1 {
+                sum.share = made[next + 1]
+                sum.share_at = expr_at(c.tree, kid(c.tree, args, 1))
+            }
+            next += args.n
+        }
+        p.course.sums.push(sum)
+    }
+    add_step(mut p, .Group { keys: add_list_of(mut p, keys), sums: Kids { from, n: calls.len() } })
+    start_over(mut p, keys.len() + calls.len())
+    // What is the same in a whole group can still be used.
+    let same: Vec<u64> = []
+    for j in 0..stars.len {
+        p.spots.items.set(stars[j], ThingSpot { at: j })
+        same.push(stars[j])
+    }
+    let at = stars.len
+    for column in columns {
+        if column.has_sum { continue }
+        if thing_in(c.tree, column.expr) is .Some(thing) {
+            p.spots.items.set(thing, ThingSpot { at })
+            same.push(thing)
+        } else { p.summed.push((column.expr, hold_own(mut p, at))) }
+        at += 1
+    }
+    for call in calls {
+        p.summed.push((call, hold_own(mut p, at)))
+        at += 1
+    }
+    let out: Vec<u64> = [j for j in 0..stars.len]
+    at = stars.len
+    for column in columns {
+        if column.has_sum { out.push(plan_columns(mut p, c, [column.expr])?[0]) } else {
+            out.push(at)
+            at += 1
+        }
+    }
+    // From here on, only what comes after the columns can be seen.
+    for thing in same { p.spots.items.set(thing, ThingSpot {}) }
+    for j in 0..stars.len { hold_thing(mut p, stars[j], j, time) }
+    out
+}
+
+/// Lets go of what was the same in each group or added up for it.
+priv fn forget_summed(mut p: Planner) { for (_, thing) in std.mem.take(mut p.summed) { release(mut p, thing) } }
+
+/// Finds the functions in an expression that add up rows. None is inside another one.
+priv fn find_sums(c: Checker, e: u64, mut out: Vec<u64>) {
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if is_sum_alone(c.tree, part) { out.push(part) } else { add_inner(c.tree, part, mut parts) }
+    }
+}

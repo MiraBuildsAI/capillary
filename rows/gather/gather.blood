@@ -1,0 +1,209 @@
+/// The steps that need all rows before they can give one: groups and sorting.
+namespace capillary
+
+/// What a row that is kept for sorting takes, without its values.
+priv const SORT_ROOM: u64 = 16
+
+/// So many rows are kept at least before those that can't be among the first ones are left out. It counts rows and not batches, so that the
+/// size of a batch never decides how much memory that takes.
+priv const FEWEST_KEPT: u64 = 4_096
+
+/// Takes all rows that wait in front of a step.
+priv fn take_in(mut d: Desk, mut s: Station, c: Course, what: RowWork) needs { Patience } fails { Error, TextError } {
+    let sheet = std.mem.replace(mut s.sheet, Sheet {})
+    s.done = 0
+    if settle_together(mut d, sheet, most_room(c, what, sheet))? { return gather_rows(mut d, mut s, c, what, sheet, 0, sheet.rows)? }
+    // Somewhere in here, a limit may be reached, so each row has to wait for the one before it.
+    for i in 0..sheet.rows {
+        let toll = toll_at(sheet, i)
+        if d.counts { toll.visits = toll.visits.saturating_add(VISIT) }
+        settle_toll(mut d, toll)?
+        gather_rows(mut d, mut s, c, what, sheet, i, i + 1)?
+    }
+    settle_toll(mut d, sheet.tail)?
+}
+
+/// Counts what all rows of a sheet took, if that and `room` more bytes are surely fine. Then nobody can see their order. `room` is `.None`
+/// when each row needs a closer look.
+priv fn settle_together(mut d: Desk, sheet: Sheet, room: Option<u64>) -> bool fails { Error } {
+    let .Some(more) = room else { return false }
+    let all = sheet.tail
+    all.now = 0
+    for toll in sheet.tolls {
+        all.visits = all.visits.saturating_add(toll.visits)
+        all.high = std.num.max(all.high, toll.high)
+        all.kept = all.kept.saturating_add(toll.kept)
+    }
+    if d.counts { all.visits = all.visits.saturating_add(VISIT.saturating_mul(sheet.rows)) }
+    if d.counts && all.visits > visits_left(d) || all.high.saturating_add(all.kept).saturating_add(more) > d.work.bytes_left { return false }
+    settle_toll(mut d, all)?
+    true
+}
+
+/// How many bytes the rows of a sheet can take at most when they are kept.
+priv fn most_room(c: Course, what: RowWork, sheet: Sheet) -> Option<u64> {
+    if sheet.rows == 1 { return .None }
+    match what {
+        .Group { keys, sums } => {
+            let out = sheet.rows.saturating_mul(SET_ROOM + ITEM_ROOM * keys.n + sums_room(c, sums))
+            for i in 0..keys.n {
+                let column: view Series = sheet.columns[c.kids[keys.from + i]]
+                if column.kind is .Cells { return .None }
+                out = out.saturating_add(column.bytes.len())
+            }
+            for i in 0..sums.n {
+                if !is_easy(c.sums[sums.from + i], sheet.columns) { return .None }
+                out = out.saturating_add(easy_room(c.sums[sums.from + i], sheet.columns, sheet.rows))
+            }
+            .Some(out)
+        }
+        _ => {
+            let out = sheet.rows.saturating_mul(SORT_ROOM)
+            for column in sheet.columns { out = out.saturating_add(series_bytes(column)).saturating_add(sheet.rows.saturating_mul(ITEM_ROOM)) }
+            if sheet.columns.any({ column => column.kind is .Cells }) { .None } else { .Some(out) }
+        }
+    }
+}
+
+priv fn gather_rows(mut d: Desk, mut s: Station, c: Course, what: RowWork, sheet: Sheet, from: u64, to: u64) needs { Patience } fails { Error, TextError } {
+    let before = d.work.bytes_left
+    match what {
+        .Group { keys, sums } => add_to_groups(mut d, mut s, c, c.kids.view_of()[keys.from..keys.from + keys.n], sums, sheet.columns, from, to)?
+        .Sort(keys) => add_to_store(mut d, mut s, keys_in(c, keys), sheet.columns, from, to)?
+        _ => {}
+    }
+    // Rows that are left out again can give back more than the new ones take.
+    s.held = (s.held + before).saturating_sub(d.work.bytes_left)
+}
+
+priv fn keys_in(c: Course, keys: Kids) -> Vec<RowKey> { [RowKey { at: c.kids[keys.from + 2 * i], down: c.kids[keys.from + 2 * i + 1] == 1 } for i in 0..keys.n / 2] }
+
+// Groups.
+
+/// Makes the one group that is there without any keys, also when no row comes.
+priv fn open_group(mut d: Desk, mut s: Station, c: Course, sums: Kids) fails { Error } {
+    let room = sums_room(c, sums)
+    hold(mut d.work, room)?
+    s.held = room
+    for i in 0..sums.n { add_sum_group(mut s.sums[i], c.sums[sums.from + i]) }
+    s.kept = 1
+}
+
+priv fn add_to_groups(mut d: Desk, mut s: Station, c: Course, keys: [u64], sums: Kids, columns: [Series], from: u64, to: u64) needs { Patience } fails { Error, TextError } {
+    let n = to - from
+    busy(mut d.work, 16 * n)?
+    let groups: Vec<u32> = Vec.filled(n, 0u32)
+    if keys.len > 0 {
+        let hashes = row_hashes(d.salt, columns, keys, from, n)
+        for i in 0..n {
+            let (group, is_new) = row_number(mut s.set, columns, keys, from + i, hashes[i])?
+            groups.items.set(i, group.to_u32())
+            if !is_new { continue }
+            let room = SET_ROOM + sums_room(c, sums) + row_room(columns, keys, from + i)
+            hold(mut d.work, room)?
+            for k in 0..sums.n { add_sum_group(mut s.sums[k], c.sums[sums.from + k]) }
+            s.kept += 1
+        }
+    }
+    for k in 0..sums.n { add_to_sums(mut d, mut s.sums[k], c, c.sums[sums.from + k], columns, groups, from, to)? }
+}
+
+// Sorting.
+
+priv fn add_to_store(mut d: Desk, mut s: Station, keys: [RowKey], columns: [Series], from: u64, to: u64) needs { Patience } fails { Error } {
+    let all: Vec<u64> = [k for k in 0..columns.len]
+    busy(mut d.work, 16 * (to - from))?
+    if s.store.is_empty() { for _ in 0..columns.len { s.store.push(Series {}) } }
+    // Without a small limit, everything stays.
+    let bound = if s.most > std.u32.MAX.to_u64() { std.u64.MAX } else { std.num.max(2 * s.most, FEWEST_KEPT) }
+    let at = from
+    while at < to {
+        if s.has_worst {
+            // What comes after the last of the first ones, or is equal to it, can't be one of them anymore.
+            let some: Vec<u32> = []
+            let end = at
+            while end < to && some.len() < bound - s.kept {
+                if compare_rows(columns, end, s.store, s.most - 1, keys) == .Less { some.push(end.to_u32()) }
+                end += 1
+            }
+            for i in some { hold(mut d.work, SORT_ROOM + row_room(columns, all, i.to_u64()))? }
+            for k in 0..columns.len { append_part(mut s.store[k], gathered(columns[k], 0, some), 0, some.len())? }
+            s.kept += some.len()
+            at = end
+        } else {
+            let end = std.num.min(to, at + (bound - s.kept))
+            for i in at..end { hold(mut d.work, SORT_ROOM + row_room(columns, all, i))? }
+            for k in 0..columns.len { append_part(mut s.store[k], columns[k], at, end)? }
+            s.kept += end - at
+            at = end
+        }
+        if s.kept == bound { leave_out_last(mut d, mut s, keys)? }
+    }
+}
+
+/// Only keeps the first rows, as many as somebody needs, and puts them in order.
+priv fn leave_out_last(mut d: Desk, mut s: Station, keys: [RowKey]) needs { Patience } fails { Error } {
+    let all: Vec<u64> = [k for k in 0..s.store.len()]
+    let order = sorted_rows(mut d.work, s.store, keys, s.kept)?
+    for i in order.view_of()[s.most..] { free(mut d.work, SORT_ROOM + row_room(s.store, all, i.to_u64())) }
+    order.truncate(s.most)
+    let next: Vec<Series> = [gathered(column, 0, order) for column in s.store]
+    s.store = move next
+    s.kept = s.most
+    s.has_worst = s.most > 0
+}
+
+// Giving rows again.
+
+/// The next rows of a step that has all of its rows now, or `.None` when there are no more.
+priv fn next_gathered(mut d: Desk, mut s: Station, c: Course, step: RowStep, waiting: u64) -> Option<Sheet> needs { Patience } fails { Error, TextError } {
+    if !s.is_closed {
+        s.is_closed = true
+        match step.what {
+            .Group { keys, sums } => {
+                let columns = std.mem.take(mut s.set.keys)
+                if columns.is_empty() { for _ in 0..keys.n { columns.push(Series {}) } }
+                s.set = RowSet {}
+                let i = sums.from
+                let states = std.mem.take(mut s.sums)
+                for sum in move states {
+                    columns.push(sum_column(mut d, move sum, c, c.sums[i], s.kept)?)
+                    i += 1
+                }
+                s.store = move columns
+            }
+            .Sort(keys) => if s.kept > 0 {
+                let order = sorted_rows(mut d.work, s.store, keys_in(c, keys), s.kept)?
+                if order.len() > s.most { order.truncate(s.most) }
+                s.kept = order.len()
+                s.order = move order
+            }
+            _ => {}
+        }
+    }
+    if s.given >= s.kept {
+        free(mut d.work, s.held)
+        s.held = 0
+        s.store = []
+        s.order = []
+        return .None
+    }
+    let is_sorted = step.what is .Sort(_)
+    let most = batch_room(d, waiting)
+    // As many as fit, but at least one.
+    let (n, bytes): (u64, u64) = (0, 0)
+    let batch = std.num.max(d.work.sizes.batch, 1)
+    let is_heavy = s.store.any({ column => may_be_heavy(column) })
+    while s.given + n < s.kept && n < batch {
+        if is_heavy {
+            let row = if is_sorted { s.order[s.given + n].to_u64() } else { s.given + n }
+            for column in s.store { bytes += size_at(column, row) }
+            if n > 0 && bytes > most { break }
+        }
+        n += 1
+    }
+    let columns: Vec<Series> = []
+    for k in column_order(c, step, s.store.len()) { columns.push(if is_sorted { gathered(s.store[k], 0, s.order.view_of()[s.given..s.given + n]) } else if n == s.kept { std.mem.replace(mut s.store[k], Series {}) } else { rows_between(s.store[k], s.given, s.given + n) }) }
+    s.given += n
+    .Some(Sheet { rows: n, columns: move columns })
+}

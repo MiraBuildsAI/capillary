@@ -8,7 +8,7 @@ namespace capillary
 priv enum Listing {
     Cells(Worked)
     /// Where each range starts, how far it goes each time, and how many numbers it has.
-    Ranges { starts: Vec<i64>, steps: Vec<i64>, counts: Vec<u64>, nulls: Vec<u64> }
+    Ranges { starts: Vec<i64>, steps: Vec<i64>, counts: Vec<u64> }
 }
 
 /// Where a loop is: at item `item` of row `row`.
@@ -24,41 +24,41 @@ priv fn listing_of(mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Pi
     let out: Listing = if formula.what is .Call { function: .Range, args } {
         let parts = work_out_all(mut d, mut o, c, args, f, p)?
         let (starts, steps): (Vec<i64>, Vec<i64>) = ([], [])
-        let (counts, nulls): (Vec<u64>, Vec<u64>) = ([], [])
+        let counts: Vec<u64> = []
         for j in 0..p.n {
             let (first, last) = (peek(lane_of(parts[0], c, o, f), j), peek(lane_of(parts[1], c, o, f), j))
             let step: Peek = if parts.len() > 2 { peek(lane_of(parts[2], c, o, f), j) } else { .Int(1) }
-            let range = range_from(c, args, first, last, step)?
-            if range is .None { mark_bit(mut nulls, j) }
-            let (start, by, count) = range ?? (0, 1, 0)
+            let (start, by, count) = range_from(c, args, first, last, step)?
             starts.push(start)
             steps.push(by)
             counts.push(count)
         }
-        .Ranges { starts: move starts, steps: move steps, counts: move counts, nulls: move nulls }
+        .Ranges { starts: move starts, steps: move steps, counts: move counts }
     } else { .Cells(work_out(mut d, mut o, c, e, f, p)?) }
-    if d.counts && !makes_rows { for j in 0..p.n { take_visits(mut d, f.rows, row_in(p, j), list_len(c, o, f, formula.at, out, j)? ?? 0)? } }
+    if makes_rows {
+        // What isn't a list has to be found now. Later, the rows before it are on their way already.
+        if out is .Cells(_) { for j in 0..p.n { let _ = list_len(c, o, f, formula.at, out, j)? } }
+    } else if d.counts { for j in 0..p.n { take_visits(mut d, f.rows, row_in(p, j), list_len(c, o, f, formula.at, out, j)? ?? 0)? } }
     out
 }
 
-/// Where a range starts, its step, and how many numbers are in it, or `.None` when one of these is null.
-priv fn range_from(c: Course, args: Kids, first: Peek, last: Peek, step: Peek) -> Option<(i64, i64, u64)> fails { TextError } {
+/// Where a range starts, its step, and how many numbers are in it.
+priv fn range_from(c: Course, args: Kids, first: Peek, last: Peek, step: Peek) -> (i64, i64, u64) fails { TextError } {
     let given = [first, last, step]
-    for i in 0..given.len { if !(given[i] is .Int(_) | .Null) { fail wrong_at(c.text, c.formulas[c.kids[args.from + i]].at, "range needs whole numbers, and this is ${number_text(given[i])}") } }
-    let .Int(a) = first else { return .None }
-    let .Int(b) = last else { return .None }
-    let .Int(by) = step else { return .None }
+    let numbers: [i64; 3] = [0, 0, 1]
+    for i in 0..given.len { if given[i] is .Int(n) { numbers[i] = n } else { fail wrong_at(c.text, c.formulas[c.kids[args.from + i]].at, "range needs whole numbers, and this is ${number_text(given[i])}") } }
+    let (a, b, by) = (numbers[0], numbers[1], numbers[2])
     if by == 0 { fail wrong_at(c.text, c.formulas[c.kids[args.from + 2]].at, "the step of a range can't be 0") }
-    if by > 0 && a > b || by < 0 && a < b { return .Some((a, by, 0)) }
+    if by > 0 && a > b || by < 0 && a < b { return (a, by, 0) }
     // The numbers can be further apart than one of 64 bits with a sign can say.
     let apart = if by > 0 { b.to_u64().wrapping_sub(a.to_u64()) } else { a.to_u64().wrapping_sub(b.to_u64()) }
-    .Some((a, by, (apart / by.unsigned_abs()).saturating_add(1)))
+    (a, by, (apart / by.unsigned_abs()).saturating_add(1))
 }
 
 /// How many items the list of a row has, or `.None` when it's null.
 priv fn list_len(c: Course, o: Onces, f: Frame, at: u64, l: Listing, j: u64) -> Option<u64> fails { TextError } {
     match l {
-        .Ranges { counts, nulls, .. } => if bit_at(nulls, j) { .None } else { .Some(counts[j]) }
+        .Ranges { counts, .. } => .Some(counts[j])
         .Cells(got) => match peek(lane_of(got, c, o, f), j) {
             .Null => .None
             .List(items) => .Some(items.len)
@@ -155,7 +155,7 @@ priv fn list_made(mut d: Desk, mut o: Onces, c: Course, at: u64, i: u64, f: Fram
         let (kept, values) = move got
         for k in 0..kept.len() {
             let j = from[kept[k].to_u64()].to_u64()
-            let size = ITEM_ROOM + cell_bytes(Lane { of: values }, k)
+            let size = ITEM_ROOM + cell_bytes(Lane { of: values }, k) + (if sizes[j] == 0 { PIECE_ROOM } else { 0 })
             take_growth(mut d, f, row_in(p, j), sizes[j], sizes[j] + size)?
             sizes.items.set(j, sizes[j] + size)
             let item = cell_from(peek(Lane { of: values }, k))?
