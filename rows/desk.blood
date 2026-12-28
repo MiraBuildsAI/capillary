@@ -1,0 +1,187 @@
+/// Where formulas are worked out: what is known already, and how much memory and work each row takes.
+///
+/// Rows go through a text many at a time, but the limits are for rows that go through it one after the other. So what a row takes
+/// is written down next to it, and only counts once all rows before it are done. That's why the size of a batch never decides
+/// whether a text fits into its limits.
+namespace capillary
+
+priv struct Desk {
+    priv work: Work
+    /// Whether somebody wants to know about visits.
+    priv counts: bool
+    /// What each row of the frame takes, or nothing when none takes anything worth counting.
+    priv tolls: Vec<Toll> = []
+    /// Everything here is for a single row. Then a limit is a limit, and else the batch is too big.
+    priv is_single: bool = true
+    /// What that row takes outside of the loop that is open: bytes, and visits in parts of [[VISIT]].
+    priv outside: u64 = 0
+    priv outside_visits: u64 = 0
+    /// How many bytes were made for this batch, and how many that may be.
+    priv made: u64 = 0
+    priv most: u64
+    /// When the text began.
+    priv moment: DateTime
+    priv dice: RowDice
+}
+
+/// Values that are the same for all rows.
+priv struct Onces {
+    priv params: Vec<Series> = []
+    /// What was worked out so far, and for which formula.
+    priv all: Vec<Series> = []
+    priv whose: Vec<u64> = []
+    /// For each formula, one more than its place in `all`, or 0.
+    priv at: Vec<u64> = []
+}
+
+/// Random numbers, from a key that nobody else uses.
+@derive(Copy)
+priv struct RowDice { priv key: std.crypto.SipKey, priv count: u64 = 0 }
+
+/// What one row takes until somebody keeps it or lets it go.
+@derive(Copy)
+priv struct Toll {
+    /// Visits, in parts of [[VISIT]].
+    priv visits: u64 = 0
+    /// How many bytes it has now, and how many it had at most.
+    priv now: u64 = 0
+    priv high: u64 = 0
+    /// Bytes that stay in use after it, for what is worked out once.
+    priv kept: u64 = 0
+}
+
+/// One visit. Going through a longer value takes one part of it for each byte.
+priv const VISIT: u64 = VISIT_BYTES
+
+/// The rows that something is worked out for.
+priv struct Frame {
+    priv columns: [Series]
+    /// Which of the rows it is: `rows` of them, the first one at `from`.
+    priv from: u64
+    priv rows: u64
+    /// Inside a loop, the rows around it, and which of them each item is from. When all are from the same one, it's `owner`.
+    priv above: Option<view Frame> = .None
+    priv owners: [u32] = []
+    priv owner: u64 = 0
+}
+
+/// Some rows of a frame: `n` of them, which are all or those in `pick`, counted from `Frame.from`.
+@derive(Copy)
+priv struct Picked { priv n: u64, priv pick: Option<[u32]> = .None }
+
+@inline(always)
+priv fn row_in(p: Picked, j: u64) -> u64 { if p.pick is .Some(pick) { pick[j].to_u64() } else { j } }
+
+/// A batch of more than one row needs too much. Then half of it goes first.
+@derive(Copy, Eq, Show)
+priv struct TooWide {}
+
+/// Counts what a formula makes and goes through for one row, in bytes. It has to happen before there is memory for it.
+@inline(always)
+priv fn take_bytes(mut d: Desk, f: Frame, p: Picked, j: u64, reads: u64, makes: u64) needs { Patience } fails { Error, TooWide } { if reads > LIGHT || makes > LIGHT { take_long(mut d, f.rows, row_in(p, j), if reads > LIGHT { reads } else { 0 }, if makes > LIGHT { makes } else { 0 })? } }
+
+priv fn take_long(mut d: Desk, rows: u64, row: u64, reads: u64, makes: u64) needs { Patience } fails { Error, TooWide } {
+    need_tolls(mut d.tolls, rows)
+    let t = d.tolls[row]
+    t.now = t.now.saturating_add(makes)
+    t.high = std.num.max(t.high, t.now)
+    t.visits = t.visits.saturating_add(reads).saturating_add(makes)
+    d.tolls.items.set(row, t)
+    check_toll(mut d, t, makes)?
+    busy(mut d.work, reads.saturating_add(makes))?
+}
+
+/// The same for something that grows and has `before` bytes already.
+@inline
+priv fn take_growth(mut d: Desk, f: Frame, row: u64, before: u64, after: u64) needs { Patience } fails { Error, TooWide } { if after > LIGHT { take_long(mut d, f.rows, row, 0, if before > LIGHT { after - before } else { after })? } }
+
+/// Counts visits of one row, like one for each item of a list.
+priv fn take_visits(mut d: Desk, rows: u64, row: u64, visits: u64) fails { Error, TooWide } {
+    if !d.counts || visits == 0 { return }
+    need_tolls(mut d.tolls, rows)
+    let t = d.tolls[row]
+    t.visits = t.visits.saturating_add(visits.saturating_mul(VISIT))
+    d.tolls.items.set(row, t)
+    check_toll(mut d, t, 0)?
+}
+
+/// There's a toll for each row or none at all.
+@inline
+priv fn need_tolls(mut tolls: Vec<Toll>, rows: u64) {
+    if tolls.len() >= rows { return }
+    tolls.reserve(rows - tolls.len())
+    while tolls.len() < rows { tolls.push(Toll {}) }
+}
+
+/// Fails when a row or a batch takes more than there is.
+priv fn check_toll(mut d: Desk, t: Toll, makes: u64) fails { Error, TooWide } {
+    d.made = d.made.saturating_add(makes)
+    if !d.is_single { return if d.made > d.most || d.counts && t.visits > visits_left(d) { fail TooWide {} } }
+    if d.counts && d.outside_visits.saturating_add(t.visits) > visits_left(d) { fail .TooManyVisits { max: d.work.max } }
+    if d.outside.saturating_add(t.now) > d.work.bytes_left { fail .TooManyBytes { max: d.work.max_bytes } }
+}
+
+/// How many visits are left, in parts of [[VISIT]].
+@inline
+priv fn visits_left(d: Desk) -> u64 { d.work.left.saturating_mul(VISIT).saturating_add(VISIT - 1 - d.work.read) }
+
+/// Notes that a formula made this for a whole batch.
+@inline
+priv fn note_made(mut d: Desk, made: Series) fails { TooWide } {
+    if d.is_single { return }
+    d.made = d.made.saturating_add(series_bytes(made))
+    if d.made > d.most { fail TooWide {} }
+}
+
+/// What was going on before something inside of a row began.
+priv struct OuterDesk { priv tolls: Vec<Toll>, priv is_single: bool, priv outside: u64, priv outside_visits: u64, priv made: u64 }
+
+/// Begins to work on `rows` rows inside of others.
+priv fn go_in(mut d: Desk, rows: u64) -> OuterDesk {
+    let before = OuterDesk { tolls: std.mem.take(mut d.tolls), is_single: d.is_single, outside: d.outside, outside_visits: d.outside_visits, made: d.made }
+    if d.is_single && before.tolls.get_view(0) is .Some(t) {
+        d.outside = d.outside.saturating_add(t.now)
+        d.outside_visits = d.outside_visits.saturating_add(t.visits)
+    }
+    // A single row can take whatever there is. That doesn't make the batches inside of it smaller.
+    if d.is_single { d.made = 0 }
+    d.is_single = d.is_single && rows == 1
+    before
+}
+
+/// Goes back to where [[go_in]] was, and returns what the rows inside took. Whatever they made is gone.
+priv fn go_out(mut d: Desk, move before: OuterDesk) -> Vec<Toll> {
+    d.is_single = before.is_single
+    d.outside = before.outside
+    d.outside_visits = before.outside_visits
+    d.made = before.made
+    std.mem.replace(mut d.tolls, move before.tolls)
+}
+
+/// Adds what a row inside took to the row that it belongs to. Its memory is free again.
+priv fn take_inside(mut d: Desk, rows: u64, row: u64, inside: Toll) {
+    if inside.visits == 0 && inside.high == 0 && inside.kept == 0 { return }
+    need_tolls(mut d.tolls, rows)
+    let t = d.tolls[row]
+    t.visits = t.visits.saturating_add(inside.visits)
+    t.high = std.num.max(t.high, t.now.saturating_add(inside.high))
+    t.kept = t.kept.saturating_add(inside.kept)
+    d.tolls.items.set(row, t)
+}
+
+/// What a row takes once another one before it was let go. The limits have to see both, one after the other.
+priv fn after_toll(first: Toll, then: Toll) -> Toll {
+    Toll { visits: first.visits.saturating_add(then.visits), now: then.now, high: std.num.max(first.high, first.kept.saturating_add(then.high)), kept: first.kept.saturating_add(then.kept) }
+}
+
+/// Counts what a row took for good.
+priv fn settle_toll(mut d: Desk, t: Toll) fails { Error } {
+    if d.counts {
+        if t.visits > visits_left(d) { fail .TooManyVisits { max: d.work.max } }
+        d.work.read += t.visits
+        d.work.left -= std.num.min(d.work.read / VISIT, d.work.left)
+        d.work.read %= VISIT
+    }
+    if t.high > d.work.bytes_left { fail .TooManyBytes { max: d.work.max_bytes } }
+    hold(mut d.work, t.kept)?
+}

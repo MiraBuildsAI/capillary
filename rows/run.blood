@@ -1,0 +1,374 @@
+/// Runs the steps of a course, a batch of rows at a time.
+///
+/// Rows wait in front of each step, and the last step that has some goes first. So nothing calls itself, however many steps there are,
+/// and a step that has enough ends all of those before it.
+namespace capillary
+
+/// A batch of rows.
+priv struct Sheet {
+    priv rows: u64 = 0
+    priv columns: Vec<Series> = []
+    /// What each row took so far, or nothing when that isn't worth counting.
+    priv tolls: Vec<Toll> = []
+    /// What rows after the last one took that are gone.
+    priv tail: Toll = Toll {}
+}
+
+/// One step, with the rows in front of it.
+priv struct Station {
+    priv sheet: Sheet = Sheet {}
+    /// How many of those rows are done, and how many to try at once.
+    priv done: u64 = 0
+    priv size: u64
+    /// It gives nothing anymore.
+    priv is_over: bool = false
+    /// Only for `UNWIND`: the lists of the rows that it's at, how many rows those are, and where it is in them.
+    priv lists: Option<Listing> = .None
+    priv taken: u64 = 0
+    priv feed: Feed = Feed {}
+    /// What rows took that never became one of the next step.
+    priv owed: Toll = Toll {}
+    /// For how many of the rows with lists that is so.
+    priv owes: u64 = 0
+}
+
+/// What a step works out for some of its rows.
+priv enum StepWork {
+    Columns(Vec<Series>)
+    /// Which rows stay.
+    Kept(Vec<u32>)
+    Lists(Listing)
+}
+
+priv struct Runner { priv desk: Desk, priv onces: Onces, priv stations: Vec<Station>, priv table: Vec<Vec<Cell>> = [], priv waiting: u64 = 0 }
+
+/// The least room for a batch, also when hardly any memory is left. It's small enough to be of no matter.
+priv const LEAST_ROOM: u64 = 16_384
+/// How many bytes can wait in front of all steps together. When there's much already, batches get smaller.
+priv const MOST_IN_SHEETS: u64 = 67_108_864
+
+/// Runs a course and gives back its table.
+priv fn run_course(mut g: Graph, c: Course, params: [Param], moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { Patience } fails { Error, TextError } {
+    let work = work_for(g, options)
+    let dice = dice_for(mut g)
+    let size = std.num.max(work.sizes.batch, 1)
+    let r = Runner {
+        desk: Desk { work: move work, counts: options.max_visits != std.u64.MAX, most: 0, moment, dice }
+        onces: Onces { params: params_for(c, params)?, at: Vec.filled(c.formulas.len(), 0u64) }
+        stations: [Station { size } for _ in c.steps]
+    }
+    let last = c.steps.len() - 1
+    r.stations[0].sheet.rows = 1
+    let at = last
+    loop {
+        Patience.check()?
+        let next = try { next_sheet(mut r, c, at)? } catch {
+            // One row alone needs more than there is.
+            TooWide {} => fail Error.TooManyBytes { max: r.desk.work.max_bytes }
+            e => fail e
+        }
+        if move next is .Some(sheet) {
+            if at == last { fill_table(mut r, c, sheet)? } else {
+                r.waiting += sheet_bytes(sheet)
+                r.stations[at + 1].sheet = move sheet
+                r.stations[at + 1].done = 0
+                at += 1
+            }
+            continue
+        }
+        // It needs more rows from the step before it. When that has none, this one is done too.
+        if at > 0 && !r.stations[at - 1].is_over {
+            at -= 1
+            continue
+        }
+        r.stations[at].is_over = true
+        if at == last { break }
+        at += 1
+    }
+    move r.table
+}
+
+/// The random numbers of one text. Another text gets others.
+priv fn dice_for(mut g: Graph) -> RowDice {
+    g.dice += 1
+    // Hashes of values use the same key, and nobody should learn those from a random number.
+    let first = std.bytes.Bytes.from_vec(std.bytes.of_str("random"))
+    first.push_u64_le(g.dice)
+    let second = std.bytes.Bytes.from_vec(std.bytes.of_str("numbers"))
+    second.push_u64_le(g.dice)
+    let key = [0u8; 16]
+    let (low, high) = (g.key.hash24(first.view_of()), g.key.hash24(second.view_of()))
+    for i in 0..8 {
+        key[i] = (low >> 8 * i & 255).to_u8()
+        key[i + 8] = (high >> 8 * i & 255).to_u8()
+    }
+    RowDice { key: std.crypto.SipKey.from_bytes(key) }
+}
+
+priv fn sheet_bytes(s: Sheet) -> u64 { s.columns.fold(0u64) { n, column => n + series_bytes(column) } }
+
+/// The next rows that a step gives, or `.None` when it needs more first.
+priv fn next_sheet(mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { Patience } fails { Error, TextError, TooWide } {
+    loop {
+        if r.stations[at].lists is .Some(_) {
+            if next_rows(mut r.desk, mut r.stations[at], r.onces, c, at, r.waiting)? is .Some(sheet) { return .Some(move sheet) }
+            continue
+        }
+        if r.stations[at].done >= r.stations[at].sheet.rows {
+            let sheet = std.mem.replace(mut r.stations[at].sheet, Sheet {})
+            r.stations[at].done = 0
+            // Everything before this is done, so what is still owed counts now.
+            settle_toll(mut r.desk, after_toll(r.stations[at].owed, sheet.tail))?
+            r.stations[at].owed = Toll {}
+            r.waiting = r.waiting.saturating_sub(sheet_bytes(sheet))
+            return .None
+        }
+        let work = try_rows(mut r, c, at)?
+        if give_rows(r.desk.tolls, mut r.stations[at], c, c.steps[at], move work.0, work.1) is .Some(sheet) { return .Some(move sheet) }
+    }
+}
+
+/// Works out a step for the next rows in front of it, and says for how many of them. When that fails for several, it tries again with
+/// half as many, because the ones before the row that fails go first.
+priv fn try_rows(mut r: Runner, c: Course, at: u64) -> (StepWork, u64) needs { Patience } fails { Error, TextError, TooWide } {
+    loop {
+        let s: view Station = r.stations[at]
+        let from = s.done
+        let n = std.num.min(s.size, s.sheet.rows - from)
+        let onces = r.onces.all.len()
+        ready_desk(mut r.desk, s.sheet, from, n, r.waiting)
+        let f = Frame { columns: s.sheet.columns, from, rows: n }
+        let work = try { step_work(mut r.desk, mut r.onces, c, c.steps[at].what, f)? } catch { e => {
+            Patience.check()?
+            if n == 1 {
+                // This row is the next one, so its error counts, unless it's over a limit already.
+                let toll = after_toll(toll_at(s.sheet, from), toll_of(r.desk.tolls, 0))
+                toll.kept = 0
+                settle_toll(mut r.desk, toll)?
+                fail e
+            }
+            forget_onces(mut r.onces, onces)
+            r.stations[at].size = n / 2
+            continue
+        } }
+        // It may have been too careful.
+        if r.desk.made < r.desk.most / 4 { r.stations[at].size = std.num.min(s.size.saturating_mul(2), std.num.max(r.desk.work.sizes.batch, 1)) }
+        return (move work, n)
+    }
+}
+
+priv fn toll_of(tolls: [Toll], i: u64) -> Toll { if i < tolls.len { tolls[i] } else { Toll {} } }
+
+priv fn toll_at(s: Sheet, row: u64) -> Toll { toll_of(s.tolls, row) }
+
+/// Gets the desk ready for some rows. Each of them is a visit, and has what is in its columns.
+priv fn ready_desk(mut d: Desk, s: Sheet, from: u64, n: u64, waiting: u64) {
+    d.tolls.clear()
+    d.is_single = n == 1
+    let before = toll_at(s, from)
+    d.outside = if n == 1 { before.kept } else { 0 }
+    d.outside_visits = if n == 1 { before.visits } else { 0 }
+    d.made = 0
+    d.most = std.num.max(std.num.min(std.num.min(d.work.sizes.bytes, d.work.bytes_left / 8), MOST_IN_SHEETS.saturating_sub(waiting) / 8), LEAST_ROOM)
+    let is_heavy = s.columns.any({ column => may_be_heavy(column) })
+    if !d.counts && !is_heavy { return }
+    for i in from..from + n {
+        let bytes: u64 = 0
+        if is_heavy { for column in s.columns { bytes += size_at(column, i) } }
+        d.tolls.push(Toll { visits: if d.counts { VISIT } else { 0 }, now: bytes, high: bytes })
+    }
+}
+
+priv fn step_work(mut d: Desk, mut o: Onces, c: Course, what: RowWork, f: Frame) -> StepWork needs { Patience } fails { Error, TextError, TooWide } {
+    let p = Picked { n: f.rows }
+    match what {
+        .Start => .Columns([])
+        .Columns(all) => {
+            let out: Vec<Series> = []
+            for i in 0..all.n { out.push(as_series(work_out(mut d, mut o, c, c.kids[all.from + i], f, p)?, c, o, f, p.n)?) }
+            .Columns(move out)
+        }
+        .Keep(filter) => {
+            let got = work_out(mut d, mut o, c, filter, f, p)?
+            let states = states_of(c, c.formulas[filter].at, lane_of(got, c, o, f), p.n)?
+            .Kept([j.to_u32() for j in 0..p.n if states[j] == IS_TRUE])
+        }
+        .Unwind(list) => .Lists(listing_of(mut d, mut o, c, list, f, p, true)?)
+    }
+}
+
+/// What came out of a formula as a series of its own.
+priv fn as_series(move got: Worked, c: Course, o: Onces, f: Frame, n: u64) -> Series fails { Error } {
+    if got is .Own(_) { return if move got is .Own(series) { series } else { null_series(n) } }
+    let l = lane_of(got, c, o, f)
+    if l.step == 1 { return rows_between(l.of, l.from, l.from + n) }
+    let out = Series {}
+    for _ in 0..n { push_at(mut out, l.of, l.from)? }
+    out
+}
+
+/// Hands on the rows for which a step has worked out something.
+priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move work: StepWork, n: u64) -> Option<Sheet> {
+    let from = s.done
+    let tolls: Vec<Toll> = []
+    if !s.sheet.tolls.is_empty() || now.len > 0 { for i in 0..n { tolls.push(after_toll(toll_at(s.sheet, from + i), toll_of(now, i))) } }
+    match move work {
+        .Lists(lists) => {
+            s.lists = .Some(move lists)
+            s.taken = n
+            s.feed = Feed {}
+            s.owes = 0
+            for i in 0..tolls.len() {
+                need_tolls(mut s.sheet.tolls, s.sheet.rows)
+                s.sheet.tolls.items.set(from + i, tolls[i])
+            }
+            return .None
+        }
+        .Columns(new) => {
+            s.done += n
+            let all = n == s.sheet.rows
+            let old = s.sheet.columns.len()
+            let columns: Vec<Series> = []
+            for i in column_order(c, step, old + new.len()) {
+                columns.push(if i >= old { std.mem.replace(mut new[i - old], Series {}) } else if all { std.mem.replace(mut s.sheet.columns[i], Series {}) } else { rows_between(s.sheet.columns[i], from, from + n) })
+            }
+            .Some(Sheet { rows: n, columns: move columns, tolls: move tolls })
+        }
+        .Kept(kept) => {
+            s.done += n
+            if kept.is_empty() {
+                for toll in tolls { s.owed = after_toll(s.owed, toll) }
+                return .None
+            }
+            let some: Vec<Toll> = []
+            let tail = Toll {}
+            if !tolls.is_empty() {
+                let next: u64 = 0
+                for row in kept {
+                    let toll = s.owed
+                    for i in next..row.to_u64() + 1 { toll = after_toll(toll, tolls[i]) }
+                    s.owed = Toll {}
+                    next = row.to_u64() + 1
+                    some.push(toll)
+                }
+                for i in next..n { tail = after_toll(tail, tolls[i]) }
+            }
+            let all = kept.len() == s.sheet.rows
+            let columns: Vec<Series> = []
+            for i in column_order(c, step, s.sheet.columns.len()) {
+                columns.push(if all { std.mem.replace(mut s.sheet.columns[i], Series {}) } else if kept.len() == n { rows_between(s.sheet.columns[i], from, from + n) } else { gathered(s.sheet.columns[i], from, kept) })
+            }
+            .Some(Sheet { rows: kept.len(), columns: move columns, tolls: move some, tail })
+        }
+    }
+}
+
+/// Which of `n` columns are left after a step, in their new order.
+priv fn column_order(c: Course, step: RowStep, n: u64) -> Vec<u64> {
+    let out = [i for i in 0..n]
+    for i in 0..step.drops.n { let _ = out.swap_remove(c.kids[step.drops.from + i]) ?? 0 }
+    out
+}
+
+/// The next rows from the lists of `UNWIND`, or `.None` when these have no more.
+priv fn next_rows(mut d: Desk, mut s: Station, o: Onces, c: Course, at: u64, waiting: u64) -> Option<Sheet> fails { Error, TextError } {
+    let .Unwind(list) = c.steps[at].what else { return .None }
+    let .Some(lists) = s.lists else { return .None }
+    let f = Frame { columns: s.sheet.columns, from: s.done, rows: s.taken }
+    // Each row is copied for each of its items. So how long a row is says how many of them there can be.
+    ready_desk(mut d, Sheet {}, 0, 1, waiting)
+    let order = column_order(c, c.steps[at], s.sheet.columns.len() + 1)
+    let width: u64 = 8
+    for i in order { if i < s.sheet.columns.len() { width += series_bytes(s.sheet.columns[i]) / std.num.max(s.sheet.rows, 1) + 1 } }
+    let most = std.num.clamp(d.most / width, 1, std.num.max(d.work.sizes.batch, 1))
+    let items = next_items(mut d, c, o, f, Picked { n: s.taken }, c.formulas[list].at, lists, mut s.feed, [], most)?
+    let n = items.from.len()
+    let tolls: Vec<Toll> = []
+    if !s.sheet.tolls.is_empty() {
+        for row in items.from {
+            while s.owes <= row.to_u64() {
+                s.owed = after_toll(s.owed, s.sheet.tolls[s.done + s.owes])
+                s.owes += 1
+            }
+            tolls.push(s.owed)
+            s.owed = Toll {}
+        }
+    }
+    let columns: Vec<Series> = []
+    for i in order { columns.push(if i == s.sheet.columns.len() { std.mem.replace(mut items.series, Series {}) } else { gathered(s.sheet.columns[i], s.done, items.from) }) }
+    if s.feed.row >= s.taken {
+        if !s.sheet.tolls.is_empty() { for i in s.owes..s.taken { s.owed = after_toll(s.owed, s.sheet.tolls[s.done + i]) } }
+        s.done += s.taken
+        s.lists = .None
+    }
+    if n == 0 { .None } else { .Some(Sheet { rows: n, columns: move columns, tolls: move tolls }) }
+}
+
+/// Adds the last rows to the table.
+priv fn fill_table(mut r: Runner, c: Course, s: Sheet) needs { Patience } fails { Error } {
+    let room = TABLE_ROW + CELL_ROOM * c.shown.len()
+    r.table.reserve(s.rows)
+    for i in 0..s.rows {
+        if !s.tolls.is_empty() { settle_toll(mut r.desk, s.tolls[i])? }
+        let bytes = room
+        for at in c.shown { bytes += cell_bytes(Lane { of: s.columns[at] }, i) }
+        hold(mut r.desk.work, bytes)?
+        let row: Vec<Cell> = Vec.with_capacity(c.shown.len())
+        for at in c.shown { row.push(cell_from(peek(Lane { of: s.columns[at] }, i))?) }
+        r.table.push(move row)
+        busy(mut r.desk.work, bytes)?
+    }
+    settle_toll(mut r.desk, s.tail)?
+}
+
+/// A row of the table, without its cells.
+priv const TABLE_ROW: u64 = 40
+
+/// The values of the parameters.
+priv fn params_for(c: Course, params: [Param]) -> Vec<Series> fails { Error, TextError } {
+    let out: Vec<Series> = []
+    for slot in c.params {
+        let at = params.find_index({ p => p.name == slot.name }) ?? fail wrong_at(c.text, slot.at, "there's no value for the parameter ${quoted(slot.name)}")
+        if params[at + 1..].any({ p => p.name == slot.name }) { fail wrong_at(c.text, slot.at, "there are two values for the parameter ${quoted(slot.name)}") }
+        let cell = tidy_cell(params[at].value.clone(), c.text, slot)?
+        let size = cell_size(cell)
+        let one = Series {}
+        push_cell_of(mut one, move cell, size)?
+        out.push(move one)
+    }
+    out
+}
+
+/// Sorts the names in every map of a parameter, and refuses what can't be a value.
+priv fn tidy_cell(move cell: Cell, text: str, slot: Slot, deep: u64 = 1) -> Cell fails { TextError } {
+    match move cell {
+        .List(items) => {
+            if deep > MAX_CELL_DEPTH { fail wrong_at(text, slot.at, too_nested(slot), .TooBig) }
+            let out: Vec<Cell> = Vec.with_capacity(items.len())
+            for item in move items { out.push(tidy_cell(move item, text, slot, deep + 1)?) }
+            .List(move out)
+        }
+        .Map(entries) => {
+            if deep > MAX_CELL_DEPTH { fail wrong_at(text, slot.at, too_nested(slot), .TooBig) }
+            let out: Vec<Cell.Entry> = Vec.with_capacity(entries.len())
+            for entry in move entries {
+                let Cell.Entry { name, value } = move entry
+                out.push(Cell.Entry { name: move name, value: tidy_cell(move value, text, slot, deep + 1)? })
+            }
+            out.sort_by { a, b => a.name.cmp(b.name) }
+            for i in 1..out.len() { if out[i - 1].name == out[i].name { fail wrong_at(text, slot.at, "the parameter ${quoted(slot.name)} has a map with two values for ${quoted(out[i].name)}") } }
+            .Map(move out)
+        }
+        .Date(day) => {
+            try { check_date(day)? } catch { Error.BadValue { why } => fail wrong_at(text, slot.at, why), e => fail wrong_at(text, slot.at, std.text.show(e)) }
+            .Date(day)
+        }
+        .DateTime(moment) => {
+            if !is_in_years(moment) { fail wrong_at(text, slot.at, "${moment.to_str()} isn't in the years from 0 to 9999") }
+            .DateTime(moment)
+        }
+        other => other
+    }
+}
+
+priv fn too_nested(slot: Slot) -> str { "the parameter ${quoted(slot.name)} has lists or maps that are nested more than $MAX_CELL_DEPTH deep" }

@@ -48,26 +48,22 @@ priv fn block_at(lines: [str], mut i: u64) -> str {
     out
 }
 
-/// The parameters in the comment at the start, like `// $min = 3, $city = 'York'`.
-priv fn params_in(text: str) -> Vec<Param> fails { TextError } {
-    let out: Vec<Param> = []
-    if !text.starts_with("// $$") { return out }
+/// The parameters in the comment at the start, like `// $min = 3, $city = 'York'`. Another text works out what they are.
+priv fn params_in(mut g: Graph, text: str) -> Vec<Param> needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    if !text.starts_with("// $$") { return [] }
     let line: str = text.lines()[0].replace("// ", "")
     let p = parser_for(line, false)?
-    let values: Vec<u64> = []
+    let values: Vec<str> = []
     loop {
         let _ = need_param(mut p)?
         need_mark(mut p, '=', "=")?
-        values.push(need_expr(mut p)?)
+        let from = p.now.from
+        let _ = need_expr(mut p)?
+        values.push(line[from..p.used].clone())
         if !take_mark(mut p, ',')? { break }
     }
-    let c = Checker { tree: move p.tree }
-    let given = given_for("", [], [])?
-    for i in 0..values.len() { {
-        let value = value_for(mut given, term_from(c, values[i])?)?
-        out.push(Param { name: c.tree.params[i].name.clone(), value: if value is .Some(v) { Cell.of(v.clone()) } else { .Null } })
-    } }
-    out
+    let table = g.read("RETURN ${std.text.join(["${values[i]} AS c$i" for i in 0..values.len()], ", ")}")?
+    [.new(p.tree.params[i].name, table.rows[0][i].clone()) for i in 0..values.len()]
 }
 
 priv fn cell_text(cell: Cell) -> str {
@@ -120,12 +116,12 @@ priv fn changes_text(changes: [Change]) -> str {
 
 /// What comes out when a text is used on a graph that `first` has made.
 priv fn outcome(first: str, text: str) -> str fails { Error } {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
         try {
             let _ = g.write(first)?
-            let params = params_in(text)?
+            let params = params_in(mut g, text)?
             let changes = CHANGES.any({ word => text.contains("$word ") })
             if changes { changes_text(g.write(text, params)?) } else { table_text(g.read(text, params)?) }
         } catch {

@@ -1,0 +1,251 @@
+/// Whatever is done for each item of a list: `[x IN list WHERE ... | ...]`, `all`, `any`, `none`, `single`, and `UNWIND`.
+///
+/// The items of several rows go through a loop together. Each of them knows which row it's from, so formulas inside can use the
+/// columns of the rows around them.
+namespace capillary
+
+/// The lists that a loop goes through. What `range` gives is never written down, because nobody needs it as a list.
+priv enum Listing {
+    Cells(Worked)
+    /// Where each range starts, how far it goes each time, and how many numbers it has.
+    Ranges { starts: Vec<i64>, steps: Vec<i64>, counts: Vec<u64>, nulls: Vec<u64> }
+}
+
+/// Where a loop is: at item `item` of row `row`.
+@derive(Copy)
+priv struct Feed { priv row: u64 = 0, priv item: u64 = 0 }
+
+/// Some items, and which of the picked rows each is from. `ends` says for the rows from `row` on where their items end in here.
+priv struct Items { priv series: Series = Series {}, priv from: Vec<u32> = [] }
+
+/// Works out the lists of a loop. Each item is a visit, unless it becomes a row, because that is one already.
+priv fn listing_of(mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Picked, makes_rows: bool = false) -> Listing needs { Patience } fails { Error, TextError, TooWide } {
+    let formula = c.formulas[e]
+    let out: Listing = if formula.what is .Call { function: .Range, args } {
+        let parts = work_out_all(mut d, mut o, c, args, f, p)?
+        let (starts, steps): (Vec<i64>, Vec<i64>) = ([], [])
+        let (counts, nulls): (Vec<u64>, Vec<u64>) = ([], [])
+        for j in 0..p.n {
+            let (first, last) = (peek(lane_of(parts[0], c, o, f), j), peek(lane_of(parts[1], c, o, f), j))
+            let step: Peek = if parts.len() > 2 { peek(lane_of(parts[2], c, o, f), j) } else { .Int(1) }
+            let range = range_from(c, args, first, last, step)?
+            if range is .None { mark_bit(mut nulls, j) }
+            let (start, by, count) = range ?? (0, 1, 0)
+            starts.push(start)
+            steps.push(by)
+            counts.push(count)
+        }
+        .Ranges { starts: move starts, steps: move steps, counts: move counts, nulls: move nulls }
+    } else { .Cells(work_out(mut d, mut o, c, e, f, p)?) }
+    if d.counts && !makes_rows { for j in 0..p.n { take_visits(mut d, f.rows, row_in(p, j), list_len(c, o, f, formula.at, out, j)? ?? 0)? } }
+    out
+}
+
+/// Where a range starts, its step, and how many numbers are in it, or `.None` when one of these is null.
+priv fn range_from(c: Course, args: Kids, first: Peek, last: Peek, step: Peek) -> Option<(i64, i64, u64)> fails { TextError } {
+    let given = [first, last, step]
+    for i in 0..given.len { if !(given[i] is .Int(_) | .Null) { fail wrong_at(c.text, c.formulas[c.kids[args.from + i]].at, "range needs whole numbers, and this is ${number_text(given[i])}") } }
+    let .Int(a) = first else { return .None }
+    let .Int(b) = last else { return .None }
+    let .Int(by) = step else { return .None }
+    if by == 0 { fail wrong_at(c.text, c.formulas[c.kids[args.from + 2]].at, "the step of a range can't be 0") }
+    if by > 0 && a > b || by < 0 && a < b { return .Some((a, by, 0)) }
+    // The numbers can be further apart than one of 64 bits with a sign can say.
+    let apart = if by > 0 { b.to_u64().wrapping_sub(a.to_u64()) } else { a.to_u64().wrapping_sub(b.to_u64()) }
+    .Some((a, by, (apart / by.unsigned_abs()).saturating_add(1)))
+}
+
+/// How many items the list of a row has, or `.None` when it's null.
+priv fn list_len(c: Course, o: Onces, f: Frame, at: u64, l: Listing, j: u64) -> Option<u64> fails { TextError } {
+    match l {
+        .Ranges { counts, nulls, .. } => if bit_at(nulls, j) { .None } else { .Some(counts[j]) }
+        .Cells(got) => match peek(lane_of(got, c, o, f), j) {
+            .Null => .None
+            .List(items) => .Some(items.len)
+            other => fail wrong_at(c.text, at, "this has to be a list, and it's ${peek_text(other)}")
+        }
+    }
+}
+
+/// Collects the next items, `most` at most, and moves on. Rows for which `is_done` is set are left out.
+priv fn next_items(mut d: Desk, c: Course, o: Onces, f: Frame, p: Picked, at: u64, l: Listing, mut feed: Feed, is_done: [bool], most: u64) -> Items fails { Error, TextError } {
+    let out = Items {}
+    let bytes: u64 = 0
+    while feed.row < p.n && out.from.len() < most {
+        let len = if is_done.len > 0 && is_done[feed.row] { 0 } else { list_len(c, o, f, at, l, feed.row)? ?? 0 }
+        if feed.item >= len {
+            feed = Feed { row: feed.row + 1 }
+            continue
+        }
+        let n = std.num.min(len - feed.item, most - out.from.len())
+        match l {
+            .Ranges { starts, steps, .. } => {
+                for i in feed.item..feed.item + n { push_int(mut out.series, range_item(starts[feed.row], steps[feed.row], i)) }
+                feed.item += n
+                for _ in 0..n { out.from.push(feed.row.to_u32()) }
+            }
+            .Cells(got) => {
+                let .List(items) = peek(lane_of(got, c, o, f), feed.row) else { continue }
+                for i in feed.item..feed.item + n {
+                    let item = peek_cell(items[i])
+                    let size = if item is .List(_) | .Map(_) | .Drawn(_) | .Text(_) { peek_size(item) } else { 0 }
+                    // Long items are copied, so a few of them are enough at once.
+                    if size > LIGHT && !out.from.is_empty() && bytes + size > d.most / 4 { return out }
+                    bytes += size
+                    if item is .List(_) | .Map(_) | .Drawn(_) { push_cell_of(mut out.series, cell_from(item)?, size)? } else { push_peek(mut out.series, item)? }
+                    out.from.push(feed.row.to_u32())
+                    feed.item += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn range_item(start: i64, step: i64, i: u64) -> i64 { start + step * i.to_i64() }
+
+/// Goes through some items as rows inside of others. `body` gets the frame of the items.
+///
+/// For a single row around them, a limit or an error in the middle may be too early, so the items before it go first.
+priv fn frame_of_items(items: Items, columns: [Series], owners: [u32], f: Frame, p: Picked) -> Frame from { items, columns, owners, f } {
+    Frame { columns, from: 0, rows: items.from.len(), above: .Some(f), owners, owner: if items.from.is_empty() { 0 } else { row_in(p, items.from[0].to_u64()) } }
+}
+
+/// The rows of the frame around it that the items belong to, or nothing when that's the same one for all.
+priv fn owners_of(items: Items, p: Picked) -> Vec<u32> {
+    if items.from.is_empty() || items.from[0] == items.from[items.from.len() - 1] { return [] }
+    [row_in(p, j.to_u64()).to_u32() for j in items.from]
+}
+
+/// Whether to try again with fewer items: after an error for one row that has several of them.
+@inline
+priv fn can_halve(d: Desk, items: u64) -> bool { d.is_single && items > 1 }
+
+/// The same while the items are still being worked on.
+@inline
+priv fn can_halve_after(d: Desk, outer: OuterDesk, items: u64) -> bool { outer.is_single && items > 1 }
+
+/// `[x IN list WHERE filter | then]`
+priv fn list_made(mut d: Desk, mut o: Onces, c: Course, at: u64, i: u64, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let l = c.loops[i]
+    let lists = listing_of(mut d, mut o, c, l.list, f, p)?
+    let out = Series { kind: .Cells }
+    // The lists so far, each with its size.
+    let made: Vec<Vec<Cell>> = [[] for _ in 0..p.n]
+    let sizes: Vec<u64> = Vec.filled(p.n, 0u64)
+    let (feed, most) = (Feed {}, d.work.sizes.batch)
+    while feed.row < p.n {
+        let (start, onces) = (feed, o.all.len())
+        let items = next_items(mut d, c, o, f, p, c.formulas[l.list].at, lists, mut feed, [], most)?
+        if items.from.is_empty() { continue }
+        let outer = go_in(mut d, items.from.len())
+        let (from, rows) = (items.from.clone(), items.from.len())
+        let got = try { items_through(mut d, mut o, c, l, move items, f, p)? } catch { e => {
+            let _ = go_out(mut d, move outer)
+            if !can_halve(d, rows) { fail e }
+            forget_onces(mut o, onces)
+            feed = start
+            most = rows / 2
+            continue
+        } }
+        let inside = go_out(mut d, move outer)
+        for k in 0..inside.len() { take_inside(mut d, f.rows, row_in(p, from[k].to_u64()), inside[k]) }
+        let (kept, values) = move got
+        for k in 0..kept.len() {
+            let j = from[kept[k].to_u64()].to_u64()
+            let size = ITEM_ROOM + cell_bytes(Lane { of: values }, k)
+            take_growth(mut d, f, row_in(p, j), sizes[j], sizes[j] + size)?
+            sizes.items.set(j, sizes[j] + size)
+            let item = cell_from(peek(Lane { of: values }, k))?
+            if nests_over(item, MAX_CELL_DEPTH - 1) { fail wrong_at(c.text, at, too_nested_text(), .TooBig) }
+            made[j].push(move item)
+        }
+    }
+    for j in 0..p.n { if list_len(c, o, f, c.formulas[l.list].at, lists, j)? is .None { push_null(mut out) } else { append_cell(mut out, .List(std.mem.take(mut made[j])), sizes[j]) } }
+    out
+}
+
+/// Which items pass the filter, and what comes out for each of those.
+priv fn items_through(mut d: Desk, mut o: Onces, c: Course, l: RowLoop, move items: Items, f: Frame, p: Picked) -> (Vec<u32>, Series) needs { Patience } fails { Error, TextError, TooWide } {
+    let n = items.from.len()
+    let owners = owners_of(items, p)
+    let columns = [std.mem.replace(mut items.series, Series {})]
+    let inner = frame_of_items(items, columns, owners, f, p)
+    let kept: Vec<u32> = []
+    if l.filter == NO_FORMULA { kept = [k.to_u32() for k in 0..n] } else {
+        let got = work_out(mut d, mut o, c, l.filter, inner, Picked { n })?
+        let states = states_of(c, c.formulas[l.filter].at, lane_of(got, c, o, inner), n)?
+        for k in 0..n { if states[k] == IS_TRUE { kept.push(k.to_u32()) } }
+    }
+    if kept.is_empty() { return (kept, Series {}) }
+    let picked = if kept.len() == n { Picked { n } } else { Picked { n: kept.len(), pick: .Some(kept) } }
+    if l.then == NO_FORMULA { return (kept.clone(), if kept.len() == n { std.mem.replace(mut columns[0], Series {}) } else { gathered(columns[0], 0, kept) }) }
+    let got = work_out(mut d, mut o, c, l.then, inner, picked)?
+    if got is .Own(_) {
+        let .Own(series) = move got else { return (kept, Series {}) }
+        return (move kept, move series)
+    }
+    let values = Series {}
+    let from = lane_of(got, c, o, inner)
+    for k in 0..kept.len() { push_at(mut values, from.of, spot_in(from, k))? }
+    (move kept, move values)
+}
+
+/// `all`, `any`, `none` and `single`: how many items a condition is true for. Once that's clear, the other items don't matter.
+priv fn each_of(mut d: Desk, mut o: Onces, c: Course, how: Word, i: u64, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let l = c.loops[i]
+    let lists = listing_of(mut d, mut o, c, l.list, f, p)?
+    let trues: Vec<u64> = Vec.filled(p.n, 0u64)
+    let falses: Vec<bool> = Vec.filled(p.n, false)
+    let unknowns: Vec<bool> = Vec.filled(p.n, false)
+    let done: Vec<bool> = Vec.filled(p.n, false)
+    let (feed, most) = (Feed {}, d.work.sizes.batch)
+    while feed.row < p.n {
+        let (start, onces) = (feed, o.all.len())
+        let items = next_items(mut d, c, o, f, p, c.formulas[l.list].at, lists, mut feed, done, most)?
+        let rows = items.from.len()
+        if rows == 0 { continue }
+        let outer = go_in(mut d, rows)
+        let owners = owners_of(items, p)
+        let columns = [std.mem.replace(mut items.series, Series {})]
+        let inner = frame_of_items(items, columns, owners, f, p)
+        let states = try {
+            let got = work_out(mut d, mut o, c, l.filter, inner, Picked { n: rows })?
+            states_of(c, c.formulas[l.filter].at, lane_of(got, c, o, inner), rows)?
+        } catch { e => {
+            let _ = go_out(mut d, move outer)
+            if !can_halve(d, rows) { fail e }
+            forget_onces(mut o, onces)
+            feed = start
+            most = rows / 2
+            continue
+        } }
+        let inside = go_out(mut d, move outer)
+        for k in 0..rows {
+            let j = items.from[k].to_u64()
+            // What comes after the one that decides was never needed.
+            if done[j] { continue }
+            if k < inside.len() { take_inside(mut d, f.rows, row_in(p, j), inside[k]) }
+            match states[k] {
+                IS_TRUE => trues.items.set(j, trues[j] + 1)
+                IS_FALSE => falses.items.set(j, true)
+                _ => unknowns.items.set(j, true)
+            }
+            if how is .All && falses[j] || how is .Any | .None && trues[j] > 0 || trues[j] > 1 && how is .Single { done.items.set(j, true) }
+        }
+    }
+    let states: Vec<u8> = Vec.with_capacity(p.n)
+    for j in 0..p.n {
+        let is_null = list_len(c, o, f, c.formulas[l.list].at, lists, j)? is .None
+        states.push(if is_null { IS_UNKNOWN } else if done[j] { if how is .Any { IS_TRUE } else { IS_FALSE } } else if unknowns[j] { IS_UNKNOWN } else {
+            match how {
+                .Any => IS_FALSE
+                .Single => if trues[j] == 1 { IS_TRUE } else { IS_FALSE }
+                _ => IS_TRUE
+            }
+        })
+    }
+    state_series(states)
+}

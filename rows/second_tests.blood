@@ -1,0 +1,596 @@
+/// A second version of everything that can be worked out, as slow and as simple as possible: one row at a time, and one value after the
+/// other. Random texts have to give the same with both.
+namespace capillary
+
+/// An expression. What it's made of comes in `parts`.
+priv struct Slow { priv what: SlowWhat, priv parts: Vec<Slow> = [] }
+
+priv enum SlowWhat {
+    Known(Cell)
+    /// One of the names that can be seen here, which are `x0`, `x1` and so on.
+    Name(u64)
+    Two(str)
+    Not
+    Minus
+    IsNull
+    List
+    Map(Vec<str>)
+    Prop(str)
+    Item
+    /// `list[from..to]`
+    Stretch
+    /// `CASE WHEN a THEN b ... ELSE c END`
+    Case
+    /// `CASE a WHEN b THEN c ... ELSE d END`
+    Among
+    Call(str)
+    /// A loop over the first part, with a condition as the second. The third is what comes out, only for a list.
+    Loop(str)
+    /// Start, list, and what each step gives.
+    Reduce
+}
+
+/// Whether an error is the right answer.
+@derive(Copy, Eq, Show)
+priv struct GoesWrong {}
+
+// Writing it as a text.
+
+priv fn said_text(e: Slow, depth: u64) -> str {
+    let p = [said_text(part, depth + if e.what is .Loop(_) | .Reduce { 1 } else { 0 }) for part in e.parts]
+    match e.what {
+        .Known(.Float(x)) if x.is_nan() => "(0.0 / 0.0)"
+        .Known(.Float(x)) if !x.is_finite() => if x > 0.0 { "(1.0 / 0.0)" } else { "(-1.0 / 0.0)" }
+        .Known(cell) => "(${cell_said(cell)})"
+        .Name(i) => "x$i"
+        .Two(op) => "(${p[0]} $op ${p[1]})"
+        .Not => "(NOT ${p[0]})"
+        .Minus => "(-${p[0]})"
+        .IsNull => "(${p[0]} IS NULL)"
+        .List => "[${std.text.join(p, ", ")}]"
+        .Map(names) => "{${std.text.join(["${names[i]}: ${p[i]}" for i in 0..names.len()], ", ")}}"
+        .Prop(name) => "${p[0]}.$name"
+        .Item => "${p[0]}[${p[1]}]"
+        .Stretch => "${p[0]}[${p[1]}..${p[2]}]"
+        .Case | .Among => {
+            let from: u64 = if e.what is .Among { 1 } else { 0 }
+            let out = if from == 1 { "CASE ${p[0]}" } else { "CASE" }
+            for i in 0..(p.len() - from - 1) / 2 { out.push(" WHEN ${p[from + 2 * i]} THEN ${p[from + 2 * i + 1]}") }
+            "$out ELSE ${p[p.len() - 1]} END"
+        }
+        .Call(name) => "$name(${std.text.join(p, ", ")})"
+        .Loop(how) => {
+            // What is in the list can't see the new name yet.
+            let list = said_text(e.parts[0], depth)
+            if how == "[" { "[x$depth IN $list WHERE ${p[1]} | ${p[2]}]" } else { "$how(x$depth IN $list WHERE ${p[1]})" }
+        }
+        .Reduce => "reduce(x$depth = ${said_text(e.parts[0], depth)}, x${depth + 1} IN ${said_text(e.parts[1], depth)} | ${said_text(e.parts[2], depth + 2)})"
+    }
+}
+
+// Working it out.
+
+priv fn simply(e: Slow, mut names: Vec<Cell>) -> Cell fails { GoesWrong } {
+    match e.what {
+        .Known(cell) => return cell.clone()
+        .Name(i) => return names[i].clone()
+        .Two("AND") | .Two("OR") => {
+            let last = e.what is .Two("OR")
+            let a = truth_of(simply(e.parts[0], mut names)?)?
+            if a == .Some(last) { return .Bool(last) }
+            let b = truth_of(simply(e.parts[1], mut names)?)?
+            if b == .Some(last) { return .Bool(last) }
+            return if a is .None || b is .None { .Null } else { .Bool(!last) }
+        }
+        .Case | .Among => {
+            let from: u64 = if e.what is .Among { 1 } else { 0 }
+            let subject = if from == 1 { simply(e.parts[0], mut names)? } else { Cell.Null }
+            let i = from
+            while i + 1 < e.parts.len() {
+                let when = simply(e.parts[i], mut names)?
+                if if from == 1 { same_as(subject, when) == .Some(true) } else { truth_of(when)? == .Some(true) } { return simply(e.parts[i + 1], mut names)? }
+                i += 2
+            }
+            return simply(e.parts[i], mut names)?
+        }
+        .Call("coalesce") => {
+            for part in e.parts {
+                let value = simply(part, mut names)?
+                if !(value is .Null) { return value }
+            }
+            return .Null
+        }
+        .Loop(how) => return simple_loop(e, how, mut names)?
+        .Reduce => {
+            let sum = simply(e.parts[0], mut names)?
+            let items = match simply(e.parts[1], mut names)? { .Null => return .Null, .List(items) => items, _ => fail GoesWrong {} }
+            for item in items {
+                names.push(move sum)
+                names.push(item.clone())
+                sum = simply(e.parts[2], mut names)?
+                let _ = names.pop() ?? .Null
+                let _ = names.pop() ?? .Null
+            }
+            return sum
+        }
+        _ => {}
+    }
+    let p: Vec<Cell> = []
+    for part in e.parts { p.push(simply(part, mut names)?) }
+    match e.what {
+        .Two("XOR") => {
+            let (a, b) = (truth_of(p[0])?, truth_of(p[1])?)
+            if a is .Some(x) && b is .Some(y) { .Bool(x != y) } else { .Null }
+        }
+        .Two(op) => two_simply(op, p[0], p[1])?
+        .Not => if truth_of(p[0])? is .Some(yes) { .Bool(!yes) } else { .Null }
+        .Minus => match p[0] {
+            .Null => .Null
+            .Int(n) => .Int(try { n.checked_neg()? } catch { _ => fail GoesWrong {} })
+            .Float(x) => .Float(-x)
+            _ => fail GoesWrong {}
+        }
+        .IsNull => .Bool(p[0] is .Null)
+        .List => .List(move p)
+        .Map(called) => {
+            let all: Vec<Cell.Entry> = [Cell.Entry { name: called[i].clone(), value: p[i].clone() } for i in 0..called.len()]
+            all.sort_by { a, b => a.name.cmp(b.name) }
+            .Map(move all)
+        }
+        .Prop(name) => match p[0] {
+            .Null => .Null
+            .Map(all) => named_in(all, name)
+            _ => fail GoesWrong {}
+        }
+        .Item => match (p[0], p[1]) {
+            (.Null, _) | (_, .Null) => .Null
+            (.List(items), .Int(i)) => {
+                let at = if i < 0 { items.len().to_i64() + i } else { i }
+                if at >= 0 && at < items.len().to_i64() { items[at.to_u64()].clone() } else { .Null }
+            }
+            (.Map(all), .Text(name)) => named_in(all, name)
+            _ => fail GoesWrong {}
+        }
+        .Stretch => {
+            for end in [p[1].clone(), p[2].clone()] { if !(end is .Int(_) | .Null) { fail GoesWrong {} } }
+            let items = match p[0] { .Null => return .Null, .List(items) => items.clone(), _ => fail GoesWrong {} }
+            let .Int(a) = p[1] else { return .Null }
+            let .Int(b) = p[2] else { return .Null }
+            let n = items.len().to_i64()
+            if a < 0 { a += n }
+            if b < 0 { b += n }
+            .List([items[i].clone() for i in 0..items.len() if i.to_i64() >= a && i.to_i64() < b])
+        }
+        .Call(name) => call_simply(name, p)?
+        _ => .Null
+    }
+}
+
+priv fn named_in(all: Vec<Cell.Entry>, name: str) -> Cell {
+    for entry in all { if entry.name == name { return entry.value.clone() } }
+    .Null
+}
+
+priv fn truth_of(c: Cell) -> Option<bool> fails { GoesWrong } {
+    match c {
+        .Null => .None
+        .Bool(yes) => .Some(yes)
+        _ => fail GoesWrong {}
+    }
+}
+
+priv fn simple_loop(e: Slow, how: str, mut names: Vec<Cell>) -> Cell fails { GoesWrong } {
+    let items = match simply(e.parts[0], mut names)? { .Null => return .Null, .List(items) => items, _ => fail GoesWrong {} }
+    let made: Vec<Cell> = []
+    let (yes, no, unknown): (u64, u64, u64) = (0, 0, 0)
+    for item in items {
+        names.push(item.clone())
+        let is_so = truth_of(simply(e.parts[1], mut names)?)?
+        if is_so == .Some(true) && how == "[" { made.push(simply(e.parts[2], mut names)?) }
+        let _ = names.pop() ?? .Null
+        match is_so { .Some(true) => yes += 1, .Some(false) => no += 1, .None => unknown += 1 }
+        // Nobody looks at what comes after the item that decides.
+        if how == "all" && no > 0 || how == "none" && yes > 0 || how == "any" && yes > 0 || how == "single" && yes > 1 { return .Bool(how == "any") }
+    }
+    if how == "[" { return .List(move made) }
+    if unknown > 0 { return .Null }
+    .Bool(match how { "all" | "none" => true, "any" => false, _ => yes == 1 })
+}
+
+priv fn as_float(c: Cell) -> f64 { match c { .Int(n) => n.to_f64(), .Float(x) => x, _ => 0.0 } }
+
+priv fn is_num(c: Cell) -> bool { c is .Int(_) | .Float(_) }
+
+/// Whether a decimal number is less than, equal to or more than a whole one: -1, 0 or 1, and 2 when it's no number.
+priv fn against(x: f64, n: i64) -> i64 {
+    if x.is_nan() { return 2 }
+    // Up to here, whole numbers are exact as decimal ones too.
+    if x.abs() < 9007199254740992.0 && n > -9007199254740992 && n < 9007199254740992 { return if x < n.to_f64() { -1 } else if x > n.to_f64() { 1 } else { 0 } }
+    if x >= 9223372036854775808.0 { return 1 }
+    if x < -9223372036854775808.0 { return -1 }
+    let whole = x.trunc().to_i64()
+    if whole < n { -1 } else if whole > n { 1 } else { 0 }
+}
+
+priv fn same_as(a: Cell, b: Cell) -> Option<bool> {
+    match (a, b) {
+        (.Null, _) | (_, .Null) => .None
+        (.Float(x), .Int(n)) | (.Int(n), .Float(x)) => .Some(against(x, n) == 0)
+        (.Float(x), .Float(y)) => .Some(x == y)
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return .Some(false) }
+            let all = [same_as(x[i], y[i]) for i in 0..x.len()]
+            if all.contains(.Some(false)) { .Some(false) } else if all.contains(.None) { .None } else { .Some(true) }
+        }
+        (.Map(x), .Map(y)) => {
+            if [e.name.clone() for e in x] != [e.name.clone() for e in y] { return .Some(false) }
+            let all = [same_as(x[i].value, y[i].value) for i in 0..x.len()]
+            if all.contains(.Some(false)) { .Some(false) } else if all.contains(.None) { .None } else { .Some(true) }
+        }
+        _ => .Some(a == b)
+    }
+}
+
+/// -1, 0 or 1 for less, equal and more, 2 when it's none of these, and `.None` when nobody can say.
+priv fn side_of(a: Cell, b: Cell) -> Option<i64> {
+    match (a, b) {
+        (.Int(x), .Int(y)) => .Some(if x < y { -1 } else if x > y { 1 } else { 0 })
+        (.Float(x), .Float(y)) => .Some(if x < y { -1 } else if x > y { 1 } else if x == y { 0 } else { 2 })
+        (.Float(x), .Int(n)) => .Some(against(x, n))
+        (.Int(n), .Float(x)) => .Some(match against(x, n) { 2 => 2, side => -side })
+        (.Text(x), .Text(y)) => .Some(if x < y { -1 } else if x > y { 1 } else { 0 })
+        (.Bool(x), .Bool(y)) => .Some(if x == y { 0 } else if y { -1 } else { 1 })
+        (.List(x), .List(y)) => {
+            for i in 0..std.num.min(x.len(), y.len()) {
+                let side = side_of(x[i], y[i])
+                if side != .Some(0) { return side }
+            }
+            .Some(if x.len() < y.len() { -1 } else if x.len() > y.len() { 1 } else { 0 })
+        }
+        _ => .None
+    }
+}
+
+priv fn two_simply(op: str, a: Cell, b: Cell) -> Cell fails { GoesWrong } {
+    match op {
+        "=" => return if same_as(a, b) is .Some(yes) { .Bool(yes) } else { .Null }
+        "<>" => return if same_as(a, b) is .Some(yes) { .Bool(!yes) } else { .Null }
+        "<" | "<=" | ">" | ">=" => {
+            let .Some(side) = side_of(a, b) else { return .Null }
+            return .Bool(match op { "<" => side == -1, "<=" => side == -1 || side == 0, ">" => side == 1, _ => side == 1 || side == 0 })
+        }
+        "IN" => {
+            let items = match b { .Null => return .Null, .List(items) => items.clone(), _ => fail GoesWrong {} }
+            let all = [same_as(a, item) for item in items]
+            return if all.contains(.Some(true)) { .Bool(true) } else if all.contains(.None) { .Null } else { .Bool(false) }
+        }
+        "STARTS WITH" | "ENDS WITH" | "CONTAINS" => {
+            let .Text(x) = a else { return .Null }
+            let .Text(y) = b else { return .Null }
+            return .Bool(match op { "STARTS WITH" => x.starts_with(y), "ENDS WITH" => x.ends_with(y), _ => x.contains(y) })
+        }
+        _ => {}
+    }
+    if a is .Null || b is .Null { return .Null }
+    if op == "+" {
+        if a is .List(x) {
+            let out = x.clone()
+            if b is .List(y) { for item in y { out.push(item.clone()) } } else { out.push(b.clone()) }
+            return .List(move out)
+        }
+        if b is .List(y) {
+            let out = [a.clone()]
+            let all: Vec<Cell> = out.to_vec()
+            for item in y { all.push(item.clone()) }
+            return .List(move all)
+        }
+        if a is .Text(_) || b is .Text(_) { return .Text("${words_simply(a)?}${words_simply(b)?}") }
+    }
+    if !is_num(a) || !is_num(b) { fail GoesWrong {} }
+    if op == "^" { return .Float(std.f64.pow(as_float(a), as_float(b))) }
+    if a is .Int(x) && b is .Int(y) {
+        return .Int(try {
+            match op { "+" => x.checked_add(y)?, "-" => x.checked_sub(y)?, "*" => x.checked_mul(y)?, "/" => x.checked_div(y)?, _ => if y == -1 { 0 } else { x.checked_rem(y)? } }
+        } catch { _ => fail GoesWrong {} })
+    }
+    let (x, y) = (as_float(a), as_float(b))
+    .Float(match op { "+" => x + y, "-" => x - y, "*" => x * y, "/" => x / y, _ => x % y })
+}
+
+priv fn words_simply(c: Cell) -> str fails { GoesWrong } {
+    match c {
+        .Text(text) => text.clone()
+        .Int(n) => "$n"
+        .Float(x) => float_words(x)
+        .Bool(yes) => if yes { "true" } else { "false" }
+        _ => fail GoesWrong {}
+    }
+}
+
+priv fn call_simply(name: str, p: Vec<Cell>) -> Cell fails { GoesWrong } {
+    if name == "range" {
+        for part in p { if !(part is .Int(_) | .Null) { fail GoesWrong {} } }
+        if p.any({ part => part is .Null }) { return .Null }
+        let .Int(a) = p[0] else { return .Null }
+        let .Int(b) = p[1] else { return .Null }
+        let .Int(by) = p[2] else { return .Null }
+        if by == 0 { fail GoesWrong {} }
+        let out: Vec<Cell> = []
+        let x = a
+        while by > 0 && x <= b || by < 0 && x >= b {
+            out.push(.Int(x))
+            // The next one would be too large.
+            x = try { x.checked_add(by)? } catch { std.Overflow { .. } => return .List(move out) }
+        }
+        return .List(move out)
+    }
+    if p[0] is .Null { return .Null }
+    match (name, p[0]) {
+        ("size", .Text(text)) => .Int(chars_in(text).len().to_i64())
+        ("size", .List(items)) => .Int(items.len().to_i64())
+        ("head", .List(items)) => if items.is_empty() { .Null } else { items[0].clone() }
+        ("last", .List(items)) => if items.is_empty() { .Null } else { items[items.len() - 1].clone() }
+        ("tail", .List(items)) => .List([items[i].clone() for i in 1..std.num.max(items.len(), 1)])
+        ("reverse", .List(items)) => .List([items[items.len() - 1 - i].clone() for i in 0..items.len()])
+        ("reverse", .Text(text)) => {
+            let chars = chars_in(text)
+            chars.reverse()
+            .Text(written(chars))
+        }
+        ("keys", .Map(all)) => .List([.Text(entry.name.clone()) for entry in all])
+        ("toUpper", .Text(text)) => .Text(std.text.upper(text))
+        ("toLower", .Text(text)) => .Text(std.text.lower(text))
+        ("left" | "right", .Text(text)) => {
+            let .Int(n) = p[1] else { fail GoesWrong {} }
+            if n < 0 { fail GoesWrong {} }
+            let chars = chars_in(text)
+            let some = std.num.min(n.to_u64(), chars.len())
+            .Text(written(if name == "left" { chars.slice(0, some) } else { chars.slice(chars.len() - some, chars.len()) }))
+        }
+        ("replace", .Text(text)) => {
+            if p[1] is .Null || p[2] is .Null { return .Null }
+            let .Text(old) = p[1] else { fail GoesWrong {} }
+            let .Text(new) = p[2] else { fail GoesWrong {} }
+            if old.is_empty() {
+                let out = new.clone()
+                for c in chars_in(text) { out.push("${written([c])}$new") }
+                return .Text(out)
+            }
+            .Text(text.replace(old, new))
+        }
+        ("split", .Text(text)) => {
+            if p[1] is .Null { return .Null }
+            let .Text(mark) = p[1] else { fail GoesWrong {} }
+            if mark.is_empty() { return if text.is_empty() { .List([.Text("")]) } else { .List([.Text(written([c])) for c in chars_in(text)]) } }
+            .List([.Text(part.clone()) for part in text.split(mark)])
+        }
+        ("abs", .Int(n)) => .Int(if n >= 0 { n } else { try { n.checked_neg()? } catch { _ => fail GoesWrong {} } })
+        ("abs", .Float(x)) => .Float(x.abs())
+        ("sign", _) if is_num(p[0]) => .Int(if as_float(p[0]) > 0.0 { 1 } else if as_float(p[0]) < 0.0 { -1 } else { 0 })
+        ("floor", _) if is_num(p[0]) => .Float(as_float(p[0]).floor())
+        ("sqrt", _) if is_num(p[0]) => .Float(as_float(p[0]).sqrt())
+        ("toFloat", _) if is_num(p[0]) => .Float(as_float(p[0]))
+        ("toString", _) => .Text(words_simply(p[0])?)
+        _ => fail GoesWrong {}
+    }
+}
+
+// Making some up.
+
+/// What an expression should be, most of the time.
+@derive(Copy, Eq)
+priv enum Sort2 { Number, Text, Truth, List, Map, Any }
+
+priv const SORTS2: [Sort2; 6] = [.Number, .Text, .Truth, .List, .Map, .Any]
+
+/// A value of this sort, or now and then null.
+priv fn random_value(mut t: std.Tape, sort: Sort2, deep: u64 = 0) -> Cell {
+    if t.pick(7) == 6 { return .Null }
+    match sort {
+        .Number => match t.pick(8) {
+            0 | 1 | 2 | 3 => .Int(t.pick(7).to_i64() - 3)
+            4 => .Int(choose(mut t, [std.i64.MAX, std.i64.MIN, 4294967296, -9007199254740993, 9007199254740993]))
+            5 | 6 => .Float(choose(mut t, [0.0, 0.5, -1.5, 2.0, 3.0]))
+            _ => .Float(choose(mut t, [-0.0, std.f64.NAN, std.f64.INFINITY, 9007199254740992.0, 9223372036854775808.0, 1e-7]))
+        }
+        .Text => .Text(match t.pick(8) { 7 => choose(mut t, ["a", "bé"]).repeat(130 + t.pick(200)), _ => choose(mut t, ["", "a", "ab", "Ba", "é", "a,b", "5"]) })
+        .Truth => .Bool(t.bool())
+        .List => {
+            let inside = if deep > 1 { Sort2.Number } else { choose(mut t, SORTS2.to_vec()) }
+            .List([random_value(mut t, inside, deep + 1) for _ in 0..t.pick(4)])
+        }
+        .Map => {
+            let out: Vec<Cell.Entry> = []
+            for name in ["a", "b", "c"] { if t.bool() { out.push(Cell.Entry { name: name.clone(), value: if deep > 1 { .Int(1) } else { random_value(mut t, choose(mut t, SORTS2.to_vec()), deep + 1) } }) } }
+            .Map(move out)
+        }
+        .Any => random_value(mut t, choose(mut t, [Sort2.Number, .Text, .Truth, .List, .Map]), deep)
+    }
+}
+
+priv fn two_of(op: str, move a: Slow, move b: Slow) -> Slow { Slow { what: .Two(op.clone()), parts: [move a, move b] } }
+
+priv fn call_of(name: str, move parts: Vec<Slow>) -> Slow { Slow { what: .Call(name.clone()), parts } }
+
+/// An expression that mostly is of this sort. `names` says of which sort the names are that it can use.
+priv fn random_said(mut t: std.Tape, wanted: Sort2, deep: u64, mut names: Vec<Sort2>) -> Slow {
+    // A few things don't fit, because errors have to be the same too.
+    let sort = if t.pick(60) == 59 || wanted is .Any { choose(mut t, SORTS2.to_vec()) } else { wanted }
+    if deep == 0 || t.pick(5) == 0 {
+        let fitting = [i for i in 0..names.len() if names[i] == sort || names[i] is .Any]
+        if !fitting.is_empty() && t.pick(4) > 0 { return Slow { what: .Name(fitting[t.pick(fitting.len())]) } }
+        return Slow { what: .Known(random_value(mut t, sort, 1)) }
+    }
+    let less = deep - 1
+    // What any value can come out of.
+    match t.pick(14) {
+        0 => {
+            let parts = [random_said(mut t, .Truth, less, mut names), random_said(mut t, sort, less, mut names), random_said(mut t, .Truth, less, mut names), random_said(mut t, sort, less, mut names), random_said(mut t, sort, less, mut names)]
+            return Slow { what: .Case, parts: parts.to_vec() }
+        }
+        1 => {
+            let of = choose(mut t, [Sort2.Number, .Text, .Any])
+            let parts = [random_said(mut t, of, less, mut names), random_said(mut t, of, less, mut names), random_said(mut t, sort, less, mut names), random_said(mut t, sort, less, mut names)]
+            return Slow { what: .Among, parts: parts.to_vec() }
+        }
+        2 => return call_of("coalesce", [random_said(mut t, sort, less, mut names), random_said(mut t, sort, less, mut names)])
+        3 => {
+            let list = Slow { what: .List, parts: [random_said(mut t, sort, less, mut names) for _ in 0..1 + t.pick(3)] }
+            return if t.bool() { Slow { what: .Item, parts: [move list, random_said(mut t, .Number, 0, mut names)] } } else { call_of(choose(mut t, ["head", "last"]), [move list]) }
+        }
+        4 => {
+            let start = random_said(mut t, sort, less, mut names)
+            let list = random_said(mut t, .List, less, mut names)
+            names.push(sort)
+            names.push(.Any)
+            let then = random_said(mut t, sort, less, mut names)
+            // Mostly it goes on from the result so far, and that has a shorter way.
+            if t.pick(3) > 0 { then = two_of(choose(mut t, ["+", "+", "+", "-", "*", "/", "^"]), Slow { what: .Name(names.len() - 2) }, move then) }
+            let _ = names.pop() ?? .Any
+            let _ = names.pop() ?? .Any
+            return Slow { what: .Reduce, parts: [move start, move list, move then] }
+        }
+        5 => {
+            let all = ["a", "b", "c"]
+            let of = Slow { what: .Map(all.to_vec()), parts: [random_said(mut t, sort, less, mut names) for _ in 0..3] }
+            return Slow { what: .Prop(choose(mut t, ["a", "b", "c", "d"])), parts: [move of] }
+        }
+        _ => {}
+    }
+    match sort {
+        .Number => match t.pick(8) {
+            0 | 1 | 2 | 3 | 4 => two_of(choose(mut t, ["+", "-", "*", "/", "%", "^", "+", "-", "*"]), random_said(mut t, .Number, less, mut names), random_said(mut t, .Number, less, mut names))
+            5 => Slow { what: .Minus, parts: [random_said(mut t, .Number, less, mut names)] }
+            6 => call_of("size", [random_said(mut t, choose(mut t, [Sort2.Text, .List]), less, mut names)])
+            _ => call_of(choose(mut t, ["abs", "sign", "floor", "sqrt", "toFloat"]), [random_said(mut t, .Number, less, mut names)])
+        }
+        .Text => match t.pick(8) {
+            0 | 1 => two_of("+", random_said(mut t, .Text, less, mut names), random_said(mut t, choose(mut t, [Sort2.Text, .Number, .Truth]), less, mut names))
+            2 | 3 => call_of(choose(mut t, ["toUpper", "toLower", "reverse"]), [random_said(mut t, .Text, less, mut names)])
+            4 => call_of("toString", [random_said(mut t, choose(mut t, [Sort2.Number, .Truth]), less, mut names)])
+            5 => call_of("replace", [random_said(mut t, .Text, less, mut names), random_said(mut t, .Text, 0, mut names), random_said(mut t, .Text, 0, mut names)])
+            _ => call_of(choose(mut t, ["left", "right"]), [random_said(mut t, .Text, less, mut names), Slow { what: .Known(.Int(t.pick(4).to_i64())) }])
+        }
+        .Truth => match t.pick(10) {
+            0 | 1 => {
+                let of = choose(mut t, [Sort2.Number, .Text, .Any])
+                two_of(choose(mut t, ["=", "<>", "<", "<=", ">", ">="]), random_said(mut t, of, less, mut names), random_said(mut t, of, less, mut names))
+            }
+            2 | 3 | 4 => two_of(choose(mut t, ["AND", "OR", "XOR"]), random_said(mut t, .Truth, less, mut names), random_said(mut t, .Truth, less, mut names))
+            5 => Slow { what: .Not, parts: [random_said(mut t, .Truth, less, mut names)] }
+            6 => Slow { what: .IsNull, parts: [random_said(mut t, .Any, less, mut names)] }
+            7 => two_of("IN", random_said(mut t, .Any, less, mut names), random_said(mut t, .List, less, mut names))
+            8 => two_of(choose(mut t, ["STARTS WITH", "ENDS WITH", "CONTAINS"]), random_said(mut t, .Text, less, mut names), random_said(mut t, .Text, less, mut names))
+            _ => {
+                let list = random_said(mut t, .List, less, mut names)
+                names.push(.Any)
+                let is_so = random_said(mut t, .Truth, less, mut names)
+                let _ = names.pop() ?? .Any
+                Slow { what: .Loop(choose(mut t, ["all", "any", "none", "single"])), parts: [move list, move is_so] }
+            }
+        }
+        .List => match t.pick(8) {
+            0 | 1 => Slow { what: .List, parts: [random_said(mut t, .Any, less, mut names) for _ in 0..t.pick(4)] }
+            2 => two_of("+", random_said(mut t, .List, less, mut names), random_said(mut t, .Any, less, mut names))
+            3 => Slow { what: .Stretch, parts: [random_said(mut t, .List, less, mut names), random_said(mut t, .Number, 0, mut names), random_said(mut t, .Number, 0, mut names)] }
+            4 => call_of(choose(mut t, ["tail", "reverse"]), [random_said(mut t, .List, less, mut names)])
+            5 => call_of("split", [random_said(mut t, .Text, less, mut names), random_said(mut t, .Text, 0, mut names)])
+            6 => call_of("range", [Slow { what: .Known(.Int(t.pick(5).to_i64())) }, Slow { what: .Known(.Int(t.pick(9).to_i64())) }, Slow { what: .Known(.Int(choose(mut t, [1, 2, -1]))) }])
+            _ => {
+                let list = random_said(mut t, .List, less, mut names)
+                names.push(.Any)
+                let parts = [move list, random_said(mut t, .Truth, less, mut names), random_said(mut t, .Any, less, mut names)]
+                let _ = names.pop() ?? .Any
+                Slow { what: .Loop("["), parts: parts.to_vec() }
+            }
+        }
+        _ => Slow { what: .Map(["a", "b"]), parts: [random_said(mut t, .Any, less, mut names), random_said(mut t, .Any, less, mut names)] }
+    }
+}
+
+/// A question about two lists, and what the simple version says to it.
+priv struct Puzzle { priv text: str, priv params: Vec<Param>, priv wanted: str }
+
+priv fn random_puzzle(mut t: std.Tape) -> Puzzle {
+    let sorts = [choose(mut t, SORTS2.to_vec()), choose(mut t, SORTS2.to_vec())]
+    let lists: Vec<Vec<Cell>> = [[random_value(mut t, sort) for _ in 0..1 + t.pick(6)] for sort in sorts]
+    let names: Vec<Sort2> = sorts.to_vec()
+    let columns = [random_said(mut t, .Any, 1 + t.pick(4), mut names) for _ in 0..1 + t.pick(2)]
+    let rows: Vec<str> = []
+    let is_wrong = false
+    for a in lists[0] {
+        for b in lists[1] {
+            let row: Vec<str> = []
+            for column in columns {
+                let seen: Vec<Cell> = [a.clone(), b.clone()]
+                match try simply(column, mut seen) { .Ok(cell) => row.push(cell_said(cell)), .Err(_) => is_wrong = true }
+            }
+            rows.push(std.text.join(row, ", "))
+        }
+    }
+    Puzzle {
+        text: "UNWIND $$xs AS x0 UNWIND $$ys AS x1 RETURN ${std.text.join(["${said_text(columns[i], 2)} AS c$i" for i in 0..columns.len()], ", ")}"
+        params: [.new("xs", .List(lists[0].clone())), .new("ys", .List(lists[1].clone()))]
+        wanted: if is_wrong { "an error" } else { std.text.join(rows, " | ") }
+    }
+}
+
+test "random texts give the same as the simple version" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        // How many gave rows, an error while it ran, and one before that.
+        let counts: [u64; 3] = [0, 0, 0]
+        let wrong = ""
+        for seed in 0u64..4000 {
+            let t = std.tape.fresh(seed)
+            let puzzle = random_puzzle(mut t)
+            g.sizes.batch = choose(mut t, [1u64, 2, 3, 7, 1024])
+            g.sizes.bytes = choose(mut t, [1u64, 1000, 100_000, 4_000_000])
+            let got = said(mut g, puzzle.text, puzzle.params)
+            let is_error = got.starts_with("1:")
+            if is_error && (try ReadText.parse(puzzle.text)).is_err() {
+                counts[2] += 1
+                continue
+            }
+            counts[if is_error { 1 } else { 0 }] += 1
+            if if puzzle.wanted == "an error" { !is_error } else { got != puzzle.wanted } {
+                wrong.push("\nseed $seed: ${puzzle.text}\nwith ${[cell_said(p.value) for p in puzzle.params]}\ngot    $got\nwanted ${puzzle.wanted}\n")
+                if wrong.len() > 5000 { break }
+            }
+        }
+        dbg("${counts[0]} ${counts[1]} ${counts[2]}$wrong")
+        assert wrong == ""
+        assert counts[0] > 1500 && counts[1] > 200
+    }
+}
+
+test "a limit gives the same for any size of a batch" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        // How many gave rows, too many visits and too many bytes.
+        let counts: [u64; 3] = [0, 0, 0]
+        let wrong = ""
+        for seed in 0u64..1500 {
+            let t = std.tape.fresh(seed)
+            let puzzle = random_puzzle(mut t)
+            // Only one of the two, because a row that is over both can say either.
+            let options = if t.bool() { Options { max_visits: 1 + t.pick(1 + t.pick(150)) } } else { Options { max_bytes: 50 + t.pick(1 << 5 + t.pick(11)) } }
+            let first: str = ""
+            for batch in [1u64, 1024, 1 + t.pick(8)] {
+                g.sizes.batch = batch
+                g.sizes.bytes = choose(mut t, [1u64, 1000, 4_000_000])
+                let got = said(mut g, puzzle.text, puzzle.params, options)
+                if batch == 1 {
+                    counts[if got.starts_with("Error.TooManyVisits") { 1 } else if got.starts_with("Error.TooManyBytes") { 2 } else { 0 }] += 1
+                    first = got
+                } else if got != first { wrong.push("\nseed $seed, batches of $batch rows, ${std.text.show(options)}: ${puzzle.text}\nwith ${[cell_said(p.value) for p in puzzle.params]}\ngot    $got\nwanted $first\n") }
+            }
+            if wrong.len() > 5000 { break }
+        }
+        dbg("${counts[0]} ${counts[1]} ${counts[2]}$wrong")
+        assert wrong == ""
+        assert counts[1] > 100 && counts[2] > 100
+    }
+}

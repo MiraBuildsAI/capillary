@@ -1,0 +1,370 @@
+/// One column of a batch of rows: values of one type close together, or cells when they are of different ones.
+namespace capillary
+
+/// What a series holds. `Cells` can hold anything, and `Nulls` is what a series without any value is.
+@derive(Copy, Eq)
+priv enum SeriesKind { Nulls, Bool, Int, Float, Day, Moment, Text, Cells }
+
+/// Only the lists that its kind needs are in use.
+priv struct Series {
+    priv kind: SeriesKind = .Nulls
+    priv len: u64 = 0
+    /// A bit for each row, set when the row has null. Bits that are missing at the end stand for no null. `Cells` have their nulls
+    /// among the cells instead.
+    priv nulls: Vec<u64> = []
+    /// Whole and decimal numbers as their 64 bits, 0 and 1 for false and true, days as [[day_bits]], and the microseconds of
+    /// moments. For a null it can be anything.
+    priv numbers: Vec<u64> = []
+    /// All texts one after the other, and where each of them ends.
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ends: Vec<u64> = []
+    priv cells: Vec<Cell> = []
+    /// How many bytes each cell takes besides its own place. It's empty when none is over [[LIGHT]].
+    priv sizes: Vec<u64> = []
+}
+
+/// Whatever takes no more bytes than this isn't counted on its own. A text can't have more than so many parts anyway, and each of
+/// them can only have one such value for a row.
+priv const LIGHT: u64 = 256
+
+/// Days as numbers, in their order.
+@inline
+priv fn day_bits(d: Date) -> u64 { d.year.to_u64() << 9 | d.month.to_u64() << 5 | d.day.to_u64() }
+
+@inline
+priv fn day_from(bits: u64) -> Date { Date { year: (bits >> 9).to_u16(), month: (bits >> 5 & 15).to_u8(), day: (bits & 31).to_u8() } }
+
+/// A series of this kind whose values all have 64 bits.
+@inline
+priv fn number_series(kind: SeriesKind, move numbers: Vec<u64>, move nulls: Vec<u64>) -> Series { Series { kind, len: numbers.len(), numbers: move numbers, nulls: move nulls } }
+
+/// A series of `n` nulls.
+@inline
+priv fn null_series(n: u64) -> Series { Series { len: n } }
+
+@inline(always)
+priv fn bit_at(bits: [u64], i: u64) -> bool { i >> 6 < bits.len && bits[i >> 6] >> (i & 63) & 1 == 1 }
+
+/// Sets a bit, and adds the words before it that are missing.
+@inline
+priv fn mark_bit(mut bits: Vec<u64>, i: u64) {
+    if bits.len() <= i >> 6 {
+        // At least twice as much, so that this doesn't happen for each word.
+        bits.reserve(std.num.max((i >> 6) + 1 - bits.len(), bits.len()))
+        while bits.len() <= i >> 6 { bits.push(0) }
+    }
+    bits.items.set(i >> 6, bits[i >> 6] | 1 << (i & 63))
+}
+
+@inline(always)
+priv fn is_null_at(s: Series, i: u64) -> bool {
+    match s.kind {
+        .Nulls => true
+        .Cells => s.cells[i] is .Null
+        _ => bit_at(s.nulls, i)
+    }
+}
+
+/// Where the text of a row begins.
+@inline(always)
+priv fn text_from(s: Series, i: u64) -> u64 { if i == 0 { 0 } else { s.ends[i - 1] } }
+
+@inline(always)
+priv fn text_at(s: Series, i: u64) -> [u8] from { s } { s.bytes.view_of()[text_from(s, i)..s.ends[i]] }
+
+/// How many bytes the value of a row takes, or 0 when that isn't worth counting.
+@inline
+priv fn size_at(s: Series, i: u64) -> u64 {
+    let size: u64 = match s.kind {
+        .Text => s.ends[i] - text_from(s, i)
+        .Cells => if s.sizes.is_empty() { 0 } else { s.sizes[i] }
+        _ => 0
+    }
+    if size > LIGHT { size } else { 0 }
+}
+
+/// Whether some value may have to be counted.
+priv fn may_be_heavy(s: Series) -> bool { !s.sizes.is_empty() || s.kind is .Text && s.bytes.len() > LIGHT }
+
+/// How many bytes a series takes.
+priv fn series_bytes(s: Series) -> u64 { s.sizes.fold(8 * (s.nulls.len() + s.numbers.len() + s.ends.len()) + s.bytes.len() + ITEM_ROOM * s.cells.len()) { n, size => n + size } }
+
+/// How many bytes a cell takes besides its own place.
+priv fn cell_size(c: Cell) -> u64 {
+    match c {
+        .Text(text) => text.len()
+        .List(items) => items_size(items)
+        .Map(entries) => entries_size(entries)
+        .Node(node) => node_size(node.view())
+        .Link(link) => link_size(link.view())
+        .Path(path) => path_size(path.view())
+        .Null | .Int(_) | .Float(_) | .Bool(_) | .Date(_) | .DateTime(_) => 0
+    }
+}
+
+priv fn items_size(items: [Cell]) -> u64 {
+    let n = ITEM_ROOM * items.len
+    for item in items { n += cell_size(item) }
+    n
+}
+
+priv fn entries_size(entries: [Cell.Entry]) -> u64 {
+    let n = ENTRY_ROOM * entries.len
+    for entry in entries { n += entry.name.len() + cell_size(entry.value) }
+    n
+}
+
+/// Whether lists and maps are nested more than `most` deep in a cell.
+priv fn nests_over(c: Cell, most: u64) -> bool {
+    match c {
+        .List(items) => most == 0 || items.any({ item => nests_over(item, most - 1) })
+        .Map(entries) => most == 0 || entries.any({ entry => nests_over(entry.value, most - 1) })
+        _ => false
+    }
+}
+
+/// An entry of a map, without its name and what its value takes.
+priv const ENTRY_ROOM: u64 = 56
+
+priv fn node_size(node: Node) -> u64 { 96 + node.id.len() + node.labels.fold(0u64) { n, label => n + 24 + label.len() } + props_size(node.props) }
+
+priv fn link_size(link: Link) -> u64 { 128 + link.from.len() + link.kind.len() + link.to.len() + props_size(link.props) }
+
+priv fn path_size(path: Path) -> u64 { path.nodes.fold(0u64) { n, node => n + node_size(node) } + path.links.fold(0u64) { n, link => n + link_size(link) } }
+
+priv fn props_size(props: [Prop]) -> u64 {
+    let n = ENTRY_ROOM * props.len
+    for prop in props { n += prop.name.len() + value_room(prop.value) }
+    n
+}
+
+// Adding values at the end. A series takes the kind of its first value, and becomes `Cells` when one of another kind comes.
+
+@inline
+priv fn push_null(mut s: Series) {
+    match s.kind {
+        .Nulls => {}
+        .Cells => {
+            s.cells.push(.Null)
+            if !s.sizes.is_empty() { s.sizes.push(0) }
+        }
+        .Text => {
+            mark_bit(mut s.nulls, s.len)
+            s.ends.push(s.bytes.len())
+        }
+        _ => {
+            mark_bit(mut s.nulls, s.len)
+            s.numbers.push(0)
+        }
+    }
+    s.len += 1
+}
+
+/// Adds a value of 64 bits.
+@inline
+priv fn push_bits(mut s: Series, kind: SeriesKind, bits: u64) {
+    if s.kind != kind && !take_kind(mut s, kind) { return append_cell(mut s, number_cell(kind, bits), 0) }
+    s.numbers.push(bits)
+    s.len += 1
+}
+
+@inline
+priv fn push_bool(mut s: Series, yes: bool) { push_bits(mut s, .Bool, if yes { 1 } else { 0 }) }
+
+@inline
+priv fn push_int(mut s: Series, n: i64) { push_bits(mut s, .Int, n.to_u64()) }
+
+@inline
+priv fn push_float(mut s: Series, x: f64) { push_bits(mut s, .Float, x.to_bits()) }
+
+/// Adds a text, which has to be whole characters.
+@inline
+priv fn push_text_bytes(mut s: Series, text: [u8]) fails { Error } {
+    if !(s.kind is .Text) && !take_kind(mut s, .Text) { return append_cell(mut s, .Text(text_of(text)?), text.len) }
+    s.bytes.push_bytes(text)
+    s.ends.push(s.bytes.len())
+    s.len += 1
+}
+
+/// Ends a text whose bytes are at the end of `s.bytes` already. Only for a series that is `Text`.
+@inline
+priv fn end_text(mut s: Series) {
+    s.ends.push(s.bytes.len())
+    s.len += 1
+}
+
+/// Adds any cell. `size` is what [[cell_size]] says about it.
+priv fn push_cell_of(mut s: Series, move cell: Cell, size: u64) fails { Error } {
+    match cell {
+        .Null => push_null(mut s)
+        .Int(n) => push_int(mut s, n)
+        .Float(x) => push_float(mut s, x)
+        .Bool(yes) => push_bool(mut s, yes)
+        .Date(day) => push_bits(mut s, .Day, day_bits(day))
+        .DateTime(moment) => push_bits(mut s, .Moment, moment.micros.to_u64())
+        .Text(text) => push_text_bytes(mut s, text)?
+        .List(_) | .Map(_) | .Node(_) | .Link(_) | .Path(_) => {
+            let _ = take_kind(mut s, .Cells)
+            append_cell(mut s, move cell, size)
+        }
+    }
+}
+
+/// Adds a cell to a series of cells.
+priv fn append_cell(mut s: Series, move cell: Cell, size: u64) {
+    if size > LIGHT && s.sizes.is_empty() { for _ in 0..s.len { s.sizes.push(0) } }
+    if size > LIGHT || !s.sizes.is_empty() { s.sizes.push(size) }
+    s.cells.push(move cell)
+    s.len += 1
+}
+
+priv fn number_cell(kind: SeriesKind, bits: u64) -> Cell {
+    match kind {
+        .Int => .Int(bits.to_i64())
+        .Float => .Float(std.f64.from_bits(bits))
+        .Bool => .Bool(bits == 1)
+        .Day => .Date(day_from(bits))
+        .Moment => .DateTime(DateTime { micros: bits.to_i64() })
+        .Nulls | .Text | .Cells => .Null
+    }
+}
+
+/// Makes a series ready for a value of another kind. Returns false when it holds cells from now on.
+@cold
+priv fn take_kind(mut s: Series, kind: SeriesKind) -> bool {
+    if s.kind == kind { return !(kind is .Cells) }
+    if s.kind is .Nulls && !(kind is .Cells) {
+        // There were only nulls so far.
+        s.kind = kind
+        for i in 0..s.len { mark_bit(mut s.nulls, i) }
+        if kind is .Text { for _ in 0..s.len { s.ends.push(0) } } else { for _ in 0..s.len { s.numbers.push(0) } }
+        return true
+    }
+    if !(s.kind is .Cells) { turn_to_cells(mut s) }
+    false
+}
+
+/// Turns every value into a cell.
+priv fn turn_to_cells(mut s: Series) {
+    let old = std.mem.replace(mut s, Series { kind: .Cells })
+    s.cells.reserve(old.len + 1)
+    for i in 0..old.len {
+        let size: u64 = if old.kind is .Text { old.ends[i] - text_from(old, i) } else { 0 }
+        append_cell(mut s, if is_null_at(old, i) { .Null } else if old.kind is .Text { .Text(whole_text(text_at(old, i))) } else { number_cell(old.kind, old.numbers[i]) }, size)
+    }
+}
+
+/// The text of bytes that came from a text.
+priv fn whole_text(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? "" }
+
+/// The rows of a series at these places, counted from `from`.
+priv fn gathered(s: Series, from: u64, pick: [u32]) -> Series {
+    let out = Series { kind: s.kind, len: pick.len }
+    match s.kind {
+        .Nulls => return out
+        .Cells => {
+            out.cells.reserve(pick.len)
+            for i in pick { out.cells.push(s.cells[from + i.to_u64()].clone()) }
+            if !s.sizes.is_empty() { for i in pick { out.sizes.push(s.sizes[from + i.to_u64()]) } }
+            return out
+        }
+        .Text => {
+            out.ends.reserve(pick.len)
+            let bytes: u64 = 0
+            for i in pick { bytes += s.ends[from + i.to_u64()] - text_from(s, from + i.to_u64()) }
+            out.bytes = std.bytes.Bytes.with_capacity(bytes)
+            for i in pick {
+                out.bytes.push_bytes(text_at(s, from + i.to_u64()))
+                out.ends.push(out.bytes.len())
+            }
+        }
+        _ => {
+            out.numbers = Vec.filled(pick.len, 0u64)
+            let room = out.numbers.items.slice_mut(0, pick.len)
+            let numbers = s.numbers.view_of()[from..]
+            for j in 0..pick.len { room[j] = numbers[pick[j].to_u64()] }
+        }
+    }
+    if !s.nulls.is_empty() { for j in 0..pick.len { if bit_at(s.nulls, from + pick[j].to_u64()) { mark_bit(mut out.nulls, j) } } }
+    out
+}
+
+/// The rows of a series from `from` up to `to`.
+priv fn rows_between(s: Series, from: u64, to: u64) -> Series {
+    let out = Series { kind: s.kind, len: to - from }
+    match s.kind {
+        .Nulls => return out
+        .Cells => {
+            out.cells = s.cells.slice(from, to)
+            if !s.sizes.is_empty() { out.sizes = s.sizes.slice(from, to) }
+            return out
+        }
+        .Text => {
+            let start = text_from(s, from)
+            out.bytes.push_bytes(s.bytes.view_of()[start..text_from(s, to)])
+            out.ends.reserve(to - from)
+            for end in s.ends.view_of()[from..to] { out.ends.push(end - start) }
+        }
+        _ => out.numbers = s.numbers.slice(from, to)
+    }
+    out.nulls = bits_between(s.nulls, from, to)
+    out
+}
+
+/// The bits from `from` up to `to`, or nothing when none of them is set.
+priv fn bits_between(bits: [u64], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bits.len == 0 { return out }
+    let by = from & 63
+    let any: u64 = 0
+    for w in 0..(to - from + 63) >> 6 {
+        let at = (from >> 6) + w
+        let word: u64 = if at < bits.len { bits[at] >> by } else { 0 }
+        if by > 0 && at + 1 < bits.len { word |= bits[at + 1] << (64 - by) }
+        let rest = to - from - w * 64
+        if rest < 64 { word &= (1 << rest) - 1 }
+        any |= word
+        out.push(word)
+    }
+    if any == 0 { [] } else { out }
+}
+
+/// Adds the rows of another series from `from` up to `to`.
+priv fn append_part(mut s: Series, more: Series, from: u64, to: u64) fails { Error } {
+    if s.kind is .Nulls && s.len == 0 {
+        s = rows_between(more, from, to)
+        return
+    }
+    if more.kind is .Nulls || s.kind != more.kind && !take_kind(mut s, more.kind) {
+        for i in from..to { push_at(mut s, more, i)? }
+        return
+    }
+    match s.kind {
+        .Nulls => {}
+        .Cells => {
+            if !more.sizes.is_empty() && s.sizes.is_empty() { for _ in 0..s.len { s.sizes.push(0) } }
+            if !s.sizes.is_empty() { for i in from..to { s.sizes.push(if more.sizes.is_empty() { 0 } else { more.sizes[i] }) } }
+            for i in from..to { s.cells.push(more.cells[i].clone()) }
+        }
+        .Text => {
+            let start = text_from(more, from)
+            let base = s.bytes.len()
+            s.bytes.push_bytes(more.bytes.view_of()[start..text_from(more, to)])
+            for end in more.ends.view_of()[from..to] { s.ends.push(base + end - start) }
+        }
+        _ => for bits in more.numbers.view_of()[from..to] { s.numbers.push(bits) }
+    }
+    if !(s.kind is .Cells) && !more.nulls.is_empty() { for i in from..to { if bit_at(more.nulls, i) { mark_bit(mut s.nulls, s.len + i - from) } } }
+    s.len += to - from
+}
+
+/// Adds the value of one row of another series.
+priv fn push_at(mut s: Series, more: Series, i: u64) fails { Error } {
+    if is_null_at(more, i) { return push_null(mut s) }
+    match more.kind {
+        .Nulls => push_null(mut s)
+        .Text => push_text_bytes(mut s, text_at(more, i))?
+        .Cells => push_cell_of(mut s, more.cells[i].clone(), if more.sizes.is_empty() { 0 } else { more.sizes[i] })?
+        kind => push_bits(mut s, kind, more.numbers[i])
+    }
+}

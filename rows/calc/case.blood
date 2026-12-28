@@ -1,0 +1,95 @@
+/// `CASE` and `coalesce`, where each row takes one of several values, and only that one is worked out.
+namespace capillary
+
+/// A value for some of the rows: which formula gave it, and where those rows are among the picked ones.
+priv struct Branch { priv places: Vec<u32>, priv got: Worked }
+
+/// The first part is what is compared, or [[NO_FORMULA]]. Then there's a condition and a value for each `WHEN`, and last what comes after `ELSE`.
+priv fn cases_of(mut d: Desk, mut o: Onces, c: Course, all: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let has_subject = c.kids[all.from] != NO_FORMULA
+    let subject = if has_subject { work_out(mut d, mut o, c, c.kids[all.from], f, p)? } else { Worked.Known(0) }
+    let branches: Vec<Branch> = []
+    let open: Vec<u32> = [j.to_u32() for j in 0..p.n]
+    let i: u64 = 1
+    while i + 1 < all.n && !open.is_empty() {
+        let (condition, value) = (c.kids[all.from + i], c.kids[all.from + i + 1])
+        i += 2
+        let pick = some_of(p, open)
+        let got = work_out(mut d, mut o, c, condition, f, picked_of(pick, open.len(), p))?
+        let l = lane_of(got, c, o, f)
+        let (yes, no): (Vec<u32>, Vec<u32>) = ([], [])
+        if has_subject {
+            let subjects = lane_of(subject, c, o, f)
+            for k in 0..open.len() { if equal_peeks(peek(subjects, open[k].to_u64()), peek(l, k)) is .Some(true) { yes.push(open[k]) } else { no.push(open[k]) } }
+        } else {
+            let states = states_of(c, c.formulas[condition].at, l, open.len())?
+            for k in 0..open.len() { if states[k] == IS_TRUE { yes.push(open[k]) } else { no.push(open[k]) } }
+        }
+        if !yes.is_empty() { branches.push(branch_of(mut d, mut o, c, value, move yes, f, p)?) }
+        open = move no
+    }
+    let last = c.kids[all.from + all.n - 1]
+    if !open.is_empty() && last != NO_FORMULA { branches.push(branch_of(mut d, mut o, c, last, move open, f, p)?) }
+    put_together(c, o, f, branches, p.n)?
+}
+
+/// The first value that isn't null.
+priv fn first_known(mut d: Desk, mut o: Onces, c: Course, all: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let branches: Vec<Branch> = []
+    let open: Vec<u32> = [j.to_u32() for j in 0..p.n]
+    for i in 0..all.n {
+        if open.is_empty() { break }
+        let branch = branch_of(mut d, mut o, c, c.kids[all.from + i], open.clone(), f, p)?
+        let l = lane_of(branch.got, c, o, f)
+        let still: Vec<u32> = []
+        for k in 0..open.len() { if is_null_at(l.of, spot_in(l, k)) { still.push(open[k]) } }
+        branches.push(move branch)
+        open = move still
+    }
+    put_together(c, o, f, branches, p.n)?
+}
+
+priv fn branch_of(mut d: Desk, mut o: Onces, c: Course, e: u64, move places: Vec<u32>, f: Frame, p: Picked) -> Branch needs { Patience } fails { Error, TextError, TooWide } {
+    let pick = some_of(p, places)
+    let got = work_out(mut d, mut o, c, e, f, picked_of(pick, places.len(), p))?
+    Branch { places: move places, got: move got }
+}
+
+/// One value for each row. A later branch wins, and a row in none of them gets null.
+priv fn put_together(c: Course, o: Onces, f: Frame, branches: [Branch], n: u64) -> Series fails { Error } {
+    // When all of them have the same type of 64 bits, each value goes right to its place.
+    let kind: SeriesKind = .Nulls
+    let is_even = true
+    for b in branches {
+        let own = lane_of(b.got, c, o, f).of.kind
+        if own is .Nulls { continue }
+        is_even = is_even && !(own is .Text | .Cells) && (kind is .Nulls || own == kind)
+        kind = own
+    }
+    if is_even {
+        let numbers: Vec<u64> = Vec.filled(n, 0u64)
+        let nulls: Vec<u64> = []
+        mark_bits(mut nulls, n)
+        for b in branches {
+            let l = lane_of(b.got, c, o, f)
+            for k in 0..b.places.len() {
+                let j = b.places[k].to_u64()
+                if is_null_at(l.of, spot_in(l, k)) { continue }
+                numbers.items.set(j, l.of.numbers[spot_in(l, k)])
+                nulls.items.set(j >> 6, nulls[j >> 6] & ~(1u64 << (j & 63)))
+            }
+        }
+        if kind is .Nulls { return null_series(n) }
+        return number_series(kind, move numbers, if nulls.all({ word => word == 0 }) { [] } else { move nulls })
+    }
+    let from: Vec<(u32, u32)> = Vec.filled(n, (std.u32.MAX, 0u32))
+    for i in 0..branches.len { for k in 0..branches[i].places.len() { from.items.set(branches[i].places[k].to_u64(), (i.to_u32(), k.to_u32())) } }
+    let out = Series {}
+    for (i, k) in from {
+        if i == std.u32.MAX { push_null(mut out) } else {
+            let l = lane_of(branches[i.to_u64()].got, c, o, f)
+            push_at(mut out, l.of, spot_in(l, k.to_u64()))?
+        }
+    }
+    out
+}

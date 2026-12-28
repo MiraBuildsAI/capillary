@@ -1,0 +1,241 @@
+/// Calculating with numbers, and `+` for texts and lists.
+namespace capillary
+
+/// Works out `a + b - c` and everything like it, from left to right.
+priv fn add_up(mut d: Desk, mut o: Onces, c: Course, parts: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let first = work_out(mut d, mut o, c, c.signed[parts.from].formula, f, p)?
+    for i in 1..parts.n {
+        let part = c.signed[parts.from + i]
+        let next = work_out(mut d, mut o, c, part.formula, f, p)?
+        let both = calculate(mut d, c, part, lane_of(first, c, o, f), lane_of(next, c, o, f), f, p)?
+        if i + 1 < parts.n { note_made(mut d, both)? }
+        first = .Own(move both)
+    }
+    // There are always two parts, so this was calculated.
+    if move first is .Own(series) { series } else { null_series(p.n) }
+}
+
+/// Calculates with two values for each row.
+priv fn calculate(mut d: Desk, c: Course, part: Signed, a: Lane, b: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let n = p.n
+    let sign = if part.sign is .Mark(mark) { mark } else { '+' }
+    if is_number_kind(a.of.kind) && is_number_kind(b.of.kind) {
+        let (x_room, y_room): (Vec<u64>, Vec<u64>) = ([], [])
+        let nulls = joined_nulls(a, b, n)
+        if a.of.kind is .Int && b.of.kind is .Int && sign != '^' {
+            let (x, y) = (numbers_in(a, n, mut x_room), numbers_in(b, n, mut y_room))
+            if whole_numbers(sign, x, y) is .Some(numbers) { return number_series(.Int, move numbers, move nulls) }
+        } else {
+            let (x, y) = (floats_in(a, n, mut x_room), floats_in(b, n, mut y_room))
+            return number_series(.Float, decimal_numbers(sign, x, y), move nulls)
+        }
+    }
+    let out = Series {}
+    for j in 0..n { push_sum(mut d, mut out, c, part, sign, peek(a, j), peek(b, j), f, p, j)? }
+    out
+}
+
+@inline
+priv fn is_number_kind(kind: SeriesKind) -> bool { kind is .Int | .Float }
+
+/// The numbers of a lane as they are, with room for the case that all are the same.
+@inline
+priv fn numbers_in(l: Lane, n: u64, mut room: Vec<u64>) -> [u64] from { l, room } {
+    if l.step == 1 { return l.of.numbers.view_of()[l.from..l.from + n] }
+    room = Vec.filled(n, l.of.numbers[l.from])
+    room
+}
+
+/// The same as decimal numbers.
+priv fn floats_in(l: Lane, n: u64, mut room: Vec<u64>) -> [u64] from { l, room } {
+    if l.of.kind is .Float { return numbers_in(l, n, mut room) }
+    if l.step == 0 {
+        room = Vec.filled(n, l.of.numbers[l.from].to_i64().to_f64().to_bits())
+        return room
+    }
+    room = Vec.filled(n, 0u64)
+    let out = room.items.slice_mut(0, n)
+    let numbers = l.of.numbers.view_of()[l.from..l.from + n]
+    for i in 0..n { out[i] = numbers[i].to_i64().to_f64().to_bits() }
+    room
+}
+
+/// The rows where one of the two is null, or nothing when there are none.
+priv fn joined_nulls(a: Lane, b: Lane, n: u64) -> Vec<u64> {
+    let out = lane_nulls(a, n)
+    let more = lane_nulls(b, n)
+    if out.is_empty() { return more }
+    for w in 0..std.num.min(out.len(), more.len()) { out.items.set(w, out[w] | more[w]) }
+    out
+}
+
+/// A bit for each row that has null, or nothing when there are none.
+priv fn lane_nulls(l: Lane, n: u64) -> Vec<u64> {
+    if l.step == 1 && !(l.of.kind is .Cells | .Nulls) { return bits_between(l.of.nulls, l.from, l.from + n) }
+    let out: Vec<u64> = []
+    if l.step == 0 {
+        if is_null_at(l.of, l.from) { mark_bits(mut out, n) }
+        return out
+    }
+    for i in 0..n { if is_null_at(l.of, l.from + i) { mark_bit(mut out, i) } }
+    if !out.is_empty() {
+        out.reserve((n + 63 >> 6) - out.len())
+        while out.len() < n + 63 >> 6 { out.push(0) }
+    }
+    out
+}
+
+/// Sets the first `n` bits.
+priv fn mark_bits(mut bits: Vec<u64>, n: u64) {
+    for w in 0..(n + 63) >> 6 { bits.push(if n - w * 64 >= 64 { std.u64.MAX } else { (1 << (n - w * 64)) - 1 }) }
+}
+
+/// Calculates with whole numbers, or gives `.None` when some row may fail. Rows with null don't matter, so then somebody has to look closer.
+@overflow(wrap)
+priv fn whole_numbers(sign: u8, x: [u64], y: [u64]) -> Option<Vec<u64>> {
+    let n = x.len
+    let numbers: Vec<u64> = Vec.filled(n, 0u64)
+    let out = numbers.items.slice_mut(0, n)
+    let b = y[..n]
+    // The highest bit of this says that something went wrong somewhere.
+    let bad: u64 = 0
+    match sign {
+        '+' => for i in 0..n {
+            let sum = x[i] + b[i]
+            bad |= (x[i] ^ sum) & (b[i] ^ sum)
+            out[i] = sum
+        }
+        '-' => for i in 0..n {
+            let rest = x[i] - b[i]
+            bad |= (x[i] ^ b[i]) & (x[i] ^ rest)
+            out[i] = rest
+        }
+        '*' => {
+            // Two numbers of 32 bits never give one that is too big.
+            let wide: u64 = 0
+            for i in 0..n {
+                wide |= (x[i] + 0x8000_0000) | (b[i] + 0x8000_0000)
+                out[i] = x[i] * b[i]
+            }
+            if wide >> 32 != 0 { for i in 0..n { if (try x[i].to_i64().checked_mul(b[i].to_i64())).is_err() { bad |= 1 << 63 } } }
+        }
+        // The lowest number can't be divided by -1.
+        '/' => for i in 0..n { if b[i] == 0 || b[i] == std.u64.MAX && x[i] == 1 << 63 { bad |= 1 << 63 } else { out[i] = (x[i].to_i64() / b[i].to_i64()).to_u64() } }
+        _ => for i in 0..n { if b[i] == 0 { bad |= 1 << 63 } else if b[i] == std.u64.MAX { out[i] = 0 } else { out[i] = (x[i].to_i64() % b[i].to_i64()).to_u64() } }
+    }
+    if bad >> 63 == 1 { .None } else { .Some(move numbers) }
+}
+
+priv fn decimal_numbers(sign: u8, x: [u64], y: [u64]) -> Vec<u64> {
+    let n = x.len
+    let numbers: Vec<u64> = Vec.filled(n, 0u64)
+    let out = numbers.items.slice_mut(0, n)
+    let b = y[..n]
+    match sign {
+        '+' => for i in 0..n { out[i] = (std.f64.from_bits(x[i]) + std.f64.from_bits(b[i])).to_bits() }
+        '-' => for i in 0..n { out[i] = (std.f64.from_bits(x[i]) - std.f64.from_bits(b[i])).to_bits() }
+        '*' => for i in 0..n { out[i] = (std.f64.from_bits(x[i]) * std.f64.from_bits(b[i])).to_bits() }
+        '/' => for i in 0..n { out[i] = (std.f64.from_bits(x[i]) / std.f64.from_bits(b[i])).to_bits() }
+        '%' => for i in 0..n { out[i] = (std.f64.from_bits(x[i]) % std.f64.from_bits(b[i])).to_bits() }
+        _ => for i in 0..n { out[i] = std.f64.pow(std.f64.from_bits(x[i]), std.f64.from_bits(b[i])).to_bits() }
+    }
+    numbers
+}
+
+/// The same for two of them.
+@inline
+priv fn decimal_result(sign: u8, x: f64, y: f64) -> f64 {
+    match sign {
+        '+' => x + y
+        '-' => x - y
+        '*' => x * y
+        '/' => x / y
+        '%' => x % y
+        _ => std.f64.pow(x, y)
+    }
+}
+
+/// Calculates with two values of any type.
+priv fn push_sum(mut d: Desk, mut out: Series, c: Course, part: Signed, sign: u8, a: Peek, b: Peek, f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TextError, TooWide } {
+    match (a, b) {
+        (.Null, _) | (_, .Null) => return push_null(mut out)
+        (.Int(x), .Int(y)) if sign != '^' => return push_int(mut out, whole_result(c, part, sign, x, y)?)
+        (.Int(_) | .Float(_), .Int(_) | .Float(_)) => {
+            return push_float(mut out, decimal_result(sign, float_of(a), float_of(b)))
+        }
+        _ => {}
+    }
+    if sign != '+' { fail wrong_at(c.text, part.at, "only numbers can be calculated with, and here ${peek_text(a)} comes before this and ${peek_text(b)} after it") }
+    if a is .List(_) || b is .List(_) { return push_joined(mut d, mut out, c, part.at, a, b, f, p, j)? }
+    if !(a is .Text(_) || b is .Text(_)) || !has_words(a) || !has_words(b) { fail wrong_at(c.text, part.at, "+ needs numbers, texts or lists, and here ${peek_text(a)} comes before it and ${peek_text(b)} after it") }
+    let (x, y) = (peek_words(a), peek_words(b))
+    let (first, second): ([u8], [u8]) = (if a is .Text(text) { text } else { x }, if b is .Text(text) { text } else { y })
+    take_bytes(mut d, f, p, j, 0, first.len + second.len)?
+    push_two(mut out, first, second)?
+}
+
+/// Adds a text that is made of two.
+@inline
+priv fn push_two(mut out: Series, first: [u8], second: [u8]) fails { Error } {
+    if out.kind is .Text || take_kind(mut out, .Text) {
+        out.bytes.push_bytes(first)
+        out.bytes.push_bytes(second)
+        return end_text(mut out)
+    }
+    let whole = text_of(first)?
+    whole.push(text_of(second)?)
+    let size = whole.len()
+    append_cell(mut out, .Text(move whole), size)
+}
+
+priv fn float_of(p: Peek) -> f64 { if p is .Int(n) { n.to_f64() } else if p is .Float(x) { x } else { std.f64.NAN } }
+
+/// Calculates with two whole numbers.
+priv fn whole_result(c: Course, part: Signed, sign: u8, x: i64, y: i64) -> i64 fails { TextError } {
+    try {
+        match sign {
+            '+' => x.checked_add(y)?
+            '-' => x.checked_sub(y)?
+            '*' => x.checked_mul(y)?
+            '/' => x.checked_div(y)?
+            _ => if y == -1 { 0 } else { x.checked_rem(y)? }
+        }
+    } catch {
+        std.Overflow { .. } => fail wrong_at(c.text, part.at, too_large())
+        std.DivByZero { .. } => fail wrong_at(c.text, part.at, "a whole number can't be divided by zero")
+    }
+}
+
+priv fn too_large() -> str { "what comes out here is too large for a whole number, which has 64 bits. A decimal number like 1.0 can be larger" }
+
+/// Two lists as one, or a list with one more item in front or at the end.
+priv fn push_joined(mut d: Desk, mut out: Series, c: Course, at: u64, a: Peek, b: Peek, f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TextError, TooWide } {
+    let size = part_size(a) + part_size(b)
+    take_bytes(mut d, f, p, j, 0, size)?
+    let items: Vec<Cell> = Vec.with_capacity(part_count(a) + part_count(b))
+    for part in [a, b] { if part is .List(all) { for item in all { items.push(item.clone()) } } else { items.push(cell_from(part)?) } }
+    let list = Cell.List(move items)
+    // Two lists don't get deeper than they were.
+    if a is .Map(_) || b is .Map(_) { check_nested(c, at, list)? }
+    push_cell_of(mut out, move list, size)?
+}
+
+priv fn part_count(p: Peek) -> u64 { if p is .List(items) { items.len } else { 1 } }
+
+/// How much a value adds to the size of a list.
+priv fn part_size(p: Peek) -> u64 { if p is .List(_) { peek_size(p) } else { ITEM_ROOM + peek_size(p) } }
+
+/// The value with a minus or a plus before it.
+priv fn with_sign(c: Course, formula: Formula, l: Lane, n: u64) -> Series fails { TextError } {
+    let is_minus = formula.what is .Minus(_)
+    let out = Series {}
+    for j in 0..n {
+        match peek(l, j) {
+            .Null => push_null(mut out)
+            .Int(x) => push_int(mut out, if is_minus { x.checked_neg() ?? fail wrong_at(c.text, formula.at, too_large()) } else { x })
+            .Float(x) => push_float(mut out, if is_minus { -x } else { x })
+            other => fail wrong_at(c.text, formula.at, "only a number can have a sign, and this is ${peek_text(other)}")
+        }
+    }
+    out
+}

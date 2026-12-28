@@ -1,0 +1,164 @@
+/// Works out a formula for many rows at once.
+namespace capillary
+
+/// What came out of a formula. Only what was calculated is a series of its own, and everything else stays where it is.
+priv enum Worked {
+    Own(Series)
+    /// Some values of column `at`: of the rows here, or of those around so many loops. See [[Lane]].
+    Slot { up: u64, at: u64, from: u64, step: u64 }
+    Known(u64)
+    Param(u64)
+    Once(u64)
+}
+
+priv fn lane_of(g: Worked, c: Course, o: Onces, f: Frame) -> Lane from { g, c, o, f } {
+    match g {
+        .Own(series) => Lane { of: series }
+        .Slot { up, at, from, step } => slot_lane(f, up, at, from, step)
+        .Known(i) => Lane { of: c.known[i], step: 0 }
+        .Param(i) => Lane { of: o.params[i], step: 0 }
+        .Once(i) => Lane { of: o.all[i], step: 0 }
+    }
+}
+
+priv fn slot_lane(f: Frame, up: u64, at: u64, from: u64, step: u64) -> Lane from { f } {
+    if up == 0 { return Lane { of: f.columns[at], from, step } }
+    if f.above is .Some(above) { slot_lane(above, up - 1, at, from, step) } else { Lane { of: f.columns[at], from, step } }
+}
+
+/// Works out a formula for the picked rows, and there has to be at least one. What fails for a single row is an error of the text.
+/// For several, the rows before the one that fails may still have to go on, so whoever asked tries again with fewer.
+///
+/// Formulas can't be nested more than [[MAX_DEEP]] deep, so this can call itself for each part.
+priv fn work_out(mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Picked) -> Worked needs { Patience } fails { Error, TextError, TooWide } {
+    let formula = c.formulas[e]
+    match formula.what {
+        .Known(i) => return .Known(i)
+        .Param(i) => return .Param(i)
+        .Slot { up, at } => return slot_values(mut d, f, up, at, p)?
+        _ => {}
+    }
+    if formula.once { return work_out_once(mut d, mut o, c, e, f, p)? }
+    let made = calculated_for(mut d, mut o, c, e, f, p)?
+    note_made(mut d, made)?
+    .Own(move made)
+}
+
+/// The values of a column for the picked rows.
+priv fn slot_values(mut d: Desk, f: Frame, up: u64, at: u64, p: Picked) -> Worked needs { Patience } fails { Error, TooWide } {
+    if up == 0 {
+        let .Some(pick) = p.pick else { return .Slot { up, at, from: f.from, step: 1 } }
+        // The values that are copied count again.
+        if may_be_heavy(f.columns[at]) { for j in 0..p.n { take_bytes(mut d, f, p, j, 0, size_at(f.columns[at], f.from + pick[j].to_u64()))? } }
+        let some = gathered(f.columns[at], f.from, pick)
+        note_made(mut d, some)?
+        return .Own(move some)
+    }
+    // Which rows around the loops these belong to.
+    let owners: Vec<u32> = [row_in(p, j).to_u32() for j in 0..p.n]
+    let here: view Frame = f
+    for level in 0..up {
+        if here.owners.len == 0 {
+            // All of them belong to the same one.
+            let row = here.owner
+            for _ in level + 1..up {
+                if here.above is .Some(above) { here = above }
+                row = if here.owners.len == 0 { here.owner } else { here.owners[row].to_u64() }
+            }
+            if here.above is .Some(above) { here = above }
+            return .Slot { up, at, from: here.from + row, step: 0 }
+        }
+        for owner in mut owners { owner = here.owners[owner.to_u64()] }
+        if here.above is .Some(above) { here = above }
+    }
+    if may_be_heavy(here.columns[at]) { for j in 0..p.n { take_bytes(mut d, f, p, j, 0, size_at(here.columns[at], here.from + owners[j].to_u64()))? } }
+    let some = gathered(here.columns[at], here.from, owners)
+    note_made(mut d, some)?
+    .Own(move some)
+}
+
+/// Works out a formula that is the same for all rows. The first row that needs it takes what it costs, and its value stays until the
+/// text ends.
+priv fn work_out_once(mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Picked) -> Worked needs { Patience } fails { Error, TextError, TooWide } {
+    if o.at[e] > 0 { return .Once(o.at[e] - 1) }
+    let before = go_in(mut d, 1)
+    let made = calculated_for(mut d, mut o, c, e, Frame { columns: [], from: 0, rows: 1 }, Picked { n: 1 })?
+    let inside = go_out(mut d, move before)
+    let toll = if inside.is_empty() { Toll {} } else { inside[0] }
+    toll.kept = toll.kept.saturating_add(size_at(made, 0))
+    take_inside(mut d, f.rows, row_in(p, 0), toll)
+    note_made(mut d, made)?
+    o.all.push(move made)
+    o.whose.push(e)
+    o.at.items.set(e, o.all.len())
+    .Once(o.all.len() - 1)
+}
+
+/// Forgets everything that was worked out once, from this one on.
+priv fn forget_onces(mut o: Onces, from: u64) {
+    for e in o.whose.view_of()[from..] { o.at.items.set(e, 0) }
+    o.whose.truncate(from)
+    o.all.truncate(from)
+}
+
+priv fn calculated_for(mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let formula = c.formulas[e]
+    busy(mut d.work, 8 * p.n)?
+    match formula.what {
+        .Math(parts) => add_up(mut d, mut o, c, parts, f, p)?
+        .Minus(of) | .Plus(of) => {
+            let got = work_out(mut d, mut o, c, of, f, p)?
+            with_sign(c, formula, lane_of(got, c, o, f), p.n)?
+        }
+        .Compare(parts) => compare_all(mut d, mut o, c, parts, f, p)?
+        .And(parts) => all_or_any(mut d, mut o, c, parts, true, f, p)?
+        .Or(parts) => all_or_any(mut d, mut o, c, parts, false, f, p)?
+        .Xor(parts) => either_or(mut d, mut o, c, parts, f, p)?
+        .Not(of) | .Truth(of) => {
+            let got = work_out(mut d, mut o, c, of, f, p)?
+            let states = states_of(c, c.formulas[of].at, lane_of(got, c, o, f), p.n)?
+            if formula.what is .Not(_) { for state in mut states { state = if state == IS_UNKNOWN { state } else { state ^ 1 } } }
+            state_series(states)
+        }
+        .IsNull(of) => {
+            let got = work_out(mut d, mut o, c, of, f, p)?
+            null_tests(lane_of(got, c, o, f), p.n)
+        }
+        .Labelled { of, .. } => {
+            let got = work_out(mut d, mut o, c, of, f, p)?
+            let nodes = lane_of(got, c, o, f)
+            for j in 0..p.n { if !(peek(nodes, j) is .Null) { fail wrong_at(c.text, formula.at, "only a node can have a label, and this is ${peek_text(peek(nodes, j))}") } }
+            null_series(p.n)
+        }
+        .In { item, list } => {
+            let items = work_out(mut d, mut o, c, item, f, p)?
+            let lists = work_out(mut d, mut o, c, list, f, p)?
+            items_in_lists(mut d, c, c.formulas[list].at, lane_of(items, c, o, f), lane_of(lists, c, o, f), f, p)?
+        }
+        .Match { op, whole, part } => {
+            let wholes = work_out(mut d, mut o, c, whole, f, p)?
+            let parts = work_out(mut d, mut o, c, part, f, p)?
+            parts_of_texts(mut d, op, lane_of(wholes, c, o, f), lane_of(parts, c, o, f), f, p)?
+        }
+        .List(all) => lists_from(mut d, mut o, c, formula.at, all, f, p)?
+        .Map(all) => maps_from(mut d, mut o, c, formula.at, all, f, p)?
+        .MapOf { of, entries, all } => maps_of(mut d, mut o, c, formula, of, entries, all, f, p)?
+        .Prop { of, name } => {
+            let got = work_out(mut d, mut o, c, of, f, p)?
+            named_parts(mut d, c, formula, c.words[name], lane_of(got, c, o, f), f, p)?
+        }
+        .Item { of, key } => {
+            let got = work_out(mut d, mut o, c, of, f, p)?
+            let keys = work_out(mut d, mut o, c, key, f, p)?
+            items_of(mut d, c, formula, c.formulas[key].at, lane_of(got, c, o, f), lane_of(keys, c, o, f), f, p)?
+        }
+        .Stretch { of, from, to } => stretches_of(mut d, mut o, c, formula, of, [from, to], f, p)?
+        .Case(all) => cases_of(mut d, mut o, c, all, f, p)?
+        .Each { how, loop_at } => each_of(mut d, mut o, c, how, loop_at, f, p)?
+        .ListOf(i) => list_made(mut d, mut o, c, formula.at, i, f, p)?
+        .Reduce(i) => reduce_all(mut d, mut o, c, i, f, p)?
+        .Call { function, args } => call_for(mut d, mut o, c, formula, function, args, f, p)?
+        // These are never a series of their own.
+        .Known(_) | .Param(_) | .Slot { .. } => null_series(p.n)
+    }
+}

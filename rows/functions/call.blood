@@ -1,0 +1,129 @@
+/// Calls the functions of Cypher for many rows.
+namespace capillary
+
+priv fn call_for(mut d: Desk, mut o: Onces, c: Course, formula: Formula, function: Word, args: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let n = p.n
+    match function {
+        .Coalesce => return first_known(mut d, mut o, c, args, f, p)?
+        .Rand => return number_series(.Float, [random_float(mut d.dice).to_bits() for _ in 0..n], [])
+        .RandomUUID => {
+            let out = Series {}
+            for _ in 0..n { push_text_bytes(mut out, random_uuid(mut d.dice))? }
+            return out
+        }
+        .E => return number_series(.Float, Vec.filled(n, std.f64.E.to_bits()), [])
+        .Pi => return number_series(.Float, Vec.filled(n, std.f64.PI.to_bits()), [])
+        .Timestamp => return number_series(.Int, Vec.filled(n, d.moment.micros.div_floor(1000).to_u64()), [])
+        .Date if args.n == 0 => return number_series(.Day, Vec.filled(n, day_bits(day_of(d.moment))), [])
+        .Datetime if args.n == 0 => return number_series(.Moment, Vec.filled(n, d.moment.micros.to_u64()), [])
+        .Range => return ranges_as_lists(mut d, mut o, c, args, f, p)?
+        _ => {}
+    }
+    let got = work_out_all(mut d, mut o, c, args, f, p)?
+    let first = lane_of(got[0], c, o, f)
+    let second = if got.len() > 1 { lane_of(got[1], c, o, f) } else { first }
+    let third = if got.len() > 2 { lane_of(got[2], c, o, f) } else { first }
+    if function is .ToUpper | .ToLower && first.of.kind is .Text && first.step == 1 { if in_other_letters(first, n, function is .ToUpper) is .Some(out) { return out } }
+    let call = Call { c, function, at: formula.at, args, count: got.len() }
+    let out = Series {}
+    for j in 0..n {
+        let a = peek(first, j)
+        // Nothing comes from nothing.
+        if a is .Null { push_null(mut out); continue }
+        let b: Peek = if got.len() > 1 { peek(second, j) } else { .Null }
+        let x: Peek = if got.len() > 2 { peek(third, j) } else { .Null }
+        take_bytes(mut d, f, p, j, size_at(first.of, spot_in(first, j)), 0)?
+        match function {
+            .Size | .IsEmpty | .Head | .Last | .Tail | .Reverse | .Keys | .Properties => call_on_list(mut d, mut out, call, a, f, p, j)?
+            .ToLower | .ToUpper | .Trim | .LTrim | .RTrim | .Replace | .Split | .Substring | .Left | .Right => call_on_text(mut d, mut out, call, a, b, x, f, p, j)?
+            .ToBoolean | .ToInteger | .ToFloat | .ToString | .Date | .Datetime => convert(mut d, mut out, call, a, f, p, j)?
+            .Id | .ElementId | .Number | .Labels | .Type | .StartNode | .EndNode | .Nodes | .Relationships | .Length => fail call_on_drawn(call, a)
+            _ => call_on_number(mut out, call, a, b, x)?
+        }
+    }
+    out
+}
+
+/// What a function is called with, for its errors.
+@derive(Copy)
+priv struct Call { priv c: view Course, priv function: Word, priv at: u64, priv args: Kids, priv count: u64 }
+
+/// The error for a value that a function can't take. `i` says which one it is.
+@cold
+priv fn cannot_take(call: Call, i: u64, needs: str, p: Peek) -> TextError { wrong_at(call.c.text, call.c.formulas[call.c.kids[call.args.from + i]].at, "${word_text(call.function)}(...) needs $needs, and this is ${if p is .Float(_) && needs.contains("whole") { "a decimal number" } else { peek_text(p) }}") }
+
+/// A list for each row, when somebody needs it as one.
+priv fn ranges_as_lists(mut d: Desk, mut o: Onces, c: Course, args: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let parts = work_out_all(mut d, mut o, c, args, f, p)?
+    let out = Series { kind: .Cells }
+    for j in 0..p.n {
+        let step: Peek = if parts.len() > 2 { peek(lane_of(parts[2], c, o, f), j) } else { .Int(1) }
+        let .Some((start, by, count)) = range_from(c, args, peek(lane_of(parts[0], c, o, f), j), peek(lane_of(parts[1], c, o, f), j), step)? else { push_null(mut out); continue }
+        let size = count.saturating_mul(ITEM_ROOM)
+        take_bytes(mut d, f, p, j, 0, size)?
+        let items: Vec<Cell> = Vec.with_capacity(count)
+        for i in 0..count { items.push(.Int(range_item(start, by, i))) }
+        append_cell(mut out, .List(move items), size)
+    }
+    out
+}
+
+/// Functions about lists, and those that take a text or a map too.
+priv fn call_on_list(mut d: Desk, mut out: Series, call: Call, a: Peek, f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TextError, TooWide } {
+    match (call.function, a) {
+        (.Size, .Text(text)) => push_int(mut out, char_count_of(text).to_i64())
+        (.Size, .List(items)) => push_int(mut out, items.len.to_i64())
+        (.IsEmpty, .Text(text)) => push_bool(mut out, text.len == 0)
+        (.IsEmpty, .List(items)) => push_bool(mut out, items.len == 0)
+        (.IsEmpty, .Map(entries)) => push_bool(mut out, entries.len == 0)
+        (.Head, .List(items)) => if items.len == 0 { push_null(mut out) } else { push_copy(mut d, mut out, peek_cell(items[0]), f, p, j)? }
+        (.Last, .List(items)) => if items.len == 0 { push_null(mut out) } else { push_copy(mut d, mut out, peek_cell(items[items.len - 1]), f, p, j)? }
+        (.Tail, .List(items)) => push_copy(mut d, mut out, .List(items[std.num.min(items.len, 1)..]), f, p, j)?
+        (.Reverse, .List(items)) => {
+            let size = items_size(items)
+            take_bytes(mut d, f, p, j, 0, size)?
+            let turned: Vec<Cell> = Vec.with_capacity(items.len)
+            for i in 0..items.len { turned.push(items[items.len - 1 - i].clone()) }
+            append_list(mut out, move turned, size)
+        }
+        (.Reverse, .Text(text)) => {
+            take_bytes(mut d, f, p, j, 0, text.len)?
+            let turned: Vec<u8> = Vec.with_capacity(text.len)
+            let end = text.len
+            while end > 0 {
+                let from = end - 1
+                while from > 0 && text[from] & 0xC0 == 0x80 { from -= 1 }
+                for i in from..end { turned.push(text[i]) }
+                end = from
+            }
+            push_text_bytes(mut out, turned)?
+        }
+        (.Keys, .Map(entries)) => {
+            let names: Vec<Cell> = [.Text(entry.name.clone()) for entry in entries]
+            let size = items_size(names)
+            take_bytes(mut d, f, p, j, 0, size)?
+            append_list(mut out, move names, size)
+        }
+        (.Properties, .Map(_)) => push_copy(mut d, mut out, a, f, p, j)?
+        (.Size | .Reverse, _) => fail cannot_take(call, 0, "a text or a list", a)
+        (.IsEmpty, _) => fail cannot_take(call, 0, "a text, a list or a map", a)
+        (.Keys | .Properties, _) => fail cannot_take(call, 0, "a node, a link or a map", a)
+        _ => fail cannot_take(call, 0, "a list", a)
+    }
+}
+
+priv fn append_list(mut out: Series, move items: Vec<Cell>, size: u64) {
+    let _ = take_kind(mut out, .Cells)
+    append_cell(mut out, .List(move items), size)
+}
+
+/// Functions about nodes, links and paths. No formula can have one yet, so this only says what is wrong.
+priv fn call_on_drawn(call: Call, a: Peek) -> TextError {
+    if a is .Drawn(_) { return wrong_at(call.c.text, call.at, "the function ${quoted(word_text(call.function))} isn't supported here", .Unsupported) }
+    cannot_take(call, 0, match call.function {
+        .Id | .ElementId => "a node or a link"
+        .Labels => "a node"
+        .Nodes | .Relationships | .Length => "a path"
+        _ => "a link"
+    }, a)
+}

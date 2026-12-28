@@ -1,0 +1,286 @@
+/// Turns the expressions of a text into formulas.
+namespace capillary
+
+/// A [[Course]] while it's made, and where everything with a name is in its rows.
+priv struct Planner {
+    priv course: Course
+    /// For each formula, which rows it depends on: a bit for the rows of the text, and one for each loop around it. With no bit, it's the
+    /// same for all rows.
+    priv needs: Vec<u64> = []
+    /// Where each thing is: at which level, counted like the bits, and in which column.
+    priv spots: Vec<ThingSpot> = []
+    /// How many loops are open.
+    priv level: u64 = 0
+    // The rest is for the steps.
+    /// Each step, with what it drops.
+    priv drops: Vec<Vec<u64>> = []
+    /// For each column of the rows, the things in it that are still needed. A column can have several names.
+    priv held: Vec<Vec<u64>> = []
+    /// Columns that nobody holds anymore.
+    priv empty: Vec<u64> = []
+    /// For each thing, when it's needed for the last time, and for each such time, which things those are.
+    priv last: Vec<u64> = []
+    priv ending: Vec<Vec<u64>> = []
+}
+
+/// `at` is [[NO_FORMULA]] when the thing is in no column.
+@derive(Copy)
+priv struct ThingSpot { priv level: u64 = 0, priv at: u64 = NO_FORMULA }
+
+/// What depends on everything: random numbers.
+priv const EVERY_LEVEL: u64 = std.u64.MAX
+
+/// The bit of a level. Very deep ones share the last.
+@inline
+priv fn level_bit(level: u64) -> u64 { 1 << std.num.min(level, 63) }
+
+priv fn add_formula(mut p: Planner, what: Calc, at: u64, needs: u64) -> u64 {
+    let once = needs == 0 && !(what is .Known(_) | .Param(_))
+    p.course.formulas.push(Formula { what, at, once })
+    p.needs.push(needs)
+    p.course.formulas.len() - 1
+}
+
+priv fn add_known_cell(mut p: Planner, move cell: Cell, at: u64) -> u64 fails { TextError } {
+    let one = Series {}
+    // It's a text that was read already, so it has whole characters.
+    try { push_cell_of(mut one, move cell, 0)? } catch { _ => fail wrong_at(p.course.text, at, "this isn't whole characters") }
+    p.course.known.push(move one)
+    add_formula(mut p, .Known(p.course.known.len() - 1), at, 0)
+}
+
+/// Adds a list of formulas.
+priv fn add_list_of(mut p: Planner, all: [u64]) -> Kids {
+    let from = p.course.kids.len()
+    for i in all { p.course.kids.push(i) }
+    Kids { from, n: all.len }
+}
+
+priv fn add_word(mut p: Planner, move word: str) -> u64 {
+    p.course.words.push(move word)
+    p.course.words.len() - 1
+}
+
+/// Everything that these formulas depend on.
+priv fn needs_of(p: Planner, all: [u64]) -> u64 {
+    let needs: u64 = 0
+    for i in all { if i != NO_FORMULA { needs |= p.needs[i] } }
+    needs
+}
+
+/// The formula for an expression. Its parts come first.
+priv fn formula_from(mut p: Planner, c: Checker, e: u64) -> u64 fails { TextError } {
+    let at = expr_at(c.tree, e)
+    match form_of(c.tree, e) {
+        .Missing => NO_FORMULA
+        .Null => add_known_cell(mut p, .Null, at)?
+        .Bool(yes) => add_known_cell(mut p, .Bool(yes), at)?
+        .Int(n) => add_known_cell(mut p, .Int(n), at)?
+        .Float(x) => add_known_cell(mut p, .Float(x), at)?
+        .Text(token) => add_known_cell(mut p, .Text(text_in(c.tree.text, c.tree.tokens[token])?), at)?
+        .Param(i) => add_formula(mut p, .Param(i), at, 0)
+        .Thing(i) => {
+            let spot = p.spots[i]
+            if spot.at == NO_FORMULA { fail unsupported_here(c, e) }
+            add_formula(mut p, .Slot { up: p.level - spot.level, at: spot.at }, at, level_bit(spot.level))
+        }
+        .List(all) => {
+            let parts = formulas_from(mut p, c, all)?
+            add_formula(mut p, .List(add_list_of(mut p, parts)), at, needs_of(p, parts))
+        }
+        .Map(entries) => {
+            let (kids, needs, _) = entries_from(mut p, c, entries, NO_FORMULA)?
+            add_formula(mut p, .Map(kids), at, needs)
+        }
+        .MapOf { of, entries } => {
+            let from = formula_from(mut p, c, of)?
+            let (kids, needs, all) = entries_from(mut p, c, entries, from)?
+            add_formula(mut p, .MapOf { of: from, entries: kids, all }, at, needs | p.needs[from])
+        }
+        .Prop { of, name } => {
+            let from = formula_from(mut p, c, of)?
+            let word = add_word(mut p, token_name(c.tree, name))
+            add_formula(mut p, .Prop { of: from, name: word }, at, p.needs[from])
+        }
+        .Item { of, key } => {
+            let parts = [formula_from(mut p, c, of)?, formula_from(mut p, c, key)?]
+            add_formula(mut p, .Item { of: parts[0], key: parts[1] }, at, needs_of(p, parts))
+        }
+        .Stretch { of, from, to } => {
+            let parts = [formula_from(mut p, c, of)?, formula_from(mut p, c, from)?, formula_from(mut p, c, to)?]
+            add_formula(mut p, .Stretch { of: parts[0], from: parts[1], to: parts[2] }, at, needs_of(p, parts))
+        }
+        .Labelled { of, labels } => {
+            let from = formula_from(mut p, c, of)?
+            let words = [add_word(mut p, token_name(c.tree, kid(c.tree, labels, i))) for i in 0..labels.n]
+            add_formula(mut p, .Labelled { of: from, labels: add_list_of(mut p, words) }, at, p.needs[from])
+        }
+        .Or(all) => {
+            let parts = formulas_from(mut p, c, all)?
+            add_formula(mut p, .Or(add_list_of(mut p, parts)), at, needs_of(p, parts))
+        }
+        .And(all) => {
+            let parts = formulas_from(mut p, c, all)?
+            add_formula(mut p, .And(add_list_of(mut p, parts)), at, needs_of(p, parts))
+        }
+        .Xor(all) => {
+            let parts = formulas_from(mut p, c, all)?
+            add_formula(mut p, .Xor(add_list_of(mut p, parts)), at, needs_of(p, parts))
+        }
+        .Not(of) => {
+            let from = formula_from(mut p, c, of)?
+            add_formula(mut p, .Not(from), at, p.needs[from])
+        }
+        .Truth(of) => {
+            let from = formula_from(mut p, c, of)?
+            add_formula(mut p, .Truth(from), at, p.needs[from])
+        }
+        .Compare(all) => {
+            let (kids, needs) = signed_from(mut p, c, all)?
+            add_formula(mut p, .Compare(kids), at, needs)
+        }
+        .Math(all) => {
+            let (kids, needs) = signed_from(mut p, c, all)?
+            add_formula(mut p, .Math(kids), at, needs)
+        }
+        .Minus(of) => {
+            let from = formula_from(mut p, c, of)?
+            add_formula(mut p, .Minus(from), at, p.needs[from])
+        }
+        .Plus(of) => {
+            let from = formula_from(mut p, c, of)?
+            add_formula(mut p, .Plus(from), at, p.needs[from])
+        }
+        .In { item, list } => {
+            let parts = [formula_from(mut p, c, item)?, formula_from(mut p, c, list)?]
+            add_formula(mut p, .In { item: parts[0], list: parts[1] }, at, needs_of(p, parts))
+        }
+        .Match { op, whole, part } => {
+            let parts = [formula_from(mut p, c, whole)?, formula_from(mut p, c, part)?]
+            add_formula(mut p, .Match { op, whole: parts[0], part: parts[1] }, at, needs_of(p, parts))
+        }
+        .IsNull(of) => {
+            let from = formula_from(mut p, c, of)?
+            add_formula(mut p, .IsNull(from), at, p.needs[from])
+        }
+        .Call { function: .Exists, args, .. } if !(form_of(c.tree, kid(c.tree, args, 0)) is .Path(_)) => {
+            let from = formula_from(mut p, c, kid(c.tree, args, 0))?
+            let missing = add_formula(mut p, .IsNull(from), at, p.needs[from])
+            add_formula(mut p, .Not(missing), at, p.needs[from])
+        }
+        .Call { function, args, .. } => {
+            if is_sum(function) || function is .Exists | .Localdatetime | .Time | .Localtime | .Duration { fail unsupported_here(c, e) }
+            let parts = formulas_from(mut p, c, args)?
+            let needs = if function is .Rand | .RandomUUID { EVERY_LEVEL } else { needs_of(p, parts) }
+            add_formula(mut p, .Call { function, args: add_list_of(mut p, parts) }, at, needs)
+        }
+        .Case(all) => {
+            let parts = formulas_from(mut p, c, all)?
+            // In `WHEN 1, 2 THEN x`, the first one has no value of its own and takes the next.
+            for i in 1..parts.len() / 2 - 1 {
+                let value = parts.len() - 2 - 2 * i
+                if parts[value] == NO_FORMULA { parts.items.set(value, parts[value + 2]) }
+            }
+            add_formula(mut p, .Case(add_list_of(mut p, parts)), at, needs_of(p, parts))
+        }
+        .Each(how, i) => {
+            let (loop_at, needs) = loop_from(mut p, c, i)?
+            add_formula(mut p, .Each { how, loop_at }, at, needs)
+        }
+        .ListOf(i) => {
+            let (loop_at, needs) = loop_from(mut p, c, i)?
+            add_formula(mut p, .ListOf(loop_at), at, needs)
+        }
+        .Reduce(i) => {
+            let (loop_at, needs) = loop_from(mut p, c, i)?
+            add_formula(mut p, .Reduce(loop_at), at, needs)
+        }
+        .Name(_) | .CountAll | .CallOther { .. } | .PathsOf(_) | .Path(_) | .Ask { .. } => fail unsupported_here(c, e)
+    }
+}
+
+priv fn formulas_from(mut p: Planner, c: Checker, all: Kids) -> Vec<u64> fails { TextError } {
+    let out: Vec<u64> = Vec.with_capacity(all.n)
+    for i in 0..all.n { out.push(formula_from(mut p, c, kid(c.tree, all, i))?) }
+    out
+}
+
+/// The parts of a comparison or a sum, and what they depend on.
+priv fn signed_from(mut p: Planner, c: Checker, all: Kids) -> (Kids, u64) fails { TextError } {
+    let parts: Vec<Signed> = Vec.with_capacity(all.n)
+    let needs: u64 = 0
+    for i in 0..all.n {
+        let part = c.tree.chained[kid(c.tree, all, i)]
+        let formula = formula_from(mut p, c, part.expr)?
+        needs |= p.needs[formula]
+        parts.push(Signed { sign: part.sign, at: part.at, formula })
+    }
+    let from = p.course.signed.len()
+    p.course.signed.append_copy(parts)
+    (Kids { from, n: all.n }, needs)
+}
+
+/// The entries of a map in the order of their names. `of` is what `.name` belongs to. The last value says whether there was a `.*`.
+priv fn entries_from(mut p: Planner, c: Checker, entries: Kids, of: u64) -> (Kids, u64, bool) fails { TextError } {
+    let found: Vec<(str, u64)> = []
+    let (needs, all): (u64, bool) = (0, false)
+    for i in 0..entries.n {
+        let entry = c.tree.entries[kid(c.tree, entries, i)]
+        if entry.how is .All {
+            all = true
+            continue
+        }
+        let name = token_name(c.tree, entry.name)
+        let value = if entry.how is .Same { add_formula(mut p, .Prop { of, name: add_word(mut p, name.clone()) }, entry.at, p.needs[of]) } else { formula_from(mut p, c, entry.value)? }
+        needs |= p.needs[value]
+        found.push((move name, value))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let kids: Vec<u64> = []
+    for i in 0..found.len() {
+        // Of two with the same name, the last one counts, as in Neo4j.
+        if i + 1 < found.len() && found[i].0 == found[i + 1].0 { continue }
+        kids.push(add_word(mut p, found[i].0.clone()))
+        kids.push(found[i].1)
+    }
+    (add_list_of(mut p, kids), needs, all)
+}
+
+/// Something that goes through a list, and what it depends on outside of itself.
+priv fn loop_from(mut p: Planner, c: Checker, i: u64) -> (u64, u64) fails { TextError } {
+    let l = c.tree.loops[i]
+    let start = if l.sum is .Some((_, start)) { formula_from(mut p, c, start)? } else { NO_FORMULA }
+    let list = formula_from(mut p, c, l.list)?
+    p.level += 1
+    p.spots.items.set(l.thing, ThingSpot { level: p.level, at: 0 })
+    if l.sum is .Some(_) { p.spots.items.set(l.sum_thing, ThingSpot { level: p.level, at: 1 }) }
+    let parts = [formula_from(mut p, c, l.filter)?, formula_from(mut p, c, l.then)?]
+    let inside = needs_of(p, parts)
+    // Another loop inside can depend on this one, but nobody outside does.
+    if inside != EVERY_LEVEL && p.level < 63 { inside &= ~level_bit(p.level) }
+    p.level -= 1
+    let made = RowLoop { list, filter: parts[0], then: parts[1], start }
+    if l.sum is .Some(_) && only_adds(c, l.then, l.sum_thing) && p.course.formulas[parts[1]].what is .Math(all) { made.adds = Kids { from: all.from + 1, n: all.n - 1 } }
+    p.course.loops.push(made)
+    (p.course.loops.len() - 1, inside | needs_of(p, [list, start]))
+}
+
+/// Whether an expression begins with this thing and only calculates with it from there on, without using it anywhere else.
+priv fn only_adds(c: Checker, e: u64, thing: u64) -> bool {
+    let .Math(all) = form_of(c.tree, e) else { return false }
+    if thing_in(c.tree, c.tree.chained[kid(c.tree, all, 0)].expr) != .Some(thing) { return false }
+    let parts: Vec<u64> = [c.tree.chained[kid(c.tree, all, i)].expr for i in 1..all.n]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if thing_in(c.tree, part) == .Some(thing) { return false }
+        add_inner(c.tree, part, mut parts)
+    }
+    true
+}
+
+/// The error for something that formulas can't say yet.
+@cold
+priv fn unsupported_here(c: Checker, e: u64) -> TextError {
+    if thing_in(c.tree, e) is .Some(i) { return unsupported_at(c, expr_at(c.tree, e), "${quoted(c.things[i].name)} can't be used here yet") }
+    unsupported_form(c, e, false)
+}

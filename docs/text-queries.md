@@ -1,6 +1,6 @@
 # Questions and changes as text
 
-capillary understands a small part of Cypher, the language of Neo4j. A text becomes a `Query` or a list of `Change`, the same ones you can write in Blood, so both give the same answers at the same speed.
+capillary understands a part of Cypher, the language of Neo4j. What a `Query` or a list of `Change` can say becomes one, the same as you can write in Blood, so both give the same answers at the same speed. Whatever else a text [calculates](#calculating) goes through steps that work on many rows at once.
 
 ```blood
 let old = g.read("MATCH (p:Person) WHERE p.age > $$min RETURN p.name, p.age ORDER BY p.age", [.new("min", .Int(30))])?
@@ -11,6 +11,8 @@ g.write("MERGE (p:Person {id: 'mina'}) SET p.age = 30")?
 ```
 
 In Blood, `$$` in a text stands for one `$`.
+
+`read` needs `std.sys.Fs` and `std.sys.Clock`, because a text can ask for the time. `write` needs `std.sys.Fs`.
 
 `read` only reads. It refuses a text that changes something, before it runs. `write` makes the changes, all of them or none, and gives back a list of what it changed.
 
@@ -310,6 +312,77 @@ Without `ORDER BY`, it's open which rows `LIMIT` gives. They don't have to be th
 
 `SKIP` still looks at everything that it leaves out. In Blood, `Query.after` goes on after the last row of the page before.
 
+## Calculating
+
+Without a `MATCH`, `RETURN` can work out anything. `+`, `-`, `*`, `/`, `%` and `^` calculate, and `+` also joins texts and lists.
+
+```cypher
+RETURN 7 / 2 AS whole, 7 / 2.0 AS decimal, 2 ^ 10 AS power, 'a' + 1 AS text, [1, 2] + 3 AS list
+```
+
+| whole | decimal | power | text | list |
+|---|---|---|---|---|
+| 3 | 3.5 | 1024.0 | a1 | [1, 2, 3] |
+
+Two whole numbers give a whole number, except with `^`. When that doesn't fit in 64 bits, or for something divided by the whole number 0, the text fails with a `TextError` at that place. With decimal numbers it's infinite then, or no number at all.
+
+`UNWIND` gives a row for each item of a list. That can also be a parameter, so many values can go into one text:
+
+```cypher
+// $people = [{name: 'Sara', born: 1984}, {name: 'Ali', born: 1990}]
+UNWIND $people AS p RETURN toUpper(p.name) AS name, 2026 - p.born AS age
+```
+
+| name | age |
+|---|---|
+| SARA | 42 |
+| ALI | 36 |
+
+`CASE` chooses a value, and only that one is worked out. So this doesn't fail for 0:
+
+```cypher
+UNWIND [0, 4] AS x RETURN CASE WHEN x = 0 THEN 'none' ELSE 100 / x END AS share, CASE x WHEN 0 THEN 'zero' WHEN 4 THEN 'four' END AS word
+```
+
+| share | word |
+|---|---|
+| none | zero |
+| 25 | four |
+
+`list[0]` is the first item, `list[-1]` the last, and `list[1..3]` the second and the third. `map.name` and `map['name']` take a value out of a map.
+
+```cypher
+RETURN [1, 2, 3, 4][1..3] AS part, {name: 'Sara', age: 41}.name AS name
+```
+
+| part | name |
+|---|---|
+| [2, 3] | Sara |
+
+`[x IN list WHERE ... | ...]` makes a new list. `all`, `any`, `none` and `single` ask how many items something is true for, and `reduce` makes one value out of all items.
+
+```cypher
+RETURN [x IN range(1, 5) WHERE x % 2 = 1 | x * x] AS squares, any(x IN [1, 2] WHERE x > 1) AS found, reduce(sum = 0, x IN [1, 2, 3] | sum + x) AS sum
+```
+
+| squares | found | sum |
+|---|---|---|
+| [1, 9, 25] | true | 6 |
+
+`null` stands for something that nobody knows. What is calculated from it is `null` too, and so is `null = null`. A condition that is `null` isn't true.
+
+| Functions | |
+|---|---|
+| Texts | `toUpper`, `toLower`, `trim`, `lTrim`, `rTrim`, `replace`, `split`, `substring`, `left`, `right`, `reverse`, `size`, `isEmpty` |
+| Numbers | `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`, `log10`, `e`, `pi`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin` |
+| Lists and maps | `size`, `isEmpty`, `head`, `last`, `tail`, `reverse`, `range`, `keys`, `properties`, `coalesce` |
+| Other types | `toInteger`, `toFloat`, `toString`, `toBoolean`, `date`, `datetime` |
+| New each time | `rand`, `randomUUID` |
+
+`date()`, `datetime()` and `timestamp()` without a value give the moment when the text began, the same in all of its rows. `d.year` is a part of a day or a moment. There's `year`, `quarter`, `month`, `week`, `weekYear`, `day`, `dayOfWeek`, `dayOfQuarter` and `ordinalDay`, and a moment also has `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epochSeconds` and `epochMillis`.
+
+Whatever needs a node or a link can't be calculated with yet.
+
 ## Parameters
 
 Don't put what a user typed into a text. Write `$name` instead, and give the value next to the text. It's never read as text, so it can't change what the text means. The examples here name the values in a comment.
@@ -324,7 +397,7 @@ MATCH (p:Person) WHERE p.city = $city OR p.id IN $ids RETURN p.name
 | Ali |
 | Mina |
 
-Parameters can stand for values and for the numbers after `SKIP` and `LIMIT`. They can't stand for labels, kinds or names. `Param.null("name")` stands for `null`. A parameter takes a `Cell`, the same as an answer has, so what one text gives can go into the next one.
+Parameters can stand for values and for the numbers after `SKIP` and `LIMIT`. They can't stand for labels, kinds or names. `Param.null("name")` stands for `null`. A parameter takes a `Cell`, the same as an answer has, so what one text gives can go into the next one. In a map each name can be there only once.
 
 ## Changing
 
@@ -495,7 +568,7 @@ for id in ["sara", "omar"] {
 }
 ```
 
-`WriteText.parse` does the same for changes. `to_query` gives the `Query` that a text stands for.
+`WriteText.parse` does the same for changes. `to_query` gives the `Query` that a text stands for, and fails for a text that a `Query` can't say.
 
 ## Errors
 
@@ -575,9 +648,10 @@ put (sam:Person {name: Sam})
 - `id(n)` is a text, and not a number.
 - `MATCH` takes one line of nodes and links, and a name can be in it only once.
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
-- Inside a list, items of different types have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
+- In a condition after `MATCH`, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
+- A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND`, `CASE`, `XOR`, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, calculating, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, lists inside lists, and functions other than the ones on this page.
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, `WITH`, `UNION`, `UNWIND` or calculating together with `MATCH`, `collect`, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
 
 ## Limits
 

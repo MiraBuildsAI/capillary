@@ -1,0 +1,64 @@
+/// Values as texts, the way that Cypher writes them.
+namespace capillary
+
+/// Whether `+` and `toString` can turn it into a text.
+priv fn has_words(p: Peek) -> bool { p is .Text(_) | .Int(_) | .Float(_) | .Bool(_) | .Date(_) | .DateTime(_) }
+
+/// The value as a text. For a text it's empty, because that is one already.
+priv fn peek_words(p: Peek) -> str {
+    match p {
+        .Int(n) => "$n"
+        .Float(x) => float_words(x)
+        .Bool(yes) => if yes { "true" } else { "false" }
+        .Date(day) => day.to_str()
+        .DateTime(moment) => moment.to_str()
+        _ => ""
+    }
+}
+
+/// A decimal number the way that Neo4j writes it: `1.0`, `0.001`, `1.0E10` and `1.5E-7`. The digits are the fewest that lead back to the
+/// same number.
+priv fn float_words(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if !x.is_finite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    if x == 0.0 { return if x.to_bits() == 0 { "0.0" } else { "-0.0" } }
+    let (digits, power) = float_digits(x.abs())
+    let out: str = if x < 0.0 { "-" } else { "" }
+    if x.abs() >= 0.001 && x.abs() < 10_000_000.0 {
+        if power <= 0 {
+            out.push("0.")
+            for _ in power..0 { out.push("0") }
+            out.push(digits)
+            return out
+        }
+        let whole = power.to_u64()
+        out.push(digits[..std.num.min(whole, digits.len())])
+        for _ in digits.len()..whole { out.push("0") }
+        out.push(".")
+        out.push(if digits.len() > whole { digits[whole..].clone() } else { "0" })
+        return out
+    }
+    out.push(digits[..1])
+    out.push(".")
+    out.push(if digits.len() > 1 { digits[1..].clone() } else { "0" })
+    out.push("E${power - 1}")
+    out
+}
+
+/// The digits of a number above zero, without zeros at both ends, and where the point is: `1.5` is `15` and 1.
+priv fn float_digits(x: f64) -> (str, i64) {
+    let text = "$x"
+    let power: i64 = 0
+    let digits: str = ""
+    let mark = text.find("e") ?? text.len()
+    if mark < text.len() { power = std.num.parse_i64("${text[mark + 1..]}".replace("+", "")) ?? 0 }
+    let point = text.find(".") ?? mark
+    power += point.to_i64()
+    digits.push(text[..point])
+    if point < mark { digits.push(text[point + 1..mark]) }
+    let zeros: u64 = 0
+    while zeros + 1 < digits.len() && digits.byte(zeros) == '0' { zeros += 1 }
+    let end = digits.len()
+    while end > zeros + 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    (digits[zeros..end].clone(), power - zeros.to_i64())
+}

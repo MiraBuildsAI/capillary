@@ -1,0 +1,196 @@
+/// Lists and maps: making them, and taking something out of them.
+namespace capillary
+
+/// Works out several formulas for the same rows.
+priv fn work_out_all(mut d: Desk, mut o: Onces, c: Course, all: Kids, f: Frame, p: Picked) -> Vec<Worked> needs { Patience } fails { Error, TextError, TooWide } {
+    let out: Vec<Worked> = Vec.with_capacity(all.n)
+    for i in 0..all.n { out.push(work_out(mut d, mut o, c, c.kids[all.from + i], f, p)?) }
+    out
+}
+
+/// Fails when a new list or map is too deep. Its parts were all right on their own, so it's one level at most, and nobody can ever get a
+/// value that needs more of the stack than there is.
+priv fn check_nested(c: Course, at: u64, made: Cell) fails { TextError } { if nests_over(made, MAX_CELL_DEPTH) { fail wrong_at(c.text, at, too_nested_text(), .TooBig) } }
+
+@cold
+priv fn too_nested_text() -> str { "lists and maps can't be nested more than $MAX_CELL_DEPTH deep" }
+
+/// `[a, b, c]`
+priv fn lists_from(mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let parts = work_out_all(mut d, mut o, c, all, f, p)?
+    let is_plain = !parts.any({ part => lane_of(part, c, o, f).of.kind is .Cells })
+    let out = Series { kind: .Cells }
+    for j in 0..p.n {
+        let size = ITEM_ROOM * all.n
+        for part in parts {
+            let l = lane_of(part, c, o, f)
+            size += cell_bytes(l, j)
+        }
+        take_bytes(mut d, f, p, j, 0, size)?
+        let items: Vec<Cell> = Vec.with_capacity(all.n)
+        for part in parts { items.push(cell_from(peek(lane_of(part, c, o, f), j))?) }
+        let list = Cell.List(move items)
+        if !is_plain { check_nested(c, at, list)? }
+        append_cell(mut out, move list, size)
+    }
+    out
+}
+
+/// How many bytes the value of a row takes besides its place as a cell, also when that isn't much.
+@inline
+priv fn cell_bytes(l: Lane, j: u64) -> u64 {
+    let at = spot_in(l, j)
+    match l.of.kind {
+        .Text => l.of.ends[at] - text_from(l.of, at)
+        .Cells => if !l.of.sizes.is_empty() && l.of.sizes[at] > LIGHT { l.of.sizes[at] } else { cell_size(l.of.cells[at]) }
+        _ => 0
+    }
+}
+
+/// `{a: 1, b: 2}`. The names are sorted already.
+priv fn maps_from(mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let n = all.n / 2
+    let parts: Vec<Worked> = Vec.with_capacity(n)
+    let names: u64 = 0
+    for i in 0..n {
+        names += ENTRY_ROOM + c.words[c.kids[all.from + 2 * i]].len()
+        parts.push(work_out(mut d, mut o, c, c.kids[all.from + 2 * i + 1], f, p)?)
+    }
+    let is_plain = !parts.any({ part => lane_of(part, c, o, f).of.kind is .Cells })
+    let out = Series { kind: .Cells }
+    for j in 0..p.n {
+        let size = names
+        for part in parts { size += cell_bytes(lane_of(part, c, o, f), j) }
+        take_bytes(mut d, f, p, j, 0, size)?
+        let entries: Vec<Cell.Entry> = Vec.with_capacity(n)
+        for i in 0..n { entries.push(Cell.Entry { name: c.words[c.kids[all.from + 2 * i]].clone(), value: cell_from(peek(lane_of(parts[i], c, o, f), j))? }) }
+        let map = Cell.Map(move entries)
+        if !is_plain { check_nested(c, at, map)? }
+        append_cell(mut out, move map, size)
+    }
+    out
+}
+
+/// `of {.name, other: 1, .*}`
+priv fn maps_of(mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64, all: Kids, keeps: bool, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let from = work_out(mut d, mut o, c, of, f, p)?
+    let made = maps_from(mut d, mut o, c, formula.at, all, f, p)?
+    let maps = lane_of(from, c, o, f)
+    let out = Series { kind: .Cells }
+    for j in 0..p.n {
+        let old = match peek(maps, j) {
+            .Null => { push_null(mut out); continue }
+            .Map(old) => old
+            other => fail wrong_at(c.text, formula.at, "only a node, a link or a map has properties, and this is ${peek_text(other)}")
+        }
+        let .Map(new) = made.cells[j] else { continue }
+        if !keeps {
+            append_cell(mut out, .Map(new.clone()), size_at(made, j))
+            continue
+        }
+        // What the text says itself wins. Both are sorted.
+        take_bytes(mut d, f, p, j, 0, entries_size(old) + entries_size(new))?
+        let entries: Vec<Cell.Entry> = Vec.with_capacity(old.len + new.len())
+        let (a, b): (u64, u64) = (0, 0)
+        while a < old.len || b < new.len() {
+            let order: Ordering = if a == old.len { .Greater } else if b == new.len() { .Less } else { old[a].name.cmp(new[b].name) }
+            if order == .Less { entries.push(old[a].clone()) } else { entries.push(new[b].clone()) }
+            if order != .Greater { a += 1 }
+            if order != .Less { b += 1 }
+        }
+        let size = entries_size(entries)
+        append_cell(mut out, .Map(move entries), size)
+    }
+    out
+}
+
+/// The value with this name, or null when there's none.
+priv fn entry_in(entries: [Cell.Entry], name: [u8]) -> Peek from { entries } {
+    let i = entries.partition_point({ entry => std.bytes.cmp(entry.name, name) is .Less })
+    if i < entries.len && std.bytes.eq(entries[i].name, name) { peek_cell(entries[i].value) } else { .Null }
+}
+
+/// `of.name`, for maps, days and moments.
+priv fn named_parts(mut d: Desk, c: Course, formula: Formula, name: str, l: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let out = Series {}
+    for j in 0..p.n {
+        match peek(l, j) {
+            .Null => push_null(mut out)
+            .Map(entries) => push_copy(mut d, mut out, entry_in(entries, name), f, p, j)?
+            .Date(day) => push_time_part(mut out, c, formula.at, name, day, .None)?
+            .DateTime(moment) => push_time_part(mut out, c, formula.at, name, day_of(moment), .Some(moment))?
+            other => fail wrong_at(c.text, formula.at, "only a node, a link or a map has properties, and this is ${peek_text(other)}")
+        }
+    }
+    out
+}
+
+/// Adds a copy of something that is inside another value.
+@inline
+priv fn push_copy(mut d: Desk, mut out: Series, part: Peek, f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TooWide } {
+    match part {
+        .List(_) | .Map(_) | .Drawn(_) => {
+            let size = peek_size(part)
+            take_bytes(mut d, f, p, j, 0, size)?
+            push_cell_of(mut out, cell_from(part)?, size)?
+        }
+        _ => {
+            if part is .Text(text) { take_bytes(mut d, f, p, j, 0, text.len)? }
+            push_peek(mut out, part)?
+        }
+    }
+}
+
+/// `of[key]`
+priv fn items_of(mut d: Desk, c: Course, formula: Formula, key_at: u64, l: Lane, keys: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let out = Series {}
+    for j in 0..p.n {
+        match (peek(l, j), peek(keys, j)) {
+            (.Null, _) | (_, .Null) => push_null(mut out)
+            (.List(items), .Int(i)) => {
+                // Below zero, it counts from the end.
+                let at = if i < 0 { i.saturating_add(items.len.to_i64()) } else { i }
+                if at < 0 || at.to_u64() >= items.len { push_null(mut out) } else { push_copy(mut d, mut out, peek_cell(items[at.to_u64()]), f, p, j)? }
+            }
+            (.Map(entries), .Text(name)) => push_copy(mut d, mut out, entry_in(entries, name), f, p, j)?
+            (.List(_), other) => fail wrong_at(c.text, key_at, "a place in a list has to be a whole number, and this is ${number_text(other)}")
+            (.Map(_), other) => fail wrong_at(c.text, key_at, "the name of a property has to be a text, and this is ${peek_text(other)}")
+            (other, _) => fail wrong_at(c.text, formula.at, "only a list or a map has something at [...], and this is ${peek_text(other)}")
+        }
+    }
+    out
+}
+
+/// What it is, for an error about whole numbers.
+@cold
+priv fn number_text(p: Peek) -> str { if p is .Float(_) { "a decimal number" } else { peek_text(p) } }
+
+/// `of[from..to]`
+priv fn stretches_of(mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64, ends: [u64; 2], f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let got = work_out(mut d, mut o, c, of, f, p)?
+    let first = if ends[0] == NO_FORMULA { Worked.Own(Series { kind: .Int, len: 1, numbers: [0] }) } else { work_out(mut d, mut o, c, ends[0], f, p)? }
+    let last = if ends[1] == NO_FORMULA { Worked.Own(Series { kind: .Int, len: 1, numbers: [std.i64.MAX.to_u64()] }) } else { work_out(mut d, mut o, c, ends[1], f, p)? }
+    let lists = lane_of(got, c, o, f)
+    let (froms, tos) = (lane_of(first, c, o, f), lane_of(last, c, o, f))
+    if ends[0] == NO_FORMULA { froms.step = 0 }
+    if ends[1] == NO_FORMULA { tos.step = 0 }
+    let out = Series {}
+    for j in 0..p.n {
+        let (from, to) = (peek(froms, j), peek(tos, j))
+        for (at, end) in [(ends[0], from), (ends[1], to)] { if !(end is .Int(_) | .Null) { fail wrong_at(c.text, c.formulas[at].at, "a place in a list has to be a whole number, and this is ${number_text(end)}") } }
+        match peek(lists, j) {
+            .Null => push_null(mut out)
+            .List(items) => {
+                let .Int(a) = from else { push_null(mut out); continue }
+                let .Int(b) = to else { push_null(mut out); continue }
+                let (start, end) = (list_place(a, items.len), list_place(b, items.len))
+                push_copy(mut d, mut out, .List(items[start..std.num.max(start, end)]), f, p, j)?
+            }
+            other => fail wrong_at(c.text, formula.at, "only a list has a part like [1..3], and this is ${peek_text(other)}")
+        }
+    }
+    out
+}
+
+/// Where a place is in a list of this length. Below zero it counts from the end, and nothing is outside of the list.
+priv fn list_place(i: i64, len: u64) -> u64 { if i < 0 { std.num.max(i.saturating_add(len.to_i64()), 0).to_u64() } else { std.num.min(i.to_u64(), len) } }

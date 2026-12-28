@@ -236,23 +236,28 @@ priv const LONG_PART: u64 = 1024
 priv const PLACES: u64 = 65_536
 
 /// Whether a text has another one in it.
-priv fn has_part(mut w: Work, have: [u8], part: [u8]) -> bool needs { Patience } fails { Error } {
-    if part.len > have.len { return false }
-    if part.len > LONG_PART { return has_long_part(mut w, have, part)? }
-    let at: u64 = 0
+@inline
+priv fn has_part(mut w: Work, have: [u8], part: [u8]) -> bool needs { Patience } fails { Error } { part_from(mut w, have, 0, part)? is .Some(_) }
+
+/// Where the first `part` is in a text, from byte `from` on.
+priv fn part_from(mut w: Work, have: [u8], from: u64, part: [u8]) -> Option<u64> needs { Patience } fails { Error } {
+    if part.len > have.len - from { return .None }
+    if part.len > LONG_PART { return long_part_from(mut w, have, from, part)? }
+    let at = from
     while at + part.len < have.len {
         let end = std.num.min(at + PLACES + part.len, have.len)
-        if std.bytes.find(have, at, end, part) < end { return true }
+        let place = std.bytes.find(have, at, end, part)
+        if place < end { return .Some(place) }
         busy(mut w, PLACES)?
         at = end - part.len
     }
-    std.bytes.ends_with(have, part)
+    if std.bytes.ends_with(have, part) { .Some(have.len - part.len) } else { .None }
 }
 
 /// The usual search compares a part with every place where it might be. When it almost fits everywhere,
 /// that takes as long as both lengths multiplied. This one never looks at a byte of `have` twice (Knuth,
 /// Morris and Pratt).
-priv fn has_long_part(mut w: Work, have: [u8], part: [u8]) -> bool needs { Patience } fails { Error } {
+priv fn long_part_from(mut w: Work, have: [u8], from: u64, part: [u8]) -> Option<u64> needs { Patience } fails { Error } {
     let held = part.len * 4
     hold(mut w, held)?
     defer free(mut w, held)
@@ -268,13 +273,13 @@ priv fn has_long_part(mut w: Work, have: [u8], part: [u8]) -> bool needs { Patie
         fits.push(n.to_u32())
     }
     n = 0
-    for i in 0..have.len {
+    for i in from..have.len {
         if i % PLACES == 0 { busy(mut w, PLACES)? }
         while n > 0 && have[i] != part[n] { n = fits[n - 1].to_u64() }
         if have[i] == part[n] { n += 1 }
-        if n == part.len { return true }
+        if n == part.len { return .Some(i + 1 - part.len) }
     }
-    false
+    .None
 }
 
 priv fn len_of(found: Option<[u8]>) -> u64 { if found is .Some(stored) { stored.len } else { 0 } }

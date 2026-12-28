@@ -1,0 +1,76 @@
+/// Functions that turn a value of one type into another.
+namespace capillary
+
+priv fn convert(mut d: Desk, mut out: Series, call: Call, a: Peek, f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TextError, TooWide } {
+    match (call.function, a) {
+        (.ToString, .Text(text)) => push_copy(mut d, mut out, .Text(text), f, p, j)?
+        (.ToString, _) => {
+            if !has_words(a) { fail cannot_take(call, 0, "a text, a number, true or false, or a time", a) }
+            push_text_bytes(mut out, peek_words(a))?
+        }
+        (.ToBoolean, .Bool(_)) | (.ToInteger, .Int(_)) | (.ToFloat, .Float(_)) | (.Date, .Date(_)) | (.Datetime, .DateTime(_)) => push_peek(mut out, a)?
+        (.ToBoolean, .Int(n)) => push_bool(mut out, n != 0)
+        (.ToBoolean, .Text(text)) => {
+            let word = std.text.ascii_lower_str(whole_text(std.bytes.trim_ascii(text)))
+            if word == "true" || word == "false" { push_bool(mut out, word == "true") } else { push_null(mut out) }
+        }
+        (.ToInteger, .Bool(yes)) => push_int(mut out, if yes { 1 } else { 0 })
+        (.ToInteger, .Float(x)) => push_int(mut out, whole_from(call, x)?)
+        (.ToInteger, .Text(text)) => {
+            let written = whole_text(text)
+            let whole: Option<i64> = try std.num.parse_i64(if written.starts_with("+") { "${written[1..]}" } else { written })
+            if whole is .Some(n) { push_int(mut out, n) } else if number_said(written) is .Some(x) && x.is_finite() { push_int(mut out, whole_from(call, x)?) } else { push_null(mut out) }
+        }
+        (.ToFloat, .Int(n)) => push_float(mut out, n.to_f64())
+        (.ToFloat, .Text(text)) => if number_said(whole_text(std.bytes.trim_ascii(text))) is .Some(x) { push_float(mut out, x) } else { push_null(mut out) }
+        (.Date, .Text(text)) => {
+            let day = try { Date.from_str(text_of(text)?)? } catch { Error.BadValue { why } => fail bad_time(call, why), e => fail e }
+            push_bits(mut out, .Day, day_bits(day))
+        }
+        (.Date, .DateTime(moment)) => push_bits(mut out, .Day, day_bits(day_of(moment)))
+        (.Datetime, .Text(text)) => {
+            let moment = try { DateTime.from_str(text_of(text)?)? } catch { Error.BadValue { why } => fail bad_time(call, why), e => fail e }
+            push_bits(mut out, .Moment, moment.micros.to_u64())
+        }
+        (.Datetime, .Date(day)) => push_bits(mut out, .Moment, (days_since(day) * DAY_MICROS).to_u64())
+        (.Date, .Map(_)) => fail wrong_at(call.c.text, call.at, "date(...) isn't supported with a map. Write a day like date('2019-05-01')", .Unsupported)
+        (.Datetime, .Map(_)) => fail wrong_at(call.c.text, call.at, "datetime(...) isn't supported with a map. Write a moment like datetime('2026-12-24T18:30:00Z')", .Unsupported)
+        (.Date | .Datetime, _) => fail cannot_take(call, 0, "a text", a)
+        (.ToBoolean, _) => fail cannot_take(call, 0, "true or false, a text or a whole number", a)
+        (.ToInteger, _) => fail cannot_take(call, 0, "a number, a text, or true or false", a)
+        _ => fail cannot_take(call, 0, "a number or a text", a)
+    }
+}
+
+@cold
+priv fn bad_time(call: Call, why: str) -> TextError { wrong_at(call.c.text, call.c.formulas[call.c.kids[call.args.from]].at, why) }
+
+/// The whole part of a number.
+priv fn whole_from(call: Call, x: f64) -> i64 fails { TextError } {
+    if x.is_nan() { return 0 }
+    if x >= TWO_63 || x < -TWO_63 { fail wrong_at(call.c.text, call.at, "${float_words(x)} is too large for a whole number, which has 64 bits") }
+    x.trunc().to_i64()
+}
+
+/// The number that a text says, if it says one.
+priv fn number_said(text: str) -> Option<f64> {
+    let digits: [u8] = text
+    if digits.len == 0 { return .None }
+    let sign: u64 = if digits[0] == '-' || digits[0] == '+' { 1 } else { 0 }
+    match text[sign..] {
+        "NaN" => return .Some(std.f64.NAN)
+        "Infinity" => return .Some(if digits[0] == '-' { -std.f64.INFINITY } else { std.f64.INFINITY })
+        _ => {}
+    }
+    if !digits.any({ b => std.text.is_ascii_digit(b) }) || digits.any({ b => !(std.text.is_ascii_digit(b) || b == '.' || b == 'e' || b == 'E' || b == '-' || b == '+') }) { return .None }
+    let plain: str = ""
+    if digits[0] == '-' { plain.push("-") }
+    // Java reads `.5` and `5.` too.
+    if digits.len > sign && digits[sign] == '.' { plain.push("0") }
+    let point = text.find(".") ?? text.len()
+    if point + 1 < text.len() && !std.text.is_ascii_digit(digits[point + 1]) || point + 1 == text.len() {
+        plain.push(text[sign..point])
+        plain.push(text[point + 1..])
+    } else { plain.push(text[sign..]) }
+    .Some(std.num.parse_f64(plain) ?? return .None)
+}

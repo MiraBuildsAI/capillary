@@ -1,0 +1,85 @@
+/// The parts of days and moments, and random values.
+namespace capillary
+
+@inline
+priv fn days_since(day: Date) -> i64 { std.time.days_from_civil(std.time.Date { year: day.year.to_i32(), month: std.time.Month(day.month), day: std.time.Day(day.day) }) }
+
+/// The day that a moment is on.
+priv fn day_of(moment: DateTime) -> Date {
+    let d = std.time.civil_from_days(moment.micros.div_floor(DAY_MICROS))
+    Date { year: d.year.to_u16(), month: d.month, day: d.day }
+}
+
+/// Adds `day.year` or whatever else the name says, for a day or a moment.
+priv fn push_time_part(mut out: Series, c: Course, at: u64, name: str, day: Date, moment: Option<DateTime>) fails { Error, TextError } {
+    let part = std.text.ascii_lower_str(name)
+    let days = days_since(day)
+    // 1970 began on a Thursday, and weeks begin on a Monday.
+    let week_day = (days + 3).rem_floor(7) + 1
+    let quarter = (day.month.to_i64() - 1) / 3
+    if day_part(part, day, days, week_day, quarter) is .Some(n) { return push_int(mut out, n) }
+    if moment is .Some(m) {
+        let rest = m.micros.rem_floor(DAY_MICROS)
+        match part {
+            "hour" => return push_int(mut out, rest / 3_600_000_000)
+            "minute" => return push_int(mut out, rest / 60_000_000 % 60)
+            "second" => return push_int(mut out, rest / 1_000_000 % 60)
+            "millisecond" => return push_int(mut out, rest / 1000 % 1000)
+            "microsecond" => return push_int(mut out, rest % 1_000_000)
+            "nanosecond" => return push_int(mut out, rest % 1_000_000 * 1000)
+            "epochseconds" => return push_int(mut out, m.micros.div_floor(1_000_000))
+            "epochmillis" => return push_int(mut out, m.micros.div_floor(1000))
+            "timezone" | "offset" => return push_text_bytes(mut out, "Z")?
+            "offsetminutes" | "offsetseconds" => return push_int(mut out, 0)
+            _ => {}
+        }
+    }
+    fail wrong_at(c.text, at, "a ${if moment is .Some(_) { "moment" } else { "day" }} has nothing called ${quoted(name)}. It has parts like year, month and day${if moment is .Some(_) { ", hour, minute and second" } else { "" }}")
+}
+
+priv fn day_part(part: str, day: Date, days: i64, week_day: i64, quarter: i64) -> Option<i64> {
+    let year_start = days_since(Date { year: day.year, month: 1, day: 1 })
+    .Some(match part {
+        "year" => day.year.to_i64()
+        "month" => day.month.to_i64()
+        "day" => day.day.to_i64()
+        "quarter" => quarter + 1
+        "dayofweek" | "weekday" => week_day
+        "ordinalday" => days - year_start + 1
+        "dayofquarter" => days - days_since(Date { year: day.year, month: (quarter * 3 + 1).to_u8(), day: 1 }) + 1
+        // A week belongs to the year that its Thursday is in.
+        "week" => {
+            let thursday = days - week_day + 4
+            let d = std.time.civil_from_days(thursday)
+            (thursday - std.time.days_from_civil(std.time.Date { year: d.year, month: std.time.Month(1), day: std.time.Day(1) })) / 7 + 1
+        }
+        "weekyear" => std.time.civil_from_days(days - week_day + 4).year.to_i64()
+        _ => return .None
+    })
+}
+
+/// The next 64 random bits.
+@overflow(wrap)
+priv fn random_bits(mut dice: RowDice) -> u64 {
+    dice.count += 1
+    let count = std.bytes.Bytes.with_capacity(8)
+    count.push_u64_le(dice.count)
+    dice.key.hash24(count.view_of())
+}
+
+/// From 0 up to 1, but never 1 itself.
+priv fn random_float(mut dice: RowDice) -> f64 { (random_bits(mut dice) >> 11).to_f64() / 9_007_199_254_740_992.0 }
+
+/// A random UUID like `9f1c2b7e-4a5d-4c3b-8e2f-1a2b3c4d5e6f`. All of its bits but the six that say what it is are random.
+priv fn random_uuid(mut dice: RowDice) -> str {
+    let high = random_bits(mut dice) & 0xffff_ffff_ffff_0fff | 0x4000
+    let low = random_bits(mut dice) & 0x3fff_ffff_ffff_ffff | 0x8000_0000_0000_0000
+    let digits = "${hex_digits(high)}${hex_digits(low)}"
+    "${digits[..8]}-${digits[8..12]}-${digits[12..16]}-${digits[16..20]}-${digits[20..]}"
+}
+
+priv fn hex_digits(n: u64) -> str {
+    let out: str = ""
+    for i in 0..16 { out.push("0123456789abcdef"[(n >> (60 - 4 * i) & 15)..(n >> (60 - 4 * i) & 15) + 1]) }
+    out
+}

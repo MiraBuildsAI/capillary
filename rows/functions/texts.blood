@@ -1,0 +1,211 @@
+/// Functions about texts. They count characters, not bytes.
+namespace capillary
+
+/// How many characters a text has. Every character has one byte that doesn't go on with the one before.
+priv fn char_count_of(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { n += if b & 0xC0 != 0x80 { 1 } else { 0 } }
+    n
+}
+
+/// Where character `n` begins, or the end of the text when it has fewer.
+priv fn char_place(text: [u8], n: u64) -> u64 {
+    let left = n
+    let at: u64 = 0
+    while at < text.len {
+        if text[at] & 0xC0 != 0x80 {
+            if left == 0 { return at }
+            left -= 1
+        }
+        at += 1
+    }
+    text.len
+}
+
+/// All texts of a lane with big or small letters, when they have nothing but ASCII. That's by far the most common case, and then the
+/// bytes can be done in one go.
+priv fn in_other_letters(l: Lane, n: u64, up: bool) -> Option<Series> {
+    let (from, to) = (text_from(l.of, l.from), text_from(l.of, l.from + n))
+    let bytes = l.of.bytes.view_of()[from..to]
+    // Long texts have to be counted, one after the other.
+    if !std.bytes.is_ascii(bytes) || !(l.of.sizes.is_empty()) { return .None }
+    for i in l.from..l.from + n { if size_at(l.of, i) > 0 { return .None } }
+    let out = rows_between(l.of, l.from, l.from + n)
+    turn_letters(mut out.bytes, up)
+    .Some(move out)
+}
+
+priv fn turn_letters(mut bytes: std.bytes.Bytes, up: bool) {
+    let room = bytes.slice_mut(0, bytes.len())
+    let first: u8 = if up { 'a' } else { 'A' }
+    for i in 0..room.len { room[i] = if room[i].wrapping_sub(first) < 26 { room[i] ^ 0x20 } else { room[i] } }
+}
+
+priv fn call_on_text(mut d: Desk, mut out: Series, call: Call, a: Peek, b: Peek, x: Peek, f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TextError, TooWide } {
+    let .Text(text) = a else { fail cannot_take(call, 0, "a text", a) }
+    match call.function {
+        .ToLower | .ToUpper => {
+            take_bytes(mut d, f, p, j, 0, text.len)?
+            let whole = text_of(text)?
+            let turned = if call.function is .ToUpper { std.text.upper(whole) } else { std.text.lower(whole) }
+            push_text_bytes(mut out, turned)?
+        }
+        .Trim | .LTrim | .RTrim => {
+            let (from, to): (u64, u64) = (0, text.len)
+            if !(call.function is .RTrim) { while from < to && space_at(text, from) > 0 { from += space_at(text, from) } }
+            if !(call.function is .LTrim) {
+                while to > from {
+                    let last = to - 1
+                    while last > from && text[last] & 0xC0 == 0x80 { last -= 1 }
+                    if space_at(text, last) == 0 { break }
+                    to = last
+                }
+            }
+            take_bytes(mut d, f, p, j, 0, to - from)?
+            push_text_bytes(mut out, text[from..to])?
+        }
+        .Replace => {
+            if b is .Null || x is .Null { return push_null(mut out) }
+            let .Text(old) = b else { fail cannot_take(call, 1, "a text", b) }
+            let .Text(new) = x else { fail cannot_take(call, 2, "a text", x) }
+            push_replaced(mut d, mut out, text, old, new, f, p, j)?
+        }
+        .Split => {
+            if b is .Null { return push_null(mut out) }
+            if b is .Text(mark) { return push_split(mut d, mut out, text, [mark], f, p, j)? }
+            let .List(items) = b else { fail cannot_take(call, 1, "a text", b) }
+            let marks: Vec<[u8]> = []
+            take_bytes(mut d, f, p, j, ITEM_ROOM * items.len, 0)?
+            for item in items {
+                match peek_cell(item) {
+                    .Text(mark) => marks.push(mark)
+                    .Null => return push_null(mut out)
+                    other => fail cannot_take(call, 1, "a text or a list of texts", .List(items))
+                }
+            }
+            push_split(mut d, mut out, text, marks, f, p, j)?
+        }
+        .Substring => {
+            let from = count_from(call, 1, b)?
+            let len = if call.count > 2 { count_from(call, 2, x)? } else { std.u64.MAX }
+            let start = char_place(text, from)
+            let end = if len == std.u64.MAX { text.len } else { start + char_place(text[start..], len) }
+            take_bytes(mut d, f, p, j, 0, end - start)?
+            push_text_bytes(mut out, text[start..end])?
+        }
+        .Left => {
+            let end = char_place(text, count_from(call, 1, b)?)
+            take_bytes(mut d, f, p, j, 0, end)?
+            push_text_bytes(mut out, text[..end])?
+        }
+        _ => {
+            let start = char_place(text, char_count_of(text).saturating_sub(count_from(call, 1, b)?))
+            take_bytes(mut d, f, p, j, 0, text.len - start)?
+            push_text_bytes(mut out, text[start..])?
+        }
+    }
+}
+
+/// How many bytes the space that begins here has, or 0 when it's something else. These are the ones that Java calls white space, so not
+/// those that keep two words on one line.
+priv fn space_at(text: [u8], at: u64) -> u64 {
+    if text[at] < 128 { return if text[at] == ' ' || text[at] >= 9 && text[at] <= 13 || text[at] >= 28 && text[at] <= 31 { 1 } else { 0 } }
+    if at + 3 > text.len || text[at] < 0xE1 || text[at] > 0xE3 { return 0 }
+    let c = (text[at] & 15).to_u32() << 12 | (text[at + 1] & 63).to_u32() << 6 | (text[at + 2] & 63).to_u32()
+    if c == 0x1680 || c >= 0x2000 && c <= 0x200A && c != 0x2007 || c == 0x2028 || c == 0x2029 || c == 0x205F || c == 0x3000 { 3 } else { 0 }
+}
+
+/// A number of characters.
+priv fn count_from(call: Call, i: u64, p: Peek) -> u64 fails { TextError } {
+    let .Int(n) = p else { fail cannot_take(call, i, "a whole number", p) }
+    if n < 0 { fail wrong_at(call.c.text, call.c.formulas[call.c.kids[call.args.from + i]].at, "${word_text(call.function)}(...) needs a number that isn't below zero, and this is $n") }
+    n.to_u64()
+}
+
+/// Which bytes some mark begins with, and at the end whether one is empty.
+priv fn starts_of(marks: [[u8]]) -> [bool; 257] {
+    let out = [false; 257]
+    for mark in marks { out[if mark.len == 0 { 256 } else { mark[0].to_u64() }] = true }
+    out
+}
+
+/// Where the first of these marks is from `at` on, and how long it is. An empty one is after the next character. `starts` comes from
+/// [[starts_of]].
+priv fn next_mark(mut w: Work, text: [u8], at: u64, marks: [[u8]], starts: [bool; 257]) -> Option<(u64, u64)> needs { Patience } fails { Error } {
+    busy(mut w, 0)?
+    if marks.len == 1 && marks[0].len > 0 { return if part_from(mut w, text, at, marks[0])? is .Some(place) { .Some((place, marks[0].len)) } else { .None } }
+    // Looking for one mark after the other would go to the end each time for those that aren't there.
+    let i = at
+    while i < text.len {
+        if starts[text[i].to_u64()] || starts[256] && i > at {
+            // There can be very many marks.
+            busy(mut w, 8 * marks.len)?
+            for mark in marks {
+                if mark.len == 0 { if i > at && text[i] & 0xC0 != 0x80 { return .Some((i, 0)) } } else if text[i] == mark[0] {
+                    busy(mut w, mark.len)?
+                    if std.bytes.starts_with(text[i..], mark) { return .Some((i, mark.len)) }
+                }
+            }
+        }
+        i += 1
+        if i % PLACES == 0 { busy(mut w, PLACES)? }
+    }
+    .None
+}
+
+/// A list of what is between the marks.
+priv fn push_split(mut d: Desk, mut out: Series, text: [u8], marks: [[u8]], f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TooWide } {
+    let starts = starts_of(marks)
+    let n: u64 = 1
+    let at: u64 = 0
+    let size = text.len
+    while next_mark(mut d.work, text, at, marks, starts)? is .Some((place, len)) {
+        n += 1
+        size -= len
+        at = place + len
+    }
+    size += n * ITEM_ROOM
+    take_bytes(mut d, f, p, j, 0, size)?
+    let items: Vec<Cell> = Vec.with_capacity(n)
+    at = 0
+    while next_mark(mut d.work, text, at, marks, starts)? is .Some((place, len)) {
+        items.push(.Text(text_of(text[at..place])?))
+        at = place + len
+    }
+    items.push(.Text(text_of(text[at..])?))
+    append_list(mut out, move items, size)
+}
+
+/// The text with `new` in every place of `old`. An empty `old` is before every character and at the end, as in Java.
+priv fn push_replaced(mut d: Desk, mut out: Series, text: [u8], old: [u8], new: [u8], f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TooWide } {
+    let starts = starts_of([old])
+    let n: u64 = 0
+    if old.len == 0 { n = char_count_of(text) + 1 } else {
+        let at: u64 = 0
+        while next_mark(mut d.work, text, at, [old], starts)? is .Some((place, _)) {
+            n += 1
+            at = place + old.len
+        }
+    }
+    let size = text.len - n * old.len + n.saturating_mul(new.len)
+    take_bytes(mut d, f, p, j, 0, size)?
+    let made = std.bytes.Bytes.with_capacity(size)
+    let at: u64 = 0
+    if old.len == 0 {
+        while at < text.len {
+            made.push_bytes(new)
+            let end = at + char_place(text[at..], 1)
+            made.push_bytes(text[at..end])
+            at = end
+        }
+        made.push_bytes(new)
+    } else {
+        while next_mark(mut d.work, text, at, [old], starts)? is .Some((place, _)) {
+            made.push_bytes(text[at..place])
+            made.push_bytes(new)
+            at = place + old.len
+        }
+        made.push_bytes(text[at..])
+    }
+    push_text_bytes(mut out, made.view_of())?
+}

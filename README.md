@@ -252,7 +252,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Open a graph that another version of capillary made, when that one stores something in another way. A file from `save_json` can be loaded into a new one.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
-- Keep a graph in a browser. capillary can be built for WebAssembly, but there it only works in memory, with Blood's `std.sys.MemFs`. So far, that's only tried with a small graph.
+- Keep a graph in a browser. capillary can be built for WebAssembly, but there it only works in memory, with Blood's `std.sys.MemFs`. Texts can ask for the date, so `read` also needs a clock there. `std.sys.Clock.Fixed` is one that stands still. So far, that's only tried with a small graph.
 
 ## Speed
 
@@ -337,6 +337,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 `text/tree_tests.blood` writes what it read from random expressions back as text, with all the brackets that it means. `text/check_tests.blood` has texts that are wrong in parts of Cypher that can't run yet.
 
 `text/docs_tests.blood` runs every example in `docs/text-queries.md`.
+
+`rows/second_tests.blood` works out random expressions a second time in the simplest way there is, and checks that a limit gives the same for any size of a batch. `rows/hostile_rows_tests.blood` has short texts that would take all memory or all time there is.
 
 [tck](tck) runs the open tests for Cypher, and has a list of all that don't pass.
 

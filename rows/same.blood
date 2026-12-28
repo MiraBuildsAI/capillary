@@ -1,0 +1,192 @@
+/// Which values are equal, which one is less, and in which order all of them are.
+///
+/// There are three answers to that. `=` and `<` don't know anything about null. `ORDER BY` puts everything in one order, also values
+/// of different types. And `DISTINCT` and groups see two values as one when they are at the same place in that order.
+namespace capillary
+
+/// How two values compare with `<`.
+@derive(Copy, Eq)
+priv enum Compared {
+    Less
+    Equal
+    Greater
+    /// None of the three. That's what a comparison with "not a number" says.
+    Neither
+    /// Nobody can know, or they are of types that don't compare.
+    Unknown
+}
+
+/// Whether two values are equal, or `.None` when nobody can know because of a null.
+priv fn equal_peeks(a: Peek, b: Peek) -> Option<bool> {
+    match (a, b) {
+        (.Null, _) | (_, .Null) => .None
+        (.Int(x), .Int(y)) => .Some(x == y)
+        (.Text(x), .Text(y)) => .Some(std.bytes.eq(x, y))
+        (.Float(x), .Float(y)) => .Some(x == y)
+        (.Int(x), .Float(y)) => .Some(compare_mixed(x, y) is .Equal)
+        (.Float(x), .Int(y)) => .Some(compare_mixed(y, x) is .Equal)
+        (.Bool(x), .Bool(y)) => .Some(x == y)
+        (.Date(x), .Date(y)) => .Some(x == y)
+        (.DateTime(x), .DateTime(y)) => .Some(x == y)
+        (.List(x), .List(y)) => {
+            if x.len != y.len { return .Some(false) }
+            let known = true
+            for i in 0..x.len {
+                let same = equal_peeks(peek_cell(x[i]), peek_cell(y[i]))
+                if same is .Some(false) { return same }
+                known = known && same is .Some(_)
+            }
+            if known { .Some(true) } else { .None }
+        }
+        (.Map(x), .Map(y)) => {
+            // Their names are sorted.
+            if x.len != y.len { return .Some(false) }
+            for i in 0..x.len { if x[i].name != y[i].name { return .Some(false) } }
+            let known = true
+            for i in 0..x.len {
+                let same = equal_peeks(peek_cell(x[i].value), peek_cell(y[i].value))
+                if same is .Some(false) { return same }
+                known = known && same is .Some(_)
+            }
+            if known { .Some(true) } else { .None }
+        }
+        (.Drawn(x), .Drawn(y)) => .Some(order_drawn(x, y) is .Equal)
+        _ => .Some(false)
+    }
+}
+
+priv fn compare_peeks(a: Peek, b: Peek) -> Compared {
+    match (a, b) {
+        (.Int(x), .Int(y)) => compared(x.cmp(y))
+        (.Float(x), .Float(y)) => compare_floats(x, y)
+        (.Int(x), .Float(y)) => compare_mixed(x, y)
+        (.Float(x), .Int(y)) => turned_around(compare_mixed(y, x))
+        (.Text(x), .Text(y)) => compared(std.bytes.cmp(x, y))
+        (.Bool(x), .Bool(y)) => compared(x.cmp(y))
+        (.Date(x), .Date(y)) => compared(day_bits(x).cmp(day_bits(y)))
+        (.DateTime(x), .DateTime(y)) => compared(x.micros.cmp(y.micros))
+        (.List(x), .List(y)) => {
+            for i in 0..std.num.min(x.len, y.len) {
+                let items = compare_peeks(peek_cell(x[i]), peek_cell(y[i]))
+                if !(items is .Equal) { return items }
+            }
+            compared(x.len.cmp(y.len))
+        }
+        _ => .Unknown
+    }
+}
+
+@inline
+priv fn compared(o: Ordering) -> Compared {
+    match o {
+        .Less => .Less
+        .Equal => .Equal
+        .Greater => .Greater
+    }
+}
+
+priv fn turned_around(c: Compared) -> Compared {
+    match c {
+        .Less => .Greater
+        .Greater => .Less
+        other => other
+    }
+}
+
+@inline
+priv fn compare_floats(x: f64, y: f64) -> Compared { if x < y { .Less } else if x > y { .Greater } else if x == y { .Equal } else { .Neither } }
+
+/// Compares a whole number with a decimal one, exactly. As an `f64`, a big whole number would lose its last digits.
+priv fn compare_mixed(n: i64, x: f64) -> Compared {
+    if x.is_nan() { return .Neither }
+    if x >= TWO_63 { return .Less }
+    if x < -TWO_63 { return .Greater }
+    let whole = x.trunc()
+    let order = n.cmp(whole.to_i64())
+    if order != .Equal { compared(order) } else { compare_floats(whole, x) }
+}
+
+/// The order of all values, from the first to the last. Null comes last, and "not a number" is the highest number.
+priv fn order_peeks(a: Peek, b: Peek) -> Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => return x.cmp(y)
+        (.Text(x), .Text(y)) => return std.bytes.cmp(x, y)
+        (.List(x), .List(y)) => {
+            for i in 0..std.num.min(x.len, y.len) {
+                let items = order_peeks(peek_cell(x[i]), peek_cell(y[i]))
+                if items != .Equal { return items }
+            }
+            return x.len.cmp(y.len)
+        }
+        (.Map(x), .Map(y)) => {
+            if x.len != y.len { return x.len.cmp(y.len) }
+            for i in 0..x.len { if x[i].name != y[i].name { return x[i].name.cmp(y[i].name) } }
+            for i in 0..x.len {
+                let values = order_peeks(peek_cell(x[i].value), peek_cell(y[i].value))
+                if values != .Equal { return values }
+            }
+            return .Equal
+        }
+        (.Drawn(x), .Drawn(y)) if drawn_rank(x) == drawn_rank(y) => return order_drawn(x, y)
+        _ => {}
+    }
+    let (first, second) = (type_rank(a), type_rank(b))
+    if first != second { return first.cmp(second) }
+    match compare_peeks(a, b) {
+        .Less => .Less
+        .Equal => .Equal
+        .Greater => .Greater
+        .Neither | .Unknown => is_no_number(a).cmp(is_no_number(b))
+    }
+}
+
+/// Where the type of a value comes in the order of all values.
+priv fn type_rank(p: Peek) -> u64 {
+    match p {
+        .Map(_) => 0
+        .Drawn(cell) => drawn_rank(cell)
+        .List(_) => 3
+        .DateTime(_) => 5
+        .Date(_) => 6
+        .Text(_) => 7
+        .Bool(_) => 8
+        .Int(_) | .Float(_) => 9
+        .Null => 10
+    }
+}
+
+priv fn drawn_rank(c: Cell) -> u64 { if c is .Node(_) { 1 } else if c is .Link(_) { 2 } else { 4 } }
+
+@inline
+priv fn is_no_number(p: Peek) -> bool { if p is .Float(x) { x.is_nan() } else { false } }
+
+/// Nodes are the same when they have the same id, links when they have the same ends, kind and number, and paths when both are so
+/// all along the way.
+priv fn order_drawn(a: Cell, b: Cell) -> Ordering {
+    match (a, b) {
+        (.Node(x), .Node(y)) => x.view().id.cmp(y.view().id)
+        (.Link(x), .Link(y)) => order_links(x.view(), y.view())
+        (.Path(x), .Path(y)) => {
+            let (p, q) = (x.view(), y.view())
+            for i in 0..std.num.min(p.nodes.len(), q.nodes.len()) {
+                let nodes = p.nodes[i].id.cmp(q.nodes[i].id)
+                if nodes != .Equal { return nodes }
+                if i < p.links.len() && i < q.links.len() {
+                    let links = order_links(p.links[i], q.links[i])
+                    if links != .Equal { return links }
+                }
+            }
+            p.nodes.len().cmp(q.nodes.len())
+        }
+        _ => drawn_rank(a).cmp(drawn_rank(b))
+    }
+}
+
+priv fn order_links(a: Link, b: Link) -> Ordering {
+    let from = a.from.cmp(b.from)
+    if from != .Equal { return from }
+    let kind = a.kind.cmp(b.kind)
+    if kind != .Equal { return kind }
+    let to = a.to.cmp(b.to)
+    if to != .Equal { to } else { a.number.cmp(b.number) }
+}

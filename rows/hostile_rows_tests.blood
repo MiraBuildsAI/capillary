@@ -1,0 +1,65 @@
+/// Short texts that would take all memory or all time there is.
+namespace capillary
+
+test "a short text can't make something huge" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        let text: Cell = .Text("a".repeat(100_000))
+        for question in [
+            "RETURN range(1, 1000000000000)"
+            "RETURN size(range(-9223372036854775808, 9223372036854775807))"
+            "RETURN size(reduce(a = [1], x IN range(1, 60) | [a, a]))"
+            "RETURN size(reduce(a = [1], x IN range(1, 60) | a + a))"
+            "RETURN size(reduce(a = 'ab', x IN range(1, 60) | a + a))"
+            "RETURN size(reduce(a = {b: 1}, x IN range(1, 60) | {b: a, c: a}))"
+            "RETURN size(reduce(a = 'ab', x IN range(1, 60) | replace(a, '', a)))"
+            "RETURN size([x IN range(1, 100000) | $$long])"
+            "RETURN size([x IN range(1, 100000) | split($$long, '')])"
+            "UNWIND range(1, 100000) AS x RETURN $$long"
+            "UNWIND range(1, 100000) AS x RETURN toUpper($$long + x)"
+            "UNWIND range(1, 1000000000000) AS x RETURN x"
+        ] {
+            let got = said(mut g, question, [.new("long", text.clone())], Options { max_bytes: 20_000_000 })
+            assert got == "Error.TooManyBytes { max: 20000000 }"
+        }
+        // What each row makes is gone again when the next one comes.
+        assert said(mut g, "RETURN size([x IN range(1, 1000) WHERE size($$long + x) > 100])", [.new("long", text.clone())], Options { max_bytes: 1_000_000 }) == "1000"
+        assert said(mut g, "UNWIND range(1, 1000) AS x UNWIND CASE WHEN size($$long + x) = 100004 THEN [x] ELSE [] END AS y RETURN y", [.new("long", text.clone())], Options { max_bytes: 1_000_000 }) == "1000"
+    }
+}
+
+test "a text always looks at the clock" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let g = town()?
+        defer g.close_quiet()
+        let list: Cell = .List([.Int(x.to_i64()) for x in 0..100_000])
+        let texts: Cell = .List([.Text("$x") for x in 0..100_000])
+        let long: Cell = .Text("ab".repeat(500_000))
+        for question in [
+            "RETURN all(x IN range(1, 1000000000000000) WHERE x > 0)"
+            "RETURN reduce(a = 0, x IN range(1, 1000000000000000) | x)"
+            "UNWIND range(1, 1000000000000000) AS x UNWIND [] AS y RETURN y"
+            "UNWIND range(1, 1000000000000000) AS x UNWIND null AS y RETURN y"
+            "RETURN none(x IN $$list WHERE x + 1 IN $$list AND x < 0)"
+            "RETURN none(x IN $$list WHERE -x - 1 IN $$list)"
+            "RETURN none(x IN $$list WHERE [x] + $$list <> [x] + $$list)"
+            "RETURN none(x IN $$list WHERE size($$long + x) = 0)"
+            "RETURN none(x IN $$list WHERE $$long CONTAINS 'b' + x)"
+            "RETURN none(x IN $$list WHERE size(split($$long + x, 'b')) = 0)"
+            "RETURN none(x IN $$list WHERE toUpper($$long + x) = 'x')"
+            "RETURN none(x IN $$list WHERE size(split($$long + x, $$texts)) = 0)"
+            "RETURN none(x IN $$list WHERE left($$long + x, 999999) = 'x')"
+            "RETURN none(x IN $$list WHERE size(reverse($$list + x)) = 0)"
+        ] {
+            let start = std.sys.Clock.now()
+            let failed: Option<Table> = try { .Some(g.read_within(question, std.time.millis(20), [.new("list", list.clone()), .new("texts", texts.clone()), .new("long", long.clone())])?) } catch {
+                Error.OutOfTime { .. } => .None
+                e => fail e
+            }
+            let millis = (std.sys.Clock.now() - start) / 1_000_000
+            if millis > 300 { dbg("$question took $millis ms") }
+            assert failed is .None && millis < 2000
+        }
+    }
+}

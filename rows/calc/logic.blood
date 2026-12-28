@@ -1,0 +1,258 @@
+/// Conditions: what is true, false or unknown for each row.
+namespace capillary
+
+// What a condition says about a row.
+priv const IS_FALSE: u8 = 0
+priv const IS_TRUE: u8 = 1
+priv const IS_UNKNOWN: u8 = 2
+
+/// What a condition says about each row. Anything but true, false and null is an error.
+priv fn states_of(c: Course, at: u64, l: Lane, n: u64) -> Vec<u8> fails { TextError } {
+    let states: Vec<u8> = Vec.filled(n, IS_UNKNOWN)
+    let out = states.items.slice_mut(0, n)
+    if l.of.kind is .Bool {
+        for j in 0..n { if !bit_at(l.of.nulls, spot_in(l, j)) { out[j] = l.of.numbers[spot_in(l, j)].to_u8() } }
+        return states
+    }
+    for j in 0..n {
+        match peek(l, j) {
+            .Null => {}
+            .Bool(yes) => out[j] = if yes { IS_TRUE } else { IS_FALSE }
+            other => fail wrong_at(c.text, at, "a condition has to be true or false, and this is ${peek_text(other)}")
+        }
+    }
+    states
+}
+
+priv fn state_series(states: [u8]) -> Series {
+    let numbers: Vec<u64> = Vec.filled(states.len, 0u64)
+    let out = numbers.items.slice_mut(0, states.len)
+    let any: u8 = 0
+    for j in 0..states.len {
+        out[j] = (states[j] & 1).to_u64()
+        any |= states[j]
+    }
+    let nulls: Vec<u64> = []
+    if any & IS_UNKNOWN != 0 { for j in 0..states.len { if states[j] == IS_UNKNOWN { mark_bit(mut nulls, j) } } }
+    number_series(.Bool, move numbers, move nulls)
+}
+
+@inline
+priv fn state_from(known: Option<bool>) -> u8 { if known is .Some(yes) { if yes { IS_TRUE } else { IS_FALSE } } else { IS_UNKNOWN } }
+
+/// `AND` and `OR`. A part is only worked out for the rows where the parts before it left the answer open.
+priv fn all_or_any(mut d: Desk, mut o: Onces, c: Course, parts: Kids, is_and: bool, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    // This part decides everything alone.
+    let last = if is_and { IS_FALSE } else { IS_TRUE }
+    let first = c.kids[parts.from]
+    let got = work_out(mut d, mut o, c, first, f, p)?
+    let states = states_of(c, c.formulas[first].at, lane_of(got, c, o, f), p.n)?
+    let open: Vec<u32> = []
+    for j in 0..p.n { if states[j] != last { open.push(j.to_u32()) } }
+    for i in 1..parts.n {
+        if open.is_empty() { break }
+        let part = c.kids[parts.from + i]
+        let pick = some_of(p, open)
+        let got = work_out(mut d, mut o, c, part, f, picked_of(pick, open.len(), p))?
+        let more = states_of(c, c.formulas[part].at, lane_of(got, c, o, f), open.len())?
+        let still: Vec<u32> = []
+        for k in 0..open.len() {
+            let j = open[k].to_u64()
+            if more[k] == last || more[k] == IS_UNKNOWN { states.items.set(j, more[k]) }
+            if more[k] != last { still.push(open[k]) }
+        }
+        open = move still
+    }
+    state_series(states)
+}
+
+/// The rows at these places among the picked ones. It's empty when those are all.
+priv fn some_of(p: Picked, places: [u32]) -> Vec<u32> { if places.len == p.n { [] } else { [row_in(p, j.to_u64()).to_u32() for j in places] } }
+
+/// `pick` from [[some_of]] for so many rows.
+@inline
+priv fn picked_of(pick: [u32], n: u64, p: Picked) -> Picked from { pick, p } { if n == p.n { p } else { Picked { n, pick: .Some(pick) } } }
+
+priv fn either_or(mut d: Desk, mut o: Onces, c: Course, parts: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let states: Vec<u8> = Vec.filled(p.n, IS_FALSE)
+    for i in 0..parts.n {
+        let part = c.kids[parts.from + i]
+        let got = work_out(mut d, mut o, c, part, f, p)?
+        let more = states_of(c, c.formulas[part].at, lane_of(got, c, o, f), p.n)?
+        for j in 0..p.n { states.items.set(j, if states[j] == IS_UNKNOWN || more[j] == IS_UNKNOWN { IS_UNKNOWN } else { states[j] ^ more[j] }) }
+    }
+    state_series(states)
+}
+
+/// How two values are compared.
+@derive(Copy, Eq)
+priv enum CompareOp { Is, IsNot, Less, AtMost, More, AtLeast }
+
+priv fn op_of(sign: Sign) -> CompareOp {
+    match sign {
+        .Mark('<') => .Less
+        .Mark('>') => .More
+        .AtMost => .AtMost
+        .AtLeast => .AtLeast
+        .IsNot => .IsNot
+        _ => .Is
+    }
+}
+
+/// Works out `a < b <= c`, which is `a < b AND b <= c`.
+priv fn compare_all(mut d: Desk, mut o: Onces, c: Course, parts: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let before = work_out(mut d, mut o, c, c.signed[parts.from].formula, f, p)?
+    let second = c.signed[parts.from + 1]
+    let next = work_out(mut d, mut o, c, second.formula, f, p)?
+    let first = compared_lanes(mut d, op_of(second.sign), lane_of(before, c, o, f), lane_of(next, c, o, f), f, p)?
+    if parts.n == 2 { return first }
+    let states = states_of(c, second.at, Lane { of: first }, p.n)?
+    // Which rows are still open, and where each of them is in `next`.
+    let open: Vec<u32> = [j.to_u32() for j in 0..p.n]
+    let places = open.clone()
+    for i in 2..parts.n {
+        let (still, at): (Vec<u32>, Vec<u32>) = ([], [])
+        for k in 0..open.len() {
+            if states[open[k].to_u64()] == IS_FALSE { continue }
+            still.push(open[k])
+            at.push(places[k])
+        }
+        if still.is_empty() { break }
+        let part = c.signed[parts.from + i]
+        let pick = some_of(p, still)
+        let more = work_out(mut d, mut o, c, part.formula, f, picked_of(pick, still.len(), p))?
+        let (a, b) = (lane_of(next, c, o, f), lane_of(more, c, o, f))
+        for k in 0..still.len() {
+            let state = compare_state(op_of(part.sign), peek(a, at[k].to_u64()), peek(b, k))
+            if state != IS_TRUE { states.items.set(still[k].to_u64(), state) }
+        }
+        next = move more
+        places = [k.to_u32() for k in 0..still.len()]
+        open = move still
+    }
+    state_series(states)
+}
+
+priv fn compare_state(op: CompareOp, a: Peek, b: Peek) -> u8 {
+    if op is .Is { return state_from(equal_peeks(a, b)) }
+    if op is .IsNot { return if equal_peeks(a, b) is .Some(same) { state_from(.Some(!same)) } else { IS_UNKNOWN } }
+    let is_true = match compare_peeks(a, b) {
+        .Unknown => return IS_UNKNOWN
+        .Neither => false
+        .Less => op is .Less | .AtMost
+        .Equal => op is .AtMost | .AtLeast
+        .Greater => op is .More | .AtLeast
+    }
+    if is_true { IS_TRUE } else { IS_FALSE }
+}
+
+/// Compares two values for each row.
+priv fn compared_lanes(mut d: Desk, op: CompareOp, a: Lane, b: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TooWide } {
+    let n = p.n
+    if a.of.kind == b.of.kind && a.of.kind is .Int | .Float | .Day | .Moment | .Bool {
+        let (x_room, y_room): (Vec<u64>, Vec<u64>) = ([], [])
+        let (x, y) = (numbers_in(a, n, mut x_room), numbers_in(b, n, mut y_room))
+        return number_series(.Bool, if a.of.kind is .Float { compare_decimals(op, x, y) } else { compare_wholes(op, x, y) }, joined_nulls(a, b, n))
+    }
+    if a.of.kind is .Text && b.of.kind is .Text && op is .Is | .IsNot {
+        let numbers: Vec<u64> = Vec.filled(n, 0u64)
+        let out = numbers.items.slice_mut(0, n)
+        for j in 0..n {
+            let (x, y) = (text_at(a.of, spot_in(a, j)), text_at(b.of, spot_in(b, j)))
+            take_bytes(mut d, f, p, j, if x.len == y.len { x.len } else { 0 }, 0)?
+            out[j] = if (x.len == y.len && std.bytes.eq(x, y)) == (op is .Is) { 1 } else { 0 }
+        }
+        return number_series(.Bool, move numbers, joined_nulls(a, b, n))
+    }
+    let states: Vec<u8> = Vec.with_capacity(n)
+    let long = may_be_heavy(a.of) || may_be_heavy(b.of)
+    for j in 0..n {
+        // The shorter one says how much there is to compare.
+        if long { take_bytes(mut d, f, p, j, std.num.min(size_at(a.of, spot_in(a, j)), size_at(b.of, spot_in(b, j))), 0)? }
+        states.push(compare_state(op, peek(a, j), peek(b, j)))
+    }
+    state_series(states)
+}
+
+/// Numbers and everything that is stored as one compare as whole numbers with a sign.
+priv fn compare_wholes(op: CompareOp, x: [u64], y: [u64]) -> Vec<u64> {
+    match op {
+        .Is => each_pair(x, y, { a, b => a == b })
+        .IsNot => each_pair(x, y, { a, b => a != b })
+        .Less => each_pair(x, y, { a, b => a.to_i64() < b.to_i64() })
+        .AtMost => each_pair(x, y, { a, b => a.to_i64() <= b.to_i64() })
+        .More => each_pair(x, y, { a, b => a.to_i64() > b.to_i64() })
+        .AtLeast => each_pair(x, y, { a, b => a.to_i64() >= b.to_i64() })
+    }
+}
+
+priv fn compare_decimals(op: CompareOp, x: [u64], y: [u64]) -> Vec<u64> {
+    match op {
+        .Is => each_pair(x, y, { a, b => std.f64.from_bits(a) == std.f64.from_bits(b) })
+        .IsNot => each_pair(x, y, { a, b => std.f64.from_bits(a) != std.f64.from_bits(b) })
+        .Less => each_pair(x, y, { a, b => std.f64.from_bits(a) < std.f64.from_bits(b) })
+        .AtMost => each_pair(x, y, { a, b => std.f64.from_bits(a) <= std.f64.from_bits(b) })
+        .More => each_pair(x, y, { a, b => std.f64.from_bits(a) > std.f64.from_bits(b) })
+        .AtLeast => each_pair(x, y, { a, b => std.f64.from_bits(a) >= std.f64.from_bits(b) })
+    }
+}
+
+/// 1 for each pair where the test is true, and 0 for the others.
+@inline(always)
+priv fn each_pair(x: [u64], y: [u64], is_so: (u64, u64) -> bool) -> Vec<u64> {
+    let n = x.len
+    let numbers: Vec<u64> = Vec.filled(n, 0u64)
+    let out = numbers.items.slice_mut(0, n)
+    let b = y[..n]
+    for i in 0..n { out[i] = if is_so(x[i], b[i]) { 1 } else { 0 } }
+    numbers
+}
+
+/// `item IN list`
+priv fn items_in_lists(mut d: Desk, c: Course, at: u64, items: Lane, lists: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let states: Vec<u8> = Vec.with_capacity(p.n)
+    for j in 0..p.n {
+        let all = match peek(lists, j) {
+            .Null => { states.push(IS_UNKNOWN); continue }
+            .List(all) => all
+            other => fail wrong_at(c.text, at, "IN needs a list, and this is ${peek_text(other)}")
+        }
+        take_bytes(mut d, f, p, j, size_at(lists.of, spot_in(lists, j)), 0)?
+        let item = peek(items, j)
+        let state = IS_FALSE
+        for other in all {
+            let same = equal_peeks(item, peek_cell(other))
+            if same is .None { state = IS_UNKNOWN }
+            if same is .Some(true) {
+                state = IS_TRUE
+                break
+            }
+        }
+        states.push(state)
+    }
+    state_series(states)
+}
+
+/// `whole STARTS WITH part` and the two like it. What isn't a text has no beginning, so then it's unknown.
+priv fn parts_of_texts(mut d: Desk, op: TextOp, wholes: Lane, parts: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TooWide } {
+    let states: Vec<u8> = Vec.with_capacity(p.n)
+    for j in 0..p.n {
+        if peek(wholes, j) is .Text(whole) && peek(parts, j) is .Text(part) {
+            if op is .Contains { take_bytes(mut d, f, p, j, whole.len, 0)? } else { take_bytes(mut d, f, p, j, std.num.min(whole.len, part.len), 0)? }
+            let is_there = match op {
+                .StartsWith => std.bytes.starts_with(whole, part)
+                .EndsWith => std.bytes.ends_with(whole, part)
+                .Contains => has_part(mut d.work, whole, part)?
+            }
+            states.push(if is_there { IS_TRUE } else { IS_FALSE })
+        } else { states.push(IS_UNKNOWN) }
+    }
+    state_series(states)
+}
+
+priv fn null_tests(l: Lane, n: u64) -> Series {
+    let numbers: Vec<u64> = Vec.filled(n, 0u64)
+    let out = numbers.items.slice_mut(0, n)
+    for j in 0..n { if is_null_at(l.of, spot_in(l, j)) { out[j] = 1 } }
+    number_series(.Bool, move numbers, [])
+}

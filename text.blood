@@ -61,13 +61,28 @@ pub struct Table {
 /// A question that was read from a text and can be asked many times, each time with other parameters.
 pub struct ReadText {
     priv text: str
+    /// What the columns are called.
+    priv names: Vec<str>
+    priv explains: bool
+    /// The first place that asks for `id` as if it were a property.
+    priv dot_id: Option<u64>
+    priv how: ReadText.How
+}
+
+/// Who answers a question.
+priv enum ReadText.How {
+    /// A [[Query]] says the same, so `Graph.rows` does it.
+    Walk(AsQuery)
+    /// Steps that work with rows.
+    Rows(Course)
+}
+
+/// What becomes a [[Query]] once the parameters are known.
+priv struct AsQuery {
     priv slots: Vec<Slot>
     priv things: Vec<Thing>
     priv route: Route
     priv returned: Returned
-    priv explains: bool
-    /// The first place that asks for `id` as if it were a property.
-    priv dot_id: Option<u64>
     /// The finished question, when there are no parameters.
     priv ready: Option<Query>
 }
@@ -76,21 +91,31 @@ pub struct ReadText {
 pub fn ReadText.parse(text: str) -> ReadText fails { TextError } { read_question(text)? }
 
 /// What the columns of the answer will be called.
-pub fn ReadText.columns(r: ReadText) -> Vec<str> { if r.explains { ["plan"] } else { r.returned.names.clone() } }
+pub fn ReadText.columns(r: ReadText) -> Vec<str> { if r.explains { ["plan"] } else { r.names.clone() } }
 
 /// The same question as plain data, with these values in it. It needs the graph to see whether some node
-/// has a property that is called `id`, because `n.id` could mean either then, and is refused.
+/// has a property that is called `id`, because `n.id` could mean either then, and is refused. A text that a [[Query]] can't say is
+/// refused too, with a [[TextError.Kind.Unsupported]].
 pub fn ReadText.to_query(r: ReadText, mut g: Graph, params: Vec<Param> = []) -> Query needs { std.sys.Fs } fails { Error, TextError } {
     check_dot_id(mut g, r.text, r.dot_id)?
-    if r.ready is .Some(q) && params.is_empty() { return q.clone() }
-    question_for(r, params)?
+    let .Walk(walk) = r.how else { fail wrong_at(r.text, 0, "a Query can't say this, so ask it with `Graph.read`", .Unsupported) }
+    if walk.ready is .Some(q) && params.is_empty() { return q.clone() }
+    question_for(r.text, walk, params)?
 }
 
 /// Asks the question.
-pub fn ReadText.run(r: ReadText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs } fails { Error, TextError } {
+pub fn ReadText.run(r: ReadText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
     check_dot_id(mut g, r.text, r.dot_id)?
-    if r.explains { return plan_table(g.explain(question_for(r, params)?, options)?) }
-    let rows = if r.ready is .Some(q) { table_rows(mut g, q, options)? } else { table_rows(mut g, question_for(r, params)?, options)? }
+    let rows = match r.how {
+        .Walk(walk) => {
+            if r.explains { return plan_table(g.explain(question_for(r.text, walk, params)?, options)?) }
+            if walk.ready is .Some(q) { table_rows(mut g, q, options)? } else { table_rows(mut g, question_for(r.text, walk, params)?, options)? }
+        }
+        .Rows(course) => {
+            if r.explains { return plan_table(course_lines(course)) }
+            course_rows(mut g, course, params, options)?
+        }
+    }
     Table { columns: r.columns(), rows }
 }
 
@@ -102,8 +127,16 @@ pub fn ReadText.run_within(r: ReadText, mut g: Graph, time: std.time.Duration, p
 /// The time began at `start`, so it includes everything that comes before the question can be asked.
 priv fn run_until(r: ReadText, mut g: Graph, start: u64, time: std.time.Duration, params: Vec<Param>, options: Options) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
     check_dot_id(mut g, r.text, r.dot_id)?
-    if r.explains { return plan_table(explain_until(mut g, question_for(r, params)?, start, time, options)?) }
-    let rows = if r.ready is .Some(q) { table_rows_until(mut g, q, start, time, options)? } else { table_rows_until(mut g, question_for(r, params)?, start, time, options)? }
+    let rows = match r.how {
+        .Walk(walk) => {
+            if r.explains { return plan_table(explain_until(mut g, question_for(r.text, walk, params)?, start, time, options)?) }
+            if walk.ready is .Some(q) { table_rows_until(mut g, q, start, time, options)? } else { table_rows_until(mut g, question_for(r.text, walk, params)?, start, time, options)? }
+        }
+        .Rows(course) => {
+            if r.explains { return plan_table(course_lines(course)) }
+            course_rows_until(mut g, course, params, start, time, options)?
+        }
+    }
     Table { columns: r.columns(), rows }
 }
 
@@ -117,7 +150,7 @@ priv fn plan_table(lines: [str]) -> Table { Table { columns: ["plan"], rows: [[.
 /// ```
 ///
 /// With `EXPLAIN` in front, it says in a few lines how the question would run.
-pub fn Graph.read(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs } fails { Error, TextError } {
+pub fn Graph.read(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
     ReadText.parse(text)?.run(mut g, params, options)?
 }
 

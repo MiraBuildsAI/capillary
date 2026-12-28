@@ -1,0 +1,132 @@
+/// Turns the clauses of a text into steps.
+namespace capillary
+
+/// The steps for a whole text, or the error for the first thing in it that they can't say yet.
+priv fn course_from(mut c: Checker) -> Course fails { TextError } {
+    let whole = c.tree.whole
+    let p = Planner { course: Course { text: c.tree.text.clone(), params: c.tree.params.clone() }, spots: Vec.filled(c.things.len(), ThingSpot {}), last: Vec.filled(c.things.len(), 0u64), ending: [[] for _ in 0..PHASES * (whole.n + 1)] }
+    find_last_uses(mut p, c)
+    add_step(mut p, .Start)
+    for i in 0..whole.n {
+        let clause = clause_at(c, i)
+        match clause.what {
+            .Unwind { list, thing, .. } => plan_unwind(mut p, c, list, thing, PHASES * i)?
+            .Return(give) => plan_return(mut p, c, c.tree.gives[give], PHASES * i)?
+            _ => fail unsupported_clause(c, clause)
+        }
+    }
+    // Every step has its drops now.
+    for i in 0..p.course.steps.len() { p.course.steps[i].drops = add_list_of(mut p, p.drops[i].clone()) }
+    move p.course
+}
+
+/// What happens in a clause, one after the other: its columns, what the rows are sorted by, and its filter.
+priv const PHASES: u64 = 4
+
+/// Finds out when each thing is needed for the last time.
+priv fn find_last_uses(mut p: Planner, c: Checker) {
+    for i in 0..c.tree.whole.n {
+        match clause_at(c, i).what {
+            .Unwind { list, .. } => note_uses(mut p, c, list, PHASES * i)
+            .With(give) | .Return(give) => {
+                let give: view Give = c.tree.gives[give]
+                for j in 0..give.columns.n { note_uses(mut p, c, c.tree.columns[kid(c.tree, give.columns, j)].expr, PHASES * i) }
+                for j in 0..give.order.n { note_uses(mut p, c, c.tree.columns[kid(c.tree, give.order, j)].expr, PHASES * i + 1) }
+                note_uses(mut p, c, give.filter, PHASES * i + 2)
+            }
+            _ => {}
+        }
+    }
+    for thing in 0..p.last.len() { p.ending[p.last[thing]].push(thing) }
+}
+
+priv fn note_uses(mut p: Planner, c: Checker, e: u64, time: u64) {
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if thing_in(c.tree, part) is .Some(i) { p.last.items.set(i, time) }
+        add_inner(c.tree, part, mut parts)
+    }
+}
+
+priv fn add_step(mut p: Planner, what: RowWork) {
+    p.course.steps.push(RowStep { what })
+    p.drops.push([])
+}
+
+/// Puts a thing into a column, if anybody needs it after this time.
+priv fn hold_thing(mut p: Planner, thing: u64, column: u64, time: u64) {
+    if p.last[thing] <= time { return }
+    p.spots.items.set(thing, ThingSpot { at: column })
+    p.held[column].push(thing)
+}
+
+/// Something without a name that needs a column until somebody lets go of it.
+priv fn hold_own(mut p: Planner, column: u64) -> u64 {
+    let thing = p.spots.len()
+    p.spots.push(ThingSpot {})
+    p.last.push(std.u64.MAX)
+    hold_thing(mut p, thing, column, 0)
+    thing
+}
+
+/// Lets go of a thing.
+priv fn release(mut p: Planner, thing: u64) {
+    let spot = p.spots[thing]
+    if spot.level > 0 || spot.at == NO_FORMULA { return }
+    p.spots.items.set(thing, ThingSpot {})
+    p.held[spot.at].retain { other => other != thing }
+    if p.held[spot.at].is_empty() { p.empty.push(spot.at) }
+}
+
+/// Lets go of everything that nobody needs after this time, and lets the last step drop the columns that are left without a thing.
+priv fn drop_old(mut p: Planner, time: u64) {
+    for thing in std.mem.take(mut p.ending[time]) { release(mut p, thing) }
+    let empty = std.mem.take(mut p.empty)
+    // From the last one on, so that no column moves that is still to be dropped.
+    empty.sort_by { a, b => b.cmp(a) }
+    for column in empty {
+        if column >= p.held.len() || !p.held[column].is_empty() { continue }
+        let _ = p.held.swap_remove(column) ?? []
+        if column < p.held.len() { for thing in p.held[column] { p.spots.items.set(thing, ThingSpot { at: column }) } }
+        p.drops[p.drops.len() - 1].push(column)
+    }
+}
+
+/// Adds a column that nobody holds yet.
+priv fn new_column(mut p: Planner) -> u64 {
+    p.held.push([])
+    p.empty.push(p.held.len() - 1)
+    p.held.len() - 1
+}
+
+/// Adds a step that works out these expressions, and returns the column of each. What is in a column already stays there.
+priv fn plan_columns(mut p: Planner, c: Checker, all: [u64]) -> Vec<u64> fails { TextError } {
+    let (out, new): (Vec<u64>, Vec<u64>) = ([], [])
+    for e in all {
+        let formula = formula_from(mut p, c, e)?
+        if p.course.formulas[formula].what is .Slot { at, .. } { out.push(at) } else {
+            new.push(formula)
+            out.push(new_column(mut p))
+        }
+    }
+    if !new.is_empty() { add_step(mut p, .Columns(add_list_of(mut p, new))) }
+    out
+}
+
+priv fn plan_unwind(mut p: Planner, c: Checker, list: u64, thing: u64, time: u64) fails { TextError } {
+    let formula = formula_from(mut p, c, list)?
+    add_step(mut p, .Unwind(formula))
+    hold_thing(mut p, thing, new_column(mut p), time)
+    drop_old(mut p, time)
+}
+
+priv fn plan_return(mut p: Planner, c: Checker, give: Give, time: u64) fails { TextError } {
+    if give.star is .Some(at) { fail unsupported_at(c, at, "* isn't supported yet, so name what to return") }
+    if give.distinct || give.order.n > 0 || !is_missing(c.tree, give.skip) || !is_missing(c.tree, give.limit) { fail unsupported_at(c, c.tree.columns[kid(c.tree, give.columns, 0)].at, "DISTINCT, ORDER BY, SKIP and LIMIT aren't supported yet without MATCH") }
+    let all = [c.tree.columns[kid(c.tree, give.columns, j)].expr for j in 0..give.columns.n]
+    let columns = plan_columns(mut p, c, all)?
+    let own = [hold_own(mut p, column) for column in columns]
+    drop_old(mut p, time)
+    p.course.shown = [p.spots[thing].at for thing in own]
+}

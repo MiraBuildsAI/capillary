@@ -1,0 +1,192 @@
+/// `reduce(sum = 0, x IN list | sum + x)`: one result from all items of a list.
+namespace capillary
+
+/// Each round takes the next item of every row that still has one, because each result needs the one before it.
+priv fn reduce_all(mut d: Desk, mut o: Onces, c: Course, i: u64, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let l = c.loops[i]
+    let started = work_out(mut d, mut o, c, l.start, f, p)?
+    let sums = Series {}
+    let starts = lane_of(started, c, o, f)
+    if l.adds.n > 0 {
+        let first: Vec<Cell> = Vec.with_capacity(p.n)
+        for j in 0..p.n { first.push(cell_from(peek(starts, j))?) }
+        return sums_of(mut d, mut o, c, l, move first, f, p)?
+    }
+    for j in 0..p.n { push_at(mut sums, starts.of, spot_in(starts, j))? }
+    let lists = listing_of(mut d, mut o, c, l.list, f, p)?
+    let at = c.formulas[l.list].at
+    let lens: Vec<u64> = Vec.with_capacity(p.n)
+    let nulls: Vec<u64> = []
+    for j in 0..p.n {
+        let len = list_len(c, o, f, at, lists, j)?
+        if len is .None { mark_bit(mut nulls, j) }
+        lens.push(len ?? 0)
+    }
+    let open: Vec<u32> = [j.to_u32() for j in 0..p.n if lens[j] > 0]
+    let k: u64 = 0
+    while !open.is_empty() {
+        let items = Series {}
+        for j in open { push_item(mut items, c, o, f, lists, j.to_u64(), k)? }
+        let now = if open.len() == p.n { std.mem.replace(mut sums, Series {}) } else { gathered(sums, 0, open) }
+        let owners: Vec<u32> = if open.len() == 1 { [] } else { [row_in(p, j.to_u64()).to_u32() for j in open] }
+        let columns = [move items, move now]
+        let inner = Frame { columns, from: 0, rows: open.len(), above: .Some(f), owners, owner: row_in(p, open[0].to_u64()) }
+        let outer = go_in(mut d, open.len())
+        let got = work_out(mut d, mut o, c, l.then, inner, Picked { n: open.len() })?
+        let inside = go_out(mut d, move outer)
+        for n in 0..inside.len() { take_inside(mut d, f.rows, row_in(p, open[n].to_u64()), inside[n]) }
+        let next = lane_of(got, c, o, inner)
+        if open.len() == p.n { for n in 0..p.n { push_at(mut sums, next.of, spot_in(next, n))? } } else { sums = with_new(sums, open, next)? }
+        k += 1
+        if open.any({ j => lens[j.to_u64()] <= k }) { open = [j for j in open if lens[j.to_u64()] > k] }
+        busy(mut d.work, 0)?
+    }
+    let out = Series {}
+    for j in 0..p.n {
+        if bit_at(nulls, j) { push_null(mut out) } else {
+            // The results in between are gone, and only the last one stays.
+            take_bytes(mut d, f, p, j, 0, size_at(sums, j))?
+            push_at(mut out, sums, j)?
+        }
+    }
+    out
+}
+
+/// The same when each step only calculates with the result so far. Then what it adds comes from many items at once, and a text or a list
+/// grows where it is.
+priv fn sums_of(mut d: Desk, mut o: Onces, c: Course, l: RowLoop, move sums: Vec<Cell>, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+    let lists = listing_of(mut d, mut o, c, l.list, f, p)?
+    let sizes: Vec<u64> = [cell_size(sum) for sum in sums]
+    for j in 0..p.n { take_growth(mut d, f, row_in(p, j), 0, sizes[j])? }
+    let (feed, most) = (Feed {}, d.work.sizes.batch)
+    while feed.row < p.n {
+        let (start, onces) = (feed, o.all.len())
+        let items = next_items(mut d, c, o, f, p, c.formulas[l.list].at, lists, mut feed, [], most)?
+        let rows = items.from.len()
+        if rows == 0 { continue }
+        let outer = go_in(mut d, rows)
+        let owners = owners_of(items, p)
+        let columns = [std.mem.replace(mut items.series, Series {})]
+        let inner = frame_of_items(items, columns, owners, f, p)
+        let parts: Vec<Worked> = []
+        let is_done = try {
+            for i in 0..l.adds.n { parts.push(work_out(mut d, mut o, c, c.signed[l.adds.from + i].formula, inner, Picked { n: rows })?) }
+            true
+        } catch { e => {
+            if !can_halve_after(d, outer, rows) {
+                let _ = go_out(mut d, move outer)
+                fail e
+            }
+            false
+        } }
+        let inside = go_out(mut d, move outer)
+        if !is_done {
+            forget_onces(mut o, onces)
+            feed = start
+            most = rows / 2
+            continue
+        }
+        for k in 0..inside.len() { take_inside(mut d, f.rows, row_in(p, items.from[k].to_u64()), inside[k]) }
+        let first = items.from[0].to_u64()
+        if owners.is_empty() && sums[first] is .Int(sum) && whole_sum(c, o, l.adds, parts, inner, rows, sum) is .Some(whole) {
+            sums.items.set(first, .Int(whole))
+            continue
+        }
+        for k in 0..rows {
+            let j = items.from[k].to_u64()
+            for i in 0..l.adds.n { sizes.items.set(j, step_sum(mut d, mut sums, sizes[j], c, c.signed[l.adds.from + i], peek(lane_of(parts[i], c, o, inner), k), f, p, j)?) }
+        }
+    }
+    let out = Series {}
+    for j in 0..p.n { if list_len(c, o, f, c.formulas[l.list].at, lists, j)? is .None { push_null(mut out) } else { push_cell_of(mut out, std.mem.replace(mut sums[j], .Null), sizes[j])? } }
+    out
+}
+
+/// Adds whole numbers from many items to one result, or gives `.None` when there's something else among them or one of the steps goes wrong.
+@overflow(wrap)
+priv fn whole_sum(c: Course, o: Onces, adds: Kids, parts: [Worked], f: Frame, n: u64, start: i64) -> Option<i64> {
+    let sum = start.to_u64()
+    if parts.len > 4 { return .None }
+    let lanes: Vec<Lane> = [lane_of(parts[i], c, o, f) for i in 0..parts.len]
+    let signs: [u8; 4] = [0; 4]
+    for i in 0..lanes.len() {
+        if !(lanes[i].of.kind is .Int) || !lane_nulls(lanes[i], n).is_empty() { return .None }
+        signs[i] = if c.signed[adds.from + i].sign is .Mark(mark) { mark } else { '+' }
+        if signs[i] != '+' && signs[i] != '-' { return .None }
+    }
+    let bad: u64 = 0
+    for k in 0..n {
+        for i in 0..lanes.len() {
+            let x = lanes[i].of.numbers[spot_in(lanes[i], k)]
+            let next = if signs[i] == '+' { sum + x } else { sum - x }
+            bad |= if signs[i] == '+' { (sum ^ next) & (x ^ next) } else { (sum ^ x) & (sum ^ next) }
+            sum = next
+        }
+    }
+    if bad >> 63 == 1 { .None } else { .Some(sum.to_i64()) }
+}
+
+/// One step of one result, and how many bytes it takes from now on.
+priv fn step_sum(mut d: Desk, mut sums: Vec<Cell>, size: u64, c: Course, part: Signed, value: Peek, f: Frame, p: Picked, j: u64) -> u64 needs { Patience } fails { Error, TextError, TooWide } {
+    let sign = if part.sign is .Mark(mark) { mark } else { '+' }
+    if value is .Null || sums[j] is .Null {
+        sums.items.set(j, .Null)
+        return 0
+    }
+    if sums[j] is .Int(x) && value is .Int(y) && sign != '^' {
+        sums.items.set(j, .Int(whole_result(c, part, sign, x, y)?))
+        return 0
+    }
+    if peek_cell(sums[j]) is .Int(_) | .Float(_) && value is .Int(_) | .Float(_) {
+        sums.items.set(j, .Float(decimal_result(sign, float_of(peek_cell(sums[j])), float_of(value))))
+        return 0
+    }
+    if sign == '+' && sums[j] is .Text(_) && has_words(value) {
+        let words = peek_words(value)
+        let more: [u8] = if value is .Text(text) { text } else { words }
+        take_growth(mut d, f, row_in(p, j), size, size + more.len)?
+        if std.mem.replace(mut sums[j], .Null) is .Text(whole) {
+            whole.push(text_of(more)?)
+            sums.items.set(j, .Text(move whole))
+        }
+        return size + more.len
+    }
+    if sign == '+' && sums[j] is .List(_) {
+        let after = size + part_size(value)
+        take_growth(mut d, f, row_in(p, j), size, after)?
+        if std.mem.replace(mut sums[j], .Null) is .List(whole) {
+            if value is .List(items) { for item in items { whole.push(item.clone()) } } else {
+                let item = cell_from(value)?
+                if nests_over(item, MAX_CELL_DEPTH - 1) { fail wrong_at(c.text, part.at, too_nested_text(), .TooBig) }
+                whole.push(move item)
+            }
+            sums.items.set(j, .List(move whole))
+        }
+        return after
+    }
+    let out = Series {}
+    push_sum(mut d, mut out, c, part, sign, peek_cell(sums[j]), value, f, p, j)?
+    sums.items.set(j, cell_from(peek(Lane { of: out }, 0))?)
+    cell_size(sums[j])
+}
+
+/// Adds item `k` of the list of a row.
+priv fn push_item(mut out: Series, c: Course, o: Onces, f: Frame, l: Listing, j: u64, k: u64) fails { Error } {
+    match l {
+        .Ranges { starts, steps, .. } => push_int(mut out, range_item(starts[j], steps[j], k))
+        .Cells(got) => if peek(lane_of(got, c, o, f), j) is .List(items) { push_peek(mut out, peek_cell(items[k]))? }
+    }
+}
+
+/// A copy of a series with other values at some places.
+priv fn with_new(old: Series, places: [u32], new: Lane) -> Series fails { Error } {
+    let out = Series {}
+    let n: u64 = 0
+    for j in 0..old.len {
+        if n < places.len && places[n].to_u64() == j {
+            push_at(mut out, new.of, spot_in(new, n))?
+            n += 1
+        } else { push_at(mut out, old, j)? }
+    }
+    out
+}
