@@ -4,14 +4,23 @@ namespace capillary
 /// The steps for a whole text, or the error for the first thing in it that they can't say yet.
 priv fn course_from(mut c: Checker) -> Course fails { TextError } {
     let whole = c.tree.whole
-    let p = Planner { course: Course { text: c.tree.text.clone(), params: c.tree.params.clone() }, spots: Vec.filled(c.things.len(), ThingSpot {}), last: Vec.filled(c.things.len(), 0u64), ending: [[] for _ in 0..PHASES * (whole.n + 1)] }
-    find_last_uses(mut p, c)
+    let p = Planner { course: Course { text: c.tree.text.clone(), params: c.tree.params.clone() }, spots: Vec.filled(c.things.len(), ThingSpot {}), last: Vec.filled(c.things.len(), 0u64), ending: [[] for _ in 0..PHASES * (whole.n + 1)], is_bare: c.is_bare }
+    plan_routes(mut p, mut c)?
+    find_last_uses(mut p, mut c)?
     // The last step of each part of a `UNION`, and whether equal rows only come once.
     let ends: Vec<u64> = []
     let is_whole = false
-    add_step(mut p, .Start)
+    // Each part begins with a walk or with a single row.
+    let is_first = true
     for i in 0..whole.n {
         let clause = clause_at(c, i)
+        if is_first && clause.what is .Match { optional: false, .. } {
+            plan_find(mut p, c, PHASES * i)?
+            is_first = false
+            continue
+        }
+        if is_first { add_step(mut p, .Start, false) }
+        is_first = false
         match clause.what {
             .Unwind { list, thing, .. } => plan_unwind(mut p, c, list, thing, PHASES * i)?
             .With(give) => { let _ = plan_give(mut p, c, c.tree.gives[give], false, PHASES * i)? }
@@ -32,7 +41,7 @@ priv fn course_from(mut c: Checker) -> Course fails { TextError } {
             .Union { all } => {
                 is_whole = all
                 start_over(mut p, 0)
-                add_step(mut p, .Start, false)
+                is_first = true
             }
             _ => fail unsupported_clause(c, clause)
         }
@@ -46,23 +55,35 @@ priv fn course_from(mut c: Checker) -> Course fails { TextError } {
     }
     // Every step has its drops now.
     for i in 0..p.course.steps.len() { p.course.steps[i].drops = add_list_of(mut p, p.drops[i].clone()) }
+    note_stops(mut p.course)
+    for find in mut p.course.finds { if p.course.params.is_empty() { find.query.ready = .Some(question_for(p.course.text, find.query, [])?) } }
     move p.course
 }
 
 /// What happens in a clause, one after the other: its columns, what the rows are sorted by, and its filter.
 priv const PHASES: u64 = 4
 
-/// Finds out when each thing is needed for the last time.
-priv fn find_last_uses(mut p: Planner, c: Checker) {
+/// Finds out when each thing is needed for the last time, and what the steps need from the graph.
+priv fn find_last_uses(mut p: Planner, mut c: Checker) fails { TextError } {
+    let is_first = true
+    let finds: u64 = 0
     for i in 0..c.tree.whole.n {
-        match clause_at(c, i).what {
-            .Unwind { list, .. } => note_uses(mut p, c, list, PHASES * i)
+        let clause = clause_at(c, i)
+        if is_first && clause.what is .Match { optional: false, .. } {
+            p.route_at = finds
+            finds += 1
+            p.end = p.routes[p.route_at].stops[p.routes[p.route_at].stops.len() - 1].thing
+            for e in p.routes[p.route_at].rest.clone() { note_uses(mut p, mut c, e, PHASES * i + 2)? }
+        }
+        is_first = clause.what is .Union { .. }
+        match clause.what {
+            .Unwind { list, .. } => note_uses(mut p, mut c, list, PHASES * i)?
             .With(give) | .Return(give) => {
-                let give: view Give = c.tree.gives[give]
+                let give = c.tree.gives[give].clone()
                 for j in 0..give.stars.n { p.last.items.set(kid(c.tree, give.stars, j), PHASES * i) }
-                for j in 0..give.columns.n { note_uses(mut p, c, c.tree.columns[kid(c.tree, give.columns, j)].expr, PHASES * i) }
-                for j in 0..give.order.n { note_uses(mut p, c, c.tree.columns[kid(c.tree, give.order, j)].expr, PHASES * i + 1) }
-                note_uses(mut p, c, give.filter, PHASES * i + 2)
+                for j in 0..give.columns.n { note_uses(mut p, mut c, c.tree.columns[kid(c.tree, give.columns, j)].expr, PHASES * i)? }
+                for j in 0..give.order.n { note_uses(mut p, mut c, c.tree.columns[kid(c.tree, give.order, j)].expr, PHASES * i + 1)? }
+                note_uses(mut p, mut c, give.filter, PHASES * i + 2)?
             }
             _ => {}
         }
@@ -70,10 +91,11 @@ priv fn find_last_uses(mut p: Planner, c: Checker) {
     for thing in 0..p.last.len() { p.ending[p.last[thing]].push(thing) }
 }
 
-priv fn note_uses(mut p: Planner, c: Checker, e: u64, time: u64) {
+priv fn note_uses(mut p: Planner, mut c: Checker, e: u64, time: u64) fails { TextError } {
     let parts: Vec<u64> = [e]
     while !parts.is_empty() {
         let part = parts.pop() ?? break
+        if !p.field_of.is_empty() && note_field(mut p, mut c, part, time)? { continue }
         if thing_in(c.tree, part) is .Some(i) { p.last.items.set(i, time) }
         add_inner(c.tree, part, mut parts)
     }

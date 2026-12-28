@@ -2,29 +2,57 @@
 /// same. Everything else is refused by its name.
 namespace capillary
 
+/// Who should answer a question. Only a test asks for `Steps` and `Bare`, to compare all of them.
+@derive(Copy, Eq, Show)
+priv enum Road {
+    /// A [[Query]] when that says the same, and else steps, with a walk that does as much as it can.
+    Best
+    Steps
+    /// Steps, with a walk that doesn't check anything with a parameter in it. That's for values that a [[Query]] can't have.
+    ParamsApart
+    /// The same, with walks that don't sort and don't put rows into groups.
+    Bare
+}
+
 /// Reads a question. Nothing in it can change a graph.
-priv fn read_question(text: str) -> ReadText fails { TextError } {
+priv fn read_question(text: str, road: Road = .Best) -> ReadText fails { TextError } {
     let c = checked(text, false)?
+    c.is_exact = true
     let whole = c.tree.whole
     for i in 0..whole.n {
         let clause = clause_at(c, i)
         if is_change(clause.what) { fail wrong_at(c.tree.text, clause.at, "${shown_at(c.tree, clause.at)} changes the graph, and this can only read it. `Graph.write` can change it", .OtherCall) }
     }
-    let first = clause_at(c, 0)
-    let .Match { optional: false, paths, filter } = first.what else {
-        let course = course_from(mut c)?
-        return ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, how: .Rows(move course) }
+    if road is .Best && clause_at(c, 0).what is .Match { .. } {
+        let walk: Option<AsQuery> = try { .Some(query_from(mut c)?) } catch {
+            TextError { kind: .Unsupported, .. } => .None
+            other => fail other
+        }
+        if move walk is .Some(found) { return ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, how: .Walk(found) } }
+        c.each = .None
+        for thing in mut c.things { thing.used = false }
     }
-    let route = route_from(mut c, paths, filter)?
+    c.sets_apart = true
+    c.sets_params_apart = road is .ParamsApart | .Bare
+    c.is_bare = road is .Bare
+    let course = course_from(mut c)?
+    ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, road, how: .Rows(move course) }
+}
+
+/// The [[Query]] that says the same as a `MATCH` with a `RETURN`. Fails when there's none.
+priv fn query_from(mut c: Checker) -> AsQuery fails { TextError } {
+    let whole = c.tree.whole
+    let .Match { optional: false, paths, filter } = clause_at(c, 0).what else { fail unsupported_clause(c, clause_at(c, 0)) }
+    // Most texts that need steps say so here.
     let second = clause_at(c, 1)
     let .Return(give) = second.what else { fail unsupported_clause(c, second) }
-    let returned = returned_from(mut c, c.tree.gives[give], route.stops[route.stops.len() - 1].thing)?
     if whole.n > 2 { fail unsupported_clause(c, clause_at(c, 2)) }
+    let route = route_from(mut c, paths, filter)?
+    let returned = returned_from(mut c, c.tree.gives[give], route.stops[route.stops.len() - 1].thing)?
     refuse_big(c)?
-    let names = std.mem.take(mut returned.names)
-    let walk = AsQuery { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, returned, ready: .None }
+    let walk = AsQuery { slots: c.tree.params.clone(), things: c.things.clone(), route, returned, ready: .None }
     if walk.slots.is_empty() { walk.ready = .Some(question_for(c.tree.text, walk, [])?) }
-    ReadText { text: std.mem.take(mut c.tree.text), names, explains: c.tree.explains, dot_id: c.dot_id, how: .Walk(move walk) }
+    walk
 }
 
 priv fn clause_at(c: Checker, i: u64) -> Clause { c.tree.clauses[kid(c.tree, c.tree.whole, i)] }
@@ -64,6 +92,7 @@ priv fn read_change(text: str) -> WriteText fails { TextError } {
 /// The question with these values for its parameters.
 priv fn question_for(text: str, r: AsQuery, params: [Param]) -> Query fails { TextError } {
     let given = given_for(text, r.slots, params)?
+    given.is_exact = r.is_exact
     let q = Query { start: .Everything, steps: steps_for(mut given, r.route, r.things)?, columns: r.returned.columns.clone(), distinct: r.returned.distinct, order: r.returned.order.clone() }
     if r.returned.skip is .Some(t) { q.skip = count_for(mut given, t, "SKIP")? }
     if r.returned.limit is .Some(t) { q.limit = .Some(count_for(mut given, t, "LIMIT")?) }

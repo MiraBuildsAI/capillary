@@ -66,6 +66,7 @@ pub struct ReadText {
     priv explains: bool
     /// The first place that asks for `id` as if it were a property.
     priv dot_id: Option<u64>
+    priv road: Road = .Best
     priv how: ReadText.How
 }
 
@@ -83,6 +84,8 @@ priv struct AsQuery {
     priv things: Vec<Thing>
     priv route: Route
     priv returned: Returned
+    /// See [[Checker]].
+    priv is_exact: bool = true
     /// The finished question, when there are no parameters.
     priv ready: Option<Query>
 }
@@ -106,17 +109,7 @@ pub fn ReadText.to_query(r: ReadText, mut g: Graph, params: Vec<Param> = []) -> 
 /// Asks the question.
 pub fn ReadText.run(r: ReadText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
     check_dot_id(mut g, r.text, r.dot_id)?
-    let rows = match r.how {
-        .Walk(walk) => {
-            if r.explains { return plan_table(g.explain(question_for(r.text, walk, params)?, options)?) }
-            if walk.ready is .Some(q) { table_rows(mut g, q, options)? } else { table_rows(mut g, question_for(r.text, walk, params)?, options)? }
-        }
-        .Rows(course) => {
-            if r.explains { return plan_table(course_lines(course)) }
-            course_rows(mut g, course, params, options)?
-        }
-    }
-    Table { columns: r.columns(), rows }
+    answer_patiently(r, mut g, params, options)?
 }
 
 /// Like [[ReadText.run]], but fails with `OutOfTime` when it takes longer than this.
@@ -127,18 +120,39 @@ pub fn ReadText.run_within(r: ReadText, mut g: Graph, time: std.time.Duration, p
 /// The time began at `start`, so it includes everything that comes before the question can be asked.
 priv fn run_until(r: ReadText, mut g: Graph, start: u64, time: std.time.Duration, params: Vec<Param>, options: Options) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
     check_dot_id(mut g, r.text, r.dot_id)?
+    answer_until(r, mut g, start, time, params, options)?
+}
+
+priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options) -> Table needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
+    let asked = try { questions_for(r, params)? } catch {
+        // A walk can't look for such a value, but the steps can.
+        TextError { kind: .Unsupported, .. } if !(r.road is .ParamsApart | .Bare) => return answer_text(read_question(r.text, .ParamsApart)?, mut g, params, options)?
+        e => fail e
+    }
+    if r.explains { return plan_table(match r.how {
+        .Walk(_) => explained(mut g, asked[0], options)?
+        .Rows(course) => course_lines(mut g, course, asked, options)?
+    }) }
     let rows = match r.how {
-        .Walk(walk) => {
-            if r.explains { return plan_table(explain_until(mut g, question_for(r.text, walk, params)?, start, time, options)?) }
-            if walk.ready is .Some(q) { table_rows_until(mut g, q, start, time, options)? } else { table_rows_until(mut g, question_for(r.text, walk, params)?, start, time, options)? }
-        }
-        .Rows(course) => {
-            if r.explains { return plan_table(course_lines(course)) }
-            course_rows_until(mut g, course, params, start, time, options)?
-        }
+        .Walk(_) => answer_cells(mut g, asked[0], options)?
+        .Rows(course) => run_course(mut g, course, params, asked, moment_now(), options)?
     }
     Table { columns: r.columns(), rows }
 }
+
+/// The question for each walk of a text, with these values in it.
+priv fn questions_for(r: ReadText, params: [Param]) -> Vec<Query> fails { TextError } {
+    match r.how {
+        .Walk(walk) => [question_of(r.text, walk, params)?]
+        .Rows(course) => {
+            let out: Vec<Query> = []
+            for find in course.finds { out.push(question_of(r.text, find.query, params)?) }
+            out
+        }
+    }
+}
+
+priv fn question_of(text: str, walk: AsQuery, params: [Param]) -> Query fails { TextError } { if walk.ready is .Some(q) { q.clone() } else { question_for(text, walk, params)? } }
 
 priv fn plan_table(lines: [str]) -> Table { Table { columns: ["plan"], rows: [[.Text(line.clone())] for line in lines] } }
 

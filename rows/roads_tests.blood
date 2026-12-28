@@ -1,0 +1,127 @@
+/// Asks random texts that a [[Query]] can say in several ways: with today's walk alone, and with steps that go on with what a walk
+/// finds. All of them have to give the same.
+namespace capillary
+
+/// The places of the columns that say how the rows are sorted, or `.None` when some of that isn't shown.
+priv fn shown_order(q: Query) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for by in q.order { out.push(q.columns.find_index({ column => column == by.by })?) }
+    .Some(move out)
+}
+
+/// Whether a question compares lists with `<` and so on, not counting the links of a walk. In a [[Query]], that means something else than in a
+/// text when there are items of different types.
+priv fn orders_lists(q: Query) -> bool {
+    q.steps.any({ step => match step {
+        .Keep(f) => orders_list_in(f)
+        .Follow(f) => f.hops is .None && orders_list_in(f.keep)
+        .Name(_) => false
+    } })
+}
+
+priv fn orders_list_in(f: Filter) -> bool {
+    match f {
+        .Less(_, value) | .AtMost(_, value) | .More(_, value) | .AtLeast(_, value) => value is .List(_)
+        .All(fs) | .Any(fs) => fs.any({ inner => orders_list_in(inner) })
+        .Not(inner) => orders_list_in(inner)
+        _ => false
+    }
+}
+
+/// Whether two rows are the same. When 1 and 1.0 are in one group, it's open which of them is shown.
+priv fn are_alike(a: [Cell], b: [Cell]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let is_same = match (a[i], b[i]) {
+            (.List(x), .List(y)) => are_alike(x, y)
+            (.Int(x), .Float(y)) => x.to_f64() == y
+            (.Float(x), .Int(y)) => x == y.to_f64()
+            _ => a[i] == b[i]
+        }
+        if !is_same { return false }
+    }
+    true
+}
+
+/// Whether both have the same rows. When all that they're sorted by is shown, that has to come in the same order.
+priv fn agree(q: Query, a: [Vec<Cell>], b: [Vec<Cell>]) -> bool {
+    if a.len != b.len { return false }
+    let used = [false for _ in 0..b.len]
+    for row in a {
+        let at: u64 = 0
+        while at < b.len && (used[at] || !are_alike(row, b[at])) { at += 1 }
+        if at == b.len { return false }
+        used[at] = true
+    }
+    if shown_order(q) is .Some(places) { for i in 0..a.len { for at in places { if !are_alike([a[i][at].clone()], [b[i][at].clone()]) { return false } } } }
+    true
+}
+
+/// What is wrong with the answer of one of the roads, if anything. `want` is the right one.
+priv fn check_road(mut g: Graph, q: Query, want: Table, text: str, tail: str, page: (u64, u64), params: Vec<Param>, road: Road) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    let got = read_question(text, road)?.run(mut g, params)?
+    if !agree(q, got.rows, want.rows) || got.columns != want.columns { return .Some("$road: ${std.text.show(got.rows)}") }
+    let cut = read_question("$text$tail", road)?.run(mut g, params)?.rows
+    let end = std.num.min(page.0 + page.1, want.rows.len())
+    let start = std.num.min(page.0, end)
+    if cut.len() != end - start { return .Some("$road$tail: ${std.text.show(cut)}") }
+    // Rows that tie can come in any order, so only what they are sorted by has to be the same.
+    if shown_order(q) is .Some(places) { for i in 0..cut.len() { for at in places { if !are_alike([cut[i][at].clone()], [want.rows[start + i][at].clone()]) { return .Some("$road$tail in order: ${std.text.show(cut)}") } } } }
+    for row in cut { if !want.rows.any({ other => are_alike(row, other) }) { return .Some("$road$tail from somewhere: ${std.text.show(cut)}") } }
+    .None
+}
+
+/// How many texts a [[Query]] could say.
+@derive(Copy)
+priv struct Taken { priv walks: u64 = 0, priv others: u64 = 0, priv rows: u64 = 0 }
+
+priv fn random_roads(mut t: std.Tape, mut taken: Taken) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let p = draw_palette(mut t)
+    let g = open_sized("/g", if t.pick(4) > 0 { tiny_sizes(mut t) } else { Sizes {} })?
+    defer g.close_quiet()
+    let o = Oracle { m: Model { nodes: Map.new(), links: [] }, steps: p.steps.clone() }
+    if !edit(mut t, p, mut g, mut o.m)? { return .Some("edit") }
+    for _ in 0..12 {
+        let q = draw_query(mut t, p)
+        if q.distinct { q.order = [by.clone() for by in q.order if q.columns.contains(by.by)] }
+        // The order can only be checked when it's shown.
+        if t.pick(4) > 0 { for by in q.order { if !q.distinct && !q.columns.contains(by.by) { q.columns.push(by.by.clone()) } } }
+        let pen = Pen {}
+        let text = question_text(mut t, mut pen, q)
+        let page = (t.pick(5), t.pick(5))
+        let tail = " SKIP ${term_text(mut t, mut pen, .Int(page.0.to_i64()))} LIMIT ${term_text(mut t, mut pen, .Int(page.1.to_i64()))}"
+        if read_question(text)?.how is .Walk(_) { taken.walks += 1 } else { taken.others += 1 }
+        let is_other = orders_lists(q)
+        let want = read_question(text, if is_other { .Bare } else { .Best })?.run(mut g, pen.params)?
+        if !is_other && !is_answer(o, q, plain_rows(want)) { return .Some("$text\n${std.text.show(want.rows)}") }
+        for road in [Road.Best, .Steps, .ParamsApart, .Bare] {
+            if check_road(mut g, q, want, text, tail, page, pen.params, road)? is .Some(wrong) { return .Some("$text$tail\n${std.text.show(pen.params)}\n$wrong\n${std.text.show(o.m)}") }
+        }
+        taken.rows += want.rows.len()
+    }
+    .None
+}
+
+test "every road gives the same" {
+    let taken = Taken {}
+    let proof = verify.check(name: "random_roads", seed: 20261228, trials: 200, shrink_replays: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let wrong = random_roads(mut t, mut taken)?
+                if wrong is .Some(text) { dbg(text.clone()) }
+                wrong is .None
+            } catch {
+                TextError { kind, why, line, column, shown } => {
+                    dbg(TextError { kind, why, line, column, shown }.to_str())
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    let _ = dbg("${taken.walks} by a walk, ${taken.others} not, ${taken.rows} rows")
+}

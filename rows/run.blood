@@ -59,15 +59,24 @@ priv enum StepWork {
     Lists(Listing)
 }
 
-priv struct Runner { priv desk: Desk, priv onces: Onces, priv stations: Vec<Station>, priv table: Vec<Vec<Cell>> = [], priv waiting: u64 = 0 }
+priv struct Runner {
+    priv desk: Desk
+    priv onces: Onces
+    priv stations: Vec<Station>
+    priv table: Vec<Vec<Cell>> = []
+    /// How many bytes are in front of all steps.
+    priv waiting: u64 = 0
+    /// The step whose turn it is.
+    priv at: u64
+}
 
 /// The least room for a batch, also when hardly any memory is left. It's small enough to be of no matter.
 priv const LEAST_ROOM: u64 = 16_384
 /// How many bytes can wait in front of all steps together. When there's much already, batches get smaller.
 priv const MOST_IN_SHEETS: u64 = 67_108_864
 
-/// Runs a course and gives back its table.
-priv fn run_course(mut g: Graph, c: Course, params: [Param], moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { Patience } fails { Error, TextError } {
+/// Runs a course and gives back its table. `asked` has the question for each of its walks.
+priv fn run_course(mut g: Graph, c: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
     let work = work_for(g, options)
     let dice = dice_for(mut g)
     let size = std.num.max(work.sizes.batch, 1)
@@ -75,12 +84,24 @@ priv fn run_course(mut g: Graph, c: Course, params: [Param], moment: DateTime, o
         desk: Desk { work: move work, counts: options.max_visits != std.u64.MAX, most: 0, moment, dice, salt: salt_from(g.key) }
         onces: Onces { params: params_for(c, params)?, at: Vec.filled(c.formulas.len(), 0u64) }
         stations: [Station { size } for _ in c.steps]
+        at: c.steps.len() - 1
     }
     open_stations(mut r, c)?
+    let wants = drive(mut r, c)?
+    if wants is .None { return move r.table }
+    let flow = Flow { runner: move r, course: c.clone(), wants }
+    while flow.wants is .Some(step) { flow = walk_for(mut g, move flow, step, asked)? }
+    move flow.runner.table
+}
+
+/// Lets the steps work until one of them needs rows that a walk has to find, and returns which step that walk is. When everything is
+/// done, it's `.None`.
+priv fn drive(mut r: Runner, c: Course) -> Option<u64> needs { Patience } fails { Error, TextError } {
     let last = c.steps.len() - 1
-    let at = last
     loop {
         Patience.check()?
+        let at = r.at
+        if c.steps[at].what is .Find(_) && !r.stations[at].is_over { return .Some(at) }
         let next = try { next_sheet(mut r, c, at)? } catch {
             // One row alone needs more than there is.
             TooWide {} => fail Error.TooManyBytes { max: r.desk.work.max_bytes }
@@ -92,25 +113,28 @@ priv fn run_course(mut g: Graph, c: Course, params: [Param], moment: DateTime, o
             let from: u64 = before.n
             for i in 0..before.n { if from == before.n && !r.stations[c.kids[before.from + i]].is_over { from = i } }
             if from < before.n {
-                at = c.kids[before.from + from]
+                r.at = c.kids[before.from + from]
                 continue
             }
             if c.steps[at].what is .Group { .. } | .Sort(_) { next = next_gathered(mut r.desk, mut r.stations[at], c, c.steps[at], r.waiting)? }
         }
         if move next is .Some(sheet) {
-            if at == last { fill_table(mut r, c, sheet)? } else {
-                r.waiting += sheet_bytes(sheet)
-                at = c.steps[at].next
-                r.stations[at].sheet = move sheet
-                r.stations[at].done = 0
-            }
+            pass_on(mut r, c, at, move sheet)?
             continue
         }
         r.stations[at].is_over = true
-        if at == last { break }
-        at = c.steps[at].next
+        if at == last { return .None }
+        r.at = c.steps[at].next
     }
-    move r.table
+}
+
+/// Puts the rows of a step in front of the next one, or into the table after the last one.
+priv fn pass_on(mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { Patience } fails { Error } {
+    if at == c.steps.len() - 1 { return fill_table(mut r, c, sheet)? }
+    r.waiting += sheet_bytes(sheet)
+    r.at = c.steps[at].next
+    r.stations[r.at].sheet = move sheet
+    r.stations[r.at].done = 0
 }
 
 /// Gets every step ready.
@@ -343,7 +367,7 @@ priv fn step_work(mut d: Desk, mut o: Onces, c: Course, what: RowWork, f: Frame)
         }
         .Unwind(list) => .Lists(listing_of(mut d, mut o, c, list, f, p, true)?)
         // These work out nothing.
-        .Group { .. } | .Distinct(_) | .Sort(_) | .Cut { .. } | .Pick(_) | .Join => .Kept([])
+        .Find(_) | .Group { .. } | .Distinct(_) | .Sort(_) | .Cut { .. } | .Pick(_) | .Join => .Kept([])
     }
 }
 

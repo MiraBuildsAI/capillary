@@ -5,6 +5,8 @@ namespace capillary
 priv struct Route {
     priv stops: Vec<Stop> = []
     priv moves: Vec<Move> = []
+    /// Conditions that only the steps after the walk can work out, as expressions. See [[Checker]].
+    priv rest: Vec<u64> = []
 }
 
 priv struct Stop { priv at: u64, priv thing: u64, priv tests: Vec<Cond> }
@@ -25,23 +27,73 @@ priv fn route_from(mut c: Checker, paths: Kids, filter: u64) -> Route fails { Te
     let route = Route {}
     for j in 0..path.parts.n {
         let part = kid(c.tree, path.parts, j)
-        if j % 2 == 0 { route.stops.push(stop_from(mut c, c.tree.nodes[part])?) } else { route.moves.push(move_from(mut c, c.tree.links[part])?) }
+        if j % 2 == 0 { route.stops.push(stop_from(mut c, c.tree.nodes[part], mut route.rest)?) } else { route.moves.push(move_from(mut c, c.tree.links[part], mut route.rest)?) }
     }
     if paths.n > 1 { fail unsupported_at(c, c.tree.tokens[c.tree.paths[kid(c.tree, paths, 1)].first - 1].from, "several patterns with a comma aren't supported. Draw one line, like (a)-[:knows]->(b)<-[:knows]-(c)") }
-    if !is_missing(c.tree, filter) { hang(c, mut route, cond_from(mut c, filter)?, false)? }
+    if is_missing(c.tree, filter) { return route }
+    if c.sets_apart { split_filter(mut c, mut route, filter)? } else { hang(c, mut route, cond_from(mut c, filter)?, false)? }
     route
+}
+
+/// Gives the walk those of the conditions that it can check. The others are for the steps after it.
+priv fn split_filter(mut c: Checker, mut route: Route, filter: u64) fails { TextError } {
+    let parts: Vec<u64> = [filter]
+    while !parts.is_empty() {
+        let e = parts.pop() ?? break
+        if form_of(c.tree, e) is .And(all) {
+            for i in 0..all.n { parts.push(kid(c.tree, all, all.n - 1 - i)) }
+            continue
+        }
+        let walk_only = needs_walk(c, e)
+        if c.sets_params_apart && has_param(c.tree, e) && !walk_only {
+            route.rest.push(e)
+            continue
+        }
+        // When nobody else can work it out, a list is compared as a [[Query]] does it.
+        c.is_exact = !walk_only
+        // When only a part of it can be hung, that does no harm, because all of it is checked again.
+        try { hang(c, mut route, cond_from(mut c, e)?, false)? } catch {
+            // The error of the walk says more when the steps can't work it out either.
+            TextError { kind: .Unsupported, .. } if !walk_only => {
+                c.each = .None
+                route.rest.push(e)
+            }
+            other => fail other
+        }
+    }
+}
+
+/// Whether a condition is about the links of a walk or has a pattern in it, so that no step can work it out.
+priv fn needs_walk(c: Checker, e: u64) -> bool {
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if form_of(c.tree, part) is .Path(_) || thing_in(c.tree, part) is .Some(i) && c.things[i].sort is .Walk { return true }
+        add_inner(c.tree, part, mut parts)
+    }
+    false
+}
+
+priv fn has_param(t: Tree, e: u64) -> bool {
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if form_of(t, part) is .Param(_) { return true }
+        add_inner(t, part, mut parts)
+    }
+    false
 }
 
 /// Fails for a pattern with a name, or with a function around it.
 priv fn refuse_special(c: Checker, path: PathPart) fails { TextError } {
     if path.name is .Some(_) { fail unsupported_at(c, path.at, "naming a whole pattern isn't supported, but each node and link in it can have a name") }
-    if !(path.how is .Every) { fail unsupported_at(c, path.at, unsupported_function(if path.how is .Shortest { "shortestPath" } else { "allShortestPaths" })) }
+    if !(path.how is .Every) { fail unsupported_at(c, path.at, unsupported_function(if path.how is .Shortest { "shortestPath" } else { "allShortestPaths" }, false)) }
 }
 
-priv fn stop_from(mut c: Checker, node: NodePart) -> Stop fails { TextError } {
+priv fn stop_from(mut c: Checker, node: NodePart, mut rest: Vec<u64>) -> Stop fails { TextError } {
     if !node.is_new { fail unsupported_at(c, node.name_at, "${quoted(c.things[node.thing].name)} is already in this pattern, and a question can't come back to the same node") }
     let tests: Vec<Cond> = [labelled(node.at, node.thing, token_name(c.tree, kid(c.tree, node.labels, i))) for i in 0..node.labels.n]
-    for prop in props_from(mut c, node.props)? {
+    for prop in props_apart(mut c, node.thing, node.props, mut rest)? {
         let is_id = prop.name == "id"
         if is_id { note_dot_id(mut c, prop.at) }
         tests.push(equals(prop, Spot { thing: node.thing, name: if is_id { .None } else { .Some(prop.name.clone()) } }))
@@ -49,9 +101,9 @@ priv fn stop_from(mut c: Checker, node: NodePart) -> Stop fails { TextError } {
     Stop { at: node.at, thing: node.thing, tests }
 }
 
-priv fn move_from(mut c: Checker, link: LinkPart) -> Move fails { TextError } {
+priv fn move_from(mut c: Checker, link: LinkPart, mut rest: Vec<u64>) -> Move fails { TextError } {
     let hops: Option<u64> = if link.hops is .Some(hops) { .Some(most_hops(c, hops)?) } else { .None }
-    let tests: Vec<Cond> = [equals(prop, Spot { thing: link.thing, name: .Some(prop.name.clone()) }) for prop in props_from(mut c, link.props)?]
+    let tests: Vec<Cond> = [equals(prop, Spot { thing: link.thing, name: .Some(prop.name.clone()) }) for prop in props_apart(mut c, link.thing, link.props, mut rest)?]
     Move { at: link.at, thing: link.thing, kinds: kid_names(c.tree, link.kinds), way: link.way, hops, tests }
 }
 
@@ -63,6 +115,37 @@ priv fn most_hops(c: Checker, hops: Hops) -> u64 fails { TextError } {
     if hops.least is .Some(0) { fail unsupported_at(c, hops.at, "a walk can't include the node where it starts, so begin with 1, like *1..$most") }
     if hops.least is .Some(least) && least > 1 { fail unsupported_at(c, hops.at, "a walk can't leave out what is near, so begin with 1, like *1..$most, or write each link") }
     most
+}
+
+/// The properties of a node or a link in a pattern. Those that a [[Query]] can't ask for become conditions in `rest`, when somebody can
+/// work those out.
+priv fn props_apart(mut c: Checker, thing: u64, props: u64, mut rest: Vec<u64>) -> Vec<PropPart> fails { TextError } {
+    let .Map(entries) = form_of(c.tree, props) else { return props_from(mut c, props)? }
+    if !c.sets_apart || c.things[thing].sort is .Walk { return props_from(mut c, props)? }
+    let out: Vec<PropPart> = []
+    for i in 0..entries.n {
+        let entry = c.tree.entries[kid(c.tree, entries, i)]
+        let value: Option<Term> = if c.sets_params_apart && has_param(c.tree, entry.value) { .None } else { try { .Some(term_from(c, entry.value)?) } catch {
+            TextError { kind: .Unsupported, .. } => .None
+            other => fail other
+        } }
+        if move value is .Some(term) { out.push(PropPart { at: entry.at, name: token_name(c.tree, entry.name), value: term }) } else { rest.push(prop_is(mut c.tree, thing, entry)) }
+    }
+    out
+}
+
+/// The expression that a property has the value next to its name.
+priv fn prop_is(mut t: Tree, thing: u64, entry: MapEntry) -> u64 {
+    let n = t.exprs.len()
+    t.exprs.push(Expr { form: .Thing(thing), at: entry.at, depth: 1 })
+    t.exprs.push(Expr { form: .Prop { of: n, name: entry.name }, at: entry.at, depth: 2 })
+    let from = t.kids.len()
+    t.kids.push(t.chained.len())
+    t.kids.push(t.chained.len() + 1)
+    t.chained.push(Chained { sign: .End, at: entry.at, expr: n + 1 })
+    t.chained.push(Chained { sign: .Mark('='), at: entry.at, expr: entry.value })
+    t.exprs.push(Expr { form: .Compare(Kids { from, n: 2 }), at: entry.at, depth: std.num.max(2, t.exprs[entry.value].depth) + 1 })
+    n + 2
 }
 
 /// The properties between curly brackets, if there are any.

@@ -1,6 +1,6 @@
 # Questions and changes as text
 
-capillary understands a part of Cypher, the language of Neo4j. What a `Query` or a list of `Change` can say becomes one, the same as you can write in Blood, so both give the same answers at the same speed. Whatever else a text [calculates](#calculating) goes through steps that work on many rows at once.
+capillary understands a part of Cypher, the language of Neo4j. What a `Query` or a list of `Change` can say becomes one, the same as you can write in Blood, so both give the same answers at the same speed. Whatever else a text wants, like [calculating](#calculating) or [several steps](#steps), is done by steps that work on many rows at once. They go on with what that `Query` finds.
 
 ```blood
 let old = g.read("MATCH (p:Person) WHERE p.age > $$min RETURN p.name, p.age ORDER BY p.age", [.new("min", .Int(30))])?
@@ -209,15 +209,18 @@ MATCH ({id: 'sara'})-[r:knows*1..3]->(p) WHERE all(link IN r WHERE link.since > 
 | Ali |
 | Omar |
 
-Conditions about different nodes and links can be joined with `AND`, but not with `OR`:
+Conditions can be about different nodes and links, and compare them with each other:
 
 ```cypher
-MATCH (a)-[r:knows]->(b) WHERE a.age > 40 AND r.since > 2015 AND b.age < 40 RETURN a.name, b.name
+MATCH (a)-[r:knows]->(b) WHERE a.age > b.age AND (r.since > 2015 OR b.city = a.city) RETURN a.name, b.name, a.age - b.age AS years
 ```
 
-| a.name | b.name |
-|---|---|
-| Sara | Ali |
+| a.name | b.name | years |
+|---|---|---|
+| Sara | Ali | 6 |
+| Sara | Mina | 12 |
+
+A condition that compares one property with a value can use an index, and leaves things out on the way. So when a question is slow, look for one of those. A condition with a pattern in it or about every link of a walk can only be joined to others with `AND`, or with `OR` when all of them are about the same node.
 
 ## Values
 
@@ -314,7 +317,18 @@ Without `ORDER BY`, it's open which rows `LIMIT` gives. They don't have to be th
 
 ## Calculating
 
-Without a `MATCH`, `RETURN` can work out anything. `+`, `-`, `*`, `/`, `%` and `^` calculate, and `+` also joins texts and lists.
+`RETURN` and `WHERE` can work out anything, with a `MATCH` or without one:
+
+```cypher
+MATCH (p:Person) WHERE size(p.speaks) > 0 RETURN toUpper(p.name) AS name, 'speaks ' + p.speaks[0] AS first, p.age % 10 AS digit
+```
+
+| name | first | digit |
+|---|---|---|
+| SARA | speaks en | 1 |
+| ALI | speaks en | 5 |
+
+`+`, `-`, `*`, `/`, `%` and `^` calculate, and `+` also joins texts and lists.
 
 ```cypher
 RETURN 7 / 2 AS whole, 7 / 2.0 AS decimal, 2 ^ 10 AS power, 'a' + 1 AS text, [1, 2] + 3 AS list
@@ -381,8 +395,6 @@ RETURN [x IN range(1, 5) WHERE x % 2 = 1 | x * x] AS squares, any(x IN [1, 2] WH
 
 `date()`, `datetime()` and `timestamp()` without a value give the moment when the text began, the same in all of its rows. `d.year` is a part of a day or a moment. There's `year`, `quarter`, `month`, `week`, `weekYear`, `day`, `dayOfWeek`, `dayOfQuarter` and `ordinalDay`, and a moment also has `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epochSeconds` and `epochMillis`.
 
-Nothing of this works together with a `MATCH` yet, and neither do the [steps](#steps) below.
-
 ## Steps
 
 A text can have several steps, and each one goes on with the rows of the one before. `WITH` says what the next step can see. After it, `WHERE` keeps some of the rows, and `ORDER BY`, `SKIP` and `LIMIT` work like after `RETURN`:
@@ -396,6 +408,17 @@ UNWIND range(1, 10) AS x WITH x, x * x AS square WHERE square > 20 RETURN x, squ
 | 10 | 100 |
 | 9 | 81 |
 | 8 | 64 |
+
+The first step can be a `MATCH`:
+
+```cypher
+MATCH (p:Person) WITH p.city AS city, count(*) AS people, avg(p.age) AS age WHERE age > 30 RETURN city, people ORDER BY city
+```
+
+| city | people |
+|---|---|
+| Leeds | 2 |
+| York | 1 |
 
 Everything in `WITH` needs a name, with `AS` or because it is one already. `WITH *` keeps all names. `WHERE` comes last, so it only sees the rows that `LIMIT` leaves.
 
@@ -605,6 +628,22 @@ A question starts at the end that looks like less work, which isn't always the e
 
 A question that sorts by a property and has a `LIMIT` can go through the index of that property in order. Then the first line says so, like `Goes through the index of "age" in order, until there are enough answers.`
 
+A text with [several steps](#steps) has a line for each of them. The first ones say how the graph is looked at, and the others work on what comes from there:
+
+```cypher
+EXPLAIN MATCH (p:Person) WHERE p.age > 20 WITH p.city AS city, collect(p.name) AS names WHERE size(names) > 1 RETURN city, names ORDER BY city
+```
+
+```text
+Finds 3 nodes with the index of "age".
+Checks the label "Person".
+Gives a row for each way to get there.
+Makes one row out of all that have the same value.
+Keeps the rows for which the condition is true.
+Sorts the rows.
+Gives a row for each of these.
+```
+
 When a question has several conditions, a second index can say which of the nodes aren't answers before anything reads them. That's a line like `Leaves out those that the index of "city" doesn't have.` A program can also ask for an index over two properties, with `Graph.set_indexes`. Then one line names both, like `Finds 14 nodes with the index of "city" and "age".`
 
 ## Asking again
@@ -699,14 +738,15 @@ put (sam:Person {name: Sam})
 - `id(n)` is a text, and not a number.
 - `MATCH` takes one line of nodes and links, and a name can be in it only once.
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
-- In a condition after `MATCH`, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
+- In a condition with a pattern in it, or about every link of a walk, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
+- `x IN p.tags` is `null` when `tags` isn't a list. Neo4j takes it as a list with one item.
 - An error is better here than a wrong answer: `toInteger(1e300)` fails, where Neo4j gives the largest whole number. So does `sum` when whole numbers don't fit in 64 bits, where Neo4j goes on with a decimal number.
 - `toString` of a list or a map fails.
 - `DISTINCT` and groups see one value in all that is no number, like `0.0 / 0`. Neo4j sees a new one in each row.
 - `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.
 - A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, `OPTIONAL MATCH`, [calculating](#calculating) and [steps](#steps) together with `MATCH`, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, comparing two properties with each other, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
+Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, a `MATCH` after another step, `OPTIONAL MATCH`, [calculating](#calculating) and [steps](#steps) in a text that changes the graph, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
 
 ## Limits
 

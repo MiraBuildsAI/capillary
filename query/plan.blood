@@ -53,9 +53,10 @@ priv struct Stage {
 /// Links to follow to the next stage. `.None` stands for any kind.
 priv struct Hop { priv kinds: Vec<Option<KindRef>>, priv way: Way, priv keep: Option<Test>, priv named: bool, priv hops: Option<u64> }
 
-/// What comes out: the ids of nodes, one row for each way, or one row for each group.
+/// What comes out: the ids of nodes, one row for each way, or one row for each group. The rows of a `Flow` are never kept: each of them
+/// goes on to the steps of a [[Course]].
 @derive(Copy, Eq)
-priv enum Shape { Ids, Rows, Groups }
+priv enum Shape { Ids, Rows, Groups, Flow }
 
 priv struct Output {
     priv shape: Shape
@@ -147,7 +148,7 @@ priv fn plan_for(g: Graph, q: Query, shape: Shape) -> Plan fails { Error } {
     let sums = output.parts.any({ p => p.tally is .Some(_) })
     let counts = match output.shape {
         .Ids => false
-        .Rows => true
+        .Rows | .Flow => true
         .Groups => output.parts.any({ p => !p.distinct && p.tally is .Some(.Count | .Sum | .Average) })
     }
     let early = q.limit is .Some(_) && output.order.is_empty() && !sums && q.after is .None
@@ -223,7 +224,7 @@ priv fn output_for(q: Query, called: [Name], wanted: Shape, marks: u64) -> Outpu
         if q.order.any({ o => !o.by.of.is_empty() || o.by.tally is .Some(_) }) { fail .BadQuery { why: "`ask` can only sort by the node that is the answer, so use `rows`" } }
     } else {
         for c in q.columns { parts.push(part_for(c, called)?) }
-        if parts.is_empty() { parts.push(part_for(Column.id(), called)?) }
+        if parts.is_empty() && !(shape is .Flow) { parts.push(part_for(Column.id(), called)?) }
         if q.distinct || parts.any({ p => p.tally is .Some(_) }) || q.order.any({ o => o.by.tally is .Some(_) }) { shape = .Groups }
     }
     let shown = parts.len()
@@ -277,7 +278,7 @@ priv fn note_parts(mut plan: Plan, s: Sizes) {
         }
     }
     if plan.output.shape is .Ids { needs[plan.output.ties[0]].id = true }
-    if !plan.early && !(plan.output.shape is .Groups) { for source in plan.output.ties { needs[source].id = true } }
+    if !plan.early && !(plan.output.shape is .Groups | .Flow) { for source in plan.output.ties { needs[source].id = true } }
     for stage in mut plan.stages { stage.parts = needed_by(stage.tests) }
     let last = plan.stages.len() - 1
     if plan.shortcut is .None { add_parts(mut plan.stages[last].parts, needs[0]) }

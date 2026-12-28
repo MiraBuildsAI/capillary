@@ -5,6 +5,7 @@ namespace capillary
 priv fn plan_give(mut p: Planner, c: Checker, give: Give, is_return: bool, time: u64) -> Vec<u64> fails { TextError } {
     let columns: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.columns, j)] for j in 0..give.columns.n]
     let stars: Vec<u64> = [kid(c.tree, give.stars, j) for j in 0..give.stars.n]
+    let is_sorted = sorts_on_way(mut p, c, give, columns)?
     // Where each column is: what `*` stands for first.
     let places: Vec<u64> = []
     if columns.any({ column => column.has_sum }) { places = plan_groups(mut p, c, give, stars, columns, time)? } else {
@@ -19,7 +20,7 @@ priv fn plan_give(mut p: Planner, c: Checker, give: Give, is_return: bool, time:
         let all: Vec<u64> = [p.spots[thing].at for thing in own]
         all.sort()
         all.dedup()
-        add_step(mut p, .Distinct(add_list_of(mut p, all)))
+        if !is_once_on_way(mut p, all) { add_step(mut p, .Distinct(add_list_of(mut p, all))) }
     }
     if !is_return || give.order.n > 0 {
         for j in 0..columns.len() {
@@ -29,8 +30,8 @@ priv fn plan_give(mut p: Planner, c: Checker, give: Give, is_return: bool, time:
             hold_thing(mut p, columns[j].thing, place, time)
         }
     }
-    if give.order.n > 0 { plan_order(mut p, c, give, time)? }
-    if !is_missing(c.tree, give.skip) || !is_missing(c.tree, give.limit) {
+    if is_sorted { drop_old(mut p, time + 1) } else if give.order.n > 0 { plan_order(mut p, c, give, time)? }
+    if !is_sorted && (!is_missing(c.tree, give.skip) || !is_missing(c.tree, give.limit)) {
         add_step(mut p, .Cut { skip: formula_from(mut p, c, give.skip)?, limit: formula_from(mut p, c, give.limit)? })
     }
     if !is_missing(c.tree, give.filter) {
@@ -46,7 +47,7 @@ priv fn plan_give(mut p: Planner, c: Checker, give: Give, is_return: bool, time:
 /// Where something that `*` stands for is now.
 priv fn star_place(p: Planner, c: Checker, thing: u64, give: Give) -> u64 fails { TextError } {
     let spot = p.spots[thing]
-    if spot.at == NO_FORMULA { fail unsupported_at(c, give.star ?? 0, "* stands for ${quoted(c.things[thing].name)} here, and that can't be used yet") }
+    if spot.at == NO_FORMULA { fail unsupported_at(c, give.star ?? 0, "* stands for ${quoted(c.things[thing].name)} here, and a whole ${if c.things[thing].sort is .Node { "node" } else { "link" }} can't be a column yet") }
     spot.at
 }
 
@@ -74,32 +75,11 @@ priv fn plan_groups(mut p: Planner, c: Checker, give: Give, stars: [u64], column
     for j in 0..give.order.n { find_sums(c, c.tree.columns[kid(c.tree, give.order, j)].expr, mut calls) }
     let asked: Vec<u64> = [column.expr for column in columns if !column.has_sum]
     let of: Vec<u64> = []
-    for call in calls { if form_of(c.tree, call) is .Call { args, .. } { for i in 0..args.n { of.push(kid(c.tree, args, i)) } } }
+    for call in calls { if form_of(c.tree, call) is .Call { args, .. } && !counts_drawn(c, call) { for i in 0..args.n { of.push(kid(c.tree, args, i)) } } }
     let n = asked.len()
-    asked.append_move(move of)
-    let made = plan_columns(mut p, c, asked)?
-    let keys: Vec<u64> = []
-    for thing in stars { keys.push(star_place(p, c, thing, give)?) }
-    for i in 0..n { keys.push(made[i]) }
-    let next = n
-    let from = p.course.sums.len()
-    for call in calls {
-        let sum = RowSum { function: .Count, of: NO_FORMULA, at: expr_at(c.tree, call), of_at: 0 }
-        if form_of(c.tree, call) is .Call { function, args, distinct } {
-            sum.function = function
-            sum.distinct = distinct
-            sum.of = made[next]
-            sum.of_at = expr_at(c.tree, kid(c.tree, args, 0))
-            if args.n > 1 {
-                sum.share = made[next + 1]
-                sum.share_at = expr_at(c.tree, kid(c.tree, args, 1))
-            }
-            next += args.n
-        }
-        p.course.sums.push(sum)
-    }
-    add_step(mut p, .Group { keys: add_list_of(mut p, keys), sums: Kids { from, n: calls.len() } })
-    start_over(mut p, keys.len() + calls.len())
+    if stars.len > 0 || !groups_on_way(mut p, c, asked, calls) { plan_group_step(mut p, c, give, stars, asked, of, calls)? }
+    start_over(mut p, stars.len + n + calls.len())
+
     // What is the same in a whole group can still be used.
     let same: Vec<u64> = []
     for j in 0..stars.len {
@@ -131,6 +111,35 @@ priv fn plan_groups(mut p: Planner, c: Checker, give: Give, stars: [u64], column
     for thing in same { p.spots.items.set(thing, ThingSpot {}) }
     for j in 0..stars.len { hold_thing(mut p, stars[j], j, time) }
     out
+}
+
+/// Adds the step that puts rows into groups, and before it one that works out what it needs: `asked` says which rows belong together, and
+/// `of` is what the functions in `calls` add up.
+priv fn plan_group_step(mut p: Planner, c: Checker, give: Give, stars: [u64], asked: [u64], of: Vec<u64>, calls: [u64]) fails { TextError } {
+    let all: Vec<u64> = asked.to_vec()
+    all.append_copy(of)
+    let made = plan_columns(mut p, c, all)?
+    let keys: Vec<u64> = []
+    for thing in stars { keys.push(star_place(p, c, thing, give)?) }
+    for i in 0..asked.len { keys.push(made[i]) }
+    let next = asked.len
+    let from = p.course.sums.len()
+    for call in calls {
+        let sum = RowSum { function: .Count, of: NO_FORMULA, at: expr_at(c.tree, call), of_at: 0 }
+        if form_of(c.tree, call) is .Call { function, args, distinct } && !counts_drawn(c, call) {
+            sum.function = function
+            sum.distinct = distinct
+            sum.of = made[next]
+            sum.of_at = expr_at(c.tree, kid(c.tree, args, 0))
+            if args.n > 1 {
+                sum.share = made[next + 1]
+                sum.share_at = expr_at(c.tree, kid(c.tree, args, 1))
+            }
+            next += args.n
+        }
+        p.course.sums.push(sum)
+    }
+    add_step(mut p, .Group { keys: add_list_of(mut p, keys), sums: Kids { from, n: calls.len } })
 }
 
 /// Lets go of what was the same in each group or added up for it.

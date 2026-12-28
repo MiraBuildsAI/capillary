@@ -1,0 +1,221 @@
+/// Lets a walk through the graph give rows to the steps of a course.
+///
+/// A walk calls whoever takes its answers, and not the other way round. So the steps go along with the walk: whenever it has found enough
+/// rows for a batch, they work with those until they need more, and only then the walk goes on. When they need no more, it stops.
+namespace capillary
+
+/// The steps of a course while a walk finds rows for them.
+priv struct Flow {
+    priv runner: Runner
+    priv course: Course
+    /// Which walk they wait for, by its step, or `.None` when everything is done.
+    priv wants: Option<u64>
+    /// Which walk is on its way.
+    priv step: u64 = 0
+    /// The rows that it found since the steps got the last ones, how many bytes their values take, and with how many of each they go on.
+    priv sheet: Sheet = Sheet {}
+    priv bytes: u64 = 0
+    priv size: u64 = 1
+    priv room: u64 = 0
+    /// What is wrong with the text. A walk doesn't know about such errors.
+    priv failed: Option<TextError> = .None
+    /// How much memory the steps took during this walk.
+    priv held: i64 = 0
+}
+
+/// Does one walk of a course, together with the steps that take its rows.
+priv fn walk_for(mut g: Graph, move flow: Flow, step: u64, asked: [Query]) -> Flow needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let .Find(i) = flow.course.steps[step].what else { return flow }
+    flow.step = step
+    flow.sheet = Sheet { columns: [Series {} for _ in asked[i].columns] }
+    let sizes: view Sizes = flow.runner.desk.work.sizes
+    flow.size = std.num.max(if flow.course.finds[i].stops { sizes.first_batch } else { sizes.batch }, 1)
+    flow.room = batch_room(flow.runner.desk, flow.runner.waiting)
+    let stops = flow.course.finds[i].stops
+    flow = if flow.course.finds[i].is_whole { give_kept(mut g, move flow, asked[i])? } else { give_found(mut g, move flow, asked[i], stops)? }
+    if std.mem.take(mut flow.failed) is .Some(e) { fail e }
+    if flow.wants != .Some(step) { return flow }
+    // There are no more rows.
+    flow.runner.stations[step].is_over = true
+    flow.wants = .None
+    if step + 1 < flow.course.steps.len() {
+        flow.runner.at = flow.course.steps[step].next
+        flow.wants = drive(mut flow.runner, flow.course)?
+    }
+    flow
+}
+
+/// The walk gives its rows while it's on its way.
+priv fn give_found(mut g: Graph, move flow: Flow, q: Query, stops: bool) -> Flow needs { std.sys.Fs, Patience } fails { Error } {
+    let work = work_for(g, Options {})
+    trade_work(mut work, mut flow.runner.desk.work)
+    let before = work.bytes_left
+    flow.held = 0
+    let walked = walk_on(mut g, q, .Flow, stops, move work, [move flow])?
+    let Walked { flow: flows, work: rest, .. } = move walked
+    let out = flows.pop() ?? fail damaged("walk")
+    // Whatever the walk itself used is free again.
+    rest.bytes_left = (before.to_i64() - out.held).to_u64()
+    trade_work(mut rest, mut out.runner.desk.work)
+    if out.sheet.rows > 0 && out.wants == .Some(out.step) && out.failed is .None { let _ = give_batch(mut out)? }
+    out
+}
+
+/// The walk keeps its rows until it's done, because it sorts them or puts them into groups.
+priv fn give_kept(mut g: Graph, move flow: Flow, q: Query) -> Flow needs { std.sys.Fs, Patience } fails { Error } {
+    let work = work_for(g, Options {})
+    trade_work(mut work, mut flow.runner.desk.work)
+    let before = work.bytes_left
+    let walked = walk_on(mut g, q, .Rows, false, move work, [])?
+    let Walked { kept: rows, work: rest, .. } = move walked
+    rest.bytes_left = before - rows.fold(0u64) { n, row => n + row.held }
+    trade_work(mut rest, mut flow.runner.desk.work)
+    for row in move rows {
+        for i in 0..row.table.len() {
+            let cell = std.mem.replace(mut row.table[i], .Null)
+            let size = cell_size(cell)
+            flow.bytes += size + 8
+            push_cell_of(mut flow.sheet.columns[i], move cell, size)?
+        }
+        flow.sheet.rows += 1
+        free(mut flow.runner.desk.work, row.held)
+        if has_batch(flow) && !give_batch(mut flow)? { return flow }
+    }
+    if flow.sheet.rows > 0 { let _ = give_batch(mut flow)? }
+    flow
+}
+
+/// The walk and the steps count what they use together, but the visits that a row has begun with its bytes are its own.
+priv fn trade_work(mut a: Work, mut b: Work) {
+    std.mem.swap(mut a, mut b)
+    std.mem.swap(mut a.read, mut b.read)
+}
+
+priv fn has_batch(f: Flow) -> bool { f.sheet.rows >= f.size || f.bytes >= f.room }
+
+/// Gives the rows that were found to the steps, and lets those work until they need more. Returns false when they need no more.
+priv fn give_batch(mut f: Flow) -> bool needs { Patience } fails { Error } {
+    let n = f.sheet.columns.len()
+    let sheet = std.mem.replace(mut f.sheet, Sheet { columns: [Series {} for _ in 0..n] })
+    f.bytes = 0
+    f.size = std.num.max(std.num.min(f.size.saturating_mul(2), f.runner.desk.work.sizes.batch), 1)
+    let step: view RowStep = f.course.steps[f.step]
+    if step.drops.n > 0 { sheet.columns = [std.mem.replace(mut sheet.columns[i], Series {}) for i in column_order(f.course, step, n)] }
+    let wants: Option<u64> = try {
+        pass_on(mut f.runner, f.course, f.step, move sheet)?
+        if f.step + 1 == f.course.steps.len() { Option.Some(f.step) } else { drive(mut f.runner, f.course)? }
+    } catch {
+        TextError { kind, why, line, column, shown } => {
+            f.failed = .Some(TextError { kind, why, line, column, shown })
+            return false
+        }
+        e => fail e
+    }
+    f.wants = wants
+    f.room = batch_room(f.runner.desk, f.runner.waiting)
+    wants == .Some(f.step)
+}
+
+/// The same while the walk is on its way.
+priv fn send_found(mut work: Work, mut f: Flow) -> bool needs { Patience } fails { Error } {
+    let before = work.bytes_left
+    trade_work(mut work, mut f.runner.desk.work)
+    let goes_on = give_batch(mut f)?
+    trade_work(mut work, mut f.runner.desk.work)
+    f.held += before.to_i64() - work.bytes_left.to_i64()
+    goes_on
+}
+
+/// How many rows without any column go on together.
+priv const MOST_PLAIN: u64 = 65_536
+
+/// Adds the places in `passed` to the rows of a walk. Returns false when the steps need no more.
+priv fn add_found(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let f = w.answer.flow.pop() ?? return false
+    let goes_on = if plan.output.parts.is_empty() { add_plain(mut w.work, mut f, batch, passed)? } else { add_with_records(mut g, plan, mut w.work, mut f, batch, passed)? }
+    // With a limit, the next one can be far away. So what is there goes on now.
+    if goes_on && plan.early && f.sheet.rows > 0 { goes_on = send_found(mut w.work, mut f)? }
+    w.answer.flow.push(move f)
+    goes_on
+}
+
+/// Adds rows without any column.
+priv fn add_plain(mut work: Work, mut f: Flow, batch: Batch, passed: [u64]) -> bool needs { Patience } fails { Error } {
+    let rows: u64 = 0
+    for j in passed { rows = add_ways(rows, batch.ways[j]) }
+    while rows > 0 {
+        let n = std.num.min(rows, MOST_PLAIN - f.sheet.rows)
+        f.sheet.rows += n
+        rows -= n
+        if f.sheet.rows == MOST_PLAIN && !send_found(mut work, mut f)? { return false }
+    }
+    true
+}
+
+priv fn add_with_records(mut g: Graph, plan: Plan, mut work: Work, mut f: Flow, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let out: view Output = plan.output
+    let row = OpenRow {}
+    let done: u64 = 0
+    let want = passed.len
+    while done < passed.len {
+        let (sources, n) = read_sources(mut g, plan, mut work, batch, passed[done..std.num.min(done.saturating_add(want), passed.len)], batch.has_records, true)?
+        defer free(mut work, bytes_of(sources))
+        spend(mut work, visits_for(plan, batch) * n)?
+        for at in 0..n {
+            let j = passed[done + at]
+            let here: [u8] = if batch.has_records { node_record(batch, j) } else if needs_nothing(out.needs[0]) { b"" } else { record(sources[0], at) }
+            let p = Place { node: batch.nodes[j], marks: batch.marks.view_of()[j * batch.width..(j + 1) * batch.width], here, props: if here.len == 0 { here } else { node_props(here)? }, sources, at, ways: batch.ways[j], totals: [] }
+            find_cells(mut work, out, p, mut row.spans)?
+            for _ in 0..p.ways {
+                add_found_row(g, mut work, mut f, out, p, row.spans)?
+                if has_batch(f) && !send_found(mut work, mut f)? { return false }
+            }
+        }
+        done += n
+        want = n * 2
+    }
+    true
+}
+
+/// Adds one row, straight from where its values are stored.
+priv fn add_found_row(g: Graph, mut work: Work, mut f: Flow, out: Output, p: Place, spans: [Span]) needs { Patience } fails { Error } {
+    let before = f.bytes
+    for i in 0..out.parts.len() {
+        let part: view Part = out.parts[i]
+        if part.field is .Prop(_) {
+            let stored = stored_at(p, part.source, spans[i])?
+            f.bytes += stored.len + 8
+            push_stored(mut f.sheet.columns[i], stored)?
+        } else {
+            let cell = std.bytes.Bytes.new()
+            push_cell(g, mut cell, out, i, p)?
+            f.bytes += cell.len() + 8
+            push_stored(mut f.sheet.columns[i], cell.view_of())?
+        }
+    }
+    f.sheet.rows += 1
+    busy(mut work, f.bytes - before)?
+}
+
+/// Adds a stored value to a series, or null when there is none.
+@inline
+priv fn push_stored(mut s: Series, stored: [u8]) fails { Error } {
+    if stored.len == 0 { return push_null(mut s) }
+    let at: u64 = 1
+    match stored[0] {
+        INT => push_int(mut s, stored_int(stored, mut at)?)
+        TEXT => {
+            let text = read_sized(stored, mut at)?
+            if !std.bytes.is_ascii(text) { std.bytes.validate_utf8(text) catch { _ => fail damaged("text") } }
+            push_text_bytes(mut s, text)?
+        }
+        FLOAT => push_float(mut s, stored_float(stored, at)?)
+        FALSE => push_bool(mut s, false)
+        TRUE => push_bool(mut s, true)
+        _ => {
+            let cell = Cell.of(value_of(stored)?)
+            let size = cell_size(cell)
+            push_cell_of(mut s, move cell, size)?
+        }
+    }
+}

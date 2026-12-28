@@ -1,0 +1,61 @@
+/// Texts whose steps go on with what a walk through the graph finds.
+namespace capillary
+
+/// A few people, with everything that can be missing or of another type.
+priv fn village() -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error, TextError } {
+    let g = Graph.open("village")?
+    errdefer g.close_quiet()
+    g.write("CREATE (a:Person:Admin {id: 'a', name: 'Ann', age: 41, city: 'Leeds', tags: ['x', 'y']}), (b:Person {id: 'b', name: 'Ben', age: 35, city: 'York', tags: []}), (c:Person {id: 'c', name: 'Cat', age: 29, city: 'Leeds'}), (d:Person {id: 'd', name: 'Dan'}), (e:Firm {id: 'e', name: 'Eve', age: 'old'}), (a)-[:knows {since: 2019}]->(b), (a)-[:knows {since: 2010}]->(c), (b)-[:knows {since: 2021}]->(d), (a)-[:works {since: 2015}]->(e), (c)-[:works]->(e), (c)-[:knows {since: 2020}]->(b)")?
+    g
+}
+
+/// Everything that comes out in another way.
+priv fn other_answers(mut g: Graph, all: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let wrong: Vec<str> = []
+    for (text, wanted) in all {
+        let got = said(mut g, text)
+        if got != wanted { wrong.push("$text\n    gives  $got\n    not    $wanted") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "steps go on with what a MATCH finds" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = village()?
+        defer g.close_quiet()
+        assert other_answers(mut g, [
+            ("MATCH (p:Person) RETURN p.age * 2 AS twice ORDER BY twice", "58 | 70 | 82 | null")
+            ("MATCH (p:Person) RETURN p.name, p.age + 1 ORDER BY p.name DESC LIMIT 2", "'Dan', null | 'Cat', 30")
+            ("MATCH (p:Person) RETURN p.name, p.age + 1 ORDER BY p.name SKIP 1 LIMIT 2", "'Ben', 36 | 'Cat', 30")
+            ("MATCH (p:Person) WITH p.city AS city, avg(p.age) AS age WHERE age > 34 RETURN city, age ORDER BY age, city", "'Leeds', 35.0 | 'York', 35.0")
+            ("MATCH (p:Person) WITH p.city AS city, avg(p.age) * 2 AS age, count(*) AS n RETURN city, age, n ORDER BY city", "'Leeds', 70.0, 2 | 'York', 70.0, 1 | null, null, 1")
+            ("MATCH (p)-[:knows]->(q) WHERE p.age > q.age RETURN p.name, q.name, p.age - q.age ORDER BY p.name, q.name", "'Ann', 'Ben', 6 | 'Ann', 'Cat', 12")
+            ("MATCH (p)-[r:knows]->(q) WHERE r.since + 1 > 2019 AND q.name <> 'Dan' RETURN p.name, r.since ORDER BY r.since", "'Ann', 2019 | 'Cat', 2020")
+            ("MATCH (p:Person) RETURN collect(p.name) AS names", "['Ann', 'Ben', 'Cat', 'Dan']")
+            ("MATCH (p:Person) RETURN count(p) + 1 AS n", "5")
+            ("MATCH (p:Nobody) RETURN count(p) + 1 AS n", "1")
+            ("MATCH (p:Nobody) RETURN p.age + 1 AS n", "")
+            ("MATCH (p:Person) UNWIND p.tags AS t RETURN p.name, t", "'Ann', 'x' | 'Ann', 'y'")
+            ("MATCH (p:Person) UNWIND [1, 2] AS x RETURN count(*) AS n, sum(x) AS s", "8, 12")
+            ("MATCH (p:Person) WHERE p.age % 2 = 1 AND p.city = 'Leeds' RETURN p.name ORDER BY p.name", "'Ann' | 'Cat'")
+            ("MATCH (p:Person) WHERE p:Admin OR p.age % 7 = 0 RETURN p.name ORDER BY p.name", "'Ann' | 'Ben'")
+            ("MATCH (p) WHERE toString(p.age) = 'old' RETURN id(p) + '!' AS id, labels(p) AS l", "'e!', ['Firm']")
+            ("MATCH (p)-[r]->(q) WHERE type(r) = 'works' RETURN p.id + q.id AS both ORDER BY both", "'ae' | 'ce'")
+            ("MATCH (p)-[:knows]->(q)-[:knows]->(r) WHERE p <> r RETURN p.name + q.name + r.name AS way ORDER BY way", "'AnnBenDan' | 'AnnCatBen' | 'CatBenDan'")
+            ("MATCH (p:Person)-[r]->(q) RETURN p.name, count(DISTINCT q) + 0 AS n, count(r) AS m ORDER BY p.name", "'Ann', 3, 3 | 'Ben', 1, 1 | 'Cat', 2, 2")
+            ("MATCH (p:Person) WITH DISTINCT p.city AS city RETURN toUpper(city) AS c ORDER BY c", "'LEEDS' | 'YORK' | null")
+            ("MATCH (p:Person) WITH p.name AS name ORDER BY name DESC LIMIT 3 RETURN collect(name) AS names", "['Dan', 'Cat', 'Ben']")
+            ("MATCH (p:Person) WITH p.name AS name, p.age AS age ORDER BY age LIMIT 3 WHERE age > 30 RETURN name", "'Ben' | 'Ann'")
+            ("MATCH (p:Person {age: 34 + 1}) RETURN p.name", "'Ben'")
+            ("MATCH (p)-[:knows {since: 2018 + 1}]->({age: 30 + 5}) RETURN p.name + '' AS n", "'Ann'")
+            ("MATCH (`2`)-[:knows]->({age: 30 + 5})<-[{since: 2000 + 19}]-(`1`) RETURN `2`.name AS n ORDER BY n", "'Ann' | 'Cat'")
+            ("MATCH (p:Person) RETURN p.name AS name UNION MATCH (q:Firm) RETURN q.name AS name", "'Ann' | 'Ben' | 'Cat' | 'Dan' | 'Eve'")
+            ("MATCH (p:Person) RETURN p.age / 0 AS x LIMIT 0", "")
+            ("MATCH (p:Person) WHERE p IS NULL RETURN p.name", "")
+            ("MATCH (p:Person) WHERE p IS NOT NULL AND p.age IS NULL RETURN p.name + '' AS n", "'Dan'")
+            ("MATCH (p)-[r:works]->(q) RETURN startNode(r).id + endNode(r).id AS x, number(r) AS n ORDER BY x", "'ae', 0 | 'ce', 0")
+            ("MATCH (p)-[:knows*1..2]->(q) RETURN p.name + q.name AS x ORDER BY x", "'AnnBen' | 'AnnCat' | 'AnnDan' | 'BenDan' | 'CatBen' | 'CatDan'")
+            ("MATCH ()-[:knows]->() RETURN count(*) * 10 AS n", "40")
+        ]) == ""
+    }
+}
