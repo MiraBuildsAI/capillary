@@ -21,8 +21,9 @@ If both can, for example because rows are only cut in other places, keep the sam
 
 1. Raise `VERSION`. When there's a new kind of record, add it to the list in [storage/keys.blood](storage/keys.blood), and add something that needs it to `fill` in [samples/main.blood](samples/main.blood).
 2. Make a sample of the new layout: `blood run samples.main -- samples/layout-7`.
-3. If a version with the layout before is out, bring those graphs along when they're opened: in `check_version`, before anything else is read. Write the changed records and the new version in one batch. Then a crash leaves either the graph from before or the new one, and trying again is always fine. Add a test that cuts the power at each step, like those in [storage/crash_tests.blood](storage/crash_tests.blood).
-4. If no version with it is out, delete its sample. A sample of a layout that is out never changes and never goes away.
+3. Delete the sample of the layout before. Until version 1.0, a new capillary doesn't have to open the graphs of older ones.
+
+From version 1.0 on, a sample of a layout that is out never changes and never goes away. Those graphs are then brought along when they're opened: in `check_version`, before anything else is read. Write the changed records and the new version in one batch. Then a crash leaves either the graph from before or the new one, and trying again is always fine. Add a test that cuts the power at each step, like those in [storage/crash_tests.blood](storage/crash_tests.blood).
 
 ## When Blood gets newer
 

@@ -2,7 +2,7 @@
 
 A graph database that lives inside your Blood program. It stores things and the links between them on disk, and answers questions about both. No server.
 
-> Early and experimental. Built for Blood 0.0.25, and so far only tested on Linux with x86-64. From version 0.1.0 on, a newer capillary opens the graphs of an older one. An older one refuses a graph that is too new for it, with `OtherVersion`, and changes nothing in the folder. Blood is young too, so also save what you can't lose as text now and then, with `save_json`.
+> Early and experimental. Built for Blood 0.0.25, and so far only tested on Linux with x86-64. When another version of capillary stored a graph in another way, opening it fails with `OtherVersion`, and nothing in the folder changes. Blood is young too, so also save what you can't lose as text now and then, with `save_json`.
 
 ```blood
 let g = capillary.Graph.open("people.graph")?
@@ -249,10 +249,10 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Go on from a thing that an earlier step named, so a question is always one line of steps.
 - Remember the time zone of a moment. It can be given with one, but it's kept in UTC.
 - Lists inside lists.
-- Open a graph that a newer capillary made, when that one stores something in another way.
+- Open a graph that another version of capillary made, when that one stores something in another way. A file from `save_json` can be loaded into a new one.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
-- Run in a browser. Blood's `std.sys.MemFs` uses a lock that isn't available there.
+- Keep a graph in a browser. capillary can be built for WebAssembly, but there it only works in memory, with Blood's `std.sys.MemFs`. So far, that's only tried with a small graph.
 
 ## Speed
 
