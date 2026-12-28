@@ -88,7 +88,7 @@ priv fn stored_cell(stored: [u8]) -> Cell fails { Error } {
 
 /// What JSON has in the place of a cell.
 @derive(std.Json)
-priv enum JsonCell { Null, Text(str), Int(i64), Float(f64), Bool(bool), Date(Date), DateTime(DateTime), List(Vec<Cell>), Map(Vec<Cell.Entry>), Node(Node), Link(Link), Path(Path) }
+priv enum JsonCell { Null, Text(str), Int(i64), Float(JsonFloat), Bool(bool), Date(Date), DateTime(DateTime), List(Vec<Cell>), Map(Vec<Cell.Entry>), Node(Node), Link(Link), Path(Path) }
 
 impl std.Json for Cell {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
@@ -96,7 +96,7 @@ impl std.Json for Cell {
             .Null => std.json.put_str(mut out, mut at, "Null")
             .Text(text) => put_cell(mut out, mut at, "Text", text)
             .Int(n) => put_cell(mut out, mut at, "Int", n)
-            .Float(n) => put_cell(mut out, mut at, "Float", n)
+            .Float(n) => put_cell(mut out, mut at, "Float", JsonFloat { x: n })
             .Bool(yes) => put_cell(mut out, mut at, "Bool", yes)
             .Date(day) => put_cell(mut out, mut at, "Date", day)
             .DateTime(moment) => put_cell(mut out, mut at, "DateTime", moment)
@@ -114,7 +114,7 @@ impl std.Json for Cell {
             .Null => .Null
             .Text(text) => .Text(move text)
             .Int(n) => .Int(n)
-            .Float(n) => .Float(n)
+            .Float(n) => .Float(n.x)
             .Bool(yes) => .Bool(yes)
             .Date(day) => .Date(day)
             .DateTime(moment) => .DateTime(moment)
@@ -126,6 +126,28 @@ impl std.Json for Cell {
         }
     }
     fn absent() -> Cell fails { std.json.Bad } { std.Json.absent()? }
+}
+
+/// JSON has no infinite numbers and no "not a number", so they are texts there.
+@derive(Copy)
+priv struct JsonFloat { priv x: f64 }
+
+priv const NO_NUMBERS: [(str, f64); 3] = [("Infinity", std.f64.INFINITY), ("-Infinity", -std.f64.INFINITY), ("NaN", std.f64.NAN)]
+
+impl std.Json for JsonFloat {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.x.is_finite() { return std.json.put_f64(mut out, mut at, x.x) }
+        std.json.put_str(mut out, mut at, if x.x.is_nan() { "NaN" } else if x.x > 0.0 { "Infinity" } else { "-Infinity" })
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> JsonFloat fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JsonFloat fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start >= bytes.len || bytes[start] != '"' { return JsonFloat { x: std.Json.from_json_at(bytes, mut at, depth)? } }
+        let name: str = std.Json.from_json_at(bytes, mut at, depth)?
+        for (known, x) in NO_NUMBERS { if name == known { return JsonFloat { x } } }
+        fail std.json.Bad { at: start, field: .None, expected: "a number", found: .Str }
+    }
+    fn absent() -> JsonFloat fails { std.json.Bad } { JsonFloat { x: std.Json.absent()? } }
 }
 
 /// `{"Int":{"0":41}}`, like every other enum in JSON.
