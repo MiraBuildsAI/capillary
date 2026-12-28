@@ -32,4 +32,4 @@ The files themselves come from `kv`, a package of Blood, and have versions of th
 
 ## License of your changes
 
-capillary uses [MITNC-1.0](LICENSE). By sending a change, you agree that it can be released under that license and also under the plain MIT license. This lets us move to MIT later without asking everyone again.
+capillary uses the [MIT license](LICENSE). By sending a change, you agree that it's released under it too.
