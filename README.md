@@ -318,7 +318,7 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that only `Graph.check` notices.
 
-`storage/faults_tests.blood` does the same with `Graph.check`: whatever changes, either it finds something, or the graph gives the same answers as a new one that is loaded from its file. `storage/sweep_tests.blood` changes the records byte by byte, `storage/rules_tests.blood` breaks one rule of the layout after the other, and `storage/file_faults_tests.blood` damages the files.
+`check/faults_tests.blood` does the same with `Graph.check`: whatever changes, either it finds something, or the graph gives the same answers as a new one that is loaded from its file. `check/sweep_tests.blood` changes the records byte by byte, `check/rules_tests.blood` breaks one rule of the layout after the other, and `check/files_tests.blood` damages the files.
 
 `storage/store_tests.blood` has the big cases: a thing with 100,000 links, links with a megabyte each, hundreds of kinds, and graphs of other versions.
 
