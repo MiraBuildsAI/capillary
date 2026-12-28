@@ -298,7 +298,7 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `load/stretches_tests.blood` loads the same files with 1, 2, 3 and 8 threads. The graph has to be the same, byte for byte, and a wrong line has to give the same error.
 
-`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `Graph.check` has to find nothing, and `storage/check_tests.blood`, a second checker that is written another way, goes through everything in the store and checks every rule of the layout.
+`model_tests.blood` makes random edits and compares every answer with a simple copy of the graph. After each edit, `Graph.check` has to find nothing, and `storage/layout_tests.blood`, a second checker that is written another way, goes through everything in the store and checks every rule of the layout.
 
 `storage/crash_tests.blood` cuts the power at each disk write of adding, replacing, removing, putting back, merging, loading, closing and changing with text, and checks that nothing is lost or left half done.
 
@@ -314,11 +314,11 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `backup_tests.blood` changes a graph and its backups by turns and compares each with its own copy. It also lets every single step of a backup fail, and cuts the power there.
 
-`repair_tests.blood` damages the files of random graphs and repairs them. Whatever is in the new graph has to be from the old one, and the report has to name everything that isn't as it was. `repair_history_tests.blood` does the same with graphs of which older versions are left, and `repair_sweep_tests.blood` damages each record and each block in turn. `repair_exact_tests.blood` has small graphs that lost a few records, and says exactly what has to come out. `repair_disk_tests.blood` lets every step of a repair fail and cuts the power there, and `repair_rules_tests.blood` tries records that don't fit together or can't be true.
+`repair_tests.blood` damages the files of random graphs and repairs them. Whatever is in the new graph has to be from the old one, and the report has to name everything that isn't as it was. `repair/history_tests.blood` does the same with graphs of which older versions are left, and `repair/sweep_tests.blood` damages each record and each block in turn. `repair/exact_tests.blood` has small graphs that lost a few records, and says exactly what has to come out. `repair/disk_tests.blood` lets every step of a repair fail and cuts the power there, and `repair/rules_tests.blood` tries records that don't fit together or can't be true.
 
 `storage/damage_tests.blood` changes records at random, and then opens the graph, asks, edits and saves. Each answer has to be an error or right, except for the damage that only `Graph.check` notices.
 
-`storage/faults_tests.blood` does the same with `Graph.check`: whatever changes, either it finds something, or the graph gives the same answers as a new one that is loaded from its file. `storage/sweep_tests.blood` changes the records byte by byte, `storage/rules_tests.blood` breaks one rule of the layout after the other, and `storage/file_faults_tests.blood` damages the files.
+`check/faults_tests.blood` does the same with `Graph.check`: whatever changes, either it finds something, or the graph gives the same answers as a new one that is loaded from its file. `check/sweep_tests.blood` changes the records byte by byte, `check/rules_tests.blood` breaks one rule of the layout after the other, and `check/files_tests.blood` damages the files.
 
 `storage/store_tests.blood` has the big cases: a thing with 100,000 links, links with a megabyte each, hundreds of kinds, and graphs of other versions.
 
