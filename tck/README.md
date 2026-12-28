@@ -28,7 +28,7 @@ Everything that a case says has to be so:
 - **The graph, the parameters and the text** are used as they are in the file. When capillary can't make the graph of a case, the case fails.
 - **The columns** have the same names in the same order.
 - **The rows** are the same, each as often as in the file. Their order counts where the file says so, and the order inside lists unless the file says that it doesn't.
-- **The values** have the same type. `1` isn't `1.0`, and `0.0` isn't `-0.0`.
+- **The values** have the same type. `1` isn't `1.0`. Decimal numbers are the same when they are equal, so `-0.0` is fine for `0.0`: that's what the files write for `RETURN -0.0`, and Neo4j answers `-0.0` there. NaN is the same as NaN.
 - **The side effects** are the same. They are counted by looking at the whole graph before and after, and a case that names none has none.
 - **A question afterwards**, if there is one, has the right answer too.
 
