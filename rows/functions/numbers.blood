@@ -38,6 +38,39 @@ priv fn call_on_number(mut out: Series, call: Call, a: Peek, b: Peek, m: Peek) f
     })
 }
 
+/// The same for all rows at once, for the functions where that's worth it. `.None` when some row may need more care.
+priv fn number_calls(function: Word, of: Lane, n: u64) -> Option<Series> {
+    let x = of.of.numbers.view_of()[of.from..of.from + n]
+    if of.of.kind is .Int {
+        // The lowest one has no opposite.
+        if function is .Abs && x.any({ bits => bits == 1 << 63 }) { return .None }
+        return .Some(match function {
+            .Abs => number_series(.Int, each_number(x, { bits => bits.to_i64().abs().to_u64() }), lane_nulls(of, n))
+            .Sign => number_series(.Int, each_number(x, { bits => std.num.clamp(bits.to_i64(), -1, 1).to_u64() }), lane_nulls(of, n))
+            .ToInteger => number_series(.Int, x.to_vec(), lane_nulls(of, n))
+            .ToFloat | .Floor | .Ceil => number_series(.Float, each_number(x, { bits => bits.to_i64().to_f64().to_bits() }), lane_nulls(of, n))
+            .Sqrt => number_series(.Float, each_number(x, { bits => bits.to_i64().to_f64().sqrt().to_bits() }), lane_nulls(of, n))
+            _ => return .None
+        })
+    }
+    .Some(match function {
+        .Abs => number_series(.Float, each_number(x, { bits => std.f64.from_bits(bits).abs().to_bits() }), lane_nulls(of, n))
+        .Floor => number_series(.Float, each_number(x, { bits => std.f64.from_bits(bits).floor().to_bits() }), lane_nulls(of, n))
+        .Ceil => number_series(.Float, each_number(x, { bits => std.f64.from_bits(bits).ceil().to_bits() }), lane_nulls(of, n))
+        .Sqrt => number_series(.Float, each_number(x, { bits => std.f64.from_bits(bits).sqrt().to_bits() }), lane_nulls(of, n))
+        .ToFloat => number_series(.Float, x.to_vec(), lane_nulls(of, n))
+        _ => return .None
+    })
+}
+
+@inline(always)
+priv fn each_number(x: [u64], turn: u64 -> u64) -> Vec<u64> {
+    let numbers: Vec<u64> = Vec.filled(x.len, 0u64)
+    let out = numbers.items.slice_mut(0, x.len)
+    for i in 0..x.len { out[i] = turn(x[i]) }
+    numbers
+}
+
 /// How a number between two others is rounded.
 priv const ROUND_WAYS: [str; 7] = ["UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN"]
 
