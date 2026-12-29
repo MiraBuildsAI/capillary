@@ -1,25 +1,52 @@
 /// Says how a text runs, for `EXPLAIN`.
 namespace capillary
 
-/// One line for each step, and some for each walk. `asked` has the question for each of those.
+/// One line for each step, and some for each walk that a [[Query]] can say. `asked` has the question for each of those.
 priv fn course_lines(mut g: Graph, c: Course, asked: [Query], options: Options) -> Vec<str> needs { std.sys.Fs, Patience } fails { Error } {
     let out: Vec<str> = []
-    for step in c.steps { if step.what is .Find(i) { out.append_move(explained(mut g, asked[i], options, if c.finds[i].is_whole { .Rows } else { .Flow }, c.finds[i].stops)?) } else { out.push(step_line(step)) } }
+    for i in 0..c.steps.len() {
+        match c.steps[i].what {
+            .Find(find) => out.append_move(explained(mut g, asked[find], options, if c.finds[find].is_whole { .Rows } else { .Flow }, c.finds[find].stops)?)
+            // Before a pattern, nobody has to know that there's a row without anything in it.
+            .Start if i + 1 < c.steps.len() && c.steps[i + 1].what is .Blank(_) | .Seek(_) => {}
+            .Blank(_) => {}
+            _ => out.push(step_line(mut g, c, c.steps[i])?)
+        }
+    }
+    add_inner_lines(mut g, c, c.text, 0, mut out)?
     out.push("Gives a row for each of these.")
     out
 }
 
-priv fn step_line(step: RowStep) -> str {
+/// The steps of each question inside of this one, and of those that are inside of them.
+priv fn add_inner_lines(mut g: Graph, c: Course, text: str, deep: u64, mut out: Vec<str>) needs { std.sys.Fs, Patience } fails { Error } {
+    let space = "  ".repeat(deep)
+    for i in 0..c.inners.len() {
+        let q: view RowInner = c.inners[i]
+        let at = c.formulas.find_index({ formula => formula.what is .Inner { of, .. } && of == i }) ?? continue
+        let place = wrong_at(text, c.formulas[at].at, "")
+        out.push("${space}The question at ${place.line}:${place.column} does this, ${if q.goes_together { "for many rows at once" } else { "for one row after the other" }}:")
+        for step in q.course.steps { if !(step.what is .Start | .Blank(_)) { out.push("$space  ${step_line(mut g, q.course, step)?}") } }
+        add_inner_lines(mut g, q.course, text, deep + 1, mut out)?
+        out.push("$space  ${match q.how {
+            .Any => "Stops at the first row."
+            .First => "Takes the first row."
+            .Count => "Counts the rows."
+            .List => "Makes a list of the rows."
+        }}")
+    }
+}
+
+priv fn step_line(mut g: Graph, c: Course, step: RowStep) -> str needs { std.sys.Fs, Patience } fails { Error } {
     match step.what {
         .Start => "Starts with one row."
         .Find(_) => "Goes through the graph."
-        .Match(_) | .Blank(_) => "Gets ready to look for a pattern."
-        .Seek(_) => "Looks for nodes."
-        .Hop(_) => "Follows a link."
-        .Meet { .. } => "Compares the links of two nodes, to find what both lead to."
-        .Wander(_) => "Follows several links in a row."
-        .Trace(_) => "Follows a link that is known."
-        .Open(_) => "Remembers the rows."
+        .Match(_) | .Blank(_) => "Looks for a pattern."
+        .Seek(i) => seek_line(mut g, c, c.seeks[i])?
+        .Hop(i) | .Wander(i) => hop_line(g, c, c.hops[i])?
+        .Meet { one, two } => "Compares the links of ${called(c, c.hops[one].called.from)} and ${called(c, c.hops[two].called.from)}, to ${if c.hops[one].ways == NO_FORMULA { "find" } else { "count" }} what both lead to${if c.hops[one].called.to == NO_FORMULA { "" } else { ": ${called(c, c.hops[one].called.to)}" }}."
+        .Trace(i) => "Checks that a link from before is between ${called(c, c.traces[i].called.from)} and ${called(c, c.traces[i].called.to)}."
+        .Open(_) => "Remembers the rows, for those where the next steps find nothing."
         .Shut(_) => "Gives back the rows for which nothing was found."
         .Columns(all) => if all.n == 1 { "Works out a column." } else { "Works out ${all.n} columns." }
         .Keep(_) => "Keeps the rows for which the condition is true."
@@ -31,4 +58,42 @@ priv fn step_line(step: RowStep) -> str {
         .Pick(_) => "Puts the columns in order."
         .Join => "Gives the rows of each part, one part after the other."
     }
+}
+
+/// The name of a node in a pattern.
+priv fn called(c: Course, word: u64) -> str { if word == NO_FORMULA { "a node" } else { quoted(c.words[word]) } }
+
+/// Where a pattern begins, and which index knows that.
+priv fn seek_line(mut g: Graph, c: Course, s: RowSeek) -> str needs { std.sys.Fs, Patience } fails { Error } {
+    let verb = if s.ways == NO_FORMULA { "Finds" } else { "Counts" }
+    let who = if s.called == NO_FORMULA { "" } else { " for ${quoted(c.words[s.called])}" }
+    match s.by {
+        .Key { name: .None, .. } => "$verb a node$who by its id, for each row."
+        .Key { name: .Some(name), .. } => if has_finder(g, name) { "$verb nodes$who with ${index_of(name, "")}, for each row." } else { "$verb nodes$who by their ${quoted(name)}, for each row. No index has that, so it reads all ${g.nodes.count} nodes first." }
+        .Same(filters) => {
+            let plan = plan_of_seek(mut g, filters)?
+            if plan.entry.named_by is .Some(_) { return if plan.entry.ids.len() == 1 { "$verb the node ${quoted(plan.entry.ids[0])}$who." } else { "$verb ${plan.entry.ids.len()} nodes$who by their ids." } }
+            if plan.entry.finders.is_empty() { return "${if s.ways == NO_FORMULA { "Reads" } else { "Counts" }} all ${g.nodes.count} nodes$who." }
+            let (best, _) = best_finder(mut g, mut plan.entry.finders, true)?
+            let finder: view Finder = plan.entry.finders[best]
+            let n = count_found(mut g, finder, g.nodes.count)?
+            "$verb ${if n >= MANY_FOUND { "$MANY_FOUND or more nodes" } else { count_of(n, "node") }}$who ${if finder.name.is_empty() { "by their label" } else { "with ${index_of(finder.name, finder.second)}" }}."
+        }
+    }
+}
+
+priv fn hop_line(g: Graph, c: Course, h: RowHop) -> str fails { Error } {
+    if h.kinds.is_empty() { return NO_SUCH_LINKS.clone() }
+    let (from, to) = (called(c, h.called.from), called(c, h.called.to))
+    let links = hop_links(g, h.kinds, h.way)?
+    if !(h.how is .Every) {
+        let ways = if h.how is .Shortest { "the shortest way" } else { "all shortest ways" }
+        return "Looks for $ways from $from to $to along $links${if h.closes { ", from both ends at once" } else { ", the nearest nodes first" }}."
+    }
+    if h.only_counts { return "Counts $links ${if h.closes { "between $from and $to" } else { "of $from" }}, without following them." }
+    let out = if h.closes && h.hops is .None { "Looks for $links from $from to $to, which are both known" } else { "Follows $links from $from to $to" }
+    if h.hops is .Some(hops) { out.push(if hops.most == std.u64.MAX { ", ${hops.least} or more in a row" } else if hops.least == hops.most { ", ${hops.least} in a row" } else { ", ${hops.least} to ${hops.most} in a row" }) }
+    if h.reaches { out.push(", and comes to each node only once") }
+    out.push(".")
+    out
 }

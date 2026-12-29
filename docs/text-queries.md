@@ -800,6 +800,23 @@ Sorts the rows.
 Gives a row for each of these.
 ```
 
+When a pattern can't be a `Query`, there's a line for each part of it, in the order in which it's looked for. The first one says where that begins, and which index finds it:
+
+```cypher
+EXPLAIN MATCH (p:Person), way = shortestPath((p)-[*]-(c {id: 'acme'})) WHERE NOT EXISTS { (p)-[:works_at]->(c) } RETURN p.name, length(way)
+```
+
+```text
+Finds the node "acme" for "c".
+Looks for the shortest way from "c" to "p" along links of any kind both ways, the nearest nodes first.
+Keeps the rows for which the condition is true.
+Works out 2 columns.
+The question at 1:82 does this, for many rows at once:
+  Looks for "works_at" links forwards from "p" to "c", which are both known.
+  Stops at the first row.
+Gives a row for each of these.
+```
+
 When a question has several conditions, a second index can say which of the nodes aren't answers before anything reads them. That's a line like `Leaves out those that the index of "city" doesn't have.` A program can also ask for an index over two properties, with `Graph.set_indexes`. Then one line names both, like `Finds 14 nodes with the index of "city" and "age".`
 
 ## Asking again
