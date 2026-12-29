@@ -6,25 +6,50 @@ namespace capillary
 
 /// The rows that wait for what is found for them.
 priv struct OpenRows {
+    /// The steps between the two, from `first` up to `last`.
+    priv first: u64 = 0
+    priv last: u64 = 0
     priv is_open: bool = false
     priv sheet: Sheet = Sheet {}
     /// The first one that nobody has seen again so far.
     priv next: u64 = 0
+    /// What the next row has to pay for that comes out.
+    priv owed: Toll = Toll {}
+}
+
+/// Finds the steps that belong to each `OPTIONAL MATCH`.
+priv fn note_regions(mut r: Runner, c: Course) {
+    for i in 0..c.steps.len() {
+        if c.steps[i].what is .Open(k) { r.regions[k].first = i + 1 }
+        if c.steps[i].what is .Shut(k) {
+            r.regions[k].last = i
+            for at in r.regions[k].first..i { r.stations[at].inside = k }
+        }
+    }
 }
 
 priv fn open_rows(mut r: Runner, i: u64, move sheet: Sheet) -> Sheet {
     let bytes = sheet.columns.fold(0u64) { n, column => n + series_bytes(column) }
     r.waiting += bytes
-    let given = Sheet { rows: sheet.rows, columns: sheet.columns.clone(), tolls: std.mem.take(mut sheet.tolls), tail: sheet.tail }
+    let given = Sheet { rows: sheet.rows, columns: sheet.columns.clone(), tolls: std.mem.take(mut sheet.tolls) }
     given.columns.push(Series { kind: .Int, len: sheet.rows, numbers: [row for row in 0..sheet.rows] })
-    r.regions[i] = OpenRows { is_open: true, sheet: Sheet { rows: sheet.rows, columns: move sheet.columns, bytes } }
+    r.regions[i].is_open = true
+    r.regions[i].sheet = Sheet { rows: sheet.rows, columns: move sheet.columns, tail: sheet.tail, bytes }
     given
 }
 
 priv fn close_region(mut r: Runner, i: u64) {
     if !r.regions[i].is_open { return }
     r.waiting -= r.regions[i].sheet.bytes
-    r.regions[i] = OpenRows {}
+    let (first, last) = (r.regions[i].first, r.regions[i].last)
+    r.regions[i] = OpenRows { first, last }
+    for at in first..last {
+        r.stations[at].owed = Toll {}
+        r.stations[at].owner = 0
+        r.stations[at].late.clear()
+        r.stations[at].late_next = 0
+        r.stations[at].late_visits = 0
+    }
 }
 
 /// Puts the rows that found nothing in between the others.
@@ -44,6 +69,9 @@ priv fn with_left_out(mut r: Runner, c: Course, i: u64, at: u64, move sheet: She
     }
     r.regions[i].next = next
     let step = c.steps[at]
+    if !sheet.tolls.is_empty() || is_owing(r, i) {
+        sheet.tolls = [if is_missing { take_late(mut r, i, row.to_u64() + 1) } else { after_toll(take_late(mut r, i, numbers.numbers[row.to_u64()]), toll_of(sheet.tolls, row.to_u64())) } for (is_missing, row) in order]
+    }
     if order.len() > sheet.rows {
         let columns: Vec<Series> = []
         for k in 0..sheet.columns.len() {
@@ -51,21 +79,50 @@ priv fn with_left_out(mut r: Runner, c: Course, i: u64, at: u64, move sheet: She
             for (is_missing, row) in order { push_at(mut out, if is_missing { r.regions[i].sheet.columns[k] } else { sheet.columns[k] }, row.to_u64())? }
             columns.push(move out)
         }
-        if !sheet.tolls.is_empty() { sheet.tolls = [if is_missing { Toll {} } else { sheet.tolls[row.to_u64()] } for (is_missing, row) in order] }
         sheet.columns = move columns
         sheet.rows = order.len()
     }
     in_new_order(c, step, move sheet)
 }
 
-/// The rows at the end that found nothing, once all others are through.
-priv fn last_left_out(mut r: Runner, c: Course, i: u64, at: u64) -> Option<Sheet> {
-    let open: view OpenRows = r.regions[i]
-    let (from, to) = (open.next, open.sheet.rows)
-    let out = Sheet { rows: to - from, columns: [rows_between(column, from, to) for column in open.sheet.columns] }
-    close_region(mut r, i)
-    if from == to { .None } else { .Some(in_new_order(c, c.steps[at], move out)) }
+/// The next rows up to `to` that found nothing, when nothing more can come for them.
+priv fn left_out_before(mut r: Runner, c: Course, i: u64, to: u64) -> Option<Sheet> {
+    let from = r.regions[i].next
+    if from >= to { return .None }
+    let out = Sheet { rows: to - from, columns: [rows_between(column, from, to) for column in r.regions[i].sheet.columns] }
+    if is_owing(r, i) { out.tolls = [take_late(mut r, i, number + 1) for number in from..to] }
+    r.regions[i].next = to
+    .Some(in_new_order(c, c.steps[r.regions[i].last], move out))
 }
+
+/// The rows at the end that found nothing, once all others are through.
+priv fn last_left_out(mut r: Runner, c: Course, i: u64) -> Option<Sheet> fails { Error } {
+    let rows = r.regions[i].sheet.rows
+    let out = left_out_before(mut r, c, i, rows)
+    let tail = after_toll(take_late(mut r, i, rows), r.regions[i].sheet.tail)
+    close_region(mut r, i)
+    if out is .None { settle_toll(mut r.desk, tail)? }
+    (move out).map({ move sheet => with_tail(move sheet, tail) })
+}
+
+priv fn with_tail(move s: Sheet, tail: Toll) -> Sheet {
+    s.tail = tail
+    s
+}
+
+/// When a step fails, those rows go on first that would have gone on already if there was only one at a time.
+priv fn others_go_first(mut g: Graph, mut r: Runner, c: Course, at: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let i = r.stations[at].inside
+    if i == NO_FORMULA { return false }
+    let number = number_now(r.stations[at])
+    let sheet = left_out_before(mut r, c, i, number) ?? return false
+    let shut = r.regions[i].last
+    pass_on(mut g, mut r, c, shut, move sheet)?
+    true
+}
+
+/// The number of the row that a step in here is at.
+priv fn number_now(s: Station) -> u64 { if s.done < s.sheet.rows { owner_of(s, s.done) } else { s.owner } }
 
 /// The same rows without the columns that a step drops.
 priv fn in_new_order(c: Course, step: RowStep, move sheet: Sheet) -> Sheet {

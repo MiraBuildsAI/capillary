@@ -1,0 +1,85 @@
+/// Finds nodes by the value of a property that has no index, for many rows: one look at all nodes makes a table of their values.
+namespace capillary
+
+/// Which nodes have each value of a property. It stays until the text ends, like everything else that is the same for all rows.
+priv struct ValueTable {
+    /// The [[RowSeek]] that it's for.
+    priv whose: u64
+    /// Every value once. The nodes with value `i` are those from `first[i]` up to `first[i + 1]`.
+    priv set: RowSet = RowSet {}
+    priv first: Vec<u64> = []
+    priv nodes: Vec<NodeRef> = []
+}
+
+/// Whether an index can find the nodes with some value of this property.
+priv fn has_finder(g: Graph, name: str) -> bool { !is_off(g, name) || g.nodes.indexes.options.pairs.any({ pair => pair.0 == name }) }
+
+/// What a node takes in such a table, while it's made and after that.
+priv const VALUE_NODE: u64 = 16
+
+/// The place of the table for a step. The first row that needs it makes it, and takes what that costs.
+priv fn value_table(mut g: Graph, mut d: Desk, mut o: Onces, whose: u64, name: str, f: Frame, row: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    if o.values.find_index({ table => table.whose == whose }) is .Some(i) { return i }
+    let before = go_in(mut d, 1)
+    let made = try { values_of_all(mut g, mut d, whose, name)? } catch { e => {
+        let _ = go_out(mut d, move before)
+        fail e
+    } }
+    let inside = toll_of(go_out(mut d, move before), 0)
+    inside.kept = inside.now
+    take_inside(mut d, f.rows, row, inside)
+    o.values.push(move made)
+    keep_once(mut o, .Values(whose), Series {}, inside.now)
+    o.values.len() - 1
+}
+
+priv fn values_of_all(mut g: Graph, mut d: Desk, whose: u64, name: str) -> ValueTable needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let out = ValueTable { whose }
+    // The value of each node, in the order of the nodes.
+    let (all, groups): (Vec<NodeRef>, Vec<u32>) = ([], [])
+    let one = Frame { columns: [], from: 0, rows: 1 }
+    let (next, room): (u64, u64) = (1, 0)
+    loop {
+        let hits: Vec<Hit> = []
+        if next_numbers(g, mut next, std.num.max(g.sizes.entries, 1), mut hits) == 0 { break }
+        take_visits(mut d, 1, 0, hits.len())?
+        let nodes: Vec<NodeRef> = [hit.node for hit in hits]
+        let done: u64 = 0
+        while done < nodes.len() {
+            let records = Records {}
+            let n = read_nodes(mut g, nodes.view_of()[done..], Parts { names: [name.clone()] }, d.most, true, mut records)?
+            busy(mut d.work, records.bytes.len())?
+            let values = Series {}
+            for i in 0..n { push_node_part(mut values, .Prop(name.clone()), record(records, i))? }
+            let columns = [move values]
+            let hashes = row_hashes(d.salt, columns, [0], 0, n)
+            let before = room
+            for i in 0..n {
+                if is_null_at(columns[0], i) { continue }
+                let (group, is_new) = row_number(mut out.set, columns, [0], i, hashes[i])?
+                room += VALUE_NODE + (if is_new { SET_ROOM + row_room(columns, [0], i) } else { 0 })
+                all.push(nodes[done + i])
+                groups.push(group.to_u32())
+            }
+            take_growth(mut d, one, 0, before, room)?
+            done += n
+        }
+    }
+    out.first = Vec.filled(out.set.hashes.len() + 1, 0u64)
+    for group in groups { out.first.items.set(group.to_u64() + 1, out.first[group.to_u64() + 1] + 1) }
+    for i in 1..out.first.len() { out.first.items.set(i, out.first[i] + out.first[i - 1]) }
+    let at = out.first.clone()
+    out.nodes = Vec.filled(all.len(), NodeRef { number: 0 })
+    for i in 0..all.len() {
+        let group = groups[i].to_u64()
+        out.nodes.items.set(at[group], all[i])
+        at.items.set(group, at[group] + 1)
+    }
+    out
+}
+
+/// The nodes in a table that have the value of row `at`.
+priv fn nodes_with(t: ValueTable, of: Series, at: u64, hash: u64) -> [NodeRef] from { t } {
+    let group = place_in_set(t.set, of, at, hash) ?? return t.nodes.view_of()[0..0]
+    t.nodes.view_of()[t.first[group]..t.first[group + 1]]
+}

@@ -38,6 +38,13 @@ priv struct Station {
     priv owed: Toll = Toll {}
     /// For how many of the rows with lists that is so.
     priv owes: u64 = 0
+    /// The rows belong to those of an `OPTIONAL MATCH`, the [[OpenRows]] with this number. Then `owner` is the one that owes, and `late` has what others owed after their last row in here.
+    priv inside: u64 = NO_FORMULA
+    priv owner: u64 = 0
+    priv late: Vec<(u64, Toll)> = []
+    /// Up to where somebody has paid for that, and the visits of the others.
+    priv late_next: u64 = 0
+    priv late_visits: u64 = 0
     // Only for steps that keep rows, or something about them.
     /// The keys of the groups, or the rows that were there already.
     priv set: RowSet = RowSet {}
@@ -77,6 +84,8 @@ priv struct Runner {
     priv table: Vec<Vec<Cell>> = []
     /// The rows of each `OPTIONAL MATCH`.
     priv regions: Vec<OpenRows> = []
+    /// What the row took that a step just failed for.
+    priv failed: Toll = Toll {}
     /// How many bytes are in front of all steps.
     priv waiting: u64 = 0
     /// The step whose turn it is.
@@ -130,14 +139,22 @@ priv fn drive(mut g: Graph, mut r: Runner, c: Course) -> Option<u64> needs { std
         if c.steps[at].what is .Find(_) && !r.stations[at].is_over { return .Some(at) }
         if c.steps[at].what is .Open(i) && r.regions[i].is_open {
             // Everything that it gave went through, so it's clear now which rows found nothing.
-            let shut = c.steps.find_index({ step => step.what is .Shut(j) && j == i }) ?? at
-            if last_left_out(mut r, c, i, shut) is .Some(sheet) { pass_on(mut g, mut r, c, shut, move sheet)? }
+            let shut = r.regions[i].last
+            if last_left_out(mut r, c, i)? is .Some(sheet) { pass_on(mut g, mut r, c, shut, move sheet)? }
             continue
         }
         let next = try { next_sheet(mut g, mut r, c, at)? } catch {
             // One row alone needs more than there is.
-            TooWide {} => fail Error.TooManyBytes { max: r.desk.work.max_bytes }
-            e => fail e
+            TooWide {} => {
+                if others_go_first(mut g, mut r, c, at)? { continue }
+                settle_failed(mut r, at)?
+                fail Error.TooManyBytes { max: r.desk.work.max_bytes }
+            }
+            e => {
+                if others_go_first(mut g, mut r, c, at)? { continue }
+                settle_failed(mut r, at)?
+                fail e
+            }
         }
         if next is .None {
             // It needs more rows from a step before it. When none of those has any, it gives what it kept.
@@ -172,6 +189,7 @@ priv fn pass_on(mut g: Graph, mut r: Runner, c: Course, at: u64, move sheet: She
 
 /// Gets every step ready.
 priv fn open_stations(mut g: Graph, mut r: Runner, c: Course) needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    note_regions(mut r, c)
     for i in 0..c.steps.len() {
         match c.steps[i].what {
             .Start => r.stations[i].sheet.rows = 1
@@ -369,9 +387,8 @@ priv fn try_rows(mut g: Graph, mut r: Runner, c: Course, at: u64) -> (StepWork, 
             Patience.check()?
             if n == 1 {
                 // This row is the next one, so its error counts, unless it's over a limit already.
-                let toll = after_toll(toll_at(s.sheet, from), toll_of(r.desk.tolls, 0))
-                toll.kept = 0
-                settle_toll(mut r.desk, toll)?
+                r.failed = after_toll(toll_at(s.sheet, from), toll_of(r.desk.tolls, 0))
+                r.failed.kept = 0
                 fail e
             }
             forget_onces(mut r.onces, onces)
@@ -424,7 +441,7 @@ priv fn step_work(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, what: RowW
             .Kept([j.to_u32() for j in 0..p.n if states[j] == IS_TRUE])
         }
         .Unwind(list) => .Lists(listing_of(mut g, mut d, mut o, c, list, f, p, true)?)
-        .Seek(i) => if c.seeks[i].by is .Key { name, formula } { .Finds(seek_keys(mut g, mut d, mut o, c, c.seeks[i], name, formula, f)?) } else { .Kept([]) }
+        .Seek(i) => if c.seeks[i].by is .Key { name, formula } { .Finds(seek_keys(mut g, mut d, mut o, c, i, name, formula, f)?) } else { .Kept([]) }
         .Hop(i) => .Finds(if c.hops[i].closes { close_rows(mut g, mut d, c, c.hops[i], f)? } else { follow_rows(mut g, mut d, c, c.hops[i], f)? })
         .Wander(i) => ways_from_rows(mut g, mut d, mut o, c, c.hops[i], f)?
         .Trace(i) => .Finds(traced(c.traces[i], trace_rows(g, mut d, c, c.traces[i], f)?, f.rows))
@@ -478,7 +495,7 @@ priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move wo
         .Kept(kept) => {
             s.done += n
             if kept.is_empty() {
-                for toll in tolls { owe(mut s, toll) }
+                for i in 0..tolls.len() { owe(mut s, from + i, tolls[i]) }
                 return .None
             }
             let some: Vec<Toll> = []
@@ -486,11 +503,11 @@ priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move wo
             if !tolls.is_empty() {
                 let next: u64 = 0
                 for row in kept {
-                    for i in next..row.to_u64() + 1 { owe(mut s, tolls[i]) }
+                    for i in next..row.to_u64() + 1 { owe(mut s, from + i, tolls[i]) }
                     next = row.to_u64() + 1
-                    some.push(take_owed(mut s))
+                    some.push(take_owed(mut s, from + row.to_u64()))
                 }
-                for i in next..n { tail = after_toll(tail, tolls[i]) }
+                for i in next..n { if s.inside != NO_FORMULA { owe(mut s, from + i, tolls[i]) } else { tail = after_toll(tail, tolls[i]) } }
             }
             let all = kept.len() == s.sheet.rows
             let columns: Vec<Series> = []

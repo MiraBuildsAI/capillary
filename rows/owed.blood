@@ -1,17 +1,107 @@
 /// What rows took that never get to the end.
 ///
 /// Rows go through a step many at a time, but the limits have to see them one after the other. So what a row took that is gone belongs to the
-/// next one that goes on.
+/// next one that goes on, or to whoever the row was for.
 namespace capillary
 
-/// Something that a row of a station took is still owed.
-priv fn owe(mut s: Station, toll: Toll) { s.owed = after_toll(s.owed, toll) }
+/// Something that row `row` of a station took is still owed.
+priv fn owe(mut s: Station, row: u64, toll: Toll) {
+    turn_to(mut s, owner_of(s, row))
+    s.owed = after_toll(s.owed, toll)
+}
 
 /// Takes what is owed when this row goes on.
-priv fn take_owed(mut s: Station) -> Toll { std.mem.replace(mut s.owed, Toll {}) }
+priv fn take_owed(mut s: Station, row: u64) -> Toll {
+    turn_to(mut s, owner_of(s, row))
+    std.mem.replace(mut s.owed, Toll {})
+}
 
 @inline
 priv fn is_worth(toll: Toll) -> bool { toll.visits > 0 || toll.high > 0 || toll.kept > 0 }
 
 /// A step is done with all of its rows, and so is everything after it. So what is still owed counts now.
-priv fn settle_owed(mut r: Runner, at: u64, tail: Toll) fails { Error } { settle_toll(mut r.desk, after_toll(take_owed(mut r.stations[at]), tail))? }
+priv fn settle_owed(mut r: Runner, at: u64, tail: Toll) fails { Error } {
+    if r.stations[at].inside != NO_FORMULA { return check_region(mut r, at)? }
+    settle_toll(mut r.desk, after_toll(std.mem.replace(mut r.stations[at].owed, Toll {}), tail))?
+}
+
+/// Counts everything up to the row that a step failed for. Whoever comes to a limit there doesn't see the error.
+priv fn settle_failed(mut r: Runner, at: u64) fails { Error } {
+    let failed = std.mem.replace(mut r.failed, Toll {})
+    let i = r.stations[at].inside
+    let owed = if i == NO_FORMULA { std.mem.replace(mut r.stations[at].owed, Toll {}) } else { take_late(mut r, i, number_now(r.stations[at]) + 1) }
+    settle_toll(mut r.desk, after_toll(owed, failed))?
+}
+
+// With several owners, each pays for its own rows. After its last one, what is owed waits until it's their turn.
+
+/// Whose row that is, or 0 when there's only one owner.
+@inline
+priv fn owner_of(s: Station, row: u64) -> u64 { if s.inside != NO_FORMULA { s.sheet.columns[s.sheet.columns.len() - 1].numbers[row] } else { 0 } }
+
+/// What is owed from now on belongs to this one.
+priv fn turn_to(mut s: Station, owner: u64) {
+    if owner == s.owner { return }
+    put_late(mut s)
+    s.owner = owner
+}
+
+priv fn put_late(mut s: Station) {
+    if !is_worth(s.owed) { return }
+    if s.late_next == s.late.len() {
+        s.late.clear()
+        s.late_next = 0
+    }
+    s.late_visits = s.late_visits.saturating_add(s.owed.visits)
+    s.late.push((s.owner, s.owed))
+    s.owed = Toll {}
+}
+
+// In an `OPTIONAL MATCH`, that's the row that they began with. If that one found nothing, it takes it along.
+
+/// Whether anything in here is still owed.
+priv fn is_owing(r: Runner, i: u64) -> bool {
+    if is_worth(r.regions[i].owed) { return true }
+    for at in r.regions[i].first..r.regions[i].last { if is_worth(r.stations[at].owed) || r.stations[at].late_next < r.stations[at].late.len() { return true } }
+    false
+}
+
+/// Takes what is owed for all rows before number `to`, in the order in which it happened. They have to be done.
+priv fn take_late(mut r: Runner, i: u64, to: u64) -> Toll {
+    let all = std.mem.replace(mut r.regions[i].owed, Toll {})
+    let (first, last) = (r.regions[i].first, r.regions[i].last)
+    for at in first..last { if r.stations[at].owner < to { put_late(mut r.stations[at]) } }
+    loop {
+        let least = to
+        for at in first..last { if next_late(r.stations[at]) is .Some((number, _)) && number < least { least = number } }
+        if least == to { return all }
+        // A step ends with a row after all those that come from it.
+        for k in first..last {
+            let at = last - 1 - (k - first)
+            if next_late(r.stations[at]) is .Some((number, toll)) && number == least {
+                all = after_toll(all, toll)
+                r.stations[at].late_next += 1
+                r.stations[at].late_visits -= toll.visits
+            }
+        }
+    }
+}
+
+@inline
+priv fn next_late(s: Station) -> Option<(u64, Toll)> { if s.late_next < s.late.len() { .Some(s.late[s.late_next]) } else { .None } }
+
+/// Makes sure that a limit stops this in time, also when no row gets to the end.
+priv fn check_region(mut r: Runner, at: u64) fails { Error } {
+    let i = r.stations[at].inside
+    let all = r.regions[i].owed.visits
+    for k in r.regions[i].first..r.regions[i].last { all = all.saturating_add(r.stations[k].owed.visits).saturating_add(r.stations[k].late_visits) }
+    if !r.desk.counts || all <= visits_left(r.desk) { return }
+    // That may be for rows after the one that it's at. Those that found nothing before it have to go on first, and then this comes back.
+    let number = r.stations[at].owner
+    if r.regions[i].next >= number {
+        let owed = take_late(mut r, i, number + 1)
+        r.regions[i].owed = owed
+        if owed.visits <= visits_left(r.desk) { return }
+    }
+    fail .TooManyVisits { max: r.desk.work.max }
+}

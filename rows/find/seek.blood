@@ -4,16 +4,26 @@ namespace capillary
 /// The nodes that are the same for each row, while they are read. The rows after the first one use them again.
 priv struct SeekScan {
     priv all: Vec<NodeRef> = []
+    /// What the first row takes for each of them: also for the nodes before it that weren't right. `tail` is for those after the last one.
+    priv tolls: Vec<Toll> = []
+    priv tail: Toll = Toll {}
+    /// So many of them were given to a row already.
+    priv used: u64 = 0
     /// The part of an index that has them. Without one, it goes through all nodes, from this number on.
     priv scan: Option<HitScan> = .None
     priv next: u64 = 1
     /// Their ids, when a condition names those.
     priv ids: Option<Vec<str>> = .None
+    /// Those that nobody has checked yet, from `checked` on.
+    priv waiting: Vec<NodeRef> = []
+    priv checked: u64 = 0
     priv is_done: bool = false
-    /// How many to read at once, and how many bytes the list takes.
+    /// How many to read at once.
     priv size: u64
-    priv held: u64 = 0
 }
+
+/// The list of nodes counts whenever it has so many more. Then only few rows have to know about it.
+priv const NODES_COUNTED: u64 = 16_384
 
 /// The conditions of a node as filters for an index. What a filter can't say is left out, because all of it is checked again.
 priv fn filters_for_index(c: Course, conds: [Cond], params: [Param]) -> Vec<Filter> {
@@ -54,39 +64,41 @@ priv fn open_seek(mut g: Graph, filters: Vec<Filter>, size: u64) -> SeekScan nee
     s
 }
 
-/// Reads the next nodes and returns how many entries that were, or 0 when there are none left.
-priv fn read_seek(mut g: Graph, mut d: Desk, mut s: SeekScan, most: u64) -> (Vec<NodeRef>, u64) needs { std.sys.Fs, Patience } fails { Error } {
-    let out: Vec<NodeRef> = []
+/// Reads the next nodes. There can be none among the next ones, and then `is_done` says whether that was all.
+priv fn read_seek(mut g: Graph, mut d: Desk, mut s: SeekScan, most: u64) needs { std.sys.Fs, Patience } fails { Error } {
+    s.waiting = []
+    s.checked = 0
     if std.mem.take(mut s.ids) is .Some(ids) {
         for id in ids {
             busy(mut d.work, id.len())?
-            if find_node(mut g, id, ids.len() > 1024)? is .Some(node) && !out.contains(node) { out.push(node) }
+            if find_node(mut g, id, ids.len() > 1024)? is .Some(node) && !s.waiting.contains(node) { s.waiting.push(node) }
         }
         s.is_done = true
-        return (move out, ids.len())
+        return
     }
     let hits: Vec<Hit> = []
     let size = std.num.min(s.size, most)
     s.size = std.num.min(s.size.saturating_mul(4), std.num.max(g.sizes.entries, 1))
-    let is_sweep = is_most(g, s.all.len() + size)
     let scan = std.mem.take(mut s.scan)
     if move scan is .Some(found) {
-        let n = next_hits(mut g, mut found, size, is_sweep, mut hits)?
-        s.is_done = n == 0
+        s.is_done = next_hits(mut g, mut found, size, is_most(g, s.all.len() + size), mut hits)? == 0
         s.scan = .Some(move found)
     } else { s.is_done = next_numbers(g, mut s.next, size, mut hits) == 0 }
-    for hit in hits { out.push(hit.node) }
-    (move out, hits.len())
+    for hit in hits { s.waiting.push(hit.node) }
 }
 
 /// The nodes whose id or property has the value of a formula, for many rows at once.
-priv fn seek_keys(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, s: RowSeek, name: Option<str>, formula: u64, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+priv fn seek_keys(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, whose: u64, name: Option<str>, formula: u64, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let s: view RowSeek = c.seeks[whose]
     let p = Picked { n: f.rows }
     let got = try { work_out(mut g, mut d, mut o, c, formula, f, p)? } catch {
         // It only counts when there's a node that gets as far as this condition, so all of them are looked at.
         TextError { .. } if f.rows == 1 => return every_node(g, mut d, s, f)?
         e => fail e
     }
+    // Without an index, a single row looks at all of them. The condition is checked again later.
+    let has_index = if name is .Some(prop) { has_finder(g, prop) } else { true }
+    if !has_index && s.is_first && f.rows == 1 { return every_node(g, mut d, s, f)? }
     let l = lane_of(got, c, o, f)
     let out = RowFinds { node_column: s.column }
     // Rows with the same value look one time, and the first of them has done it.
@@ -103,10 +115,13 @@ priv fn seek_keys(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, s: RowSeek
         let (group, is_new) = row_number(mut set, columns, [0], j, hashes[j])?
         if is_new {
             let from = out.nodes.len()
-            if name is .Some(prop) { add_with_value(mut g, mut d, prop, value, mut out.nodes)? } else if value is .Node(node) { out.nodes.push(node) } else if value is .Text(id) && find_node(mut g, id, f.rows > 256)? is .Some(node) { out.nodes.push(node) }
+            if !has_index && name is .Some(prop) {
+                let table = value_table(mut g, mut d, mut o, whose, prop, f, j)?
+                for node in nodes_with(o.values[table], columns[0], j, hashes[j]) { out.nodes.push(node) }
+                l = lane_of(got, c, o, f)
+            } else if name is .Some(prop) { add_with_value(mut g, mut d, f.rows == 1, prop, value, mut out.nodes)? } else if value is .Node(node) { out.nodes.push(node) } else if value is .Text(id) && find_node(mut g, id, f.rows > 256)? is .Some(node) { out.nodes.push(node) }
             spans.push(Span { from, to: out.nodes.len() })
             busy(mut d.work, 64)?
-            if out.nodes.len() > MANY_LINKS && f.rows > 1 { fail TooWide {} }
         }
         let span = spans[group]
         take_found(mut d, f, j, std.num.max(span.to - span.from, 1), 4 * (span.to - span.from))?
@@ -116,12 +131,13 @@ priv fn seek_keys(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, s: RowSeek
 }
 
 /// All nodes, for a single row.
-priv fn every_node(g: Graph, mut d: Desk, s: RowSeek, f: Frame) -> RowFinds fails { Error, TooWide } {
+priv fn every_node(g: Graph, mut d: Desk, s: RowSeek, f: Frame) -> RowFinds needs { Patience } fails { Error, TooWide } {
     let out = RowFinds { node_column: s.column }
     let next: u64 = 1
     loop {
         let hits: Vec<Hit> = []
         if next_numbers(g, mut next, g.sizes.entries, mut hits) == 0 { break }
+        busy(mut d.work, 8 * hits.len())?
         take_found(mut d, f, 0, hits.len(), 4 * hits.len())?
         for hit in hits { out.nodes.push(hit.node) }
     }
@@ -137,19 +153,26 @@ priv fn copied_lane(l: Lane, n: u64) -> Series fails { Error } {
     out
 }
 
-/// Adds all nodes that have this value, and maybe more when it's very long.
-priv fn add_with_value(mut g: Graph, mut d: Desk, name: str, value: Peek, mut into: Vec<NodeRef>) needs { std.sys.Fs, Patience } fails { Error } {
+/// Adds all nodes that have this value, and maybe more when it's very long. There has to be an index for it. See [[has_finder]].
+priv fn add_with_value(mut g: Graph, mut d: Desk, is_alone: bool, name: str, value: Peek, mut into: Vec<NodeRef>) needs { std.sys.Fs, Patience } fails { Error, TooWide } {
     let .Some(stored) = value_from_peek(value) else { return }
     let asked = try { compile(.Is(name.clone(), move stored), false, 0)? } catch {
         Error.BadValue { .. } | Error.BadQuery { .. } => return
         e => fail e
     }
     let finders = finders_for(g, [move asked])
-    if finders.is_empty() { return }
     let scan = scan_of(mut finders[0])
-    let hits: Vec<Hit> = []
-    while next_hits(mut g, mut scan, g.sizes.batch, false, mut hits)? > 0 {}
-    for hit in hits { into.push(hit.node) }
+    let from = into.len()
+    loop {
+        let hits: Vec<Hit> = []
+        let n = next_hits(mut g, mut scan, std.num.max(g.sizes.batch, 1), false, mut hits)?
+        if n == 0 { return }
+        busy(mut d.work, 16 * n)?
+        for hit in hits { into.push(hit.node) }
+        // Whoever has this value takes it later. But when that's too much for sure, nobody has to read all of it.
+        if into.len() > MANY_LINKS && !is_alone { fail TooWide {} }
+        if d.counts && into.len() - from > d.work.left { if is_alone { fail .TooManyVisits { max: d.work.max } } else { fail TooWide {} } }
+    }
 }
 
 /// The value that a property would have, if one can have it.
@@ -187,44 +210,50 @@ priv fn seek_same(mut g: Graph, mut r: Runner, c: Course, at: u64, s: RowSeek) -
         let row = r.stations[at].done
         let item = r.stations[at].feed.item
         if item >= scan.all.len() {
+            // For the first rows, a few are enough. It's the row that needs them that takes what they cost.
+            if !numbers.is_empty() && (scan.checked < scan.waiting.len() || !scan.is_done) { break }
+            if scan.checked < scan.waiting.len() {
+                try { check_seek(mut g, mut r, c, s, mut scan, most)? } catch { e => {
+                    r.stations[at].seek = .Some(move scan)
+                    fail e
+                } }
+                continue
+            }
             if !scan.is_done {
-                // For the first rows, a few are enough. It's the row that needs them that takes what they cost.
-                if !numbers.is_empty() { break }
                 if s.is_first {
-                    free(mut r.desk.work, scan.held)
-                    r.stations[at].held -= scan.held
-                    scan.held = 0
                     scan.all.clear()
+                    scan.tolls.clear()
+                    scan.used = 0
                     r.stations[at].feed.item = 0
                 }
-                let (nodes, read) = read_seek(mut g, mut r.desk, mut scan, most)?
-                let kept = passing_nodes(mut g, mut r, c, s, move nodes)?
-                r.stations[at].owed = after_toll(r.stations[at].owed, Toll { visits: if r.desk.counts { VISIT * read } else { 0 } })
-                let bytes = 4 * kept.len()
-                hold(mut r.desk.work, bytes)?
-                scan.held += bytes
-                r.stations[at].held += bytes
-                scan.all.append_copy(kept)
+                try { read_seek(mut g, mut r.desk, mut scan, most)? } catch { e => {
+                    r.stations[at].seek = .Some(move scan)
+                    fail e
+                } }
                 continue
             }
             // This row has all of them.
-            r.stations[at].owed = after_toll(r.stations[at].owed, if r.stations[at].owes == 0 { toll_at(r.stations[at].sheet, row) } else { Toll {} })
+            let toll = if r.stations[at].owes == 0 { toll_at(r.stations[at].sheet, row) } else { Toll {} }
+            owe(mut r.stations[at], row, after_toll(toll, std.mem.replace(mut scan.tail, Toll {})))
             r.stations[at].done += 1
             r.stations[at].owes = 0
             r.stations[at].feed.item = 0
             continue
         }
         let n = std.num.min(most - numbers.len(), scan.all.len() - item)
-        if !r.stations[at].sheet.tolls.is_empty() || r.stations[at].owed.visits > 0 {
+        let is_new = item + n > scan.used && !scan.tolls.is_empty()
+        if is_new || !r.stations[at].sheet.tolls.is_empty() || is_worth(r.stations[at].owed) || !tolls.is_empty() {
             for k in 0..n {
-                let toll = r.stations[at].owed
+                let toll = take_owed(mut r.stations[at], row)
                 if r.stations[at].owes == 0 { toll = after_toll(toll, toll_at(r.stations[at].sheet, row)) }
+                if item + k >= scan.used { toll = after_toll(toll, toll_of(scan.tolls, item + k)) }
                 r.stations[at].owes = 1
-                r.stations[at].owed = Toll {}
                 need_tolls(mut tolls, numbers.len() + k)
                 tolls.push(toll)
             }
         }
+        r.stations[at].owes = 1
+        scan.used = std.num.max(scan.used, item + n)
         for node in scan.all.view_of()[item..item + n] {
             rows.push(row.to_u32())
             numbers.push(node.number.to_u64())
@@ -241,32 +270,53 @@ priv fn seek_same(mut g: Graph, mut r: Runner, c: Course, at: u64, s: RowSeek) -
     .Some(Sheet { rows: n, columns: move columns, tolls: move tolls })
 }
 
-/// Those of the nodes for which all conditions are true that only ask about them.
-priv fn passing_nodes(mut g: Graph, mut r: Runner, c: Course, s: RowSeek, move nodes: Vec<NodeRef>) -> Vec<NodeRef> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
-    for asked in s.tests {
-        let kept: Vec<NodeRef> = []
-        let (from, size) = (0u64, nodes.len())
-        while from < nodes.len() {
-            let n = std.num.min(size, nodes.len() - from)
-            let columns: Vec<Series> = [Series {} for _ in 0..s.width]
-            columns[s.column] = Series { kind: .Node, len: n, numbers: [node.number.to_u64() for node in nodes.view_of()[from..from + n]] }
-            ready_desk(mut r.desk, Sheet {}, 0, n, r.waiting)
-            let f = Frame { columns, from: 0, rows: n }
-            let states = try {
-                let got = work_out(mut g, mut r.desk, mut r.onces, c, asked, f, Picked { n })?
-                states_of(c, c.formulas[asked].at, lane_of(got, c, r.onces, f), n)?
-            } catch { e => {
-                if n == 1 { fail e }
-                size = n / 2
-                continue
-            } }
-            for i in 0..n {
-                r.stations[r.at].owed = after_toll(r.stations[r.at].owed, toll_of(r.desk.tolls, i))
-                if states[i] == IS_TRUE { kept.push(nodes[from + i]) }
+/// Checks the next nodes that wait, and adds those for which all conditions are true that only ask about them. All nodes before these have gone
+/// on, so an error for a single one counts.
+priv fn check_seek(mut g: Graph, mut r: Runner, c: Course, s: RowSeek, mut scan: SeekScan, most: u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let n = std.num.min(most, scan.waiting.len() - scan.checked)
+    loop {
+        let nodes = scan.waiting.slice(scan.checked, scan.checked + n)
+        // Looking at each of them is a visit, and so is each condition.
+        let tolls: Vec<Toll> = if r.desk.counts { Vec.filled(n, Toll { visits: VISIT }) } else { [] }
+        let kept: Vec<u32> = [i.to_u32() for i in 0..n]
+        try { for asked in s.tests { if !kept.is_empty() { pass_nodes(mut g, mut r, c, s, asked, nodes, mut kept, mut tolls)? } } } catch { e => {
+            Patience.check()?
+            if n == 1 { fail e }
+            n /= 2
+            continue
+        } }
+        let next: u64 = 0
+        for i in kept {
+            let toll = std.mem.replace(mut scan.tail, Toll {})
+            while next <= i.to_u64() {
+                toll = after_toll(toll, toll_of(tolls, next))
+                next += 1
             }
-            from += n
+            scan.all.push(nodes[i.to_u64()])
+            if !s.is_first && scan.all.len() % NODES_COUNTED == 0 { toll = after_toll(toll, Toll { high: 4 * NODES_COUNTED, kept: 4 * NODES_COUNTED }) }
+            if toll.visits > 0 || toll.high > 0 {
+                need_tolls(mut scan.tolls, scan.all.len() - 1)
+                scan.tolls.push(toll)
+            }
         }
-        nodes = move kept
+        for i in next..n { scan.tail = after_toll(scan.tail, toll_of(tolls, i)) }
+        scan.checked += n
+        return
     }
-    nodes
+}
+
+/// Leaves out the nodes for which a condition isn't true.
+priv fn pass_nodes(mut g: Graph, mut r: Runner, c: Course, s: RowSeek, asked: u64, nodes: [NodeRef], mut kept: Vec<u32>, mut tolls: Vec<Toll>) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let n = kept.len()
+    let columns: Vec<Series> = [Series {} for _ in 0..s.width]
+    columns[s.column] = Series { kind: .Node, len: n, numbers: [nodes[i.to_u64()].number.to_u64() for i in kept] }
+    ready_desk(mut r.desk, Sheet {}, 0, n, r.waiting)
+    let f = Frame { columns, from: 0, rows: n }
+    let got = work_out(mut g, mut r.desk, mut r.onces, c, asked, f, Picked { n })?
+    let states = states_of(c, c.formulas[asked].at, lane_of(got, c, r.onces, f), n)?
+    if !r.desk.tolls.is_empty() {
+        need_tolls(mut tolls, nodes.len)
+        for i in 0..n { tolls.items.set(kept[i].to_u64(), after_toll(tolls[kept[i].to_u64()], toll_of(r.desk.tolls, i))) }
+    }
+    kept = [kept[i] for i in 0..n if states[i] == IS_TRUE]
 }

@@ -106,3 +106,52 @@ test "whole nodes, links and paths go through every step" {
         ("MATCH (a {id: 'a'})-[r]->(b {id: 'b'}) RETURN startNode(r) = a, endNode(r).name, type(r), labels(b)", "true, 'Ben', 'knows', ['Person']")
     ])? == ""
 }
+
+test "a property without an index is found too" {
+    for batch in [1u64, 1024] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = village(Sizes { batch, entries: 1 + batch % 3 })?
+            defer g.close_quiet()
+            g.set_indexes(IndexOptions { without: ["city", "age"] })?
+            assert other_answers(mut g, [
+                ("UNWIND ['Leeds', 'Hull', 'York', 'Leeds'] AS city MATCH (p {city: city}) RETURN p.name ORDER BY p.name", "'Ann' | 'Ann' | 'Ben' | 'Cat' | 'Cat'")
+                ("MATCH (p {city: 'York'}), (f:Firm) RETURN p.name, f.name", "'Ben', 'Eve'")
+                ("MATCH (a:Person) MATCH (b:Person) WHERE a.city = b.city AND a.id < b.id RETURN a.name, b.name", "'Ann', 'Cat'")
+                ("UNWIND [35.0, null, 'x', 41] AS age OPTIONAL MATCH (p {age: age}) RETURN age, p.name", "35.0, 'Ben' | null, null | 'x', null | 41, 'Ann'")
+            ]) == ""
+            // Looking at all nodes is work that a limit sees.
+            assert said(mut g, "UNWIND ['York'] AS city MATCH (p {city: city}) RETURN p.name", [], Options { max_visits: 3 }) == "Error.TooManyVisits { max: 3 }"
+        }
+    }
+}
+
+test "how many rows go at once never decides what fits into a limit" {
+    // A walk at the beginning counts its memory by batches, so these begin with something else.
+    let texts = [
+        "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}) OPTIONAL MATCH (p)-[:works*1..2]->(f) WITH DISTINCT p.city AS c, f RETURN count(*)"
+        "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}) OPTIONAL MATCH (p)-[r:knows*]->(f) WHERE f.age > 40 WITH p, r RETURN DISTINCT r, p.name"
+        "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}) OPTIONAL MATCH (p)-[:knows]->(f)-[:knows]->(g) RETURN collect([p.name, g.name])"
+        "UNWIND ['a', 'x', 'c'] AS i OPTIONAL MATCH (p {id: i}), (q:Firm) RETURN DISTINCT i, q.name"
+    ]
+    let least: Vec<Vec<u64>> = []
+    for batch in [1u64, 2, 5, 1024] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = village(Sizes { batch, first_batch: 1 + batch % 4, entries: 1 + batch % 3 })?
+            defer g.close_quiet()
+            let some: Vec<u64> = []
+            for text in texts {
+                for counts_bytes in [false, true] {
+                    let (low, high): (u64, u64) = (0, 100_000)
+                    while high - low > 1 {
+                        let mid = (low + high) / 2
+                        if said(mut g, text, [], if counts_bytes { Options { max_bytes: mid } } else { Options { max_visits: mid } }).starts_with("Error.TooMany") { low = mid } else { high = mid }
+                    }
+                    some.push(high)
+                }
+            }
+            least.push(move some)
+        }
+    }
+    for some in least { assert std.text.show(some) == std.text.show(least[0]) }
+    for n in least[0] { assert 1 < n && n < 100_000 }
+}
