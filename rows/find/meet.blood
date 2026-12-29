@@ -1,0 +1,274 @@
+/// Finds nodes that have a link to each of two others, like the last one of a triangle or the friends that two people share.
+///
+/// Both lists of links are in the order of where they lead, so they're compared side by side. When one of them is far longer, each link of the
+/// shorter one is looked up in it, so nobody reads all links of a node that very many know.
+namespace capillary
+
+/// The links from one of the two nodes, for each row.
+priv struct MeetSide {
+    /// Each node once, which of them each row has, and how many links each has.
+    priv nodes: Vec<NodeRef>
+    priv places: Vec<u32>
+    priv counts: Vec<u64> = []
+    /// The links of those that were read, in the order of where they lead, and which of them each node is, or [[NO_PLACE]].
+    priv links: NodeLinks = NodeLinks {}
+    priv read: Vec<u32> = []
+}
+
+/// Looking up a link takes about as long as reading so many.
+priv const LINKS_FOR_SEEK: u64 = 32
+
+/// For each row, the nodes that `one` leads to from one node and `two` from another. One that several links lead to is there for each pair.
+priv fn meet_rows(mut g: Graph, mut d: Desk, c: Course, one: RowHop, two: RowHop, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let (first, second) = (nodes_in_column(c, f, one.from, one.at)?, nodes_in_column(c, f, two.from, two.at)?)
+    let a = MeetSide { nodes: move first.once, places: move first.places }
+    let b = MeetSide { nodes: move second.once, places: move second.places }
+    // Which links it were only matters when somebody needs them, or when one could be there twice.
+    let may_clash = !one.others.is_empty() || !two.others.is_empty() || may_share(g, one, two)
+    let whole = one.link != NO_FORMULA || two.link != NO_FORMULA
+    if may_clash { for j in 0..f.rows { whole = whole || a.places[j] != NO_PLACE && b.places[j] != NO_PLACE && a.nodes[a.places[j].to_u64()] == b.nodes[b.places[j].to_u64()] } }
+    let room: u64 = if may_clash || whole { 4 + LINK_ROOM } else { 4 }
+    if !read_few(mut g, mut d, one, two, mut a, mut b, whole, f.rows)? {
+        whole = true
+        read_some(mut g, mut d, one, two, mut a, mut b, room, f)?
+    } else { take_lists(mut d, a, b, room, f)? }
+    let before = d.tolls.clone()
+    loop {
+        if meet_all(mut g, mut d, one, two, a, b, whole, f)? is .Some(found) { return found }
+        // Somewhere, a link could be one that the row has already, and only its number says so.
+        whole = true
+        d.tolls = before.clone()
+        if !read_few(mut g, mut d, one, two, mut a, mut b, true, f.rows)? { fail TooWide {} }
+    }
+}
+
+/// Whether both can go along the same link.
+priv fn may_share(g: Graph, one: RowHop, two: RowHop) -> bool { !shared_kinds(one.kinds, two.kinds).is_empty() }
+
+/// How many links each of these nodes has. It reads none of them.
+priv fn count_lists(mut g: Graph, mut work: Work, h: RowHop, nodes: [NodeRef]) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let out = Vec.filled(nodes.len, 0u64)
+    let again = ListScan {}
+    for back in [false, true] {
+        if h.way is .Out && back || h.way is .Back && !back || h.kinds.is_empty() { continue }
+        let lists = scan_lists(g, h.kinds, back, is_most(g, nodes.len))
+        while next_counts(mut g, mut lists, nodes, mut out)? is .Some(n) {
+            busy(mut work, 16 * n)?
+            if back && h.way is .Both { leave_out_loops(mut g, mut work, nodes, mut lists, mut again, mut out)? }
+        }
+    }
+    out
+}
+
+/// How many links can be read together for so many rows, without asking first how many there are.
+priv fn links_unasked(d: Desk, rows: u64) -> u64 { d.work.sizes.few_links * std.num.max(rows, 64) }
+
+/// Reads all links of both sides when there are only few, and says whether that was so.
+priv fn read_few(mut g: Graph, mut d: Desk, one: RowHop, two: RowHop, mut a: MeetSide, mut b: MeetSide, whole: bool, rows: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let most = links_unasked(d, rows)
+    let .Some(first) = links_from(mut g, mut d.work, one.kinds, one.way, a.nodes, whole, most, false, true)? else { return false }
+    let .Some(second) = links_from(mut g, mut d.work, two.kinds, two.way, b.nodes, whole, most, false, true)? else { return false }
+    use_links(mut a, move first)
+    use_links(mut b, move second)
+    true
+}
+
+/// These are the links of all nodes.
+priv fn use_links(mut s: MeetSide, move links: NodeLinks) {
+    sort_others(mut links)
+    s.counts = [links.first[i + 1] - links.first[i] for i in 0..s.nodes.len()]
+    s.read = [i.to_u32() for i in 0..s.nodes.len()]
+    s.links = move links
+}
+
+/// Reads the links of the nodes for which that's worth it: always those of the shorter list, and the longer one when enough rows need it.
+priv fn read_some(mut g: Graph, mut d: Desk, one: RowHop, two: RowHop, mut a: MeetSide, mut b: MeetSide, room: u64, f: Frame) needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    a.counts = count_lists(mut g, mut d.work, one, a.nodes)?
+    b.counts = count_lists(mut g, mut d.work, two, b.nodes)?
+    take_lists(mut d, a, b, room, f)?
+    // For the longer one, how many links could be read in the time that looking them up takes.
+    let (first, second) = (Vec.filled(a.nodes.len(), 0u64), Vec.filled(b.nodes.len(), 0u64))
+    for j in 0..f.rows {
+        let (x, y) = counts_of_row(a, b, j)
+        if x == 0 || y == 0 { continue }
+        let (i, k) = (a.places[j].to_u64(), b.places[j].to_u64())
+        if x <= y {
+            first.items.set(i, std.u64.MAX)
+            second.items.set(k, second[k].saturating_add(x.saturating_mul(LINKS_FOR_SEEK)))
+        } else {
+            first.items.set(i, first[i].saturating_add(y.saturating_mul(LINKS_FOR_SEEK)))
+            second.items.set(k, std.u64.MAX)
+        }
+    }
+    read_worth(mut g, mut d, one, mut a, first)?
+    read_worth(mut g, mut d, two, mut b, second)?
+}
+
+priv fn read_worth(mut g: Graph, mut d: Desk, h: RowHop, mut s: MeetSide, worth: [u64]) needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let some: Vec<NodeRef> = []
+    s.read = Vec.filled(s.nodes.len(), NO_PLACE)
+    for i in 0..s.nodes.len() {
+        if s.counts[i] == 0 || s.counts[i] > worth[i] { continue }
+        s.read.items.set(i, some.len().to_u32())
+        some.push(s.nodes[i])
+    }
+    let .Some(links) = links_from(mut g, mut d.work, h.kinds, h.way, some, true, std.num.min(MANY_LINKS, d.most / 8))? else { fail TooWide {} }
+    sort_others(mut links)
+    s.links = move links
+}
+
+/// How many links the two nodes of a row have. Without a node, there are none.
+@inline
+priv fn counts_of_row(a: MeetSide, b: MeetSide, j: u64) -> (u64, u64) { (if a.places[j] == NO_PLACE { 0 } else { a.counts[a.places[j].to_u64()] }, if b.places[j] == NO_PLACE { 0 } else { b.counts[b.places[j].to_u64()] }) }
+
+/// Every link in the shorter list of a row is a visit. The lists need room, and the longer one only when it's read for this row alone.
+priv fn take_lists(mut d: Desk, a: MeetSide, b: MeetSide, room: u64, f: Frame) fails { Error, TooWide } {
+    for j in 0..f.rows {
+        let (x, y) = counts_of_row(a, b, j)
+        let (short, long) = (std.num.min(x, y), std.num.max(x, y))
+        if short == 0 { continue }
+        take_found(mut d, f, j, short, (short + if long <= short.saturating_mul(LINKS_FOR_SEEK) { long } else { 0 }).saturating_mul(room))?
+    }
+}
+
+/// Goes through the rows. It gives `.None` when somebody has to know which links those are, but only the nodes were read.
+priv fn meet_all(mut g: Graph, mut d: Desk, one: RowHop, two: RowHop, a: MeetSide, b: MeetSide, whole: bool, f: Frame) -> Option<RowFinds> needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let out = RowFinds { node_column: one.to, link_column: one.link, second_link_column: two.link }
+    // What a row takes for each pair is the same whichever way it's found.
+    let each = 4 + (if one.link == NO_FORMULA { 0 } else { LINK_ROOM }) + (if two.link == NO_FORMULA { 0 } else { LINK_ROOM })
+    let scan = ListScan {}
+    let (first, second): (Vec<LinkRef>, Vec<LinkRef>) = ([], [])
+    for j in 0..f.rows {
+        let from = out.nodes.len()
+        let (x, y) = counts_of_row(a, b, j)
+        if x == 0 || y == 0 {
+            out.spans.push(Span {})
+            continue
+        }
+        let (at, other) = (a.places[j].to_u64(), b.places[j].to_u64())
+        let (i, k) = (a.read[at], b.read[other])
+        let clash = Clash { columns: f.columns, row: f.from + j, one: one.others, two: two.others }
+        let pending: u64 = 0
+        if i != NO_PLACE && k != NO_PLACE {
+            let (p, q) = (a.links.first[i.to_u64()], b.links.first[k.to_u64()])
+            let (p_end, q_end) = (a.links.first[i.to_u64() + 1], b.links.first[k.to_u64() + 1])
+            busy(mut d.work, 4 * std.num.min(p_end - p, q_end - q))?
+            let (left, right) = (a.links.others.view_of(), b.links.others.view_of())
+            while p < p_end && q < q_end {
+                let (x, y) = (left[p].number, right[q].number)
+                if x < y {
+                    p = skip_to(left, p + 1, p_end, y)
+                    continue
+                }
+                if y < x {
+                    q = skip_to(right, q + 1, q_end, x)
+                    continue
+                }
+                let (p_next, q_next) = (p + 1, q + 1)
+                while p_next < p_end && left[p_next].number == x { p_next += 1 }
+                while q_next < q_end && right[q_next].number == x { q_next += 1 }
+                let n = (p_next - p).saturating_mul(q_next - q)
+                if whole {
+                    take_pairs(mut d, f, j, mut pending, n, each)?
+                    add_pairs(mut out, clash, left[p], a.links.links.view_of()[p..p_next], b.links.links.view_of()[q..q_next])
+                } else {
+                    if may_be_there(clash, a.nodes[at], left[p], one.others) || may_be_there(clash, b.nodes[other], left[p], two.others) { return .None }
+                    take_pairs(mut d, f, j, mut pending, n, each)?
+                    for _ in 0..n { out.nodes.push(left[p]) }
+                }
+                p = p_next
+                q = q_next
+            }
+        } else {
+            // Only the shorter list is there.
+            let is_first = i != NO_PLACE
+            let (links, at_short) = if is_first { (a.links.links.view_of()[a.links.first[i.to_u64()]..a.links.first[i.to_u64() + 1]], a.nodes[at]) } else { (b.links.links.view_of()[b.links.first[k.to_u64()]..b.links.first[k.to_u64() + 1]], b.nodes[other]) }
+            let p: u64 = 0
+            while p < links.len {
+                let node = other_end(links[p], at_short)
+                let next = p + 1
+                while next < links.len && other_end(links[next], at_short) == node { next += 1 }
+                if is_first { links_between(mut g, mut d.work, mut scan, two, b.nodes[other], node, mut second)? } else { links_between(mut g, mut d.work, mut scan, one, a.nodes[at], node, mut first)? }
+                take_pairs(mut d, f, j, mut pending, (next - p).saturating_mul(if is_first { second.len() } else { first.len() }), each)?
+                if is_first { add_pairs(mut out, clash, node, links[p..next], second) } else { add_pairs(mut out, clash, node, first, links[p..next]) }
+                p = next
+            }
+        }
+        take_found(mut d, f, j, 0, pending)?
+        out.spans.push(Span { from, to: out.nodes.len() })
+    }
+    .Some(move out)
+}
+
+/// The links that a row has already, in these columns.
+@derive(Copy)
+priv struct Clash { priv columns: [Series], priv row: u64, priv one: [u64], priv two: [u64] }
+
+/// Whether a link between two nodes could be one of these.
+priv fn may_be_there(c: Clash, x: NodeRef, y: NodeRef, others: [u64]) -> bool {
+    for at in others {
+        match peek(Lane { of: c.columns[at] }, c.row) {
+            .Link(l) => if l.from == x && l.to == y || l.from == y && l.to == x { return true }
+            .Null => {}
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Adds a node for each pair of links to it that are different and that the row doesn't have already.
+priv fn add_pairs(mut out: RowFinds, c: Clash, node: NodeRef, one: [LinkRef], two: [LinkRef]) {
+    for a in one {
+        if has_link_already(c.columns, c.one, c.row, a) { continue }
+        for b in two {
+            if a == b || has_link_already(c.columns, c.two, c.row, b) { continue }
+            out.nodes.push(node)
+            if out.link_column != NO_FORMULA { out.links.push(a) }
+            if out.second_link_column != NO_FORMULA { out.second_links.push(b) }
+        }
+    }
+}
+
+/// Counts so many pairs before there's memory for them. A few wait until there are more.
+@inline
+priv fn take_pairs(mut d: Desk, f: Frame, j: u64, mut pending: u64, pairs: u64, room: u64) fails { Error, TooWide } {
+    pending = pending.saturating_add(pairs.saturating_mul(room))
+    if pending > 4 * LIGHT { take_found(mut d, f, j, 0, std.mem.take(mut pending))? }
+}
+
+/// Finds all links between two nodes that a hop can take from the first one. They come in the same order as in a list.
+priv fn links_between(mut g: Graph, mut work: Work, mut scan: ListScan, h: RowHop, from: NodeRef, to: NodeRef, mut into: Vec<LinkRef>) needs { std.sys.Fs, Patience } fails { Error } {
+    into.clear()
+    let kinds: Vec<KindRef> = []
+    add_kinds(g, h.kinds, mut kinds)
+    let numbers: Vec<u64> = []
+    for back in [false, true] {
+        // A link from a node to itself is only there once.
+        if h.way is .Out && back || h.way is .Back && !back || h.way is .Both && back && from == to { continue }
+        let (x, y) = if back { (to, from) } else { (from, to) }
+        for kind in kinds {
+            numbers.clear()
+            numbers_between(mut g, mut scan, x, kind, y, mut numbers)?
+            busy(mut work, LIST_BYTES)?
+            for number in numbers { into.push(LinkRef { from: x, kind, to: y, number }) }
+        }
+    }
+}
+
+/// The first place from `from` on, but not after `end`, where a list has this number or a higher one. It's quick when that's near.
+@inline
+@overflow(wrap)
+priv fn skip_to(list: [NodeRef], from: u64, end: u64, number: u32) -> u64 {
+    let low = from
+    let step: u64 = 1
+    while low + step <= end && list[low + step - 1].number < number {
+        low += step
+        step *= 2
+    }
+    let high = std.num.min(low + step, end)
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle].number < number { low = middle + 1 } else { high = middle }
+    }
+    low
+}

@@ -1,0 +1,101 @@
+/// Nodes that two others lead to, against trying every pair of links.
+namespace capillary
+
+/// A few nodes with many links between them, and sometimes one that has far more than the others.
+priv fn draw_crowd(mut t: std.Tape, nodes: u64) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = [(t.pick(nodes), t.pick(nodes), if t.pick(3) == 0 { "m" } else { "k" }) for _ in 0..t.pick(16)]
+    if t.pick(3) == 0 { for i in 0..40 + t.pick(30) {
+        // Mostly it's the same node at the other end, so the other ones have few.
+        let (way, other) = (t.pick(3), if i % 12 == 0 { t.pick(nodes) } else { nodes - 1 })
+        out.push(if way == 0 { (other, 0, "k") } else { (0, other, if way == 1 { "k" } else { "m" }) })
+    } }
+    out
+}
+
+/// One link as it's drawn in a text.
+priv fn arrow_said(way: Way, name: str, kinds: [str]) -> str {
+    let inside = "$name${if kinds.len == 0 { "" } else { ":${std.text.join(kinds.to_vec(), "|")}" }}"
+    "${if way is .Back { "<" } else { "" }}-[$inside]-${if way is .Out { ">" } else { "" }}"
+}
+
+priv fn turned_way(way: Way) -> Way { match way { .Out => .Back, .Back => .Out, .Both => .Both } }
+
+priv fn crowd_graph(dir: str, text: str, sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = open_sized(dir, sizes)?
+    errdefer g.close_quiet()
+    g.write(text)?
+    g
+}
+
+test "what two nodes lead to is right for any lists of links" {
+    let found: u64 = 0
+    let proof = verify.check(name: "meetings", seed: 20261231, trials: 40) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let nodes = 2 + t.pick(5)
+                let links = draw_crowd(mut t, nodes)
+                let parts: Vec<str> = ["(v$i {id: 'v$i'})" for i in 0..nodes]
+                for i in 0..links.len() { parts.push("(v${links[i].0})-[:${links[i].2} {w: $i}]->(v${links[i].1})") }
+                let text = "CREATE ${std.text.join(parts, ", ")}"
+                let g = crowd_graph("/g", text, Sizes { few_links: 0, batch: choose(mut t, [1u64, 3, 1024]) })?
+                defer g.close_quiet()
+                let h = crowd_graph("/h", text, Sizes { few_links: 1, batch: choose(mut t, [1u64, 3, 1024]) })?
+                defer h.close_quiet()
+                let k = crowd_graph("/k", text, Sizes { batch: choose(mut t, [1u64, 3, 1024]) })?
+                defer k.close_quiet()
+                let is_right = true
+                for _ in 0..4 {
+                    let ways: Vec<Way> = [choose(mut t, [Way.Out, .Back, .Both]) for _ in 0..3]
+                    let kinds: Vec<Vec<str>> = [choose(mut t, [[], ["k"], ["m"], ["k"], ["m", "k"]]) for _ in 0..3]
+                    // A link between the two that has to be another one, or that may be one of them.
+                    let with = t.pick(3)
+                    let (shows_r, shows_s) = (t.bool(), t.bool())
+                    let rows: Vec<str> = []
+                    let pairs: Vec<(u64, u64)> = []
+                    for _ in 0..4 {
+                        let pair = (t.pick(nodes), t.pick(nodes))
+                        if !pairs.contains(pair) { pairs.push(pair) }
+                    }
+                    pairs.sort()
+                    for (a, b) in pairs {
+                        let starts: Vec<(u64, Vec<u64>)> = if with == 0 { [(a, [])] } else { [(a, if with == 1 { used.clone() } else { [] }) for (end, used) in next_ways(links, [(a, [])], ways[2], kinds[2]) if end == b] }
+                        let first = next_ways(links, starts, ways[0], kinds[0])
+                        for x in 0..nodes {
+                            let (n, r, s): (u64, u64, u64) = (0, 0, 0)
+                            for (end, used) in next_ways(links, [way.clone() for way in first if way.0 == x], turned_way(ways[1]), kinds[1]) {
+                                if end != b { continue }
+                                n += 1
+                                r += used[used.len() - 2]
+                                s += used[used.len() - 1]
+                            }
+                            if n > 0 { rows.push("'v$a', 'v$b', 'v$x', $n${if shows_r { ", $r" } else { "" }}${if shows_s { ", $s" } else { "" }}") }
+                        }
+                    }
+                    let third = arrow_said(ways[2], "", kinds[2])
+                    let pattern = "(a)${arrow_said(ways[0], "r", kinds[0])}(x)${arrow_said(turned_way(ways[1]), "s", kinds[1])}(b)"
+                    let text = "UNWIND [${std.text.join(["['v${a}', 'v${b}']" for (a, b) in pairs], ", ")}] AS p MATCH (a {id: p[0]}), (b {id: p[1]}) ${match with { 0 => "", 1 => "WITH a, b ", _ => "MATCH (a)$third(b) " }}MATCH ${if with == 1 { "(a)$third(b), " } else { "" }}$pattern RETURN a.id, b.id, x.id, count(*)${if shows_r { ", sum(r.w)" } else { "" }}${if shows_s { ", sum(s.w)" } else { "" }} ORDER BY a.id, b.id, x.id"
+                    let want = std.text.join(rows, " | ")
+                    found += rows.len()
+                    for options in [Options {}, draw_find_options(mut t), draw_find_options(mut t), draw_find_options(mut t)] {
+                        let some: Vec<str> = [said(mut g, text, [], options), said(mut h, text, [], options), said(mut k, text, [], options)]
+                        if some.all({ got => got == some[0] }) && (some[0] == want || options != Options {} && some[0].starts_with("Error.TooMany")) { continue }
+                        let _ = dbg("$text\n  with ${std.text.show(options)}\n  gives ${std.text.join(some, "\n  or    ")}\n  not   $want\n  for ${std.text.join(parts, ", ")}")
+                        is_right = false
+                    }
+                }
+                is_right
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    assert found > 200
+}

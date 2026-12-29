@@ -23,8 +23,8 @@ priv fn kinds_named(g: Graph, names: [str]) -> Vec<Option<KindRef>> {
     out
 }
 
-/// Reads all links of these nodes. It gives `.None` when there are more than `most`, unless they are all from the same node.
-priv fn links_from(mut g: Graph, mut work: Work, kinds: [Option<KindRef>], way: Way, nodes: [NodeRef], whole: bool, most: u64, sweep: bool = false) -> Option<NodeLinks> needs { std.sys.Fs, Patience } fails { Error } {
+/// Reads all links of these nodes. It gives `.None` when there are more than `most`. With `!alone`, a single node may have more.
+priv fn links_from(mut g: Graph, mut work: Work, kinds: [Option<KindRef>], way: Way, nodes: [NodeRef], whole: bool, most: u64, sweep: bool = false, alone: bool = false) -> Option<NodeLinks> needs { std.sys.Fs, Patience } fails { Error } {
     let out = NodeLinks {}
     let runs: Vec<LinkRun> = []
     let numbers: Vec<u64> = []
@@ -46,7 +46,7 @@ priv fn links_from(mut g: Graph, mut work: Work, kinds: [Option<KindRef>], way: 
             if back && way is .Both { leave_out_self(mut out, from, f.node) }
             busy(mut work, 8 * (out.others.len() - from))?
             if out.others.len() > from { runs.push(LinkRun { at: f.at, from, to: out.others.len() }) }
-            if out.others.len() > most && nodes.len > 1 { return .None }
+            if out.others.len() > most && (alone || nodes.len > 1) { return .None }
         }
     }
     put_in_order(mut out, runs, nodes.len)
@@ -95,4 +95,21 @@ priv fn put_in_order(mut l: NodeLinks, runs: [LinkRun], nodes: u64) {
     }
     l.others = move others
     l.links = move links
+}
+
+/// Puts the links of each node in the order of where they lead. Those of one kind and one way are in it already.
+priv fn sort_others(mut l: NodeLinks) {
+    for i in 0..l.first.len() - 1 {
+        let (from, to) = (l.first[i], l.first[i + 1])
+        let is_sorted = true
+        for k in from + 1..to { is_sorted = is_sorted && l.others[k - 1].number <= l.others[k].number }
+        if is_sorted { continue }
+        // Several links to the same node stay in their order.
+        let order: Vec<u64> = [l.others[k].number.to_u64() << 32 | k - from for k in from..to]
+        order.sort_u64()
+        for k in from..to { l.others.items.set(k, NodeRef { number: (order[k - from] >> 32).to_u32() }) }
+        if l.links.is_empty() { continue }
+        let links: Vec<LinkRef> = [l.links[from + (o & 0xffff_ffff)] for o in order]
+        for k in from..to { l.links.items.set(k, links[k - from]) }
+    }
 }

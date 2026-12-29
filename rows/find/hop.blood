@@ -50,29 +50,40 @@ priv fn follow_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -
     RowFinds { spans: move spans, nodes: move others, links: move links, node_column: h.to, link_column: h.link, others: h.others.clone() }
 }
 
-/// Finds the links between two nodes that each row has already.
+/// Finds the links between two nodes that each row has already. Each of them is a visit.
 priv fn close_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let nodes = nodes_in_column(c, f, h.from, h.at)?
     let ends = nodes_in_column(c, f, h.to, h.at)?
     let whole = h.link != NO_FORMULA || !h.others.is_empty()
-    let .Some(links) = links_from(mut g, mut d.work, h.kinds, h.way, nodes.once, whole, std.num.min(MANY_LINKS, d.most / 8))? else { fail TooWide {} }
     let out = RowFinds { link_column: h.link, others: h.others.clone() }
+    // When there are too many links to read all of them, each row looks up its own.
+    let links = links_from(mut g, mut d.work, h.kinds, h.way, nodes.once, whole, links_unasked(d, f.rows), false, true)?
+    if links is .None {
+        let scan = ListScan {}
+        let found: Vec<LinkRef> = []
+        for j in 0..f.rows {
+            if nodes.places[j] == NO_PLACE || ends.places[j] == NO_PLACE { found.clear() } else { links_between(mut g, mut d.work, mut scan, h, nodes.once[nodes.places[j].to_u64()], ends.once[ends.places[j].to_u64()], mut found)? }
+            take_found(mut d, f, j, found.len(), if whole { found.len() * LINK_ROOM } else { 0 })?
+            out.spans.push(if whole { Span { from: out.links.len(), to: out.links.len() + found.len() } } else { Span { from: 0, to: found.len() } })
+            if whole { out.links.append_copy(found) }
+        }
+        return out
+    }
+    let .Some(all) = move links else { return out }
+    sort_others(mut all)
     for j in 0..f.rows {
-        let from = if whole { out.links.len() } else { out.spans.len() }
         if nodes.places[j] == NO_PLACE || ends.places[j] == NO_PLACE {
             out.spans.push(Span {})
             continue
         }
         let i = nodes.places[j].to_u64()
         let to = ends.once[ends.places[j].to_u64()]
-        let n: u64 = 0
-        for k in links.first[i]..links.first[i + 1] {
-            if links.others[k] != to { continue }
-            if whole { out.links.push(links.links[k]) }
-            n += 1
-        }
-        take_found(mut d, f, j, links.first[i + 1] - links.first[i], if whole { n * LINK_ROOM } else { 0 })?
-        out.spans.push(if whole { Span { from, to: out.links.len() } } else { Span { from: 0, to: n } })
+        let first = skip_to(all.others, all.first[i], all.first[i + 1], to.number)
+        let end = first
+        while end < all.first[i + 1] && all.others[end] == to { end += 1 }
+        take_found(mut d, f, j, end - first, if whole { (end - first) * LINK_ROOM } else { 0 })?
+        out.spans.push(if whole { Span { from: out.links.len(), to: out.links.len() + end - first } } else { Span { from: 0, to: end - first } })
+        if whole { for k in first..end { out.links.push(all.links[k]) } }
     }
     out
 }

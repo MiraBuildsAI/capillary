@@ -76,7 +76,7 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
         Patience.check()?
         let next = next_find(g, m, s) ?? break
         match next {
-            .Link(i) => add_link_step(mut g, mut c, m, mut s, i)
+            .Link(i) => if partner_of(m, s, i) is .Some(j) { add_meet_step(g, mut c, m, mut s, i, j) } else { add_link_step(g, mut c, m, mut s, i) }
             .Node { node, key } => {
                 let seek = RowSeek { column: m.nodes[node].column, width: m.width + m.adds, is_first: m.is_first && !s.nodes.contains(true), by: if key is .Some(k) { .Key { name: m.nodes[node].keys[k].name.clone(), formula: m.nodes[node].keys[k].formula } } else { .Same(std.mem.take(mut s.filters[node])) } }
                 s.nodes.items.set(node, true)
@@ -192,24 +192,69 @@ priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: b
     each * (0.1 + 0.9 * end)
 }
 
-priv fn add_link_step(mut g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i: u64) {
+/// Another link to the same new node as link `i`, from a node that is found already. Then the two find it together.
+priv fn partner_of(m: RowMatch, s: MatchState, i: u64) -> Option<u64> {
     let l: view MatchLink = m.links[i]
-    let others: Vec<u64> = [m.links[j].column for j in l.others if s.links[j]]
-    s.links.items.set(i, true)
+    if !is_single(l) || s.nodes[l.from] == s.nodes[l.to] { return .None }
+    let new = if s.nodes[l.from] { l.to } else { l.from }
+    for j in 0..m.links.len() {
+        let other: view MatchLink = m.links[j]
+        if j == i || s.links[j] || !is_single(other) { continue }
+        if other.from == new && s.nodes[other.to] || other.to == new && s.nodes[other.from] { return .Some(j) }
+    }
+    .None
+}
+
+/// One link that nobody knows yet, and not a walk.
+priv fn is_single(l: MatchLink) -> bool { !l.is_known && l.hops is .None && l.how is .Every }
+
+priv fn add_meet_step(g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i: u64, j: u64) {
+    let (one, two) = (row_hop(g, m, s, i), row_hop(g, m, s, j))
+    for link in [i, j] {
+        s.links.items.set(link, true)
+        s.nodes.items.set(m.links[link].from, true)
+        s.nodes.items.set(m.links[link].to, true)
+    }
+    if is_done_with(m, s, i) { one.link = NO_FORMULA }
+    if is_done_with(m, s, j) { two.link = NO_FORMULA }
+    c.hops.push(move one)
+    c.hops.push(move two)
+    c.steps.push(RowStep { what: .Meet { one: c.hops.len() - 2, two: c.hops.len() - 1 } })
+}
+
+/// How to follow a link from the end that is found. From the other one, it goes against the direction.
+priv fn row_hop(g: Graph, m: RowMatch, s: MatchState, i: u64) -> RowHop {
+    let l: view MatchLink = m.links[i]
+    let turned = !s.nodes[l.from]
+    let way: Way = if !turned { l.way } else if l.way is .Out { .Back } else if l.way is .Back { .Out } else { .Both }
+    RowHop { from: m.nodes[if turned { l.to } else { l.from }].column, to: m.nodes[if turned { l.from } else { l.to }].column, link: l.column, kinds: kinds_named(g, l.kinds), way, others: others_now(m, s, i), closes: s.nodes[l.from] && s.nodes[l.to], hops: l.hops, each: l.each.clone(), nodes: l.each_node.clone(), reaches: l.reaches, how: l.how, turned, at: l.at }
+}
+
+/// The columns of the links found so far that this can't be.
+priv fn others_now(m: RowMatch, s: MatchState, i: u64) -> Vec<u64> { [m.links[j].column for j in m.links[i].others if s.links[j]] }
+
+/// Whether nobody needs to know which link that was: also none of those that come later.
+priv fn is_done_with(m: RowMatch, s: MatchState, i: u64) -> bool {
+    if !m.links[i].is_mark { return false }
+    for j in 0..m.links.len() { if !s.links[j] && m.links[j].others.contains(i) { return false } }
+    true
+}
+
+priv fn add_link_step(g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i: u64) {
+    let l: view MatchLink = m.links[i]
+    let h = row_hop(g, m, s, i)
     let (from, to) = (s.nodes[l.from], s.nodes[l.to])
+    s.links.items.set(i, true)
     s.nodes.items.set(l.from, true)
     s.nodes.items.set(l.to, true)
     if l.is_known {
-        c.traces.push(RowTrace { link: l.column, from: m.nodes[l.from].column, to: m.nodes[l.to].column, knows_from: from, knows_to: to, kinds: kinds_named(g, l.kinds), way: l.way, hops: l.hops, others, at: l.at })
+        c.traces.push(RowTrace { link: l.column, from: m.nodes[l.from].column, to: m.nodes[l.to].column, knows_from: from, knows_to: to, kinds: h.kinds, way: l.way, hops: l.hops, others: h.others, at: l.at })
         c.steps.push(RowStep { what: .Trace(c.traces.len() - 1) })
         return
     }
-    // From the other end, it goes against the direction.
-    let turns = !from
-    let way: Way = if !turns { l.way } else if l.way is .Out { .Back } else if l.way is .Back { .Out } else { .Both }
-    let h = RowHop { from: m.nodes[if turns { l.to } else { l.from }].column, to: m.nodes[if turns { l.from } else { l.to }].column, link: l.column, kinds: kinds_named(g, l.kinds), way, others, closes: from && to, hops: l.hops, each: l.each.clone(), nodes: l.each_node.clone(), reaches: l.reaches, how: l.how, turned: turns, at: l.at }
+    if is_single(l) && is_done_with(m, s, i) { h.link = NO_FORMULA }
     // What only asks about the node at the end is checked before anybody makes a list of the links.
-    if l.hops is .Some(_) && !h.closes && !h.reaches && l.column != NO_FORMULA { h.ends = tests_of_node(m, mut s, if turns { l.from } else { l.to }) }
+    if l.hops is .Some(_) && !h.closes && !h.reaches && l.column != NO_FORMULA { h.ends = tests_of_node(m, mut s, if h.turned { l.from } else { l.to }) }
     c.hops.push(move h)
     c.steps.push(RowStep { what: if l.hops is .Some(_) { .Wander(c.hops.len() - 1) } else { .Hop(c.hops.len() - 1) } })
 }
