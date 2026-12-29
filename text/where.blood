@@ -43,7 +43,11 @@ priv fn cond_from(mut c: Checker, e: u64) -> Cond fails { TextError } {
         .Bool(yes) => Cond { at, what: .Known(.Some(yes)) }
         .Or(all) => Cond { at, what: .Any(conds_from(mut c, all)?) }
         .And(all) => Cond { at, what: .All(conds_from(mut c, all)?) }
-        .Not(inner) => Cond { at, what: .Not(cond_from(mut c, inner)?) }
+        .Not(inner) => {
+            let cond = cond_from(mut c, inner)?
+            if c.is_exact && has_null_label(cond) { fail unsupported_at(c, at, no_label()) }
+            Cond { at, what: .Not(move cond) }
+        }
         .Truth(inner) => cond_from(mut c, inner)?
         .Compare(parts) => {
             let all: Vec<Cond> = []
@@ -90,6 +94,19 @@ priv fn cond_from(mut c: Checker, e: u64) -> Cond fails { TextError } {
         _ => fail unsupported_form(c, e, false)
     }
 }
+
+/// Whether it asks for the label `null`. That's unknown for a node with labels, and false for one without. A filter can't tell those apart,
+/// which only matters under a `NOT`. For a parameter, [[filter_for]] finds out.
+priv fn has_null_label(c: Cond) -> bool {
+    match c.what {
+        .Labelled { label, .. } => label.what is .Null
+        .All(all) | .Any(all) => all.any({ inner => has_null_label(inner) })
+        .Not(inner) | .Each { inner, .. } => has_null_label(inner)
+        _ => false
+    }
+}
+
+priv fn no_label() -> str { "NOT can't be used here with a label that is null" }
 
 priv fn conds_from(mut c: Checker, all: Kids) -> Vec<Cond> fails { TextError } {
     let out: Vec<Cond> = Vec.with_capacity(all.n)
