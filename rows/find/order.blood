@@ -4,20 +4,28 @@
 /// lead to the fewest places. Whatever no link leads to comes last. Each condition is checked as soon as everything in it is there.
 namespace capillary
 
+/// Nobody knows how much a text makes before a `MATCH` in it. This many more nodes and links are assumed, so that a graph which was almost empty
+/// before isn't taken for a small one.
+priv const MAYBE_MADE: u64 = 1000
+
 /// The same course with real steps in the place of each `MATCH`. `whole` is the course that has the text and the names of its parameters.
-priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param]) -> Course needs { std.sys.Fs, Patience } fails { Error } {
+priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param], more: u64 = 0) -> Course needs { std.sys.Fs, Patience } fails { Error } {
     let out = c.clone()
     out.steps = []
+    // A question inside of another one is asked again and again, and a `MERGE` asks one for each row.
+    let inside = if whole.changes.any({ change => makes_more(change) }) { MAYBE_MADE } else { 0 }
     for i in 0..c.inners.len() {
         let inner = c.inners[i].course.clone()
         inner.new_kinds = whole.new_kinds.clone()
-        out.inners[i].course = ready_course(mut g, inner, whole, params)?
+        out.inners[i].course = ready_course(mut g, inner, whole, params, inside)?
         out.inners[i].goes_together = can_go_together(out.inners[i])
     }
     let (first, last): (Vec<u64>, Vec<u64>) = ([], [])
+    let made = more
     for step in c.steps {
         first.push(out.steps.len())
-        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], whole, params)? } else { out.steps.push(RowStep { what: step.what }) }
+        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], whole, params, made)? } else { out.steps.push(RowStep { what: step.what }) }
+        if step.what is .Change(i) && makes_more(c.changes[i]) { made = MAYBE_MADE }
         last.push(out.steps.len() - 1)
         out.steps[out.steps.len() - 1].drops = step.drops
     }
@@ -31,6 +39,8 @@ priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param]) ->
     }
     out
 }
+
+priv fn makes_more(change: RowChange) -> bool { change.what is .Make(_) | .Merge(_) }
 
 /// Whether many rows can go through a question inside of another one at once. Going through the same nodes for each of them would take others
 /// as much as they need alone.
@@ -50,6 +60,8 @@ priv fn kids_of(mut c: Course, all: [u64]) -> Kids {
 priv struct MatchState {
     priv nodes: Vec<bool>
     priv links: Vec<bool>
+    /// So many more nodes and links there may be by then. See [[MAYBE_MADE]].
+    priv more: u64 = 0
     /// The filters for each node, and about how many nodes those lead to.
     priv filters: Vec<Vec<Filter>> = []
     priv counts: Vec<u64> = []
@@ -65,12 +77,12 @@ priv struct MatchState {
 @derive(Copy)
 priv enum NextFind { Link(u64), Node { node: u64, key: Option<u64> } }
 
-priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course, params: [Param]) needs { std.sys.Fs, Patience } fails { Error } {
+priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course, params: [Param], more: u64) needs { std.sys.Fs, Patience } fails { Error } {
     if m.adds > 0 { c.steps.push(RowStep { what: .Blank(m.adds) }) }
-    let s = MatchState { nodes: [node.is_known for node in m.nodes], links: Vec.filled(m.links.len(), false), tests: Vec.filled(m.tests.len(), true) }
+    let s = MatchState { nodes: [node.is_known for node in m.nodes], links: Vec.filled(m.links.len(), false), tests: Vec.filled(m.tests.len(), true), more }
     for node in m.nodes {
         let filters = if node.is_known { [] } else { filters_for_index(whole, node.conds, params) }
-        s.counts.push(if node.is_known { 1 } else { count_for_index(mut g, filters)? })
+        s.counts.push(if node.is_known { 1 } else { count_for_index(mut g, filters, more)? })
         s.filters.push(move filters)
     }
     if m.optional {
@@ -238,14 +250,14 @@ priv fn cheap_ends(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: boo
 
 /// About how many places a link leads to from one node.
 priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: bool) -> f64 {
-    let links: u64 = 0
+    let links = s.more
     if l.kinds.is_empty() {
         for kind in g.kinds.by_name.values_view() { links += kind.links }
     }
     for name in l.kinds {
         if g.kinds.by_name.get_view_str(name) is .Some(kind) { links += kind.links }
     }
-    let nodes = std.num.max(g.nodes.count, 1).to_f64()
+    let nodes = std.num.max(g.nodes.count + s.more, 1).to_f64()
     let each = links.to_f64() * (if l.way is .Both { 2.0 } else { 1.0 }) / nodes
     let end = s.counts[if from { l.to } else { l.from }].to_f64() / nodes
     if l.hops is .Some(hops) {
