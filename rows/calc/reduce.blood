@@ -23,10 +23,13 @@ priv fn reduce_all(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, i: u64, f
         lens.push(len ?? 0)
     }
     let open: Vec<u32> = [j.to_u32() for j in 0..p.n if lens[j] > 0]
+    // The result so far stays until the next one is there.
+    for j in 0..p.n { take_result(mut d, f, row_in(p, j), 0, size_at(sums, j))? }
     let k: u64 = 0
     while !open.is_empty() {
         let items = Series {}
         for j in open { push_item(mut items, c, o, f, lists, j.to_u64(), k)? }
+        let sizes: Vec<u64> = [size_at(sums, j.to_u64()) for j in open]
         let now = if open.len() == p.n { std.mem.replace(mut sums, Series {}) } else { gathered(sums, 0, open) }
         let owners: Vec<u32> = if open.len() == 1 { [] } else { [row_in(p, j.to_u64()).to_u32() for j in open] }
         let columns = [move items, move now]
@@ -35,21 +38,37 @@ priv fn reduce_all(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, i: u64, f
         let got = work_out(mut g, mut d, mut o, c, l.then, inner, Picked { n: open.len() })?
         let inside = go_out(mut d, move outer)
         for n in 0..inside.len() { take_inside(mut d, f.rows, row_in(p, open[n].to_u64()), inside[n]) }
-        let next = lane_of(got, c, o, inner)
-        if open.len() == p.n { for n in 0..p.n { push_at(mut sums, next.of, spot_in(next, n))? } } else { sums = with_new(sums, open, next)? }
+        if open.len() == p.n { sums = as_series(move got, c, o, inner, p.n)? } else {
+            let next = lane_of(got, c, o, inner)
+            sums = with_new(sums, open, next)?
+        }
+        for n in 0..open.len() { take_result(mut d, f, row_in(p, open[n].to_u64()), sizes[n], size_at(sums, open[n].to_u64()))? }
         k += 1
         if open.any({ j => lens[j.to_u64()] <= k }) { open = [j for j in open if lens[j.to_u64()] > k] }
         busy(mut d.work, 0)?
     }
+    if nulls.is_empty() { return sums }
     let out = Series {}
     for j in 0..p.n {
-        if bit_at(nulls, j) { push_null(mut out) } else {
-            // The results in between are gone, and only the last one stays.
-            take_bytes(mut d, f, p, j, 0, size_at(sums, j))?
+        if !bit_at(nulls, j) {
             push_at(mut out, sums, j)?
+            continue
         }
+        push_null(mut out)
+        take_result(mut d, f, row_in(p, j), size_at(sums, j), 0)?
     }
     out
+}
+
+/// Another result takes the place of the one before it.
+priv fn take_result(mut d: Desk, f: Frame, row: u64, before: u64, after: u64) fails { Error, TooWide } {
+    if before == after { return }
+    need_tolls(mut d.tolls, f.rows)
+    let t = d.tolls[row]
+    t.now = t.now.saturating_sub(before).saturating_add(after)
+    t.high = std.num.max(t.high, t.now)
+    d.tolls.items.set(row, t)
+    check_toll(mut d, t, after.saturating_sub(before))?
 }
 
 /// The same when each step only calculates with the result so far. Then what it adds comes from many items at once, and a text or a list
