@@ -34,7 +34,7 @@ priv fn settle_failed(mut r: Runner, at: u64) fails { Error } {
     // With several owners, somebody tries again with fewer of them.
     if r.stations[at].is_shared { return }
     let i = r.stations[at].inside
-    let owed = if i == NO_FORMULA { std.mem.replace(mut r.stations[at].owed, Toll {}) } else { take_late(mut r, i, number_now(r.stations[at]) + 1) }
+    let owed = if i == NO_FORMULA { std.mem.replace(mut r.stations[at].owed, Toll {}) } else { take_late(mut r, i, number_now(r.stations[at]), at) }
     settle_toll(mut r.desk, after_toll(owed, failed))?
 }
 
@@ -72,17 +72,21 @@ priv fn is_owing(r: Runner, i: u64) -> bool {
 }
 
 /// Takes what is owed for all rows before number `to`, in the order in which it happened. They have to be done.
-priv fn take_late(mut r: Runner, i: u64, to: u64) -> Toll {
+///
+/// From step `also` on, it takes what is owed for number `to` as well. What a step before that one owes for it comes later, after the rows
+/// that still wait in between.
+priv fn take_late(mut r: Runner, i: u64, to: u64, also: u64 = NO_FORMULA) -> Toll {
     let all = std.mem.replace(mut r.regions[i].owed, Toll {})
     let (first, last) = (r.regions[i].first, r.regions[i].last)
-    for at in first..last { if r.stations[at].owner < to { put_late(mut r.stations[at]) } }
+    for at in first..last { if r.stations[at].owner < to || r.stations[at].owner == to && at >= also { put_late(mut r.stations[at]) } }
     loop {
-        let least = to
-        for at in first..last { if next_late(r.stations[at]) is .Some((number, _)) && number < least { least = number } }
-        if least == to { return all }
+        let least = NO_FORMULA
+        for at in first..last { if next_late(r.stations[at]) is .Some((number, _)) && number < least && (number < to || number == to && at >= also) { least = number } }
+        if least == NO_FORMULA { return all }
         // A step ends with a row after all those that come from it.
         for k in first..last {
             let at = last - 1 - (k - first)
+            if least == to && at < also { break }
             if next_late(r.stations[at]) is .Some((number, toll)) && number == least {
                 all = after_toll(all, toll)
                 r.stations[at].late_next += 1
@@ -104,7 +108,7 @@ priv fn check_region(mut r: Runner, at: u64) fails { Error } {
     // That may be for rows after the one that it's at. Those that found nothing before it have to go on first, and then this comes back.
     let number = r.stations[at].owner
     if r.regions[i].next >= number {
-        let owed = take_late(mut r, i, number + 1)
+        let owed = take_late(mut r, i, number, at)
         r.regions[i].owed = owed
         if owed.visits <= visits_left(r.desk) { return }
     }
