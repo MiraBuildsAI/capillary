@@ -1,0 +1,76 @@
+/// Lets the disk fail at every step of a text that changes the graph.
+namespace capillary
+
+/// Texts that change something, look for it, and go on. Each of them needs the store in the middle, not only at the end.
+priv fn long_edit_texts() -> Vec<str> {
+    [
+        "MATCH (h {id: 'hub'})-[r:k]->(p) WITH h, r, p ORDER BY p.n DELETE r WITH DISTINCT h UNWIND range(1, 4) AS i CREATE (h)-[:near {since: i}]->(q:Person {id: 'q' + i, n: 10 + i}) WITH DISTINCT h MATCH (h)-[s:near]->(q) SET s.note = 'longer than what is kept twice', q.n = q.n + 1 REMOVE h:Star WITH DISTINCT h MATCH (x:Person {id: 'q2'}) DETACH DELETE x"
+        "MATCH (p:Person) DETACH DELETE p WITH count(*) AS n MATCH (h:Star) WHERE NOT EXISTS { (h)--() } CREATE (:Person {id: 'p1', n: n})<-[:k]-(h) WITH h MATCH (h)-[r]->(x) MERGE (x)-[:k {note: 'longer than what is kept twice'}]->(h) SET x += {long: 'too long for a block'} RETURN count(*)"
+        "UNWIND [3, 1, 3, 9] AS i MERGE (p:Person {id: 'p' + i}) ON CREATE SET p.n = i * 100 ON MATCH SET p.m = 'seen' MERGE (p)-[r:another]->(p) MERGE (q:New {of: i}) WITH p, q MATCH (p)-[*1..2]-(o) WITH DISTINCT p, q, o CREATE (q)-[:saw]->(o)"
+    ]
+}
+
+/// What is wrong when the disk fails at one step of a text, or at every step from there on. `.None` when it has fewer steps than that.
+priv fn fault_in_text(text: str, at: u64, stays: bool, sizes: Sizes) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Breaker } fails { Error, TextError } {
+    Breaker.allow_links(true)
+    seed_star(sizes)?
+    let g = open_sized("/g", sizes)?
+    let before = picture(star_model())
+    // So that it has to read from files.
+    Breaker.allow_links(false)
+    let _ = (try g.tidy()).is_ok()
+    Breaker.allow_links(true)
+    Breaker.set(at, stays)
+    let error: Option<Error> = try {
+        g.write(text)?
+        .None
+    } catch {
+        TextError { why, .. } => {
+            Breaker.set(0, false)
+            g.close_quiet()
+            return .Some(why.clone())
+        }
+        e => .Some(e)
+    }
+    let was_hit = Breaker.was_hit()
+    Breaker.set(0, false)
+    let is_unclear = error is .Some(.MaybeSaved { .. })
+    if g.in_doubt != is_unclear { return drop_it(move g, "it's in doubt after ${std.text.show(error)}") }
+    if !was_hit || is_unclear {
+        g.close_quiet()
+        return if was_hit { .Some("") } else { .None }
+    }
+    defer g.close_quiet()
+    let wrong = faults_in(mut g)?
+    if !wrong.is_empty() { return .Some("${std.text.show(error)}: $wrong") }
+    if (picture_of(mut g)? == before) != error.is_some() { return .Some("${std.text.show(error)}: it isn't as it should be") }
+    // The same graph can do it now.
+    let changes = g.write(text)?.changes
+    if error.is_some() && changes.is_empty() { return .Some("it doesn't go on") }
+    .Some(faults_in(mut g)?)
+}
+
+test "a disk that fails at any step of a text leaves all of it or nothing" (seed: u64) {
+    let steps: u64 = 0
+    for text in long_edit_texts() {
+        for way in 0..2 {
+            // Every fourth step, so that two of the seeds try each of them, with other sizes.
+            let at = 1 + seed % 4
+            loop {
+                let sizes = Sizes { memory: [0u64, 3000, 100_000][(seed + way) % 3], batch: 1 + seed % 3, first_batch: 1, ..few_links(seed) }
+                let said: Option<str> = provide { std.sys.MemFs, Breaker.Memory, Fs.Unmapped, Fs.Breaking, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+                    fault_in_text(text, at, way == 1, sizes) catch {
+                        TextError { why, .. } => .Some(why.clone())
+                        e => .Some(std.text.show(e))
+                    }
+                }
+                let .Some(wrong) = said else { break }
+                if wrong != "" { dbg((text.clone(), way, at, wrong.clone())) }
+                assert wrong == ""
+                at += 4
+            }
+            steps += at
+        }
+    }
+    assert steps > 1000
+}
