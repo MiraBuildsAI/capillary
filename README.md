@@ -220,6 +220,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - A question with a limit and no order stops as soon as it has enough.
 - A question can be given a limit on how much it may look at, on memory, or on time. It then fails with an error that says which limit it was. Without one, sorting or grouping a big graph keeps the whole answer in memory.
 - Questions and changes can be written as text. Values are passed next to it, so what a user types can't change a question. What isn't supported is refused with an error that points at the place.
+- A text can calculate and work in several steps. It can look for several patterns at once, keep what has no match, follow any number of links in a row, find the shortest ways between things, and ask `EXISTS` and `COUNT` about a pattern.
 - `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question will run.
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`. It's on the disk when the call returns, so nothing is lost when the program never gets to close the graph.
@@ -244,8 +245,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 
 - Understand all of Cypher. [docs/text-queries.md](docs/text-queries.md) lists what is missing.
 - Questions with more than 100 steps, or more than 1,000 conditions and columns.
-- Compare two things with each other in a `Query`, like "friends who are older than Sara". A text can.
-- Go on from a thing that an earlier step named, so a question is always one line of steps.
+- Compare two things with each other in a `Query`, like "friends who are older than Sara", or go on from a thing that an earlier step named. A text can do both.
 - Remember the time zone of a moment. It can be given with one, but it's kept in UTC.
 - Store lists inside lists.
 - Open a graph that another version of capillary made, when that one stores something in another way. A file from `save_json` can be loaded into a new one.
@@ -338,6 +338,8 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 `text/docs_tests.blood` runs every example in `docs/text-queries.md`.
 
 `rows/second_tests.blood` works out random expressions a second time in the simplest way there is, and checks that a limit gives the same for any size of a batch. `rows/gather/second_rows_tests.blood` does that for random texts with several steps, groups and sorting. `rows/roads_tests.blood` asks random questions as a `Query` and with steps, and compares the answers. `rows/hostile_rows_tests.blood` has short texts that would take all memory or all time there is.
+
+`rows/find/random_find_tests.blood` looks for random patterns in small random graphs, and compares the rows with a second version that tries every node and every link in every place. `rows/shortest/shortest_tests.blood` checks each shortest way in larger graphs, and how many there are.
 
 [tck](tck) runs the open tests for Cypher, and has a list of all that don't pass.
 

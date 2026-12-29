@@ -147,7 +147,7 @@ priv fn next_find(g: Graph, m: RowMatch, s: MatchState) -> Option<NextFind> {
         // A list that may be empty doesn't say where it begins.
         let leads = l.is_known && !(l.hops is .Some(hops) && hops.least == 0)
         if !from && !to && !leads || !l.each_needs.all({ need => is_found_now(s, need) }) { continue }
-        let rows = if l.is_known { 0.0 } else if from && to { if l.hops is .None { 0.1 } else { 1.0e9 } } else { rows_of_link(g, m, s, l, from) }
+        let rows = if l.is_known { 0.0 } else if from && to { if l.hops is .None { 0.1 } else if l.how is .Every { 1.0e9 } else { 1.0 } } else { rows_of_link(g, m, s, l, from) }
         if rows < least {
             least = rows
             best = .Some(.Link(i))
@@ -170,13 +170,18 @@ priv fn next_find(g: Graph, m: RowMatch, s: MatchState) -> Option<NextFind> {
     if best is .Some(.Link(i)) && m.links[i].hops is .Some(_) {
         // When a walk has to end at one node, it's good to know which one that is.
         let end = if s.nodes[m.links[i].from] { m.links[i].to } else { m.links[i].from }
-        if !s.nodes[end] && s.counts[end] <= 1 { return .Some(.Node { node: end, key: .None }) }
+        let few = if m.links[i].how is .Every { 1.0 } else { cheap_ends(g, m, s, m.links[i], end == m.links[i].to) }
+        if !s.nodes[end] && s.counts[end].to_f64() <= few { return .Some(.Node { node: end, key: .None }) }
     }
     if best is .Some(_) { return best }
     let node: Option<u64> = .None
     for i in 0..m.nodes.len() { if !s.nodes[i] && (if node is .Some(other) { s.counts[i] < s.counts[other] } else { true }) { node = .Some(i) } }
     .Some(.Node { node: node?, key: .None })
 }
+
+/// For how many nodes at the other end it's cheaper to look for the shortest way to each of them from both ends, instead of going everywhere
+/// from the end that is known. Two searches that meet in the middle go along about twice the square root of all those links.
+priv fn cheap_ends(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: bool) -> f64 { std.f64.sqrt(rows_of_link(g, m, s, l, from)) / 2.0 }
 
 /// About how many places a link leads to from one node.
 priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: bool) -> f64 {
@@ -193,7 +198,8 @@ priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: b
     if l.hops is .Some(hops) {
         let ways = 4.0
         for _ in 0..std.num.min(hops.most, 8) { ways *= std.num.max(each, 1.0) }
-        return ways
+        // The shortest way to each node is only one.
+        return if l.how is .Shortest { std.num.min(ways, nodes) } else { ways }
     }
     // What the other end has to be leaves out some of them, but each has to be looked at.
     each * (0.1 + 0.9 * end)
@@ -236,7 +242,7 @@ priv fn row_hop(g: Graph, m: RowMatch, s: MatchState, i: u64) -> RowHop {
     let l: view MatchLink = m.links[i]
     let turned = !s.nodes[l.from]
     let way: Way = if !turned { l.way } else if l.way is .Out { .Back } else if l.way is .Back { .Out } else { .Both }
-    RowHop { from: m.nodes[if turned { l.to } else { l.from }].column, to: m.nodes[if turned { l.from } else { l.to }].column, link: l.column, kinds: kinds_named(g, l.kinds), way, others: others_now(m, s, i), closes: s.nodes[l.from] && s.nodes[l.to], hops: l.hops, each: l.each.clone(), nodes: l.each_node.clone(), reaches: l.reaches, how: l.how, turned, at: l.at }
+    RowHop { from: m.nodes[if turned { l.to } else { l.from }].column, to: m.nodes[if turned { l.from } else { l.to }].column, link: l.column, kinds: kinds_named(g, l.kinds), way, others: others_now(m, s, i), closes: s.nodes[l.from] && s.nodes[l.to], hops: l.hops, each: l.each.clone(), nodes: l.each_node.clone(), reaches: l.reaches, how: l.how, is_one: l.is_one, turned, at: l.at }
 }
 
 /// The columns of the links found so far that this can't be.
@@ -283,7 +289,7 @@ priv fn add_link_step(g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i
         if h.ways != NO_FORMULA || is_done_with(m, s, i) { h.link = NO_FORMULA }
     }
     // What only asks about the node at the end is checked before anybody makes a list of the links.
-    if l.hops is .Some(_) && !h.closes && !h.reaches && l.column != NO_FORMULA { h.ends = tests_of_node(m, mut s, if h.turned { l.from } else { l.to }) }
+    if l.hops is .Some(_) && !h.closes && !h.reaches && (l.column != NO_FORMULA || !(l.how is .Every)) { h.ends = tests_of_node(m, mut s, if h.turned { l.from } else { l.to }) }
     c.hops.push(move h)
     c.steps.push(RowStep { what: if l.hops is .Some(_) { .Wander(c.hops.len() - 1) } else { .Hop(c.hops.len() - 1) } })
 }

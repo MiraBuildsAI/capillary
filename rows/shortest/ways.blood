@@ -1,0 +1,90 @@
+/// Gives the shortest ways that a [[Short]] has found, one after the other.
+///
+/// There can be very many between two nodes, because each place on the way may have several links that lead to it. So they are only made when
+/// it's their turn.
+namespace capillary
+
+/// Goes to the next way, and returns how many of its links weren't on the last one. After the last way through a place, it's `.None`.
+priv fn next_short(mut w: Short) -> Option<u64> {
+    let kept: u64 = 0
+    if w.has_begun {
+        // From the end back, the first link that another one can take the place of.
+        loop {
+            let i = w.picks.pop() ?? return .None
+            kept = w.picks.len()
+            let side: u64 = if kept < w.split { 0 } else { 1 }
+            let other = w.sides[side].links[i.to_u64()].other
+            if other == 0 { continue }
+            w.picks.push(other - 1)
+            break
+        }
+    }
+    w.has_begun = true
+    let (one, two) = w.meets[w.at]
+    let side: u64 = if w.picks.is_empty() || w.picks.len() <= w.split { 0 } else { 1 }
+    let at = if w.picks.is_empty() { one } else { w.sides[side].links[w.picks[w.picks.len() - 1].to_u64()].before }
+    loop {
+        if at == 0 {
+            if side == 1 { break }
+            w.split = w.picks.len()
+            if w.sides.len() == 1 { break }
+            side = 1
+            at = two
+            continue
+        }
+        let i = w.sides[side].ups[at.to_u64()] - 1
+        w.picks.push(i)
+        at = w.sides[side].links[i.to_u64()].before
+    }
+    .Some(w.picks.len() - kept)
+}
+
+/// Adds the ways to all places that were found, and returns whether there was room for all of them.
+priv fn give_shorts(mut d: Desk, h: RowHop, f: Frame, mut w: Short, mut out: WanderWays) -> bool needs { Patience } fails { Error, TooWide } {
+    let is_alone = f.rows == 1
+    while w.at < w.meets.len() {
+        if is_alone && (out.rows.len() >= w.part || out.walks.len() >= MOST_WAY_LINKS) { return false }
+        let is_first = !w.has_begun
+        let next: Option<u64> = if is_first || h.how is .AllShortest { next_short(mut w) } else { .None }
+        let .Some(new) = next else {
+            w.at += 1
+            w.has_begun = false
+            w.picks.clear()
+            continue
+        }
+        // The links of the first way were looked at already. For another one, somebody goes along them again.
+        if !is_first && d.counts { w.owed.visits = w.owed.visits.saturating_add(VISIT * new) }
+        let toll = std.mem.replace(mut w.owed, Toll {})
+        if is_worth(toll) {
+            need_tolls(mut out.tolls, out.rows.len())
+            out.tolls.push(toll)
+        }
+        out.rows.push(w.row)
+        out.nodes.push(w.sides[0].nodes[w.meets[w.at].0.to_u64()])
+        if h.link != NO_FORMULA { add_short_way(w, h.turned, mut out) }
+        busy(mut d.work, 16 * (new + 1))?
+        if !is_alone && ways_room(out) > std.num.max(d.most, LIGHT) { fail TooWide {} }
+    }
+    true
+}
+
+/// Adds the links of a way, from the first one in the text to the last. `turned` says that the search began at the other end.
+priv fn add_short_way(w: Short, turned: bool, mut out: WanderWays) {
+    let n = w.split
+    for k in 0..n { out.walks.push(w.sides[0].links[w.picks[if turned { k } else { n - 1 - k }].to_u64()].link) }
+    for k in n..w.picks.len() { out.walks.push(w.sides[1].links[w.picks[k].to_u64()].link) }
+    out.ends.push(out.walks.len())
+}
+
+/// All shortest ways from each of these rows, or the first ones of a single row.
+priv fn shorts_from_rows(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, hops: HopRange, f: Frame) -> StepWork needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let out = WanderWays {}
+    let owed = Vec.filled(f.rows, Toll {})
+    let all = open_shorts(mut g, mut d, mut o, c, h, hops, f)?
+    // Each search goes away as soon as it's over.
+    for w in move all {
+        if !short_on(mut g, mut d, mut o, c, h, hops, f, mut w, mut out)? { return .Ways { found: ways_found(h, move out, owed, false, f.rows), wander: Wander { short: .Some(move w) } } }
+        owed.items.set(w.row.to_u64(), w.owed)
+    }
+    .Finds(ways_found(h, move out, owed, true, f.rows))
+}

@@ -15,14 +15,13 @@ priv struct Hunt {
 @derive(Copy)
 priv struct EachTest { priv part: u64, priv at: u64, priv is_node: bool }
 
-priv fn hunt_for(p: Planner, mut c: Checker, paths: Kids, filter: u64) -> Hunt fails { TextError } {
+priv fn hunt_for(p: Planner, mut c: Checker, paths: Kids, filter: u64) -> Hunt {
     let out = Hunt {}
     for j in 0..paths.n {
         let path = c.tree.paths[kid(c.tree, paths, j)]
-        refuse_special(c, path)?
         for k in 0..path.parts.n {
             let part = kid(c.tree, path.parts, k)
-            if k % 2 == 0 { hunt_node(mut c, mut out, part) } else { hunt_link(mut c, mut out, part) }
+            if k % 2 == 0 { hunt_node(mut c, mut out, part) } else { hunt_link(mut c, mut out, part, !(path.how is .Every)) }
         }
     }
     if is_missing(c.tree, filter) { return out }
@@ -46,9 +45,10 @@ priv fn hunt_node(mut c: Checker, mut out: Hunt, part: u64) {
     }
 }
 
-priv fn hunt_link(mut c: Checker, mut out: Hunt, part: u64) {
+/// `is_shortest` says that there's `shortestPath(...)` or `allShortestPaths(...)` around it.
+priv fn hunt_link(mut c: Checker, mut out: Hunt, part: u64, is_shortest: bool) {
     let (thing, at, props) = (c.tree.links[part].thing, c.tree.links[part].at, c.tree.links[part].props)
-    if c.tree.links[part].hops is .None {
+    if c.tree.links[part].hops is .None && !is_shortest {
         out.tests.append_copy(prop_tests(mut c, thing, props))
         return
     }
@@ -80,10 +80,13 @@ priv fn add_each_test(mut c: Checker, mut out: Hunt, part: u64, is_node: bool, m
 }
 
 /// Whether a condition is about each link of a walk, like `all(x IN r WHERE x.since > 2015)`, or about each of its nodes. Then the walk checks
-/// it on the way, unless that needs something else from this `MATCH` or could be an error.
+/// it on the way, unless that needs something else from this `MATCH` or could be an error. A shortest way depends on such a condition, so there
+/// it's always checked on the way.
 priv fn goes_along(p: Planner, mut c: Checker, mut out: Hunt, paths: Kids, e: u64) -> bool {
-    let .Each(how, at) = form_of(c.tree, e) else { return false }
-    if !(how is .All | .None) { return false }
+    let (inside, is_not) = if form_of(c.tree, e) is .Not(inner) { (inner, true) } else { (e, false) }
+    let .Each(how, at) = form_of(c.tree, inside) else { return false }
+    // `NOT any(...)` is another way to say `none(...)`.
+    if !(if is_not { how is .Any } else { how is .All | .None }) { return false }
     let l = c.tree.loops[at].clone()
     let (whole, is_node) = match form_of(c.tree, l.list) {
         .Call { function: .Relationships, args, .. } => (kid(c.tree, args, 0), false)
@@ -93,28 +96,46 @@ priv fn goes_along(p: Planner, mut c: Checker, mut out: Hunt, paths: Kids, e: u6
     let walk = thing_in(c.tree, whole) ?? return false
     // Everything that this `MATCH` has, and the part of it that is this walk.
     let things: Vec<u64> = []
+    let own: Vec<u64> = [walk]
     let part: Option<u64> = .None
+    let is_shortest = false
     for j in 0..paths.n {
         let path = c.tree.paths[kid(c.tree, paths, j)]
         if path.name is .Some(_) { things.push(path.thing) }
         for k in 0..path.parts.n {
             let i = kid(c.tree, path.parts, k)
             things.push(if k % 2 == 0 { c.tree.nodes[i].thing } else { c.tree.links[i].thing })
-            if k % 2 == 0 || !c.tree.links[i].is_new || c.tree.links[i].hops is .None { continue }
-            if if whole == l.list { c.tree.links[i].thing == walk } else { path.parts.n == 3 && path.name is .Some(_) && path.thing == walk } { part = .Some(i) }
+            if k % 2 == 0 || !c.tree.links[i].is_new || c.tree.links[i].hops is .None && path.how is .Every { continue }
+            if !(if whole == l.list { c.tree.links[i].thing == walk } else { path.parts.n == 3 && path.name is .Some(_) && path.thing == walk }) { continue }
+            part = .Some(i)
+            is_shortest = !(path.how is .Every)
+            own.push(c.tree.links[i].thing)
+            if path.name is .Some(_) { own.push(path.thing) }
         }
     }
     let link = part ?? return false
     let filter = if how is .All { l.filter } else { not_of(mut c, l.filter) }
-    if !never_fails(p, c, filter) { return false }
+    if !is_shortest && !never_fails(p, c, filter) { return false }
     let parts: Vec<u64> = [filter]
     while !parts.is_empty() {
         let inner = parts.pop() ?? break
-        if thing_in(c.tree, inner) is .Some(thing) && things.contains(thing) { return false }
+        if thing_in(c.tree, inner) is .Some(thing) && (if is_shortest { own.contains(thing) } else { things.contains(thing) }) { return false }
         add_inner(c.tree, inner, mut parts)
     }
     add_each_test(mut c, mut out, link, is_node, Loop { filter, ..l })
     true
+}
+
+/// Fails for any other condition about a shortest way. It would have to say which way to look for, and not only what to do with it.
+priv fn need_no_shortest(p: Planner, c: Checker, paths: Kids, e: u64) fails { TextError } {
+    for j in 0..paths.n {
+        let path = c.tree.paths[kid(c.tree, paths, j)]
+        if path.how is .Every { continue }
+        let link = c.tree.links[kid(c.tree, path.parts, 1)]
+        if !things_used(p, c, e).contains(link.thing) { continue }
+        let name = if path.name is .Some(name) { in_text(c.tree.names.list[name]) } else { "p" }
+        fail unsupported_at(c, expr_at(c.tree, e), "a condition about the shortest way can only ask about each node or link on it, like all(n IN nodes($name) WHERE n.open). To leave out ways afterwards, write WITH * WHERE and then the condition")
+    }
 }
 
 priv fn not_of(mut c: Checker, e: u64) -> u64 {
@@ -209,9 +230,10 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
             let link: view LinkPart = c.tree.links[part]
             let ends: [u64; 2] = [0, 0]
             for end in 0..2 { ends[end] = where.nodes.find_index({ thing => thing == c.tree.nodes[kid(c.tree, path.parts, 2 * (k + end))].thing }) ?? 0 }
-            let hops: Option<HopRange> = if link.hops is .Some(hops) { .Some(hop_range(hops)) } else { .None }
+            let is_one = link.hops is .None && !(path.how is .Every)
+            let hops: Option<HopRange> = if link.hops is .Some(hops) { .Some(hop_range(hops)) } else if is_one { .Some(HopRange { least: 1, most: 1 }) } else { .None }
             where.links.push(link.thing)
-            m.links.push(MatchLink { column: p.spots[link.thing].at, is_known: !link.is_new, from: ends[0], to: ends[1], kinds: kid_names(c.tree, link.kinds), way: link.way, hops, how: path.how, at: link.at })
+            m.links.push(MatchLink { column: p.spots[link.thing].at, is_known: !link.is_new, from: ends[0], to: ends[1], kinds: kid_names(c.tree, link.kinds), way: link.way, hops, how: path.how, is_one, at: link.at })
         }
     }
     for i in 0..m.links.len() {
@@ -219,7 +241,7 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
         m.links[i].is_mark = p.last[where.links[i]] <= time
         if !m.links[i].is_known && (!m.links[i].is_mark || !m.links[i].others.is_empty()) { m.links[i].column = new_thing_column(mut p, where.links[i], time, mut own) }
         let is_free = m.links[i].column == NO_FORMULA && m.links[i].others.is_empty() && m.links[i].hops is .Some(hops) && hops.least <= 1
-        m.links[i].reaches = is_free && hides_later(p, c, clause)
+        if is_free && hides_later(p, c, clause) { if m.links[i].how is .Every { m.links[i].reaches = true } else { m.links[i].how = .Shortest } }
     }
     for (thing, cond) in hunt.conds { if where.nodes.find_index({ other => other == thing }) is .Some(at) && !m.nodes[at].is_known { m.nodes[at].conds.push(cond.clone()) } }
     let i: u64 = 0
@@ -236,6 +258,7 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
         }
     }
     for e in hunt.tests {
+        need_no_shortest(p, c, paths, e)?
         let formula = formula_from(mut p, c, e)?
         let needs = needs_in(p, c, where, e)
         add_keys(mut p, c, mut m, where, hunt, e, needs)?

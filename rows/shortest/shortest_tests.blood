@@ -1,0 +1,176 @@
+/// Shortest ways in graphs with many of them, against going through the whole graph one link after the other.
+namespace capillary
+
+/// What a way may go along, and through which nodes.
+priv struct WayRules { priv way: Way, priv kinds: Vec<str>, priv most: u64, priv skip: Option<u64>, priv over: Option<u64>, priv is_zero: bool }
+
+/// Some nodes in rows, where most links go from each row to the next, so there are many ways side by side.
+priv fn draw_layers(mut t: std.Tape, nodes: u64) -> Vec<(u64, u64, str)> {
+    let wide = 1 + t.pick(4)
+    let out: Vec<(u64, u64, str)> = []
+    for _ in 0..t.pick(4 * nodes) {
+        let from = t.pick(nodes)
+        let to = if t.pick(5) == 0 { t.pick(nodes) } else { (from / wide + 1) * wide + t.pick(wide) }
+        if to < nodes { out.push(if t.pick(6) == 0 { (to, from, "m") } else { (from, to, if t.pick(6) == 0 { "m" } else { "k" }) }) }
+    }
+    out
+}
+
+priv fn is_way_node(node: u64, r: WayRules) -> bool { if r.over is .Some(x) { node % 7 > x } else { true } }
+
+/// The node at the other end of link `i`, if a way can go along it from here.
+priv fn next_on_way(links: [(u64, u64, str)], i: u64, from: u64, r: WayRules) -> Option<u64> {
+    let (a, b, kind) = links[i]
+    if !r.kinds.is_empty() && !r.kinds.contains(kind) || r.skip is .Some(x) && i % 5 == x { return .None }
+    let to = if a == from && !(r.way is .Back) { b } else if b == from && !(r.way is .Out) { a } else { return .None }
+    if is_way_node(to, r) { .Some(to) } else { .None }
+}
+
+/// For each node how far it is from this one and how many shortest ways there are.
+priv fn count_shortest(links: [(u64, u64, str)], nodes: u64, from: u64, r: WayRules) -> Vec<Option<(u64, u64)>> {
+    let out: Vec<Option<(u64, u64)>> = Vec.filled(nodes, .None)
+    if !is_way_node(from, r) { return out }
+    out.items.set(from, .Some((0, 1)))
+    for far in 0..std.num.min(r.most, nodes) {
+        for at in 0..nodes {
+            let .Some((here, ways)) = out[at] else { continue }
+            if here != far { continue }
+            for i in 0..links.len {
+                let to = next_on_way(links, i, at, r) ?? continue
+                if out[to] is .Some((there, others)) { if there == far + 1 { out.items.set(to, .Some((there, others + ways))) } } else { out.items.set(to, .Some((far + 1, ways))) }
+            }
+        }
+    }
+    if !r.is_zero { out.items.set(from, .None) }
+    out
+}
+
+/// What is wrong with a way from the one node to the other, if anything is.
+priv fn wrong_way(links: [(u64, u64, str)], r: WayRules, from: u64, to: u64, far: u64, nodes: Cell, along: Cell) -> Option<str> {
+    let (.List(ids), .List(numbers)) = (nodes.clone(), along.clone()) else { return .Some("no lists") }
+    if ids.len() != far + 1 || numbers.len() != far { return .Some("it has another length") }
+    let at = from
+    for i in 0..=far {
+        if ids[i] != .Text("v$at") { return .Some("node $i isn't v$at") }
+        if i == far { break }
+        let .Int(n) = numbers[i] else { return .Some("no number") }
+        at = next_on_way(links, n.to_u64(), at, r) ?? return .Some("link $n can't be there")
+    }
+    if at == to { .None } else { .Some("it ends somewhere else") }
+}
+
+test "shortest ways are right, and there are as many as there should be" {
+    let (found, many, stopped): (u64, u64, u64) = (0, 0, 0)
+    let proof = verify.check(name: "shortest_ways", seed: 20261233, trials: 60) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let nodes = 2 + t.pick(24)
+                let links = draw_layers(mut t, nodes)
+                let parts: Vec<str> = ["(v$i {id: 'v$i', x: ${i % 7}})" for i in 0..nodes]
+                for i in 0..links.len() { parts.push("(v${links[i].0})-[:${links[i].2} {w: $i, y: ${i % 5}}]->(v${links[i].1})") }
+                let text = "CREATE ${std.text.join(parts, ", ")}"
+                let sizes = Sizes { batch: 1, entries: 1 + t.pick(30), walk_places: choose(mut t, [1u64, 2, 5, 1024]), walk_links: choose(mut t, [1u64, 10, 262_144]) }
+                let indexes = IndexOptions { without: if t.pick(3) == 0 { ["x"] } else { [] } }
+                let g = crowd_graph("/g", text, sizes)?
+                defer g.close_quiet()
+                g.set_indexes(indexes)?
+                let h = crowd_graph("/h", text, Sizes { batch: 2 + t.pick(4), ..sizes.clone() })?
+                defer h.close_quiet()
+                h.set_indexes(indexes)?
+                let k = crowd_graph("/k", text, Sizes { batch: 1024, ..sizes.clone() })?
+                defer k.close_quiet()
+                k.set_indexes(indexes)?
+                let is_right = true
+                for _ in 0..5 {
+                    let r = WayRules { way: choose(mut t, [Way.Out, .Out, .Back, .Both]), kinds: choose(mut t, [Vec.new<str>(), ["k"], ["k", "m"]]), most: choose(mut t, [1u64, 2, 3, 99, 99]), skip: if t.pick(4) == 0 { .Some(t.pick(5)) } else { .None }, over: if t.pick(4) == 0 { .Some(t.pick(4)) } else { .None }, is_zero: t.pick(4) == 0 }
+                    let is_all = t.bool()
+                    let where: Vec<str> = []
+                    if r.skip is .Some(x) { where.push("none(s IN relationships(q) WHERE s.y = $x)") }
+                    if r.over is .Some(x) { where.push("all(n IN nodes(q) WHERE n.x > $x)") }
+                    // Some rows know both ends, and others only one of them, or none.
+                    let known = t.pick(4)
+                    let pairs: Vec<(u64, u64)> = [(t.pick(nodes), t.pick(nodes)) for _ in 0..1 + t.pick(6)]
+                    let first = match known {
+                        0 => ""
+                        1 => "UNWIND [${std.text.join(["'v${pair.0}'" for pair in pairs], ", ")}] AS i MATCH (a {id: i}) "
+                        2 => "UNWIND [${std.text.join(["'v${pair.1}'" for pair in pairs], ", ")}] AS i MATCH (b {id: i}) "
+                        _ => "UNWIND [${std.text.join(["['v${pair.0}', 'v${pair.1}']" for pair in pairs], ", ")}] AS i MATCH (a {id: i[0]}), (b {id: i[1]}) "
+                    }
+                    if known < 3 && t.pick(3) == 0 { where.push(if known == 2 { "a.x < 3" } else { "b.x < 3" }) }
+                    let is_small = !where.is_empty() && where[where.len() - 1].ends_with(".x < 3")
+                    let arrow = "${if r.way is .Back { "<" } else { "" }}-[l${if r.kinds.is_empty() { "" } else { ":${std.text.join(r.kinds, "|")}" }}*${if r.is_zero { "0" } else { "" }}..${if r.most == 99 { "" } else { "${r.most}" }}]-${if r.way is .Out { ">" } else { "" }}"
+                    let pattern = "${first}MATCH q = ${if is_all { "allShortestPaths" } else { "shortestPath" }}((a)$arrow(b))${if where.is_empty() { "" } else { " WHERE ${std.text.join(where, " AND ")}" }}"
+                    let ways: Vec<Vec<Option<(u64, u64)>>> = [count_shortest(links, nodes, i, r) for i in 0..nodes]
+                    // How many rows there have to be for each pair.
+                    let (left, rows): (Map<(u64, u64), u64>, u64) = (Map.new(), 0)
+                    let begins: Vec<(u64, u64)> = if known > 0 { pairs.clone() } else { [(0, 0)] }
+                    for (a, b) in begins {
+                        let all: Vec<(u64, u64)> = match known {
+                            0 => [(i / nodes, i % nodes) for i in 0..nodes * nodes]
+                            1 => [(a, i) for i in 0..nodes]
+                            2 => [(i, b) for i in 0..nodes]
+                            _ => [(a, b)]
+                        }
+                        for (from, to) in all {
+                            if is_small && (if known == 2 { from } else { to }) % 7 >= 3 { continue }
+                            let .Some((_, n)) = ways[from][to] else { continue }
+                            let n = if is_all { n } else { 1 }
+                            left.insert((from, to), (left.lookup((from, to)) ?? 0) + n)
+                            rows += n
+                        }
+                    }
+                    if rows > 3000 { continue }
+                    let asked = "$pattern RETURN a.id, b.id, length(q), [n IN nodes(q) | n.id], [s IN l | s.w]"
+                    let table = k.read(asked)?
+                    let wrong: Option<str> = if table.rows.len() == rows { .None } else { .Some("${table.rows.len()} rows and not $rows") }
+                    let seen: Set<str> = Set.new()
+                    for row in table.rows {
+                        let (.Text(from), .Text(to)) = (row[0].clone(), row[1].clone()) else { continue }
+                        let (a, b) = (std.num.parse_u64(from[1..]) ?? 0, std.num.parse_u64(to[1..]) ?? 0)
+                        let .Some((far, _)) = ways[a][b] else {
+                            wrong = .Some("there's no way from $from to $to")
+                            break
+                        }
+                        if row[2] != .Int(far.to_i64()) { wrong = .Some("a length from $from to $to") }
+                        if wrong_way(links, r, a, b, far, row[3], row[4]) is .Some(why) { wrong = .Some("from $from to $to, $why") }
+                        let _ = seen.insert("$from $to ${std.text.join([cell_said(cell) for cell in row], ", ")}")
+                    }
+                    if known == 0 && seen.len() != rows { wrong = .Some("the same way twice") }
+                    found += rows
+                    if is_all && rows > left.len() { many += 1 }
+                    if wrong is .Some(why) {
+                        let _ = dbg("$asked\n  $why\n  for ${std.text.join(parts, ", ")}\n  ${std.text.show(sizes.walk_places)} ${std.text.show(sizes.walk_links)}")
+                        is_right = false
+                    }
+                    // How long they are is the same, whoever counts them.
+                    let sum: u64 = 0
+                    for ((a, b), n) in left.entries() { sum += n * (if ways[a][b] is .Some((far, _)) { far } else { 0 }) }
+                    let others: Vec<(str, Option<str>)> = [(asked.clone(), .None), ("$asked LIMIT ${t.pick(20)}", .None), ("$pattern RETURN count(*), sum(length(q)), count(DISTINCT [a, b])", .Some("$rows, $sum, ${left.len()}"))]
+                    for (other, want) in others {
+                        for options in [Options {}, draw_find_options(mut t), draw_find_options(mut t)] {
+                            let some: Vec<str> = [said(mut g, other, [], options), said(mut h, other, [], options), said(mut k, other, [], options)]
+                            let is_stopped = some[0].starts_with("Error.TooMany")
+                            if is_stopped { stopped += 1 }
+                            if some.all({ got => got == some[0] }) && (want is .None || want == .Some(some[0].clone()) || is_stopped && options != Options {}) { continue }
+                            let _ = dbg("$other\n  with ${std.text.show(options)}\n  gives ${std.text.join(some, "\n  or    ")}\n  not   ${want ?? ""}\n  for ${std.text.join(parts, ", ")}\n  ${std.text.show(sizes.walk_places)} ${std.text.show(sizes.walk_links)}")
+                            is_right = false
+                        }
+                    }
+                }
+                is_right
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    let _ = dbg("$found rows, $many times several between two nodes, $stopped stopped")
+    assert found > 5000 && many > 20 && stopped > 200
+}

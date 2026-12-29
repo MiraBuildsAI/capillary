@@ -162,6 +162,38 @@ MATCH way = ({id: 'sara'})-[:knows*]->({id: 'omar'}) RETURN length(way) AS links
 |---|---|---|
 | 2 | [Sara, Ali, Omar] | [2019, 2021] |
 
+`shortestPath` finds a shortest way between two nodes. When only one of them is known, it finds one to each node that the other can be. There's no row when no way leads there, and also none from a node to itself, unless it's written with `*0..`.
+
+```cypher
+MATCH way = shortestPath((a {id: 'mina'})-[:knows*]-(b:Person)) RETURN b.name, [p IN nodes(way) | p.name] AS names
+```
+
+| b.name | names |
+|---|---|
+| Sara | [Mina, Sara] |
+| Ali | [Mina, Sara, Ali] |
+| Omar | [Mina, Sara, Ali, Omar] |
+
+There can be several ways that are equally short. `shortestPath` gives any one of them, and `allShortestPaths` gives a row for each. Between two nodes that are known already, both can also be a value: a path or `null`, and a list of paths.
+
+```cypher
+MATCH (a {id: 'omar'}), (b:Company) RETURN b.name, length(shortestPath((a)-[*]-(b))) AS far, size(allShortestPaths((a)-[*]-(b))) AS ways
+```
+
+| b.name | far | ways |
+|---|---|---|
+| Acme | 2 | 1 |
+
+A condition about each node or each link of the way is checked while it looks for one. So it finds the shortest way where all of them are right:
+
+```cypher
+MATCH way = shortestPath((a {id: 'mina'})-[*]-(b {id: 'ali'})) WHERE all(n IN nodes(way) WHERE n:Person) RETURN [n IN nodes(way) | n.name] AS names
+```
+
+| names |
+|---|
+| [Mina, Sara, Ali] |
+
 ## Conditions
 
 `=`, `<>`, `<`, `<=`, `>` and `>=` compare a property with a value. `AND`, `OR` and `NOT` join conditions, and brackets group them.
@@ -860,6 +892,8 @@ put (sam:Person {name: Sam})
 - `MERGE` needs an id for each new node, in the text or as a parameter. `CREATE` doesn't.
 - `MERGE` fails when only a part of its pattern is there. Neo4j makes all of it then, also what is there already.
 - `id(n)` is a text, and not a number.
+- `shortestPath` and `allShortestPaths` find nothing from a node to itself, where Neo4j gives an error or nothing, depending on its settings. With `*0..`, both find the way without links.
+- A condition about a shortest way can only ask about each of its nodes or links, with `all`, `none` or `NOT any`. Any other one can come after `WITH`, where it leaves out ways that were found. Neo4j looks for another way then, which can take very long.
 - `properties(n)`, `keys(n)` and `n {.*}` don't have the id of a node in them. `n.id` and `n {.id}` give it.
 - In a text that changes the graph, `MATCH` takes one line of nodes and links, a name can be in it only once, and `*1..3` gives each node that it reaches once. A condition with a pattern in it or about every link of a walk can only be joined to others with `AND` there, or with `OR` when all of them are about the same node.
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
@@ -871,7 +905,7 @@ put (sam:Person {name: Sam})
 - `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.
 - A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: [calculating](#calculating) and [steps](#steps) in a text that changes the graph, and several patterns, `OPTIONAL MATCH`, `EXISTS { }`, `COUNT { }`, a name for a whole pattern and walks without an upper limit there. Also `CALL { }`, `COLLECT { }`, `shortestPath`, `RETURN` after a change, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
+Not supported: [calculating](#calculating) and [steps](#steps) in a text that changes the graph, and several patterns, `OPTIONAL MATCH`, `EXISTS { }`, `COUNT { }`, a name for a whole pattern, `shortestPath` and walks without an upper limit there. Also `CALL { }`, `COLLECT { }`, `SHORTEST 1`, `RETURN` after a change, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
 
 ## Limits
 

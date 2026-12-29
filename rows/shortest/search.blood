@@ -1,0 +1,246 @@
+/// Looks for the shortest ways between nodes, for `shortestPath(...)` and `allShortestPaths(...)`.
+///
+/// When both ends are known, it looks from both, always from the one with fewer nodes to go on from, until the two meet. A shorter way would
+/// have made them meet earlier. When only one end is known, it looks from there for every node that the other end can be, the nearest first.
+namespace capillary
+
+/// What was reached from one end. The end itself is place 0, and then come always the places that are one link further away.
+priv struct ShortSide {
+    priv way: Way
+    priv nodes: Vec<NodeRef> = []
+    /// For each place, one more than the last [[ShortLink]] that leads to it, or 0.
+    priv ups: Vec<u32> = []
+    priv links: Vec<ShortLink> = []
+    /// One more than the place of a node, by its hash, or 0.
+    priv slots: Vec<u32> = []
+    /// Where the places begin that are so many links away. The last number is where those end that it's sure about.
+    priv levels: Vec<u64> = [0]
+    /// It went on from all places before this one.
+    priv next: u64 = 0
+}
+
+/// A link that leads to a place from the one that is `before` it. `other` is one more than the next link that leads there too, or 0. Only
+/// `allShortestPaths` needs more than one.
+@derive(Copy)
+priv struct ShortLink { priv before: u32, priv other: u32, priv link: LinkRef }
+
+/// Where the search for one row is.
+priv struct Short {
+    priv row: u32
+    /// What was reached from the end that is known, and when both are, also from the other one.
+    priv sides: Vec<ShortSide> = []
+    /// Which side goes on now, when it's in the middle of that.
+    priv turn: Option<u64> = .None
+    /// The places where ways end, or in the middle of them: one in the first side, and the same node in the other.
+    priv meets: Vec<(u32, u32)> = []
+    /// With one side only: whether the places before this one can be the end is known.
+    priv checked: u64 = 0
+    priv is_over: bool = false
+    /// The place in `meets` where it is, and which links lead there on the way that was given last. The first `split` of them are from the
+    /// first side.
+    priv at: u64 = 0
+    priv picks: Vec<u32> = []
+    priv split: u64 = 0
+    priv has_begun: bool = false
+    /// What the row took since its last way.
+    priv owed: Toll = Toll {}
+    /// How many ways to give at once.
+    priv part: u64 = FIRST_WAYS
+}
+
+/// What a link and the place that it leads to take in memory.
+priv const SHORT_ROOM: u64 = 96
+
+priv fn new_side(node: NodeRef, way: Way) -> ShortSide {
+    let s = ShortSide { way, slots: Vec.filled(16, 0u32) }
+    add_short_place(mut s, node)
+    s.levels.push(1)
+    s
+}
+
+@inline
+priv fn add_short_place(mut s: ShortSide, node: NodeRef) {
+    s.nodes.push(node)
+    s.ups.push(0)
+    if 2 * s.nodes.len() > s.slots.len() {
+        s.slots = Vec.filled(2 * s.slots.len(), 0u32)
+        for i in 0..s.nodes.len() { put_in_slot(mut s, i) }
+    } else { put_in_slot(mut s, s.nodes.len() - 1) }
+}
+
+@inline
+@overflow(wrap)
+priv fn short_hash(node: NodeRef) -> u64 { (node.number.to_u64() * 0x9e37_79b9_7f4a_7c15) >> 32 }
+
+@inline
+priv fn put_in_slot(mut s: ShortSide, i: u64) {
+    let mask = s.slots.len() - 1
+    let slot = short_hash(s.nodes[i]) & mask
+    while s.slots[slot] > 0 { slot = slot + 1 & mask }
+    s.slots.items.set(slot, (i + 1).to_u32())
+}
+
+/// Where a node is, if it was reached already.
+@inline
+priv fn short_place(s: ShortSide, node: NodeRef) -> Option<u64> {
+    let mask = s.slots.len() - 1
+    let slot = short_hash(node) & mask
+    while s.slots[slot] > 0 {
+        let at = s.slots[slot].to_u64() - 1
+        if s.nodes[at] == node { return .Some(at) }
+        slot = slot + 1 & mask
+    }
+    .None
+}
+
+/// How many links away the furthest places are.
+@inline
+priv fn short_depth(s: ShortSide) -> u64 { s.levels.len() - 2 }
+
+/// How many places are that far away.
+@inline
+priv fn short_edge(s: ShortSide) -> u64 { s.levels[s.levels.len() - 1] - s.levels[s.levels.len() - 2] }
+
+/// The searches for these rows. Those that can't have any way are left out.
+priv fn open_shorts(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, hops: HopRange, f: Frame) -> Vec<Short> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let (starts, rows) = walk_starts(mut g, mut d, mut o, c, h, f)?
+    let out: Vec<Short> = Vec.with_capacity(rows.len())
+    if !h.closes {
+        // The node where it begins is only an end when a way can have no links.
+        for i in 0..rows.len() { out.push(Short { row: rows[i], sides: [new_side(starts[i], h.way)], checked: if hops.least == 0 { 0 } else { 1 } }) }
+        return out
+    }
+    let (ends, others) = walk_starts(mut g, mut d, mut o, c, RowHop { from: h.to, ..h.clone() }, f)?
+    let k: u64 = 0
+    for i in 0..rows.len() {
+        while k < others.len() && others[k] < rows[i] { k += 1 }
+        if k == others.len() { break }
+        if others[k] != rows[i] { continue }
+        // From a node to itself there's only the way without links.
+        if starts[i] != ends[k] { out.push(Short { row: rows[i], sides: [new_side(starts[i], h.way), new_side(ends[k], turned(h.way))] }) } else if hops.least == 0 { out.push(Short { row: rows[i], sides: [new_side(starts[i], h.way), new_side(ends[k], h.way)], meets: [(0, 0)], is_over: true }) }
+    }
+    out
+}
+
+/// Adds the next ways of a row, and returns whether that was all. For several rows it has to be all, or it fails with [[TooWide]].
+priv fn short_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, hops: HopRange, f: Frame, mut w: Short, mut out: WanderWays) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let is_alone = f.rows == 1
+    loop {
+        if w.turn is .None {
+            // Every place so far is as near as it gets.
+            if !give_shorts(mut d, h, f, mut w, mut out)? { return false }
+            if w.is_over { return true }
+            if w.sides.len() == 1 && w.checked < w.sides[0].nodes.len() {
+                try { find_ends(mut g, mut d, mut o, c, h, f.columns.len, mut w)? } catch { e => {
+                    if is_alone && !out.rows.is_empty() { return false }
+                    fail e
+                } }
+                continue
+            }
+            let i: u64 = if w.sides.len() == 2 && short_edge(w.sides[1]) < short_edge(w.sides[0]) { 1 } else { 0 }
+            let far = short_depth(w.sides[0]) + (if w.sides.len() == 2 { short_depth(w.sides[1]) } else { 0 })
+            if far >= hops.most || w.sides.any({ s => short_edge(s) == 0 }) { return true }
+            w.turn = .Some(i)
+        }
+        if is_alone && out.rows.len() >= w.part { return false }
+        // Everything before it was counted already. So if it doesn't fit now, it never does.
+        let is_large = w.owed.high > d.work.bytes_left
+        if is_large || d.counts && w.owed.visits > visits_left(d) {
+            if !is_alone { fail TooWide {} }
+            // The ways so far may be enough for whoever takes them. If not, it comes back here.
+            if !out.rows.is_empty() { return false }
+            if is_large { fail .TooManyBytes { max: d.work.max_bytes } }
+            fail .TooManyVisits { max: d.work.max }
+        }
+        try { widen_short(mut g, mut d, mut o, c, h, f, mut w)? } catch { e => {
+            if is_alone && !out.rows.is_empty() { return false }
+            fail e
+        } }
+    }
+}
+
+/// Goes one link further from the next places of the side whose turn it is. Nothing has changed when it fails.
+priv fn widen_short(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame, mut w: Short) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let side = w.turn ?? 0
+    let is_all = h.how is .AllShortest
+    let s: view ShortSide = w.sides[side]
+    let (first, new, way) = (s.next, s.levels[s.levels.len() - 1], s.way)
+    let to = std.num.min(new, first + d.work.sizes.walk_places)
+    // When nobody needs to know which links they are, it's enough where they lead.
+    let is_whole = h.link != NO_FORMULA || !h.each.is_empty()
+    let near = NodeLinks {}
+    let places: Vec<u32> = []
+    loop {
+        let (once, some) = each_once(s.nodes.view_of()[first..to])
+        if links_from(mut g, mut d.work, h.kinds, way, once, is_whole, d.work.sizes.walk_links)? is .Some(links) {
+            near = move links
+            places = move some
+            break
+        }
+        to = first + std.num.max((to - first) / 2, 1)
+    }
+    // The links that lead to something new: the place where each begins, and the node at its other end.
+    let (befores, others, links): (Vec<u32>, Vec<NodeRef>, Vec<LinkRef>) = ([], [], [])
+    for i in first..to {
+        let place = places[i - first].to_u64()
+        for k in near.first[place]..near.first[place + 1] {
+            if short_place(s, near.others[k]) is .Some(there) && (!is_all || there < new) { continue }
+            befores.push(i.to_u32())
+            others.push(near.others[k])
+            links.push(if is_whole { near.links[k] } else { NO_LINK })
+        }
+    }
+    busy(mut d.work, 32 * near.others.len())?
+    for at in 0..h.each.len() + h.nodes.len() {
+        if befores.is_empty() { break }
+        let is_link = at < h.each.len()
+        let i = if is_link { h.each[at] } else { h.nodes[at - h.each.len()] }
+        let kept = those_that_fit(mut g, mut d, mut o, c, .Each(i), f, if is_link { link_series(links) } else { node_series(others) }, Vec.filled(befores.len(), w.row))?
+        if kept.len() == befores.len() { continue }
+        befores = [befores[k.to_u64()] for k in kept]
+        others = [others[k.to_u64()] for k in kept]
+        links = [links[k.to_u64()] for k in kept]
+    }
+    for k in 0..befores.len() {
+        let there = short_place(w.sides[side], others[k])
+        if there is .Some(_) && !is_all { continue }
+        let at = there ?? w.sides[side].nodes.len()
+        if there is .None { add_short_place(mut w.sides[side], others[k]) }
+        w.sides[side].links.push(ShortLink { before: befores[k], other: w.sides[side].ups[at], link: links[k] })
+        w.sides[side].ups.items.set(at, w.sides[side].links.len().to_u32())
+        if there is .Some(_) || w.sides.len() == 1 { continue }
+        if short_place(w.sides[1 - side], others[k]) is .Some(met) {
+            w.meets.push(if side == 0 { (at.to_u32(), met.to_u32()) } else { (met.to_u32(), at.to_u32()) })
+            w.is_over = true
+            if !is_all { break }
+        }
+    }
+    w.sides[side].next = to
+    if to == new || w.is_over && !is_all {
+        w.sides[side].levels.push(w.sides[side].nodes.len())
+        w.turn = .None
+    }
+    let room: u64 = 0
+    for s in w.sides { room += SHORT_ROOM * s.links.len() }
+    w.owed = after_toll(w.owed, Toll { visits: if d.counts { VISIT * near.others.len() } else { 0 }, high: if room > LIGHT { room } else { 0 } })
+}
+
+/// Finds out for the next places whether a way can end there.
+priv fn find_ends(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, width: u64, mut w: Short) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let (from, to) = (w.checked, std.num.min(w.sides[0].nodes.len(), w.checked + d.work.sizes.walk_places))
+    let nodes = w.sides[0].nodes.view_of()[from..to].to_vec()
+    let places: Vec<u32> = [i.to_u32() for i in 0..to - from]
+    let own = Frame { columns: [], from: 0, rows: to - from }
+    let before = go_in(mut d, to - from)
+    let inside = try {
+        for formula in h.ends { places = [places[k.to_u64()] for k in those_that_fit(mut g, mut d, mut o, c, .End { formula, column: h.to, width }, own, node_series([nodes[i.to_u64()] for i in places]), places)?] }
+        go_out(mut d, move before)
+    } catch { e => {
+        let _ = go_out(mut d, move before)
+        fail e
+    } }
+    for toll in inside { w.owed = after_toll(w.owed, toll) }
+    w.meets = [(from.to_u32() + i, 0u32) for i in places]
+    w.at = 0
+    w.checked = to
+}

@@ -23,6 +23,8 @@ priv struct Wander {
     priv part: u64 = FIRST_WAYS
     /// When each node is visited only once, it's all in here.
     priv reach: Option<Reach> = .None
+    /// The same for the shortest ways.
+    priv short: Option<Short> = .None
 }
 
 /// The places at the end of ways with the same number of links. They begin at `from`. Those before `given` were given as ways, and from those
@@ -30,9 +32,6 @@ priv struct Wander {
 @derive(Copy)
 priv struct WanderFrame { priv from: u64, priv given: u64, priv next: u64 }
 
-/// It goes on from so many places at once. A single row alone goes through the graph in the same order as together with others, so nothing
-/// depends on the size of a batch.
-priv const WANDER_PLACES: u64 = 1024
 /// How many ways a single row gets at once: only some at first, and then up to so many, or so many links in all of them.
 priv const FIRST_WAYS: u64 = 32
 priv const MOST_WAYS: u64 = 4096
@@ -132,7 +131,7 @@ priv fn wander_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop,
                 w.frames[depth].given += 1
                 continue
             }
-            try { add_right_ways(mut g, mut d, mut o, c, h, f, mut w, given, std.num.min(end, given + WANDER_PLACES), mut out)? } catch { e => {
+            try { add_right_ways(mut g, mut d, mut o, c, h, f, mut w, given, std.num.min(end, given + d.work.sizes.walk_places), mut out)? } catch { e => {
                 if is_alone && !out.rows.is_empty() { return false }
                 fail e
             } }
@@ -144,7 +143,7 @@ priv fn wander_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop,
             continue
         }
         if is_alone && is_part_full(w, out) { return false }
-        let to = std.num.min(end, if is_alone { from + WANDER_PLACES } else { end })
+        let to = std.num.min(end, if is_alone { from + d.work.sizes.walk_places } else { end })
         try { go_further(mut g, mut d, mut o, c, h, f, mut w, from, to)? } catch { e => {
             cut_places(mut w, end)
             if w.frames.len() > depth + 1 { let _ = w.frames.pop() ?? break }
@@ -168,7 +167,7 @@ priv fn go_further(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop
     let (once, places) = each_once(w.nodes.view_of()[first..to])
     let near = NodeLinks {}
     loop {
-        if links_from(mut g, mut d.work, h.kinds, h.way, once, true, MANY_LINKS)? is .Some(links) {
+        if links_from(mut g, mut d.work, h.kinds, h.way, once, true, d.work.sizes.walk_links)? is .Some(links) {
             near = move links
             break
         }
@@ -198,7 +197,7 @@ priv fn go_further(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop
     }
     for i in h.each { keep_places(mut g, mut d, mut o, c, i, f, mut w, from, link_series(w.links.view_of()[from..]))? }
     for i in h.nodes { keep_places(mut g, mut d, mut o, c, i, f, mut w, from, node_series(w.nodes.view_of()[from..]))? }
-    if !is_alone { check_each(w, from)? }
+    if !is_alone { check_each(w, from, d.work.sizes.walk_places)? }
     let last_row = NO_PLACE
     for i in first..to {
         let row = w.rows[i]
@@ -224,12 +223,12 @@ priv fn keep_places(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, each: u6
 }
 
 /// Fails when one of several rows has so many places that it would go on from only some of them at once if it were alone.
-priv fn check_each(w: Wander, from: u64) fails { TooWide } {
+priv fn check_each(w: Wander, from: u64, most: u64) fails { TooWide } {
     let (row, n): (u32, u64) = (0, 0)
     for other in w.rows.view_of()[from..] {
         n = if other == row { n + 1 } else { 1 }
         row = other
-        if n > WANDER_PLACES { fail TooWide {} }
+        if n > most { fail TooWide {} }
     }
 }
 
@@ -316,9 +315,11 @@ priv fn ways_found(h: RowHop, move ways: WanderWays, owed: Vec<Toll>, is_done: b
     if !tolls.is_empty() { need_tolls(mut tolls, owners.len()) }
     if is_sorted {
         out.nodes = move nodes
-        out.walks = move walks
-        out.ends = move ends
         out.tolls = move tolls
+        if h.is_one { out.links = move walks } else {
+            out.walks = move walks
+            out.ends = move ends
+        }
         return out
     }
     let order = Vec.filled(owners.len(), 0u64)
@@ -341,6 +342,7 @@ priv fn ways_found(h: RowHop, move ways: WanderWays, owed: Vec<Toll>, is_done: b
 /// All ways from each of these rows, or the first ones of a single row.
 priv fn ways_from_rows(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame) -> StepWork needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let .Some(hops) = h.hops else { return .Kept([]) }
+    if !(h.how is .Every) { return shorts_from_rows(mut g, mut d, mut o, c, h, hops, f)? }
     let out = WanderWays {}
     if h.reaches {
         let r = open_reach(mut g, mut d, mut o, c, h, f)?
@@ -368,7 +370,16 @@ priv fn go_on_wandering(mut g: Graph, mut r: Runner, c: Course, at: u64) needs {
     let is_done = false
     let owed: Vec<Toll> = []
     let reach = std.mem.take(mut w.reach)
-    if move reach is .Some(all) {
+    let short = std.mem.take(mut w.short)
+    if move short is .Some(one) {
+        one.part = std.num.min(4 * one.part, MOST_WAYS)
+        is_done = try { short_on(mut g, mut r.desk, mut r.onces, c, h, hops, f, mut one, mut out)? } catch { e => {
+            r.stations[at].wander = .Some(Wander { short: .Some(move one) })
+            fail e
+        } }
+        owed = [one.owed]
+        w.short = .Some(move one)
+    } else if move reach is .Some(all) {
         all.part = std.num.min(4 * all.part, MOST_WAYS)
         is_done = try { reach_on(mut g, mut r.desk, mut r.onces, c, h, hops, f, mut all, mut out)? } catch { e => {
             r.stations[at].wander = .Some(Wander { reach: .Some(move all) })

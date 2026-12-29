@@ -24,6 +24,13 @@ test "steps after a walk stay inside the limits" {
             ("MATCH (a)-->(b) RETURN DISTINCT a.long + b.x", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
             ("MATCH (a)-->(b) RETURN a.long + b.x AS s ORDER BY s", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
             ("MATCH (a)-->(b) UNWIND [1, 2] AS y RETURN a.long, y", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
+            // Between two nodes, there are 58 shortest ways with two links when the one with a single link can't be used.
+            ("MATCH q = allShortestPaths((a)-[*]->(b)) WHERE none(r IN relationships(q) WHERE startNode(r) = a AND endNode(r) = b) RETURN count(*)", Options { max_visits: 100_000 }, "Error.TooManyVisits { max: 100000 }")
+            ("MATCH q = allShortestPaths((a {id: 'n0'})-[*]->(b {id: 'n1'})) WHERE none(r IN relationships(q) WHERE startNode(r) = a AND endNode(r) = b) RETURN count(*)", Options { max_visits: 100_000 }, "58")
+            ("MATCH q = shortestPath((a {id: 'n0'})-[*]->(b)) RETURN count(*)", Options { max_visits: 100_000 }, "59")
+            ("MATCH q = shortestPath((a {id: 'n0'})-[*]->(b)) RETURN count(*)", Options { max_visits: 100 }, "Error.TooManyVisits { max: 100 }")
+            ("MATCH (a {id: 'n0'}), (b {id: 'n1'}) RETURN length(shortestPath((a)-[*]->(b)))", Options { max_visits: 100 }, "1")
+            ("MATCH (a {id: 'n0'}), (b {id: 'n1'}) RETURN length(shortestPath((a)-[*]->(b)))", Options { max_visits: 60 }, "Error.TooManyVisits { max: 60 }")
             ("MATCH (a) WITH collect(a) AS all UNWIND all AS a RETURN size(all) ORDER BY all, a.x LIMIT 1", Options { max_bytes: 100_000 }, "Error.TooManyBytes { max: 100000 }")
             ("MATCH (a) WITH collect(a) AS all UNWIND all AS a RETURN size(all) ORDER BY all, a.x LIMIT 1", Options { max_bytes: 1_000_000 }, "60")
             // What isn't needed anymore doesn't count.
@@ -64,7 +71,47 @@ test "a long chain takes little more than its nodes" {
             ("MATCH p = (a {id: 'n0'})-[:next*0..]->(b) WHERE all(n IN nodes(p) WHERE n.id <> 'n0') RETURN count(*)", Options { max_visits: 20 }, "0")
             ("MATCH (a {id: 'n0'})-[r:next*]->(b) WHERE b.id ENDS WITH '99' RETURN count(*), max(size(r))", Options { max_bytes: 1_000_000 }, "50, 4999")
             ("UNWIND ['n0'] AS i MATCH (a {id: i})-[:next*]->(b) RETURN count(DISTINCT b)", Options { max_bytes: 1_000_000 }, "4999")
+            ("MATCH p = shortestPath((a {id: 'n0'})-[*]->(b {id: 'n4999'})) RETURN length(p)", Options { max_bytes: 1_000_000 }, "4999")
+            ("MATCH p = shortestPath((a {id: 'n0'})-[*]->(b {id: 'n4999'})) RETURN length(p)", Options { max_bytes: 400_000 }, "Error.TooManyBytes { max: 400000 }")
+            // One end has nothing before it, so nobody goes through the whole chain.
+            ("MATCH p = shortestPath((a {id: 'n4999'})-[*]->(b {id: 'n0'})) RETURN length(p)", Options { max_visits: 50 }, "")
+            ("MATCH p = shortestPath((a {id: 'n0'})-[*]->(b)) RETURN b.id LIMIT 3", Options { max_visits: 100 }, "'n1' | 'n2' | 'n3'")
         ] { assert "$text: ${said(mut g, text, [], options)}" == "$text: $want" }
+    }
+}
+
+/// Two nodes side by side, and links from both to both of the next two, again and again. With each step there are twice as many ways.
+priv fn twin_steps(n: u64) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = Graph.open("twins")?
+    errdefer g.close_quiet()
+    let all: Vec<Change> = [.Put(Node { id: "n$i", labels: [], props: [] }) for i in 0..2 * n]
+    for i in 0..4 * (n - 1) { all.push(link("n${i / 2}", "next", "n${i / 4 * 2 + 2 + i % 2}", [])) }
+    g.apply_all(all)?
+    g
+}
+
+test "very many ways next to each other end at a limit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let g = twin_steps(60)?
+        defer g.close_quiet()
+        for (text, options, want) in [
+            ("MATCH q = allShortestPaths((a {id: 'n0'})-[*]->(b {id: 'n20'})) RETURN count(*), min(length(q))", Options { max_visits: 10_000 }, "512, 10")
+            ("MATCH q = allShortestPaths((a {id: 'n0'})-[*]->(b {id: 'n118'})) RETURN count(*)", Options { max_visits: 10_000 }, "Error.TooManyVisits { max: 10000 }")
+            ("MATCH q = allShortestPaths((a {id: 'n0'})-[*]->(b {id: 'n118'})) RETURN collect(q)", Options { max_bytes: 1_000_000 }, "Error.TooManyBytes { max: 1000000 }")
+            ("MATCH (a {id: 'n0'}), (b {id: 'n118'}) RETURN size(allShortestPaths((a)-[*]->(b)))", Options { max_bytes: 1_000_000 }, "Error.TooManyBytes { max: 1000000 }")
+            ("MATCH q = allShortestPaths((a {id: 'n0'})-[*]->(b {id: 'n118'})) RETURN length(q) LIMIT 2", Options { max_visits: 1000 }, "59 | 59")
+            ("MATCH q = shortestPath((a {id: 'n0'})-[*]->(b {id: 'n118'})) RETURN length(q)", Options { max_visits: 1000 }, "59")
+            // Nobody can see how many there are.
+            ("MATCH q = allShortestPaths((a {id: 'n0'})-[*]->(b {id: 'n118'})) RETURN count(DISTINCT b)", Options { max_visits: 1000 }, "1")
+            ("MATCH (a {id: 'n0'}) RETURN EXISTS { allShortestPaths((a)-[*]->(b)) WHERE b.id = 'n118' }", Options { max_visits: 1000 }, "true")
+        ] { assert "$text: ${said(mut g, text, [], options)}" == "$text: $want" }
+        for text in ["MATCH q = allShortestPaths((a {id: 'n0'})-[*]->(b {id: 'n118'})) RETURN count(*)", "MATCH (a {id: 'n0'})-[*]->(b {id: 'n118'}) RETURN count(*)"] {
+            let failed: Option<Table> = try { .Some(g.read_within(text, std.time.millis(20))?) } catch {
+                Error.OutOfTime { .. } => .None
+                e => fail e
+            }
+            assert failed is .None
+        }
     }
 }
 
@@ -85,6 +132,8 @@ test "steps after a walk look at the clock" {
             "MATCH (a) WHERE NOT EXISTS { (a)-->(b)-->(c)-->(d)-->(e) WHERE a.x + e.x < 0 } RETURN count(*)"
             "MATCH (a) RETURN sum(COUNT { (a)-[*]->(b) WHERE a.x + b.x < 0 })"
             "MATCH (a) RETURN size([(a)-->(b)-->(c)-->(d) WHERE d.x < 0 | 1])"
+            "UNWIND range(1, 100000) AS i MATCH q = allShortestPaths((a)-[*]-(b)) RETURN count(*)"
+            "UNWIND range(1, 1000000) AS i MATCH (a), (b) WITH a, b RETURN max(length(shortestPath((a)-[*]->(b))))"
         ] {
             let start = std.sys.Clock.now()
             let failed: Option<Table> = try { .Some(g.read_within(text, std.time.millis(20))?) } catch {
