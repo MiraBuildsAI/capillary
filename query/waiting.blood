@@ -94,11 +94,16 @@ priv fn is_same_place(q: Waiting, a: u64, b: u64) -> bool {
 }
 
 /// Makes the table big enough for one more place, and puts all others in it.
-priv fn widen_places(mut q: Waiting) {
+priv fn widen_places(mut q: Waiting) { fill_places(mut q, q.nodes.len() - 1) }
+
+priv fn double_places(mut q: Waiting) { fill_places(mut q, q.nodes.len()) }
+
+/// Makes the table twice as big, for the first `places` places.
+priv fn fill_places(mut q: Waiting, places: u64) {
     let n = std.num.max(q.slots.len() * 2, 32)
     q.slots = Vec.filled(n, 0u64)
     q.shift = 32 - n.trailing_zeros().to_u32()
-    for at in 0..q.nodes.len() - 1 {
+    for at in 0..places {
         let hash = hash_at(q, at)
         let i = (hash >> q.shift).to_u64()
         while q.slots[i] != 0 { i = (i + 1) & (n - 1) }
@@ -200,6 +205,7 @@ priv fn find_known(parts: [u32], values: [u32], nodes: [NodeRef], ways: u64, mut
 /// Adds a place for each of these nodes, all with the same marks.
 priv fn await_all(mut q: Waiting, mut work: Work, marks: [Mark], nodes: [NodeRef], ways: u64, is_new: bool, next_node: u32) needs { Patience } fails { Error } {
     if q.width == 0 { return await_nodes(mut q, mut work, nodes, ways, next_node.to_u64())? }
+    if !is_new && q.sums == 0 && (nodes.len > FEW_PLACES || !q.slots.is_empty()) { return await_same(mut q, mut work, marks, nodes, ways)? }
     if !is_new || q.sums > 0 {
         for node in nodes { let _ = await_marked(mut q, mut work, marks, .None, node, ways, is_new)? }
         return
@@ -213,6 +219,53 @@ priv fn await_all(mut q: Waiting, mut work: Work, marks: [Mark], nodes: [NodeRef
     let room = nodes.len * (PLACE_ROOM + q.width * MARK_ROOM)
     hold(mut work, room)?
     q.held += room
+}
+
+/// So many slots are looked into at once.
+priv const LOOKED_AHEAD: u64 = 64
+
+/// The same when some of them may be there already.
+@overflow(wrap)
+priv fn await_same(mut q: Waiting, mut work: Work, marks: [Mark], all: [NodeRef], ways: u64) needs { Patience } fails { Error } {
+    let mixed = mix_marks(0, marks).to_u32()
+    let (before, steps, from) = (q.nodes.len(), 0u64, 0u64)
+    while from < all.len {
+        let nodes = all[from..std.num.min(from + LOOKED_AHEAD, all.len)]
+        from += nodes.len
+        while q.slots.len() < 2 * (q.nodes.len() + nodes.len) { double_places(mut q) }
+        let (last, shift) = (q.slots.len() - 1, q.shift & 31)
+        // A look into all of them first lets the processor get them out of the memory at the same time.
+        let touched: u64 = 0
+        for node in nodes { touched ^= q.slots[((node.number ^ mixed) * 0x9e37_79b1 >> shift).to_u64() & last] }
+        let _ = touched.black_box()
+        for node in nodes {
+            let hash = (node.number ^ mixed) * 0x9e37_79b1
+            let i = (hash >> shift).to_u64()
+            loop {
+                let slot = q.slots[i & last]
+                if slot == 0 {
+                    q.nodes.push(node)
+                    for m in marks { q.marks.push(m) }
+                    q.ways.push(ways)
+                    q.slots.items.set(i & last, hash.to_u64() << 32 | q.nodes.len())
+                    break
+                }
+                let at = (slot & 0xffff_ffff) - 1
+                if slot >> 32 == hash.to_u64() && q.nodes[at] == node && marks_of(q, at) == marks {
+                    q.ways.items.set(at, q.ways[at].saturating_add(ways))
+                    break
+                }
+                i += 1
+                steps += 1
+            }
+        }
+    }
+    let n = q.nodes.len() - before
+    q.len += n
+    let room = n * (PLACE_ROOM + q.width * MARK_ROOM)
+    hold(mut work, room)?
+    q.held += room
+    busy(mut work, steps)?
 }
 
 /// Adds nodes without marks. `numbers` is above the number of every node.

@@ -42,6 +42,11 @@ priv struct Walk {
     priv came: Vec<Came> = []
     priv answer: Answer = Answer {}
     priv work: Work
+    /// After so many nodes at the start it goes on to the end, and so many were sent since then.
+    priv part: u64 = std.u64.MAX
+    priv sent: u64 = 0
+    /// See [[count_last_places]].
+    priv last_places: LastPlaces = LastPlaces {}
     /// Which columns are nodes and links themselves, and not something of them.
     priv whole: Vec<u64> = []
     /// Hops along several links go along each of them once. So going both ways, they only lead back to where they began in a circle.
@@ -91,10 +96,9 @@ priv fn walk_on(mut g: Graph, q: Query, shape: Shape, stops: bool, is_table: boo
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
     }
     note_apart(plan, mut w)
+    w.part = starts_at_once(g, plan)
     let is_done = in_order(mut g, mut plan)? is .Some(s) && start_in_order(mut g, plan, mut w, s)?
-    if !is_done && start(mut g, mut plan, mut w)? {
-        for i in 1..plan.stages.len() { if !drain(mut g, plan, mut w, i)? { break } }
-    }
+    if !is_done && start(mut g, mut plan, mut w)? { let _ = drain_all(mut g, plan, mut w)? }
     finish(mut g, plan, mut w)?
 }
 
@@ -211,7 +215,7 @@ priv fn send(mut g: Graph, plan: Plan, mut w: Walk, answered: [u64], hits: [Hit]
     if unsure { batch.unsure = [!hit.sure for hit in hits] }
     // Nodes without such links are out before anything looks at them. But records stay in their places.
     if !batch.has_records && batch.ways.any({ ways => ways == 0 }) { drop_empty(mut batch) }
-    pass(mut g, plan, mut w, 0, answered, move batch)?
+    pass(mut g, plan, mut w, 0, answered, move batch)? && end_part(mut g, plan, mut w, hits.len)?
 }
 
 /// Takes the places out that no way leads to.
@@ -236,7 +240,7 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
     let held = places.held
     defer free(mut w.work, held)
     // Without a hurry, records and lists are read in the order in which they are stored.
-    if plan.early { w.room[i] = std.num.min(w.room[i] * 2, 1 << 32) } else { sort_places(mut places) }
+    if plan.early { w.room[i] = std.num.min(w.room[i] * 2, 1 << 32) } else if !only_adds_up(plan, i) { sort_places(mut places) }
     let from: u64 = 0
     let is_sweep = is_most(g, places.len)
     loop {
@@ -247,9 +251,13 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
     }
     clear_waiting(mut places)
     w.waiting[i] = move places
+    if counts_ends(plan, i) { count_last_places(mut g, plan, mut w, i)? }
     forget_came(mut w, i - 1)
     search(mut g, plan, mut w, i)?
 }
+
+/// Whether nothing is read about the nodes at stage `i`, and their order doesn't matter either.
+priv fn only_adds_up(plan: Plan, i: u64) -> bool { i + 1 == plan.stages.len() && plan.after is .None && plan.output.shape is .Groups && plan.shortcut is .None && !plan.stages[i].reads && needs_nothing(plan.output.needs[0]) && own_at(plan, i, false) is .None }
 
 /// Tests a batch of places at stage `i`, and moves those that pass on to the next stage or to the
 /// answer. `answered` are tests that the index already answered, except for unsure places.

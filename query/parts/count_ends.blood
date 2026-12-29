@@ -1,0 +1,112 @@
+/// Counts to how many different nodes each of the first ones leads, as in `RETURN a, count(DISTINCT c)`.
+///
+/// It takes the places in front of the last links in the order of where their ways began. So it only has to know for one node at a time where
+/// that one leads, and a list with a bit for each node is enough for that.
+namespace capillary
+
+/// Places that wait for that: where they are, where their ways began, and how many ways lead there.
+priv struct LastPlaces { priv nodes: Vec<NodeRef> = [], priv firsts: Vec<NodeRef> = [], priv ways: Vec<u64> = [] }
+
+/// What is known about the ends of the ways from one node.
+priv struct EndsOfOne {
+    priv first: NodeRef = NodeRef { number: 0 }
+    /// The numbers of the nodes that it leads to, and which words in there aren't zero. When those are too many, all of them are cleared.
+    priv bits: Vec<u64> = []
+    priv used: Vec<u32> = []
+    priv nodes: u64 = 0
+    priv rows: u64 = 0
+}
+
+/// Whether hop `i` is the last one of such a question, and nothing else matters about the nodes where it ends.
+priv fn counts_ends(plan: Plan, i: u64) -> bool {
+    if i + 2 != plan.stages.len() || plan.early || plan.after is .Some(_) || plan.shortcut is .Some(_) || !plan.carried.is_empty() || width_at(plan, i + 1) != 1 || plan.stages[0].names != 1 { return false }
+    let out: view Output = plan.output
+    if !(out.shape is .Groups) || !plan.stages[i + 1].tests.is_empty() || out.keyed != 1 { return false }
+    if !(plan.stages[i].hop is .Some(h) && h.hops is .None && h.keep is .None && !h.named && h.apart.less is .Nothing && h.apart.marks.is_empty() && h.apart.notes is .Nothing) { return false }
+    out.parts.all({ p => if p.tally is .None { p.source == 1 && p.field is .Id } else { is_row_count(p) || p.tally is .Some(.Count) && p.distinct && p.source == 0 && p.field is .Id } })
+}
+
+/// Lets places wait that passed the last stage before those links.
+priv fn add_last_places(mut w: Walk, batch: Batch, passed: [u64]) fails { Error } {
+    hold(mut w.work, 16 * passed.len)?
+    for j in passed {
+        w.last_places.nodes.push(batch.nodes[j])
+        // At the first stage there are no marks yet.
+        w.last_places.firsts.push(if batch.width > 0 && batch.marks[j * batch.width] is .Node(first) { first } else { batch.nodes[j] })
+        w.last_places.ways.push(batch.ways[j])
+    }
+}
+
+/// Counts where all of them lead. No other place with the same first node may come after that.
+priv fn count_last_places(mut g: Graph, plan: Plan, mut w: Walk, i: u64) needs { std.sys.Fs, Patience } fails { Error } {
+    let all = std.mem.replace(mut w.last_places, LastPlaces {})
+    let n = all.nodes.len()
+    let .Some(hop) = plan.stages[i].hop else { return }
+    if n == 0 { return }
+    let order: Vec<u64> = [all.firsts[k].number.to_u64() << 32 | k for k in 0..n]
+    order.sort_u64()
+    let room = 8 * n + 12 * (g.next_node.to_u64() / 64 + 1)
+    hold(mut w.work, room)?
+    let one = EndsOfOne { bits: Vec.filled(g.next_node.to_u64() / 64 + 1, 0u64) }
+    let (from, most) = (0u64, std.num.max(g.sizes.batch, 1) * 4)
+    while from < n {
+        let to = std.num.min(n, from + most)
+        let (once, places) = each_once([all.nodes[order[k] & 0xffff_ffff] for k in from..to])
+        let .Some(links) = links_from(mut g, mut w.work, hop.kinds, hop.way, once, false, std.num.max(std.num.min(MANY_LINKS, w.work.bytes_left / 8), 1))? else {
+            most = std.num.max((to - from) / 2, 1)
+            continue
+        }
+        let bytes = 4 * links.others.len()
+        hold(mut w.work, bytes)?
+        let visits: u64 = 0
+        for k in from..to {
+            let at = order[k] & 0xffff_ffff
+            if one.first != all.firsts[at] {
+                end_one(mut w.work, mut w.answer.groups, plan.output, mut one)?
+                one.first = all.firsts[at]
+            }
+            let place = places[k - from].to_u64()
+            let others = links.others.view_of()[links.first[place]..links.first[place + 1]]
+            one.rows = add_ways(one.rows, times_ways(all.ways[at], others.len))
+            visits += others.len
+            tick_off(mut one, others)
+        }
+        spend(mut w.work, visits)?
+        free(mut w.work, bytes)
+        from = to
+    }
+    end_one(mut w.work, mut w.answer.groups, plan.output, mut one)?
+    free(mut w.work, room + 16 * n)
+}
+
+/// Notes that the ways lead to these nodes. A number that no node has can only come from a damaged graph.
+@overflow(wrap)
+priv fn tick_off(mut one: EndsOfOne, others: [NodeRef]) {
+    let bits = one.bits.items.slice_mut(0, one.bits.len())
+    for node in others {
+        let at = (node.number >> 6).to_u64()
+        if at >= bits.len { continue }
+        let (was, bit) = (bits[at], 1u64 << (node.number & 63).to_u64())
+        if was & bit != 0 { continue }
+        bits[at] = was | bit
+        one.nodes += 1
+        if was == 0 && one.used.len() < bits.len { one.used.push(at.to_u32()) }
+    }
+}
+
+/// Adds what was counted for a node to its group, and gets ready for the next one.
+priv fn end_one(mut work: Work, mut a: Groups, out: Output, mut one: EndsOfOne) needs { Patience } fails { Error } {
+    if one.rows == 0 { return }
+    let at = node_key(mut work, mut a.keys, one.first)?
+    if at == a.len { add_group(mut work, mut a, out)? }
+    let t = at * (out.parts.len() - out.keyed)
+    for part in out.parts {
+        if part.tally is .None { continue }
+        a.totals[t].count = add_ways(a.totals[t].count, if part.distinct { one.nodes } else { one.rows })
+        t += 1
+    }
+    for word in one.used { one.bits.items.set(word.to_u64(), 0) }
+    one.used.clear()
+    one.nodes = 0
+    one.rows = 0
+}

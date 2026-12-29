@@ -1,0 +1,64 @@
+/// Questions that remember where each way began, against going along every way.
+namespace capillary
+
+test "what each node leads to is counted right in parts" {
+    let proof = verify.check(name: "in_parts", seed: 20261230, trials: 80) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let nodes = 2 + t.pick(5)
+                let links: Vec<(u64, u64, str)> = [(t.pick(nodes), t.pick(nodes), if t.pick(3) == 0 { "m" } else { "k" }) for _ in 0..t.pick(14)]
+                let labels: Vec<bool> = [t.pick(3) > 0 for _ in 0..nodes]
+                let parts: Vec<str> = ["(v$i${if labels[i] { ":A" } else { "" }} {id: 'v$i'})" for i in 0..nodes]
+                for (a, b, kind) in links { parts.push("(v$a)-[:$kind]->(v$b)") }
+                let sizes = if t.bool() { tiny_sizes(mut t) } else { Sizes { places: 1 + t.pick(20), batch: 1 + t.pick(4) } }
+                let g = open_sized("/g", sizes)?
+                defer g.close_quiet()
+                g.write("CREATE ${std.text.join(parts, ", ")}")?
+                let is_right = true
+                for _ in 0..8 {
+                    let (text, hops) = ("MATCH (a)", 1 + t.pick(3))
+                    let steps: Vec<(Way, Vec<str>)> = []
+                    for i in 0..hops {
+                        let kinds: Vec<str> = match t.pick(4) { 0 => [], 1 => ["m"], _ => ["k"] }
+                        let way: Way = match t.pick(3) { 0 | 1 => .Out, _ => choose(mut t, [Way.Back, .Both]) }
+                        text.push("${if way is .Back { "<" } else { "" }}-[${if kinds.is_empty() { "" } else { ":${kinds[0]}" }}]-${if way is .Out { ">" } else { "" }}(${if i + 1 == hops { "z" } else { "" }})")
+                        steps.push((way, move kinds))
+                    }
+                    let only_labelled = t.pick(3) == 0
+                    if only_labelled { text.push(" WHERE z:A") }
+                    let (counts, pairs): (Vec<str>, Vec<str>) = ([], [])
+                    for a in 0..nodes {
+                        let ways: Vec<(u64, Vec<u64>)> = [(a, [])]
+                        for (way, kinds) in steps { ways = next_ways(links, ways, way, kinds) }
+                        let ends: Vec<u64> = [end for (end, _) in ways if !only_labelled || labels[end]]
+                        if ends.is_empty() { continue }
+                        let each: Vec<str> = []
+                        for z in 0..nodes {
+                            let n = ends.count({ end => end == z })
+                            if n > 0 { each.push("'v$a', 'v$z', $n") }
+                        }
+                        counts.push("'v$a', ${each.len()}, ${ends.len()}")
+                        pairs.append_move(move each)
+                    }
+                    for (end, want) in [("a.id, count(DISTINCT z), count(*) ORDER BY a.id", counts), ("a.id, z.id, count(*) ORDER BY a.id, z.id", pairs)] {
+                        let (got, wanted) = (said(mut g, "$text RETURN $end"), std.text.join(want, " | "))
+                        if got == wanted { continue }
+                        let _ = dbg("$text RETURN $end\n  gives $got\n  not   $wanted\n  for ${std.text.join(parts, ", ")}")
+                        is_right = false
+                    }
+                }
+                is_right
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+}
