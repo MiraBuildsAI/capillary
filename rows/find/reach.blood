@@ -1,0 +1,236 @@
+/// Goes along several links in a row when nobody can see how many ways there are, like in `EXISTS { (a)-[*]->(b) }` or before
+/// `RETURN DISTINCT b`. For each row, it visits every node once, and finds the same nodes as if it went along every way.
+///
+/// It looks at the nearest nodes first. The way there never has a link twice, because it's the shortest one. Only the node where a row begins
+/// is different: a way back to it is a circle.
+namespace capillary
+
+priv struct Reach {
+    /// Every place where a row is: the nodes where the rows begin, and then those that are one link away, and so on.
+    priv nodes: Vec<NodeRef> = []
+    priv rows: Vec<u32> = []
+    /// The number of the first link on the way there. Where two of them meet, there's a circle.
+    priv first: Vec<u32> = []
+    /// Where the places begin that are so many links away.
+    priv levels: Vec<u64> = [0]
+    /// One more than the place of a node in a row, by their hash, or 0.
+    priv slots: Vec<u32> = []
+    /// Where each row begins, and whether that node was found again.
+    priv starts: Vec<Option<NodeRef>> = []
+    priv is_back: Vec<bool> = []
+    /// The rows for which that has just happened.
+    priv backs: Vec<u32> = []
+    /// For each row, whether the only node that it looks for was found.
+    priv is_over: Vec<bool> = []
+    /// It went on from all places before this one, and gave all before that one.
+    priv next: u64 = 0
+    priv given: u64 = 0
+    /// For each row, how many places it has, and what it took since it gave the last one.
+    priv counts: Vec<u64> = []
+    priv owed: Vec<Toll> = []
+    /// How many to give at once.
+    priv part: u64 = FIRST_WAYS
+}
+
+priv fn open_reach(c: Course, h: RowHop, f: Frame) -> Reach fails { TextError } {
+    let w = Reach { counts: Vec.filled(f.rows, 0u64), owed: Vec.filled(f.rows, Toll {}), is_back: Vec.filled(f.rows, false), is_over: Vec.filled(f.rows, false), slots: Vec.filled(64, 0u32) }
+    let l = Lane { of: f.columns[h.from], from: f.from }
+    for j in 0..f.rows {
+        match peek(l, j) {
+            .Node(node) => {
+                w.starts.push(.Some(node))
+                reach_place(mut w, node, j.to_u32(), NO_PLACE)
+            }
+            .Null => w.starts.push(.None)
+            other => fail wrong_at(c.text, h.at, "this has to be a node, and it's ${peek_text(other)}")
+        }
+    }
+    w.levels.push(w.nodes.len())
+    w
+}
+
+@inline
+@overflow(wrap)
+priv fn reach_hash(node: NodeRef, row: u32) -> u64 { ((node.number.to_u64() << 32 | row.to_u64()) * 0x9e37_79b9_7f4a_7c15) >> 32 }
+
+/// Where a node is in a row, if that was there already.
+@inline
+priv fn reached_at(w: Reach, node: NodeRef, row: u32) -> Option<u64> {
+    let mask = w.slots.len() - 1
+    let slot = reach_hash(node, row) & mask
+    while w.slots[slot] > 0 {
+        let at = w.slots[slot].to_u64() - 1
+        if w.nodes[at] == node && w.rows[at] == row { return .Some(at) }
+        slot = slot + 1 & mask
+    }
+    .None
+}
+
+priv fn reach_place(mut w: Reach, node: NodeRef, row: u32, first: u32) {
+    w.nodes.push(node)
+    w.rows.push(row)
+    // A link from the node where a row begins is the first one of every way that goes on from there.
+    w.first.push(if first == NO_PLACE { w.nodes.len().to_u32() } else { first })
+    w.counts.items.set(row.to_u64(), w.counts[row.to_u64()] + 1)
+    if 2 * w.nodes.len() > w.slots.len() {
+        w.slots = Vec.filled(4 * w.slots.len(), 0u32)
+        for i in 0..w.nodes.len() { fill_slot(mut w, i) }
+    } else { fill_slot(mut w, w.nodes.len() - 1) }
+}
+
+@inline
+priv fn fill_slot(mut w: Reach, i: u64) {
+    let mask = w.slots.len() - 1
+    let slot = reach_hash(w.nodes[i], w.rows[i]) & mask
+    while w.slots[slot] > 0 { slot = slot + 1 & mask }
+    w.slots.items.set(slot, (i + 1).to_u32())
+}
+
+/// Adds the next nodes that were found, and returns whether that was all. For several rows it has to be all, or it fails with [[TooWide]].
+priv fn reach_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, hops: HopRange, f: Frame, mut w: Reach, mut out: WanderWays) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let is_alone = f.rows == 1
+    loop {
+        // The first places are those where the rows begin.
+        while w.given < w.nodes.len() {
+            if w.given >= w.levels[1] || hops.least == 0 { give_place(mut w, mut out, h, f, w.nodes[w.given], w.rows[w.given]) }
+            w.given += 1
+        }
+        // The level that it goes on from is the last one that is complete.
+        let far = w.levels.len() - 2
+        let end = w.levels[far + 1]
+        if w.next >= end {
+            if w.nodes.len() == end || far + 1 >= hops.most { return true }
+            w.levels.push(w.nodes.len())
+            continue
+        }
+        if far >= hops.most { return true }
+        if is_alone {
+            if w.is_over[0] { return true }
+            if out.rows.len() >= w.part { return false }
+            // Everything before it was counted already. So if it doesn't fit now, it never does.
+            let is_large = w.owed[0].high > d.work.bytes_left
+            if is_large || d.counts && w.owed[0].visits > visits_left(d) {
+                if !out.rows.is_empty() { return false }
+                if is_large { fail .TooManyBytes { max: d.work.max_bytes } }
+                fail .TooManyVisits { max: d.work.max }
+            }
+        }
+        let to = if is_alone { std.num.min(end, w.next + WANDER_PLACES) } else { end }
+        try { look_around(mut g, mut d, mut o, c, h, hops, f, mut w, to, mut out)? } catch { e => {
+            if is_alone && !out.rows.is_empty() { return false }
+            fail e
+        } }
+        if !is_alone && w.nodes.len() * WANDER_ROOM + ways_room(out) > std.num.max(d.most, LIGHT) { fail TooWide {} }
+    }
+}
+
+priv fn give_place(mut w: Reach, mut out: WanderWays, h: RowHop, f: Frame, node: NodeRef, row: u32) {
+    let j = row.to_u64()
+    if h.closes {
+        if w.is_over[j] || !(peek(Lane { of: f.columns[h.to] }, f.from + j) is .Node(end) && end == node) { return }
+        w.is_over.items.set(j, true)
+    }
+    let toll = std.mem.replace(mut w.owed[j], Toll {})
+    if is_worth(toll) {
+        need_tolls(mut out.tolls, out.rows.len())
+        out.tolls.push(toll)
+    }
+    out.rows.push(row)
+    out.nodes.push(node)
+}
+
+/// Goes one link further from the next places up to `last`, or from only some of them when they have too many links.
+priv fn look_around(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, hops: HopRange, f: Frame, mut w: Reach, last: u64, mut out: WanderWays) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let is_alone = f.rows == 1
+    let to = last
+    // Rows that found what they look for need nothing more.
+    let picked: Vec<u32> = [i.to_u32() for i in w.next..last if !w.is_over[w.rows[i].to_u64()]]
+    let near = NodeLinks {}
+    let places: Vec<u32> = []
+    loop {
+        let (once, some) = each_once([w.nodes[i.to_u64()] for i in picked])
+        if links_from(mut g, mut d, h.kinds, h.way, once, !h.each.is_empty(), MANY_LINKS)? is .Some(links) {
+            near = move links
+            places = move some
+            break
+        }
+        if !is_alone { fail TooWide {} }
+        picked.truncate(std.num.max(picked.len() / 2, 1))
+        to = picked[picked.len() - 1].to_u64() + 1
+    }
+    let looked: Vec<u64> = if d.counts { Vec.filled(f.rows, 0u64) } else { [] }
+    // Each link that can be taken: the place where it begins, and the node where it leads.
+    let (befores, others, links): (Vec<u32>, Vec<NodeRef>, Vec<LinkRef>) = ([], [], [])
+    for k in 0..picked.len() {
+        let (start, end) = (near.first[places[k].to_u64()], near.first[places[k].to_u64() + 1])
+        if d.counts { looked.items.set(w.rows[picked[k].to_u64()].to_u64(), looked[w.rows[picked[k].to_u64()].to_u64()] + end - start) }
+        if h.each.is_empty() { meet_links(mut w, h, hops, picked[k].to_u64(), near.others.view_of()[start..end]) } else {
+            for x in start..end { befores.push(picked[k]) }
+            others.append_move(near.others.slice(start, end))
+            links.append_move(near.links.slice(start, end))
+        }
+        busy(mut d.work, 16 * (end - start))?
+    }
+    if !befores.is_empty() {
+        for loop_at in h.each {
+            let kept = links_that_fit(mut g, mut d, mut o, c, loop_at, f, links, [w.rows[i.to_u64()] for i in befores])?
+            if kept.len() == links.len() { continue }
+            links = [links[i.to_u64()] for i in kept]
+            befores = [befores[i.to_u64()] for i in kept]
+            others = [others[i.to_u64()] for i in kept]
+        }
+        for i in 0..befores.len() { meet_links(mut w, h, hops, befores[i].to_u64(), others.view_of()[i..i + 1]) }
+    }
+    if !is_alone { check_level(w)? }
+    let last_row = NO_PLACE
+    for i in picked {
+        let row = w.rows[i.to_u64()]
+        if row == last_row { continue }
+        last_row = row
+        let room = w.counts[row.to_u64()] * WANDER_ROOM
+        w.owed.items.set(row.to_u64(), after_toll(w.owed[row.to_u64()], Toll { visits: if d.counts { VISIT * looked[row.to_u64()] } else { 0 }, high: if room > LIGHT { room } else { 0 } }))
+    }
+    w.next = to
+    for row in std.mem.take(mut w.backs) { if w.starts[row.to_u64()] is .Some(node) { give_place(mut w, mut out, h, f, node, row) } }
+}
+
+/// Comes along links from place `at` to these nodes. Those that are new to the row become places.
+priv fn meet_links(mut w: Reach, h: RowHop, hops: HopRange, at: u64, others: [NodeRef]) {
+    let row = w.rows[at]
+    let j = row.to_u64()
+    let far = w.levels.len() - 2
+    let is_start = far == 0
+    let start = w.starts[j]
+    // Going both ways, the link back is the same one. Only a circle leads to the beginning, so it has to be found out whether there's any.
+    let looks_for_circle = h.way is .Both && hops.least > 0 && !w.is_back[j]
+    for other in others {
+        if start == .Some(other) {
+            if !(h.way is .Both) || is_start { come_back(mut w, hops, row) }
+            continue
+        }
+        if reached_at(w, other, row) is .Some(there) {
+            if !looks_for_circle || w.is_back[j] || !is_start && w.first[there] == w.first[at] { continue }
+            let away: u64 = if there >= w.levels[far + 1] { far + 1 } else if there >= w.levels[far] { far } else { far - 1 }
+            if far + away + 1 <= hops.most { come_back(mut w, hops, row) }
+            continue
+        }
+        reach_place(mut w, other, row, if is_start { NO_PLACE } else { w.first[at] })
+    }
+}
+
+/// The node where a row begins was found again.
+priv fn come_back(mut w: Reach, hops: HopRange, row: u32) {
+    if hops.least == 0 || w.is_back[row.to_u64()] { return }
+    w.is_back.items.set(row.to_u64(), true)
+    w.backs.push(row)
+}
+
+/// Fails when one of several rows has so many new places that it would go on from only some of them at once if it were alone.
+priv fn check_level(w: Reach) fails { TooWide } {
+    let (row, n): (u32, u64) = (0, 0)
+    for other in w.rows.view_of()[w.levels[w.levels.len() - 1]..] {
+        n = if other == row { n + 1 } else { 1 }
+        row = other
+        if n > WANDER_PLACES { fail TooWide {} }
+    }
+}

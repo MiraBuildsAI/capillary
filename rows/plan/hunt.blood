@@ -55,8 +55,23 @@ priv fn hunt_link(mut c: Checker, mut out: Hunt, part: u64) {
     for e in tests { c.tree.kids.push(e) }
     let all = c.tree.exprs.len()
     c.tree.exprs.push(Expr { form: .And(Kids { from, n: tests.len() }), at, depth: 4 })
+    let filter = if tests.len() == 1 { tests[0] } else { all }
+    if c.tree.links[part].is_new { return add_each_test(mut c, mut out, part, Loop { at, list: all, filter, then: all, thing: item }) }
+    // A list of links that is there already is only checked.
+    c.tree.exprs.push(Expr { form: .Thing(thing), at, depth: 1 })
     c.tree.exprs.push(Expr { form: .Missing, at, depth: 1 })
-    c.tree.loops.push(Loop { at, list: all + 1, filter: if tests.len() == 1 { tests[0] } else { all }, then: all + 1, thing: item })
+    c.tree.loops.push(Loop { at, list: all + 1, filter, then: all + 2, thing: item })
+    c.tree.exprs.push(Expr { form: .Each(.All, c.tree.loops.len() - 1), at, depth: 6 })
+    out.tests.push(all + 3)
+}
+
+/// Lets a walk check a condition for each of its links on the way.
+priv fn add_each_test(mut c: Checker, mut out: Hunt, part: u64, move l: Loop) {
+    let none = c.tree.exprs.len()
+    c.tree.exprs.push(Expr { form: .Missing, at: l.at, depth: 1 })
+    l.list = none
+    l.then = none
+    c.tree.loops.push(move l)
     out.loops.push((part, c.tree.loops.len() - 1))
 }
 
@@ -155,6 +170,8 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
     for i in 0..m.links.len() {
         for j in 0..m.links.len() { if i != j && may_be_same(m.links[i], m.links[j]) { m.links[i].others.push(j) } }
         if !m.links[i].is_known && (p.last[where.links[i]] > time || !m.links[i].others.is_empty()) { m.links[i].column = new_thing_column(mut p, where.links[i], time, mut own) }
+        let is_free = m.links[i].column == NO_FORMULA && m.links[i].others.is_empty() && m.links[i].hops is .Some(hops) && hops.least <= 1
+        m.links[i].reaches = is_free && hides_later(p, c, clause)
     }
     for (thing, cond) in hunt.conds { if where.nodes.find_index({ other => other == thing }) is .Some(at) && !m.nodes[at].is_known { m.nodes[at].conds.push(cond.clone()) } }
     let i: u64 = 0
@@ -164,8 +181,8 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
             let part = kid(c.tree, path.parts, 2 * k + 1)
             for (of, at) in hunt.loops { if of == part {
                 let (loop_at, _) = loop_from(mut p, c, at)?
-                m.links[i].each = .Some(loop_at)
-                m.links[i].each_needs = needs_in(p, c, where, c.tree.loops[at].filter)
+                m.links[i].each.push(loop_at)
+                m.links[i].each_needs.append_move(needs_in(p, c, where, c.tree.loops[at].filter))
             } }
             i += 1
         }

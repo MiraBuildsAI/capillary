@@ -88,8 +88,28 @@ test "a walk has a row for each way" {
         ("MATCH ({id: 'd'})-[:knows*..9]-(p) RETURN DISTINCT p.name ORDER BY p.name", "'Ann' | 'Ben' | 'Cat'")
         ("MATCH ({id: 'a'})-[r:knows*2..3 {since: 2021}]->(p) RETURN count(*)", "0")
         ("MATCH ({id: 'a'})-[r:knows*]->(p) WHERE all(x IN r WHERE x.since > 2015) RETURN p.name, [x IN r | x.since] ORDER BY p.name", "'Ben', [2019] | 'Dan', [2019, 2021]")
+        ("MATCH ({id: 'a'})-[r:knows*]->(p) WHERE none(x IN r WHERE x.since = 2020) RETURN p.name ORDER BY p.name", "'Ben' | 'Cat' | 'Dan'")
+        ("MATCH ({id: 'a'})-[r:knows*]->(p) WITH r, p MATCH ()-[r* {since: 2019}]->(q) RETURN q.name, size(r)", "'Ben', 1")
         ("MATCH w = ({id: 'a'})-[:knows*]->({id: 'd'}) RETURN [n IN nodes(w) | n.name], length(w) ORDER BY length(w)", "['Ann', 'Ben', 'Dan'], 2 | ['Ann', 'Cat', 'Ben', 'Dan'], 3")
         ("MATCH (x {id: 'd'}) MATCH w = ({id: 'a'})-[:knows*]->(x) RETURN [r IN relationships(w) | r.since] ORDER BY length(w)", "[2019, 2021] | [2010, 2020, 2021]")
+    ])? == ""
+}
+
+test "when nobody sees how many ways there are, a walk visits each node once" {
+    assert village_says([
+        ("UNWIND ['a', 'd'] AS i MATCH ({id: i})-[:knows*]->(p) RETURN i, count(DISTINCT p) ORDER BY i", "'a', 3")
+        ("UNWIND ['a', 'd'] AS i MATCH ({id: i})-[:knows*0..]->(p) RETURN i, count(DISTINCT p) ORDER BY i", "'a', 4 | 'd', 1")
+        ("UNWIND ['a', 'd'] AS i MATCH ({id: i})-[:knows*..1]->(p) RETURN DISTINCT p.name ORDER BY p.name", "'Ben' | 'Cat'")
+        // Ann, Ben and Cat are a circle, and Dan is only at the end of a link.
+        ("UNWIND ['a', 'd'] AS i MATCH ({id: i})-[:knows*]-(p) WITH DISTINCT i, p.name AS name ORDER BY name RETURN i, collect(name) ORDER BY i", "'a', ['Ann', 'Ben', 'Cat', 'Dan'] | 'd', ['Ann', 'Ben', 'Cat']")
+        ("UNWIND ['a', 'd'] AS i MATCH ({id: i})-[:knows*..2]-(p) WITH DISTINCT i, p.name AS name ORDER BY name RETURN i, collect(name) ORDER BY i", "'a', ['Ben', 'Cat', 'Dan'] | 'd', ['Ann', 'Ben', 'Cat']")
+        ("MATCH (a), (b) WHERE EXISTS { (a)-[:knows*]->(b) } RETURN a.name + b.name AS x ORDER BY x", "'AnnBen' | 'AnnCat' | 'AnnDan' | 'BenDan' | 'CatBen' | 'CatDan'")
+        ("MATCH (a) WHERE EXISTS { (a)-[:knows*]-(a) } RETURN a.name ORDER BY a.name", "'Ann' | 'Ben' | 'Cat'")
+        ("MATCH (a) WHERE EXISTS { (a)-[r:knows*]->({id: 'd'}) WHERE all(x IN r WHERE x.since < 2021) } RETURN a.name ORDER BY a.name", "")
+        ("MATCH (a) WHERE EXISTS { (a)-[r:knows*]->({id: 'b'}) WHERE all(x IN r WHERE x.since < 2020) } RETURN a.name ORDER BY a.name", "'Ann'")
+        // Here, somebody sees it.
+        ("UNWIND ['a'] AS i MATCH ({id: i})-[:knows*]->(p) WITH p RETURN count(p)", "5")
+        ("UNWIND ['a'] AS i MATCH ({id: i})-[:knows*]->(p) WITH p LIMIT 4 RETURN DISTINCT 1 AS x", "1")
     ])? == ""
 }
 

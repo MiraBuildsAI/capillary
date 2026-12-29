@@ -54,8 +54,13 @@ priv fn is_shown(c: Checker, thing: u64, filter: u64) -> bool {
 
 /// Whether a clause gives the same however often each row comes to it.
 priv fn hides_ways(c: Checker, i: u64) -> bool {
-    if i >= c.tree.whole.n { return false }
+    if i >= c.tree.whole.n || has_dice(c) { return false }
     let (.With(at) | .Return(at)) = clause_at(c, i).what else { return false }
+    gives_once(c, at)
+}
+
+/// Whether what comes after `WITH` or `RETURN` is the same however often each row comes to it.
+priv fn gives_once(c: Checker, at: u64) -> bool {
     let give = c.tree.gives[at]
     let sums: Vec<u64> = []
     for j in 0..give.columns.n { find_sums(c, c.tree.columns[kid(c.tree, give.columns, j)].expr, mut sums) }
@@ -63,3 +68,26 @@ priv fn hides_ways(c: Checker, i: u64) -> bool {
     if sums.is_empty() { return give.distinct }
     sums.all({ e => form_of(c.tree, e) is .Call { function, distinct, .. } && (distinct || function is .Min | .Max) })
 }
+
+/// The same for all that comes after a clause of the question that is planned, which can be one inside of another.
+priv fn hides_later(p: Planner, c: Checker, clause: u64) -> bool {
+    if has_dice(c) { return false }
+    for i in clause + 1..p.clauses.n {
+        match planned_clause(p, c, i).what {
+            // Rows that are the same stay the same.
+            .Match { .. } | .Unwind { .. } => {}
+            .With(at) | .Return(at) => {
+                if gives_once(c, at) { return true }
+                let give: view Give = c.tree.gives[at]
+                let sums: Vec<u64> = []
+                for all in [give.columns, give.order] { for j in 0..all.n { find_sums(c, c.tree.columns[kid(c.tree, all, j)].expr, mut sums) } }
+                if !(planned_clause(p, c, i).what is .With(_)) || !sums.is_empty() || !is_missing(c.tree, give.skip) || !is_missing(c.tree, give.limit) { return false }
+            }
+            _ => return false
+        }
+    }
+    p.is_inner && p.asks_any
+}
+
+/// Whether there's a random number anywhere. Then rows that look the same can still become different.
+priv fn has_dice(c: Checker) -> bool { c.tree.exprs.any({ e => e.form is .Call { function: .Rand | .RandomUUID, .. } }) }
