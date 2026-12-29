@@ -4,14 +4,18 @@
 /// lead to the fewest places. Whatever no link leads to comes last. Each condition is checked as soon as everything in it is there.
 namespace capillary
 
-/// The same course with real steps in the place of each `MATCH`.
-priv fn ready_course(mut g: Graph, c: Course, params: [Param]) -> Course needs { std.sys.Fs, Patience } fails { Error } {
+/// The same course with real steps in the place of each `MATCH`. `whole` is the course that has the text and the names of its parameters.
+priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param]) -> Course needs { std.sys.Fs, Patience } fails { Error } {
     let out = c.clone()
     out.steps = []
+    for i in 0..c.inners.len() {
+        out.inners[i].course = ready_course(mut g, c.inners[i].course, whole, params)?
+        out.inners[i].goes_together = can_go_together(out.inners[i])
+    }
     let (first, last): (Vec<u64>, Vec<u64>) = ([], [])
     for step in c.steps {
         first.push(out.steps.len())
-        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], params)? } else { out.steps.push(RowStep { what: step.what }) }
+        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], whole, params)? } else { out.steps.push(RowStep { what: step.what }) }
         last.push(out.steps.len() - 1)
         out.steps[out.steps.len() - 1].drops = step.drops
     }
@@ -24,6 +28,14 @@ priv fn ready_course(mut g: Graph, c: Course, params: [Param]) -> Course needs {
         out.steps[first[i]].before = kids_of(mut out, [last[c.kids[c.steps[i].before.from + k]] for k in 0..c.steps[i].before.n])
     }
     out
+}
+
+/// Whether many rows can go through a question inside of another one at once. Going through the same nodes for each of them would take others
+/// as much as they need alone.
+priv fn can_go_together(q: RowInner) -> bool {
+    if !q.is_flat { return false }
+    for step in q.course.steps { if step.what is .Seek(i) && q.course.seeks[i].by is .Same(_) { return false } }
+    true
 }
 
 priv fn kids_of(mut c: Course, all: [u64]) -> Kids {
@@ -47,11 +59,11 @@ priv struct MatchState {
 @derive(Copy)
 priv enum NextFind { Link(u64), Node { node: u64, key: Option<u64> } }
 
-priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, params: [Param]) needs { std.sys.Fs, Patience } fails { Error } {
+priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course, params: [Param]) needs { std.sys.Fs, Patience } fails { Error } {
     if m.adds > 0 { c.steps.push(RowStep { what: .Blank(m.adds) }) }
     let s = MatchState { nodes: [node.is_known for node in m.nodes], links: Vec.filled(m.links.len(), false), tests: Vec.filled(m.tests.len(), true) }
     for node in m.nodes {
-        let filters = if node.is_known { [] } else { filters_for_index(c, node.conds, params) }
+        let filters = if node.is_known { [] } else { filters_for_index(whole, node.conds, params) }
         s.counts.push(if node.is_known { 1 } else { count_for_index(mut g, filters)? })
         s.filters.push(move filters)
     }
@@ -68,7 +80,7 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, params: [Param
             .Node { node, key } => {
                 let seek = RowSeek { column: m.nodes[node].column, width: m.width + m.adds, is_first: m.is_first && !s.nodes.contains(true), by: if key is .Some(k) { .Key { name: m.nodes[node].keys[k].name.clone(), formula: m.nodes[node].keys[k].formula } } else { .Same(std.mem.take(mut s.filters[node])) } }
                 s.nodes.items.set(node, true)
-                if key is .None { for t in 0..m.tests.len() { if s.tests[t] && !m.tests[t].can_fail && !m.tests[t].needs_row && m.tests[t].needs.all({ need => need == 2 * node }) {
+                if key is .None { for t in 0..m.tests.len() { if s.tests[t] && !m.tests[t].can_fail && !m.tests[t].needs_row && !m.tests[t].asks && m.tests[t].needs.all({ need => need == 2 * node }) {
                     s.tests.items.set(t, false)
                     seek.tests.push(m.tests[t].formula)
                 } } }
@@ -87,10 +99,13 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, params: [Param
 /// Adds a step for the conditions that can be checked now.
 priv fn add_tests(mut c: Course, m: RowMatch, mut s: MatchState, all: bool) {
     let parts: Vec<u64> = []
-    for t in 0..m.tests.len() {
-        if !s.tests[t] || !all && (m.tests[t].can_fail || !m.tests[t].needs.all({ need => is_found_now(s, need) })) { continue }
-        s.tests.items.set(t, false)
-        parts.push(m.tests[t].formula)
+    // A whole question comes after what is quickly known.
+    for asks in [false, true] {
+        for t in 0..m.tests.len() {
+            if m.tests[t].asks != asks || !s.tests[t] || !all && (m.tests[t].can_fail || !m.tests[t].needs.all({ need => is_found_now(s, need) })) { continue }
+            s.tests.items.set(t, false)
+            parts.push(m.tests[t].formula)
+        }
     }
     if parts.is_empty() { return }
     c.steps.push(RowStep { what: .Keep(joined_tests(mut c, parts)) })

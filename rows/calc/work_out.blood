@@ -8,6 +8,7 @@ priv enum Worked {
     Slot { up: u64, at: u64, from: u64, step: u64 }
     Known(u64)
     Param(u64)
+    Outside(u64)
     Once(u64)
 }
 
@@ -17,6 +18,7 @@ priv fn lane_of(g: Worked, c: Course, o: Onces, f: Frame) -> Lane from { g, c, o
         .Slot { up, at, from, step } => slot_lane(f, up, at, from, step)
         .Known(i) => Lane { of: c.known[i], step: 0 }
         .Param(i) => Lane { of: o.params[i], step: 0 }
+        .Outside(i) => Lane { of: o.outside[i], step: 0 }
         .Once(i) => Lane { of: o.all[i], step: 0 }
     }
 }
@@ -35,6 +37,7 @@ priv fn work_out(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, e: u64, f: 
     match formula.what {
         .Known(i) => return .Known(i)
         .Param(i) => return .Param(i)
+        .Outside(i) => return .Outside(i)
         .Slot { up, at } => return slot_values(mut d, f, up, at, p)?
         .SortForm { of, only_nodes } => {
             let got = work_out(mut g, mut d, mut o, c, of, f, p)?
@@ -117,9 +120,17 @@ priv fn forget_onces(mut o: Onces, from: u64) {
         match whose {
             .Formula(e) => o.at.items.set(e, 0)
             .Values(i) => o.values.retain { table => table.whose != i }
+            .Inner { of, before } => forget_onces(mut o.inner[of], before)
         }
     }
     if !o.tables.is_empty() { o.tables.retain { table => o.at[table.whose] > 0 } }
+}
+
+/// How many bytes stay in use for what was worked out from this one on.
+priv fn room_of_onces(o: Onces, from: u64) -> u64 {
+    let n: u64 = 0
+    for room in o.rooms.view_of()[from..] { n += room }
+    n
 }
 
 priv fn calculated_for(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
@@ -178,7 +189,8 @@ priv fn calculated_for(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, e: u6
         .Reduce(i) => reduce_all(mut g, mut d, mut o, c, i, f, p)?
         .Call { function, args } => call_for(mut g, mut d, mut o, c, formula, function, args, f, p)?
         // These are never a series of their own.
-        .Known(_) | .Param(_) | .Slot { .. } | .SortForm { .. } => null_series(p.n)
+        .Known(_) | .Param(_) | .Outside(_) | .Slot { .. } | .SortForm { .. } => null_series(p.n)
+        .Inner { of, args } => answers_for(mut g, mut d, mut o, c, formula.at, of, args, f, p)?
         .PathOf(all) => paths_from(mut g, mut d, mut o, c, formula.at, all, f, p)?
     }
 }

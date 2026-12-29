@@ -1,0 +1,171 @@
+/// Answers a question inside of an expression, like `EXISTS { (a)-->(b) }`, for many rows at once.
+///
+/// Its steps run like those of any text. When all it does is to find a pattern, the rows that ask go through it together, and else one after
+/// the other. What a row takes doesn't depend on that: everything up to the row that decides, as if it were alone.
+namespace capillary
+
+priv fn answers_for(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, at: u64, i: u64, args: Kids, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let given: Vec<Series> = Vec.with_capacity(args.n)
+    for k in 0..args.n { given.push(as_series(work_out(mut g, mut d, mut o, c, c.kids[args.from + k], f, p)?, c, o, f, p.n)?) }
+    let ask: view RowInner = c.inners[i]
+    while o.inner.len() < c.inners.len() { o.inner.push(Onces {}) }
+    let own = std.mem.replace(mut o.inner[i], Onces {})
+    if own.at.is_empty() {
+        own.params = o.params.clone()
+        own.at = Vec.filled(ask.course.formulas.len(), 0u64)
+    }
+    let before = own.all.len()
+    let out = Series {}
+    try {
+        if p.n > 1 && ask.goes_together && !goes_slowly(d, ask) { answer_together(mut g, mut d, mut own, ask, at, given, f, p, mut out)? } else { for j in 0..p.n { answer_alone(mut g, mut d, mut own, ask, at, given, j, f, p, mut out)? } }
+    } catch {
+        TextError { kind, why, line, column, shown } => {
+            forget_onces(mut own, before)
+            o.inner[i] = move own
+            fail placed(TextError { kind, why, line, column, shown }, c.text)
+        }
+        other => {
+            forget_onces(mut own, before)
+            o.inner[i] = move own
+            fail other
+        }
+    }
+    if own.all.len() > before {
+        // Whoever forgets what was worked out from here on has to do so in there too.
+        keep_once(mut o, .Inner { of: i, before }, Series {}, room_of_onces(own, before))
+    }
+    o.inner[i] = move own
+    out
+}
+
+/// A runner for a question inside of another one. It takes over the desk, so [[give_back]] has to follow.
+priv fn inner_runner(mut d: Desk, mut own: Onces, ask: RowInner, size: u64, move asked: Answers) -> Runner {
+    let c: view Course = ask.course
+    let can_stop = stops_early(ask)
+    let is_shared = asked.is_shared
+    Runner {
+        desk: Desk { work: std.mem.replace(mut d.work, no_work(d.work.key)), counts: d.counts, most: d.most, moment: d.moment, dice: d.dice, salt: d.salt, is_inner: true, gives_up: d.gives_up || is_shared || !d.is_single, stops: d.stops + (if can_stop { 1 } else { 0 }) }
+        onces: std.mem.replace(mut own, Onces {})
+        stations: [Station { size, is_shared } for _ in c.steps]
+        at: c.steps.len() - 1
+        regions: [OpenRows {} for _ in 0..c.regions]
+        is_inner: true
+        asked: move asked
+    }
+}
+
+priv fn give_back(mut r: Runner, mut d: Desk, mut own: Onces) {
+    d.work = std.mem.replace(mut r.desk.work, no_work(r.desk.work.key))
+    d.dice = r.desk.dice
+    own = std.mem.replace(mut r.onces, Onces {})
+}
+
+/// Lets the steps run until there's an answer.
+priv fn run_inner(mut g: Graph, mut r: Runner, c: Course, first: Vec<Series>) needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    open_stations(mut g, mut r, c)?
+    for i in 0..c.steps.len() { if c.steps[i].what is .Start && !first.is_empty() { r.stations[i].sheet = Sheet { rows: first[0].len, columns: first.clone() } } }
+    let _ = drive(mut g, mut r, c)?
+}
+
+/// For all rows at once. Nothing is counted for good, so when there's a limit in the way or an error, somebody tries again with fewer.
+priv fn answer_together(mut g: Graph, mut d: Desk, mut own: Onces, ask: RowInner, at: u64, given: Vec<Series>, f: Frame, p: Picked, mut out: Series) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let first: Vec<Series> = [Series { kind: .Int, len: p.n, numbers: [j for j in 0..p.n] }]
+    for one in given { first.push(one.clone()) }
+    let onces = own.all.len()
+    let r = inner_runner(mut d, mut own, ask, std.num.max(d.work.sizes.batch, 1), answers_of(ask.how, p.n, true, at))
+    try { run_inner(mut g, mut r, ask.course, first)? } catch { e => {
+        give_back(mut r, mut d, mut own)
+        fail e
+    } }
+    give_back(mut r, mut d, mut own)
+    let a = std.mem.replace(mut r.asked, Answers {})
+    // Which row pays for something that is the same for all only shows when they go one after the other.
+    if ask.how is .Any && own.all.len() > onces { fail TooWide {} }
+    // From the last step to the first one, because that's the order when a row is alone.
+    for i in 0..r.stations.len() { for (owner, toll) in r.stations[r.stations.len() - 1 - i].late { if !a.over[owner] { add_owner_toll(d, mut a, owner, toll)? } } }
+    for j in 0..p.n { add_answer(mut d, mut a, j, toll_of(a.tolls, j), f, row_in(p, j), mut out)? }
+}
+
+/// For a single one of the rows. Everything counts at once, but on a copy of what is left.
+priv fn answer_alone(mut g: Graph, mut d: Desk, mut own: Onces, ask: RowInner, at: u64, given: Vec<Series>, j: u64, f: Frame, p: Picked, mut out: Series) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let first: Vec<Series> = if ask.is_flat { [Series { kind: .Int, len: 1, numbers: [0] }] } else { [] }
+    let brought: Vec<Series> = [rows_between(one, j, j + 1) for one in given]
+    if ask.is_flat { first.append_move(move brought) } else { own.outside = move brought }
+    let (left, read, bytes, batch) = (d.work.left, d.work.read, d.work.bytes_left, d.work.sizes.batch)
+    if d.is_single {
+        // What this row took before is still there.
+        let t = toll_of(d.tolls, 0)
+        d.work.bytes_left = bytes.saturating_sub(d.outside.saturating_add(t.now))
+        if d.counts { set_visits_left(mut d.work, visits_left(d).saturating_sub(d.outside_visits.saturating_add(t.visits))) }
+    }
+    let (visits, room, onces) = (if d.counts { visits_left(d) } else { 0 }, d.work.bytes_left, own.all.len())
+    let (start_left, start_read) = (d.work.left, d.work.read)
+    // Then everything in here goes row by row anyway.
+    let is_narrow = batch == 1 || goes_slowly(d, ask)
+    loop {
+        d.work.sizes.batch = if is_narrow { 1 } else { batch }
+        let r = inner_runner(mut d, mut own, ask, std.num.max(d.work.sizes.batch, 1), answers_of(ask.how, 1, false, at))
+        r.desk.least = room
+        let failed: Option<InnerFailure> = try {
+            run_inner(mut g, mut r, ask.course, first)?
+            .None
+        } catch {
+            TextError { kind, why, line, column, shown } => .Some(.Text(TextError { kind, why, line, column, shown }))
+            other => .Some(.Other(other))
+        }
+        give_back(mut r, mut d, mut own)
+        let used = if d.counts { visits - visits_left(d) } else { 0 }
+        d.work.sizes.batch = batch
+        if failed is .None && !is_narrow && own.all.len() > onces && stops_early(ask) {
+            // Something was worked out that is the same for all rows, but maybe for a row that nobody needed. Row by row, that can't be.
+            forget_onces(mut own, onces)
+            d.work.left = start_left
+            d.work.read = start_read
+            d.work.bytes_left = room
+            is_narrow = true
+            continue
+        }
+        d.work.left = left
+        d.work.read = read
+        d.work.bytes_left = bytes
+        match move failed {
+            .Some(.Text(e)) => fail e
+            .Some(.Other(e)) => fail e
+            .None => {}
+        }
+        let a = std.mem.replace(mut r.asked, Answers {})
+        let kept = room_of_onces(own, onces) + (if ask.how is .List && a.sizes[0] > LIGHT { a.sizes[0] } else { 0 })
+        return add_answer(mut d, mut a, 0, Toll { visits: used, high: room - r.desk.least, kept }, f, row_in(p, j), mut out)?
+    }
+}
+
+priv enum InnerFailure { Text(TextError), Other(Error) }
+
+/// Whether it has to go row by row, because it can end early and is inside of others that can too.
+priv fn goes_slowly(d: Desk, ask: RowInner) -> bool { d.stops >= STOPS_AT_ONCE && stops_early(ask) }
+
+/// Whether it can end before all of its rows were looked at.
+priv fn stops_early(ask: RowInner) -> bool { ask.how is .Any || ask.course.steps.any({ step => step.what is .Cut { .. } }) }
+
+/// Adds the answer for one of the rows, and what it took to that row.
+priv fn add_answer(mut d: Desk, mut a: Answers, i: u64, toll: Toll, f: Frame, row: u64, mut out: Series) fails { Error, TooWide } {
+    let size: u64 = if a.how is .List { a.sizes[i] } else { 0 }
+    match a.how {
+        .Any => push_bool(mut out, a.over[i])
+        .Count => push_int(mut out, a.counts[i].to_i64())
+        .List => push_cell_of(mut out, .List(std.mem.take(mut a.lists[i])), size)?
+    }
+    let high = if toll.high > LIGHT { toll.high } else { 0 }
+    let large = if size > LIGHT { size } else { 0 }
+    let kept = toll.kept - large
+    if toll.visits == 0 && high == 0 && kept == 0 && large == 0 { return }
+    need_tolls(mut d.tolls, f.rows)
+    let t = d.tolls[row]
+    t.visits = t.visits.saturating_add(toll.visits)
+    t.high = std.num.max(t.high, t.now.saturating_add(high))
+    t.now = t.now.saturating_add(large)
+    t.high = std.num.max(t.high, t.now)
+    t.kept = t.kept.saturating_add(kept)
+    d.tolls.items.set(row, t)
+    check_toll(mut d, t, 0)?
+}

@@ -22,22 +22,27 @@ priv fn is_worth(toll: Toll) -> bool { toll.visits > 0 || toll.high > 0 || toll.
 /// A step is done with all of its rows, and so is everything after it. So what is still owed counts now.
 priv fn settle_owed(mut r: Runner, at: u64, tail: Toll) fails { Error } {
     if r.stations[at].inside != NO_FORMULA { return check_region(mut r, at)? }
-    settle_toll(mut r.desk, after_toll(std.mem.replace(mut r.stations[at].owed, Toll {}), tail))?
+    let owed = after_toll(std.mem.replace(mut r.stations[at].owed, Toll {}), tail)
+    if !r.stations[at].is_shared { return settle_toll(mut r.desk, owed)? }
+    let owner = r.stations[at].owner
+    if !r.asked.over[owner] && is_worth(owed) { add_owner_toll(r.desk, mut r.asked, owner, owed)? }
 }
 
 /// Counts everything up to the row that a step failed for. Whoever comes to a limit there doesn't see the error.
 priv fn settle_failed(mut r: Runner, at: u64) fails { Error } {
     let failed = std.mem.replace(mut r.failed, Toll {})
+    // With several owners, somebody tries again with fewer of them.
+    if r.stations[at].is_shared { return }
     let i = r.stations[at].inside
     let owed = if i == NO_FORMULA { std.mem.replace(mut r.stations[at].owed, Toll {}) } else { take_late(mut r, i, number_now(r.stations[at]) + 1) }
     settle_toll(mut r.desk, after_toll(owed, failed))?
 }
 
-// With several owners, each pays for its own rows. After its last one, what is owed waits until it's their turn.
+// With several owners, each pays for its own rows. After its last one, what is owed waits until it's clear whether anybody needs it.
 
 /// Whose row that is, or 0 when there's only one owner.
 @inline
-priv fn owner_of(s: Station, row: u64) -> u64 { if s.inside != NO_FORMULA { s.sheet.columns[s.sheet.columns.len() - 1].numbers[row] } else { 0 } }
+priv fn owner_of(s: Station, row: u64) -> u64 { if s.is_shared { owner_in(s.sheet, row) } else if s.inside != NO_FORMULA { s.sheet.columns[s.sheet.columns.len() - 1].numbers[row] } else { 0 } }
 
 /// What is owed from now on belongs to this one.
 priv fn turn_to(mut s: Station, owner: u64) {

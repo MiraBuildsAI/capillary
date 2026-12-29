@@ -1,0 +1,106 @@
+/// What a question inside of an expression has found so far, for each of the rows that ask it.
+namespace capillary
+
+priv struct Answers {
+    priv how: InnerHow = .Any
+    /// Many rows go through it together. Then each row in there has the number of its owner in the first column, and what it takes is
+    /// written down for its owner instead of being counted at once.
+    priv is_shared: bool = false
+    /// How many rows were found for each owner, or what came out of them.
+    priv counts: Vec<u64> = []
+    priv lists: Vec<Vec<RowCell>> = []
+    priv sizes: Vec<u64> = []
+    /// Whose answer is there already, and how many others there are.
+    priv over: Vec<bool> = []
+    priv open: u64 = 0
+    /// Only when many rows go through together: what each owner took up to its last row, or its first one if that's the answer.
+    priv tolls: Vec<Toll> = []
+    /// The visits of all of them.
+    priv visits: u64 = 0
+    /// How many bytes all lists have.
+    priv held: u64 = 0
+    /// Where the question is in the text around it.
+    priv at: u64 = 0
+}
+
+priv fn answers_of(how: InnerHow, owners: u64, is_shared: bool, at: u64) -> Answers {
+    let a = Answers { how, is_shared, open: owners, at, counts: Vec.filled(owners, 0u64), over: Vec.filled(owners, false) }
+    if how is .List {
+        a.lists = [[] for _ in 0..owners]
+        a.sizes = Vec.filled(owners, 0u64)
+    }
+    a
+}
+
+/// Whose row this is.
+@inline
+priv fn owner_in(s: Sheet, row: u64) -> u64 { s.columns[0].numbers[row] }
+
+/// Whether nobody needs any more rows.
+priv fn is_answered(r: Runner) -> bool { r.is_inner && r.asked.open == 0 }
+
+/// Takes the rows that come out of the last step.
+priv fn take_answers(mut r: Runner, c: Course, s: Sheet) needs { Patience } fails { Error, TextError } {
+    if r.asked.how is .Count && s.tolls.is_empty() {
+        if r.asked.is_shared { for i in 0..s.rows { r.asked.counts.items.set(owner_in(s, i), r.asked.counts[owner_in(s, i)] + 1) } } else { r.asked.counts.items.set(0, r.asked.counts[0] + s.rows) }
+        return settle_tail(mut r, s)?
+    }
+    for i in 0..s.rows {
+        let owner = if r.asked.is_shared { owner_in(s, i) } else { 0 }
+        if r.asked.over[owner] { continue }
+        let toll = toll_at(s, i)
+        if r.asked.how is .List {
+            let l = Lane { of: s.columns[c.shown[0]] }
+            let size = ITEM_ROOM + cell_bytes(l, i) + (if r.asked.sizes[owner] == 0 { PIECE_ROOM } else { 0 })
+            let (before, after) = (r.asked.sizes[owner], r.asked.sizes[owner] + size)
+            r.asked.sizes.items.set(owner, after)
+            // Only a list that isn't small counts, and then all of it.
+            let more = if after <= LIGHT { 0 } else if before <= LIGHT { after } else { size }
+            toll = after_toll(toll, Toll { high: more, kept: more })
+            r.asked.held += size
+            // With several owners, somebody tries again with fewer of them.
+            if r.asked.is_shared && r.asked.held > r.desk.most { fail Error.TooManyBytes { max: r.desk.work.max_bytes } }
+        }
+        if r.asked.is_shared { if is_worth(toll) { add_owner_toll(r.desk, mut r.asked, owner, toll)? } } else { settle_toll(mut r.desk, toll)? }
+        if r.asked.how is .List {
+            let item = cell_from(peek(Lane { of: s.columns[c.shown[0]] }, i))?
+            if nests_over(item, MAX_CELL_DEPTH - 1) { fail wrong_at("", r.asked.at, too_nested_text(), .TooBig) }
+            r.asked.lists[owner].push(move item)
+        }
+        r.asked.counts.items.set(owner, r.asked.counts[owner] + 1)
+        if r.asked.how is .Any {
+            r.asked.over.items.set(owner, true)
+            r.asked.open -= 1
+        }
+    }
+    busy(mut r.desk.work, 8 * s.rows)?
+    settle_tail(mut r, s)?
+}
+
+/// What came after the last row counts too, if anybody waited for more.
+priv fn settle_tail(mut r: Runner, s: Sheet) fails { Error } { if !is_answered(r) { settle_toll(mut r.desk, s.tail)? } }
+
+/// Stops when all owners together are over a limit. Then somebody tries again with fewer of them.
+priv fn add_owner_toll(d: Desk, mut a: Answers, owner: u64, toll: Toll) fails { Error } {
+    need_tolls(mut a.tolls, a.over.len())
+    a.tolls.items.set(owner, after_toll(a.tolls[owner], toll))
+    a.visits = a.visits.saturating_add(toll.visits)
+    if d.counts && a.visits > visits_left(d) { fail .TooManyVisits { max: d.work.max } }
+    if a.tolls[owner].high > d.work.bytes_left { fail .TooManyBytes { max: d.work.max_bytes } }
+}
+
+/// Leaves out the next rows in front of a step, as long as there's an answer already for whoever they belong to.
+priv fn pass_over(mut r: Runner, at: u64) {
+    if r.asked.how is .Any { pass_rows(mut r.stations[at], r.asked.over) }
+}
+
+priv fn pass_rows(mut s: Station, over: [bool]) {
+    if s.found is .Some(_) || s.wander is .Some(_) {
+        while s.feed.row < s.taken && over[owner_in(s.sheet, s.done + s.feed.row)] {
+            s.feed = Feed { row: s.feed.row + 1 }
+            s.wander = .None
+        }
+        return
+    }
+    while s.done < s.sheet.rows && over[owner_in(s.sheet, s.done)] { s.done += 1 }
+}

@@ -223,7 +223,7 @@ MATCH (p:Person) WHERE p.speaks IS NOT NULL RETURN p.name
 | Ali |
 | Sara |
 
-Conditions can ask for labels, and for a link to a node with an id:
+Conditions can ask for labels:
 
 ```cypher
 MATCH (p) WHERE p:Company OR p:Admin OR 'Robot' IN labels(p) RETURN p.name
@@ -234,6 +234,8 @@ MATCH (p) WHERE p:Company OR p:Admin OR 'Robot' IN labels(p) RETURN p.name
 | Acme |
 | Mina |
 
+A pattern is a condition too. It's true when there's a way like that. It can't give anything a name, so it only asks:
+
 ```cypher
 MATCH (p:Person) WHERE NOT (p)-[:works_at]->({id: 'acme'}) RETURN p.name
 ```
@@ -242,6 +244,31 @@ MATCH (p:Person) WHERE NOT (p)-[:works_at]->({id: 'acme'}) RETURN p.name
 |---|
 | Omar |
 | Sara |
+
+`EXISTS { }` can have a `WHERE` and new names in it, or a whole question with several steps, which needs no `RETURN`:
+
+```cypher
+MATCH (p:Person) WHERE EXISTS { (p)-[:knows]->(f) WHERE f.age < p.age } RETURN p.name
+```
+
+| p.name |
+|---|
+| Sara |
+
+`COUNT { }` says how many rows such a question gives, and `[pattern WHERE ... | ...]` makes a list with something for each way. Both can be anywhere where a value can be:
+
+```cypher
+MATCH (p:Person) RETURN p.name, COUNT { (p)-[:knows]-() } AS friends, [(p)-[r:knows]->(f) WHERE r.since > 2015 | f.name] AS new
+```
+
+| p.name | friends | new |
+|---|---|---|
+| Sara | 2 | [Ali] |
+| Ali | 2 | [Omar] |
+| Mina | 1 | [] |
+| Omar | 1 | [] |
+
+What gets a name in there is only known in there. Each of these can go along a link again that was in the pattern around it, and so can another `MATCH`.
 
 `all` asks something about every link of a walk:
 
@@ -265,7 +292,7 @@ MATCH (a)-[r:knows]->(b) WHERE a.age > b.age AND (r.since > 2015 OR b.city = a.c
 | Sara | Ali | 6 |
 | Sara | Mina | 12 |
 
-A condition that compares one property with a value can use an index, and leaves things out on the way. So when a question is slow, look for one of those. A condition with a pattern in it or about every link of a walk can only be joined to others with `AND`, or with `OR` when all of them are about the same node.
+A condition that compares one property with a value can use an index, and leaves things out on the way. So when a question is slow, look for one of those.
 
 ## Values
 
@@ -834,17 +861,17 @@ put (sam:Person {name: Sam})
 - `MERGE` fails when only a part of its pattern is there. Neo4j makes all of it then, also what is there already.
 - `id(n)` is a text, and not a number.
 - `properties(n)`, `keys(n)` and `n {.*}` don't have the id of a node in them. `n.id` and `n {.id}` give it.
-- In a text that changes the graph, `MATCH` takes one line of nodes and links, a name can be in it only once, and `*1..3` gives each node that it reaches once.
+- In a text that changes the graph, `MATCH` takes one line of nodes and links, a name can be in it only once, and `*1..3` gives each node that it reaches once. A condition with a pattern in it or about every link of a walk can only be joined to others with `AND` there, or with `OR` when all of them are about the same node.
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
 - In a condition with a pattern in it, or about every link of a walk, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 - `x IN p.tags` is `null` when `tags` isn't a list. Neo4j takes it as a list with one item.
-- An error is better here than a wrong answer: `toInteger(1e300)` fails, where Neo4j gives the largest whole number. So does `sum` when whole numbers don't fit in 64 bits, where Neo4j goes on with a decimal number.
+- An error is better here than a wrong answer: `toInteger(1e300)` fails, where Neo4j gives the largest whole number. So does `sum` when whole numbers don't fit in 64 bits, where Neo4j goes on with a decimal number. A sum of decimal numbers that is too large for one fails in a question that a `Query` can say, and is infinite after other steps.
 - `toString` of a list or a map fails.
 - `DISTINCT` and groups see one value in all that is no number, like `0.0 / 0`. Neo4j sees a new one in each row.
 - `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.
 - A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: [calculating](#calculating) and [steps](#steps) in a text that changes the graph, and several patterns, `OPTIONAL MATCH`, a name for a whole pattern and walks without an upper limit there. Also subqueries, patterns inside other expressions, `shortestPath`, `RETURN` after a change, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
+Not supported: [calculating](#calculating) and [steps](#steps) in a text that changes the graph, and several patterns, `OPTIONAL MATCH`, `EXISTS { }`, `COUNT { }`, a name for a whole pattern and walks without an upper limit there. Also `CALL { }`, `COLLECT { }`, `shortestPath`, `RETURN` after a change, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
 
 ## Limits
 

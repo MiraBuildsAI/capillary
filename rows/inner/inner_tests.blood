@@ -1,0 +1,118 @@
+/// Questions inside of expressions: patterns as conditions and in lists, `EXISTS { }` and `COUNT { }`.
+namespace capillary
+
+test "a pattern is a condition" {
+    assert village_says([
+        ("MATCH (p:Person) WHERE (p)-[:works]->() RETURN p.name ORDER BY p.name", "'Ann' | 'Cat'")
+        ("MATCH (p:Person) WHERE NOT (p)-[:knows]->() RETURN p.name", "'Dan'")
+        ("MATCH (p:Person) WHERE (p)-[:knows]->(:Firm) OR p.age = 35 RETURN p.name", "'Ben'")
+        ("MATCH (p:Person) WHERE (p)-[:knows]->({id: 'b'}) AND NOT (p)-[:works]->() RETURN p.name", "")
+        ("MATCH (a:Person), (b:Person) WHERE a.id < b.id AND NOT (a)-[:knows]-(b) RETURN a.name + b.name AS x ORDER BY x", "'AnnDan' | 'CatDan'")
+        ("MATCH (a {id: 'a'})-[r]->(b) WHERE (a)-[r]->(:Firm) RETURN b.name", "'Eve'")
+        ("MATCH (p:Person) WHERE (p)-[:knows*2]->({id: 'd'}) RETURN p.name ORDER BY p.name", "'Ann' | 'Cat'")
+        ("MATCH (p:Person) WHERE (p)-[:knows*0..1]->({id: 'b'}) RETURN p.name ORDER BY p.name", "'Ann' | 'Ben' | 'Cat'")
+        // Each link comes only once in a pattern, but another pattern begins anew.
+        ("MATCH (d {id: 'd'}) RETURN CASE WHEN (d)--()--(d) THEN 1 ELSE 0 END AS x", "0")
+        ("MATCH (d {id: 'd'})-[:knows]-(b) WHERE (b)-[:knows]->(d) RETURN b.name", "'Ben'")
+        ("MATCH (p:Person) WITH p, CASE WHEN (p)-[:works]->() THEN 'busy' ELSE 'free' END AS how RETURN how, count(*) ORDER BY how", "'busy', 2 | 'free', 2")
+        ("MATCH (p:Person) RETURN all(x IN [p] WHERE (x)-->()) AS any, count(*) ORDER BY any", "false, 1 | true, 3")
+        ("OPTIONAL MATCH (p:Nobody) WITH p WHERE NOT (p)-->() RETURN 1 AS x", "1")
+        ("RETURN (:Person)-->() AS x", "1:8 a pattern can only be a condition here, like after WHERE, or be between the brackets of EXISTS { }")
+        ("MATCH (a) WHERE (a)-->(b) RETURN a.name", "1:24 nothing here is called \"b\"")
+    ])? == ""
+}
+
+test "EXISTS says whether anything is found" {
+    assert village_says([
+        ("MATCH (p:Person) WHERE EXISTS { (p)-[:knows]->(f) WHERE f.age < 30 } RETURN p.name", "'Ann'")
+        ("MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:knows]->(f) MATCH (f)-[:knows]->(g) WHERE g.id = 'd' } RETURN p.name ORDER BY p.name", "'Ann' | 'Cat'")
+        ("MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:knows]->(f) WITH p, count(f) AS n WHERE n > 1 RETURN n } RETURN p.name", "'Ann'")
+        ("MATCH (p:Person) WHERE EXISTS { MATCH (f:Person) WHERE f.city = p.city AND f <> p } RETURN p.name ORDER BY p.name", "'Ann' | 'Cat'")
+        ("MATCH (p:Person) WHERE EXISTS { (p)-[:knows]->(f) WHERE EXISTS { (f)-[:knows]->({id: 'd'}) } } RETURN p.name ORDER BY p.name", "'Ann' | 'Cat'")
+        ("MATCH (p:Person) WHERE EXISTS { (p)-[:knows]->(f) WHERE NOT EXISTS { (f)-[:knows]->(g) WHERE g.age > p.age OR g.age IS NULL } } RETURN p.name", "'Ann' | 'Ben'")
+        ("MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:works]->(f) RETURN f.name AS x UNION MATCH (p)<-[:knows]-(f) RETURN f.name AS x } RETURN p.name ORDER BY p.name", "'Ann' | 'Ben' | 'Cat' | 'Dan'")
+        ("MATCH (p:Person) WITH p, 1 AS f WHERE EXISTS { (p)-[:works]->() WHERE f = 1 } RETURN count(*)", "2")
+        ("OPTIONAL MATCH (p:Nobody) RETURN EXISTS { (p)-->() }, EXISTS { (p) }, COUNT { (p)-->() }", "false, false, 0")
+        ("RETURN EXISTS { (:Person) }, EXISTS { (:Nobody) }, EXISTS { MATCH (:Person) WHERE false }", "true, false, false")
+        ("MATCH (p:Person) WHERE EXISTS { OPTIONAL MATCH (p)-[:works]->(f) RETURN f } RETURN count(*)", "4")
+        ("MATCH (p:Person) WHERE EXISTS { UNWIND [1, 2] AS x WITH x WHERE x > 2 RETURN x } RETURN count(*)", "0")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:knows]->(f) WHERE EXISTS { (f)-[:works]->() } RETURN p.name, f.name ORDER BY p.name", "'Ann', 'Cat' | 'Ben', null | 'Cat', null | 'Dan', null")
+        ("MATCH (p:Person) WHERE EXISTS { MATCH (q) RETURN q LIMIT 0 } RETURN p.name", "")
+        // An error is only one when somebody needs that row.
+        ("MATCH (p:Person) WHERE p.age IS NULL OR EXISTS { MATCH (q {id: 'a'}) WHERE 1 / (p.age - 35) > -9 } RETURN count(*)", "1:78 a whole number can't be divided by zero")
+        ("MATCH (p:Person) WHERE p.age IS NULL OR p.age = 35 OR EXISTS { MATCH (q {id: 'a'}) WHERE 1 / (p.age - 35) > -9 } RETURN count(*)", "4")
+        ("MATCH (p) WHERE EXISTS { CREATE (q) } RETURN p", "1:26 \"CREATE\" changes the graph, and what is between these brackets can only ask")
+    ])? == ""
+}
+
+test "COUNT says how many are found" {
+    assert village_says([
+        ("MATCH (p:Person) RETURN p.name, COUNT { (p)-[:knows]->() } AS n ORDER BY n DESC, p.name", "'Ann', 2 | 'Ben', 1 | 'Cat', 1 | 'Dan', 0")
+        ("MATCH (p:Person) RETURN p.name ORDER BY COUNT { (p)--() }, p.name DESC", "'Dan' | 'Cat' | 'Ben' | 'Ann'")
+        ("MATCH (p:Person) WHERE COUNT { (p)-[:knows]-(f) WHERE f.age > 30 } > 1 RETURN p.name", "'Cat'")
+        ("RETURN COUNT { MATCH (a)-[:knows]->(b) RETURN DISTINCT b }, COUNT { MATCH (a)-[:knows]->(b) RETURN b LIMIT 2 }, COUNT { MATCH (a)-[:knows]->(b) RETURN b }", "3, 2, 4")
+        ("MATCH (p:Person) RETURN sum(COUNT { (p)-[:knows]->() }) AS n, max(COUNT { (p)-[:works]->() }) AS m", "4, 1")
+        ("MATCH (p:Person) RETURN COUNT { (p)-[:knows]->() } AS n, count(*) AS m ORDER BY n", "0, 1 | 1, 2 | 2, 1")
+        ("RETURN [x IN ['a', 'b', 'd', 'x'] | COUNT { ({id: x})-[:knows]->() }] AS all", "[2, 1, 0, 0]")
+        ("UNWIND ['a', 'b'] AS x RETURN x, COUNT { MATCH ({id: x})-[:knows]->(f) WITH f.name AS n UNWIND [1, 2] AS y RETURN n, y } AS all", "'a', 4 | 'b', 2")
+        ("MATCH (p:Person) RETURN sum(COUNT { (p)-[:knows*]->() }) AS n", "8")
+        ("MATCH (a)-[:knows]->(b) RETURN sum(COUNT { (a)-[:works]->()<-[:works]-(b) }) AS n", "1")
+        ("RETURN COUNT { (:Person), (:Person) }, COUNT { MATCH (:Person) MATCH (:Firm) }", "16, 4")
+        ("RETURN COUNT { UNWIND range(1, 10) AS x RETURN x SKIP 3 }", "7")
+        ("RETURN COUNT { MATCH (p:Person) RETURN count(*) }", "1")
+    ])? == ""
+}
+
+test "a list has something for each way that a pattern finds" {
+    assert village_says([
+        ("MATCH (p:Person) RETURN p.name, [(p)-[:knows]->(f) | f.name] AS all ORDER BY p.name", "'Ann', ['Ben', 'Cat'] | 'Ben', ['Dan'] | 'Cat', ['Ben'] | 'Dan', []")
+        ("MATCH (p {id: 'a'}) RETURN [(p)-[r:knows]->(f) WHERE r.since > 2015 | r.since + 1] AS x, size([(p)-->() | 1]) AS n", "[2020], 3")
+        ("MATCH (p {id: 'a'}) RETURN reduce(s = 0, n IN [w = (p)-[:knows*]->({id: 'd'}) | length(w)] | s + n) AS x", "5")
+        ("MATCH (p {id: 'a'}) RETURN [(p)-[:knows]->(f) | [(f)-[:knows]->(g) | g.name + p.name]] AS x", "[['DanAnn'], ['BenAnn']]")
+        ("MATCH (p:Person) WHERE 'Dan' IN [(p)-[:knows]->(f) | f.name] RETURN p.name", "'Ben'")
+        ("MATCH (p:Firm) WITH p, [(p)<-[:works]-(f) | f] AS staff UNWIND staff AS s RETURN p.name, s.name ORDER BY s.name", "'Eve', 'Ann' | 'Eve', 'Cat'")
+        ("OPTIONAL MATCH (p:Nobody) RETURN [(p)-->(f) | f.name] AS x", "[]")
+        ("MATCH (p {id: 'a'}) RETURN [(p)-[:knows]->(f) | p.name][1] AS x, [(p)-[:knows]->() | null] AS y", "'Ann', [null, null]")
+        ("RETURN size([(a:Person)-[:knows]->(b) | a.name]) AS n", "4")
+    ])? == ""
+}
+
+test "questions can be in questions 20 deep, and that costs no more than it says" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = village(Sizes {})?
+        defer g.close_quiet()
+        // From one to the next, around the circle of Ann, Ben and Cat.
+        let (deep, flat) = ("true", "true")
+        for i in 0..20 {
+            let n = 20 - i
+            deep = "EXISTS { (n${n - 1})-[:knows]-(n$n) WHERE $deep }"
+            flat = "COUNT { MATCH (n${n - 1})-[:knows]-(n$n) WITH n$n, $n AS x$n WHERE $flat RETURN 1 AS y$n LIMIT 1 } > 0"
+        }
+        for part in [deep, flat] {
+            assert said(mut g, "MATCH (n0:Person) WHERE $part RETURN count(*)") == "4"
+            // Each of them costs a little, so with too little it stops.
+            assert said(mut g, "MATCH (n0:Person) WHERE $part RETURN count(*)", [], Options { max_visits: 20 }) == "Error.TooManyVisits { max: 20 }"
+        }
+    }
+}
+
+test "questions in expressions stay inside the limits" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = tangle(60)?
+        defer g.close_quiet()
+        let wrong = ""
+        for (text, options, want) in [
+            ("MATCH (a) WHERE NOT EXISTS { (a)-->(b)-->(c)-->(d) WHERE a.x + d.x < 0 } RETURN count(*)", Options { max_visits: 100_000 }, "Error.TooManyVisits { max: 100000 }")
+            ("MATCH (a) RETURN sum(COUNT { (a)-->()-->()-->()-->() })", Options { max_visits: 100_000 }, "Error.TooManyVisits { max: 100000 }")
+            ("MATCH (a) RETURN size([(a)-->(b)-->(c) | a.long + c.x])", Options { max_bytes: 20_000_000 }, "Error.TooManyBytes { max: 20000000 }")
+            // It stops at the first one that it finds, and what one row took is free again for the next.
+            ("MATCH (a) WHERE EXISTS { (a)-->()-->()-->()-->() } RETURN count(*)", Options { max_visits: 50_000 }, "60")
+            ("MATCH (a) WHERE size([(a)-->(b) | b.long + a.x]) = 59 RETURN count(*)", Options { max_bytes: 3_000_000 }, "60")
+            ("MATCH (a) RETURN a.x - a.x AS y, COUNT { (a)-->() } AS n LIMIT 2", Options { max_visits: 1000 }, "0, 59 | 0, 59")
+        ] {
+            let got = said(mut g, text, [], options)
+            if got != want { wrong.push("$text\n    gives ${got[0..got.floor_char_boundary(200)]}\n    not   $want\n") }
+        }
+        assert wrong == ""
+    }
+}

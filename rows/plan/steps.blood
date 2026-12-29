@@ -4,40 +4,54 @@ namespace capillary
 /// The steps for a whole text, or the error for the first thing in it that they can't say yet.
 priv fn course_from(mut c: Checker) -> Course fails { TextError } {
     let whole = c.tree.whole
-    let p = Planner { course: Course { text: c.tree.text.clone(), params: c.tree.params.clone() }, ending: [[] for _ in 0..PHASES * (whole.n + 1)], is_bare: c.is_bare }
+    let p = Planner { course: Course { text: c.tree.text.clone(), params: c.tree.params.clone() }, clauses: whole, ending: [[] for _ in 0..PHASES * (whole.n + 1)], is_bare: c.is_bare }
     plan_routes(mut p, mut c)?
     p.spots = Vec.filled(c.things.len(), ThingSpot {})
     p.last = Vec.filled(c.things.len(), 0)
     find_last_uses(mut p, mut c)?
+    plan_clauses(mut p, c, whole.n)?
+    finish_steps(mut p)
+    note_stops(mut p.course)
+    for find in mut p.course.finds { if p.course.params.is_empty() { find.query.ready = .Some(question_for(p.course.text, find.query, [])?) } }
+    move p.course
+}
+
+/// Clause `i` of the question that is planned.
+priv fn planned_clause(p: Planner, c: Checker, i: u64) -> Clause { c.tree.clauses[kid(c.tree, p.clauses, i)] }
+
+/// Adds the steps for the first `n` clauses.
+priv fn plan_clauses(mut p: Planner, c: Checker, n: u64) fails { TextError } {
     // The last step of each part of a `UNION`, and whether equal rows only come once.
     let ends: Vec<u64> = []
     let is_whole = false
     // Each part begins with a walk or with a single row.
     let is_first = true
-    for i in 0..whole.n {
-        let clause = clause_at(c, i)
+    let names: Vec<str> = []
+    for i in 0..n {
+        let clause = planned_clause(p, c, i)
         if clause.what is .Match { .. } && p.hunts[i] is .None {
-            plan_find(mut p, c, PHASES * i)?
+            plan_find(mut p, c, time_of(p, i))?
             is_first = false
             continue
         }
         let begins = is_first
-        if is_first { add_step(mut p, .Start, false) }
+        if is_first { plan_start(mut p) }
         is_first = false
         match clause.what {
-            .Match { optional, paths, .. } => plan_match(mut p, c, i, paths, optional, begins, PHASES * i)?
-            .Unwind { list, thing, .. } => plan_unwind(mut p, c, list, thing, PHASES * i)?
-            .With(give) => { let _ = plan_give(mut p, c, c.tree.gives[give], false, PHASES * i)? }
+            .Match { optional, paths, .. } => plan_match(mut p, c, i, paths, optional, begins, time_of(p, i))?
+            .Unwind { list, thing, .. } => plan_unwind(mut p, c, list, thing, time_of(p, i))?
+            .With(give) => { let _ = plan_give(mut p, c, c.tree.gives[give], false, time_of(p, i))? }
             .Return(give) => {
-                let columns = plan_give(mut p, c, c.tree.gives[give], true, PHASES * i)?
-                if whole.n == i + 1 && ends.is_empty() {
+                let columns = plan_give(mut p, c, c.tree.gives[give], true, time_of(p, i))?
+                if p.clauses.n == i + 1 && ends.is_empty() {
                     p.course.shown = move columns
                     break
                 }
                 // Each part has its columns in its own order, and the first part decides.
-                let names: view Vec<str> = c.returned[ends.len()]
+                let here = part_names(p, c, i, ends.len())
+                if ends.is_empty() { names = here.clone() }
                 let picked: Vec<u64> = []
-                for name in c.returned[0] { picked.push(columns[names.find_index({ other => other == name }) ?? 0]) }
+                for name in names { picked.push(columns[here.find_index({ other => other == name }) ?? 0]) }
                 p.course.shown = [j for j in 0..picked.len()]
                 add_step(mut p, .Pick(add_list_of(mut p, picked)))
                 ends.push(p.course.steps.len() - 1)
@@ -50,41 +64,48 @@ priv fn course_from(mut c: Checker) -> Course fails { TextError } {
             _ => fail unsupported_clause(c, clause)
         }
     }
-    if !ends.is_empty() {
-        add_step(mut p, .Join, false)
-        let join = p.course.steps.len() - 1
-        p.course.steps[join].before = add_list_of(mut p, ends)
-        for end in ends { p.course.steps[end].next = join }
-        if !is_whole { add_step(mut p, .Distinct(add_list_of(mut p, p.course.shown.clone()))) }
-    }
-    // Every step has its drops now.
-    for i in 0..p.course.steps.len() { p.course.steps[i].drops = add_list_of(mut p, p.drops[i].clone()) }
-    note_stops(mut p.course)
-    for find in mut p.course.finds { if p.course.params.is_empty() { find.query.ready = .Some(question_for(p.course.text, find.query, [])?) } }
-    move p.course
+    if ends.is_empty() { return }
+    add_step(mut p, .Join, false)
+    let join = p.course.steps.len() - 1
+    p.course.steps[join].before = add_list_of(mut p, ends)
+    for end in ends { p.course.steps[end].next = join }
+    if !is_whole { add_step(mut p, .Distinct(add_list_of(mut p, p.course.shown.clone()))) }
 }
+
+/// The names of the columns of a part of a `UNION`, which ends with clause `i`.
+priv fn part_names(p: Planner, c: Checker, i: u64, part: u64) -> Vec<str> {
+    if !p.is_inner { return c.returned[part].clone() }
+    for (clause, names) in c.inner_names { if clause == kid(c.tree, p.clauses, i) { return names.clone() } }
+    []
+}
+
+/// Gives every step its drops, now that all of them are known.
+priv fn finish_steps(mut p: Planner) { for i in 0..p.course.steps.len() { p.course.steps[i].drops = add_list_of(mut p, p.drops[i].clone()) } }
 
 /// What happens in a clause, one after the other: its columns, what the rows are sorted by, and its filter.
 priv const PHASES: u64 = 4
 
+/// When clause `i` begins. Before the first one of a question inside of another one, its rows have something already.
+priv fn time_of(p: Planner, i: u64) -> u64 { PHASES * (if p.is_inner { i + 1 } else { i }) }
+
 /// Finds out when each thing is needed for the last time, and what the steps need from the graph.
 priv fn find_last_uses(mut p: Planner, mut c: Checker) fails { TextError } {
     let finds: u64 = 0
-    for i in 0..c.tree.whole.n {
-        let clause = clause_at(c, i)
-        if clause.what is .Match { paths, .. } && p.hunts[i] is .Some(_) { note_hunt(mut p, mut c, i, paths, PHASES * i + 2)? } else if clause.what is .Match { .. } {
+    for i in 0..p.clauses.n {
+        let clause = planned_clause(p, c, i)
+        if clause.what is .Match { paths, .. } && p.hunts[i] is .Some(_) { note_hunt(mut p, mut c, i, paths, time_of(p, i) + 2)? } else if clause.what is .Match { .. } {
             p.route_at = finds
             finds += 1
             p.end = p.routes[p.route_at].stops[p.routes[p.route_at].stops.len() - 1].thing
-            for e in p.routes[p.route_at].rest.clone() { note_uses(mut p, mut c, e, PHASES * i + 2)? }
+            for e in p.routes[p.route_at].rest.clone() { note_uses(mut p, mut c, e, time_of(p, i) + 2)? }
         }
         match clause.what {
-            .Unwind { list, .. } => note_uses(mut p, mut c, list, PHASES * i)?
+            .Unwind { list, .. } => note_uses(mut p, mut c, list, time_of(p, i))?
             .With(give) | .Return(give) => {
                 let give = c.tree.gives[give].clone()
-                for j in 0..give.stars.n { note_thing(mut p, mut c, kid(c.tree, give.stars, j), PHASES * i) }
+                for j in 0..give.stars.n { note_thing(mut p, mut c, kid(c.tree, give.stars, j), time_of(p, i)) }
                 let columns: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.columns, j)] for j in 0..give.columns.n]
-                for column in columns { note_uses(mut p, mut c, column.expr, PHASES * i)? }
+                for column in columns { note_uses(mut p, mut c, column.expr, time_of(p, i))? }
                 p.grouped_by.clear()
                 let has_groups = columns.any({ column => column.has_sum })
                 let order: Vec<u64> = [c.tree.columns[kid(c.tree, give.order, j)].expr for j in 0..give.order.n]
@@ -92,18 +113,19 @@ priv fn find_last_uses(mut p: Planner, mut c: Checker) fails { TextError } {
                     // What to sort by can add up more, and that belongs to the groups, too.
                     let calls: Vec<u64> = []
                     for e in order { find_sums(c, e, mut calls) }
-                    for e in calls { note_uses(mut p, mut c, e, PHASES * i)? }
+                    for e in calls { note_uses(mut p, mut c, e, time_of(p, i))? }
                     p.is_grouped = true
                     for column in columns { if !column.has_sum { p.grouped_by.push(column.expr) } }
                 }
-                for e in order { note_uses(mut p, mut c, e, PHASES * i + 1, has_groups)? }
-                note_uses(mut p, mut c, give.filter, PHASES * i + 2)?
+                for e in order { note_uses(mut p, mut c, e, time_of(p, i) + 1, has_groups)? }
+                for e in [give.skip, give.limit, give.filter] { note_uses(mut p, mut c, e, time_of(p, i) + 2)? }
                 p.grouped_by.clear()
             }
             .Union { .. } => p.is_grouped = false
             _ => {}
         }
     }
+    if p.gives != NO_FORMULA { note_uses(mut p, mut c, p.gives, time_of(p, p.clauses.n))? }
     for thing in 0..p.last.len() { p.ending[p.last[thing]].push(thing) }
 }
 
@@ -114,9 +136,19 @@ priv fn note_uses(mut p: Planner, mut c: Checker, e: u64, time: u64, after_group
         let part = parts.pop() ?? break
         if after_groups && is_sum_alone(c.tree, part) { continue }
         if !p.field_of.is_empty() && note_field(mut p, mut c, part, time)? { continue }
+        if form_of(c.tree, part) is .Ask { .. } | .Path(_) | .PathsOf(_) {
+            note_inner(mut p, mut c, part, time)?
+            continue
+        }
         if thing_in(c.tree, part) is .Some(i) { note_thing(mut p, mut c, i, time) }
         add_inner(c.tree, part, mut parts)
     }
+}
+
+/// Whatever a question inside of an expression needs from outside.
+priv fn note_inner(mut p: Planner, mut c: Checker, e: u64, time: u64) fails { TextError } {
+    let i = inner_at(p, e) ?? plan_inner(mut p, mut c, e)?
+    for thing in p.inners[i].things.clone() { note_thing(mut p, mut c, thing, time) }
 }
 
 /// The name of a whole pattern needs everything in it.

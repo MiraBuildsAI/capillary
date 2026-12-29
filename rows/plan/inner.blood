@@ -1,0 +1,145 @@
+/// Plans a question inside of an expression: `EXISTS { ... }`, `COUNT { ... }`, a pattern as a condition, and `[(a)-->(b) WHERE ... | ...]`.
+///
+/// It gets steps of its own. What it needs from outside is known before the steps outside of it are planned, so nothing is dropped too early.
+namespace capillary
+
+priv struct InnerPlan {
+    /// What it needs from outside, in the order of its columns.
+    priv things: Vec<u64>
+    /// The place in `Course.inners`.
+    priv at: u64
+    priv is_random: bool
+    /// Working it out may be an error for some rows.
+    priv can_fail: bool
+}
+
+/// Where the plan for an expression is, when there's one already.
+priv fn inner_at(p: Planner, e: u64) -> Option<u64> { if e < p.inner_of.len() && p.inner_of[e] > 0 { .Some(p.inner_of[e] - 1) } else { .None } }
+
+/// Plans it, and returns its place in `Planner.inners`.
+priv fn plan_inner(mut p: Planner, mut c: Checker, e: u64) -> u64 fails { TextError } {
+    let at = expr_at(c.tree, e)
+    let how: InnerHow = match form_of(c.tree, e) {
+        .Ask { how: .Count, .. } => .Count
+        .PathsOf(_) => .List
+        _ => .Any
+    }
+    let clauses = clauses_inside(mut c, e, at)?
+    let (n, is_flat) = plain_clauses(c, clauses)
+    let q = Planner { course: Course { text: "" }, clauses: Kids { from: clauses.from, n }, ending: [[] for _ in 0..PHASES * (clauses.n + 2)], is_inner: true, gives: if form_of(c.tree, e) is .PathsOf(i) { c.tree.loops[i].then } else { NO_FORMULA } }
+    for i in 0..n {
+        let clause = planned_clause(q, c, i)
+        q.hunts.push(.None)
+        if clause.what is .Match { paths, filter, .. } {
+            for j in 0..paths.n { note_path(mut q, c, kid(c.tree, paths, j)) }
+            q.hunts[i] = .Some(hunt_for(mut c, paths, filter)?)
+        }
+    }
+    q.spots = Vec.filled(c.things.len(), ThingSpot {})
+    q.last = Vec.filled(c.things.len(), 0)
+    find_last_uses(mut q, mut c)?
+    let first = c.insides.find_index({ inside => inside.0 == e }) ?? fail unsupported_here(c, e)
+    let things: Vec<u64> = [thing for thing in 0..c.insides[first].1 if q.last[thing] > 0]
+    try {
+        if is_flat { plan_first_columns(mut q, things) } else { q.outside = things.clone() }
+        if n == 0 { plan_start(mut q) }
+        plan_clauses(mut q, c, n)?
+        if q.gives != NO_FORMULA { q.course.shown = plan_columns(mut q, c, [q.gives])? }
+    } catch { error => fail placed(error, c.tree.text) }
+    finish_steps(mut q)
+    let is_random = q.course.formulas.any({ formula => formula.what is .Call { function: .Rand | .RandomUUID, .. } }) || q.course.inners.any({ inner => inner.is_random })
+    let is_safe = is_flat && how is .Any | .Count && !q.course.matches.any({ m => m.tests.any({ asked => asked.can_fail }) }) && things.all({ thing => c.things[thing].sorts.can & (ANYTHING ^ (IS_NODE | IS_NULL)) == 0 })
+    p.course.inners.push(RowInner { how, course: move q.course, is_flat, is_random })
+    p.inners.push(InnerPlan { things: move things, at: p.course.inners.len() - 1, is_random, can_fail: !is_safe })
+    if p.inner_of.len() <= e { p.inner_of.append_copy(Vec.filled(e + 1 - p.inner_of.len(), 0)) }
+    p.inner_of.items.set(e, p.inners.len())
+    p.inners.len() - 1
+}
+
+/// Its clauses. A pattern alone is a `MATCH`.
+priv fn clauses_inside(mut c: Checker, e: u64, at: u64) -> Kids fails { TextError } {
+    let (path, filter): (u64, u64) = match form_of(c.tree, e) {
+        .Ask { clauses, .. } => return clauses
+        .PathsOf(i) => (c.tree.loops[i].path, c.tree.loops[i].filter)
+        .Path(i) if c.tree.paths[i].how is .Every => {
+            c.tree.exprs.push(Expr { form: .Missing, at, depth: 1 })
+            (i, c.tree.exprs.len() - 1)
+        }
+        _ => fail unsupported_here(c, e)
+    }
+    c.tree.kids.push(path)
+    c.tree.clauses.push(Clause { at, what: .Match { optional: false, paths: Kids { from: c.tree.kids.len() - 1, n: 1 }, filter } })
+    c.tree.kids.push(c.tree.clauses.len() - 1)
+    Kids { from: c.tree.kids.len() - 1, n: 1 }
+}
+
+/// How many of the clauses matter, and whether all of those only look for patterns. What a plain `RETURN` at the end gives makes no
+/// difference to how many rows there are.
+priv fn plain_clauses(c: Checker, clauses: Kids) -> (u64, bool) {
+    let n = clauses.n
+    let is_flat = true
+    let has_union = false
+    for i in 0..n {
+        match c.tree.clauses[kid(c.tree, clauses, i)].what {
+            .Match { optional, .. } => is_flat = is_flat && !optional
+            .Return(at) if i + 1 == n && !has_union => {
+                let give = c.tree.gives[at]
+                let is_plain = !give.distinct && give.order.n == 0 && is_missing(c.tree, give.skip) && is_missing(c.tree, give.limit)
+                if is_plain { for j in 0..give.columns.n { is_plain = is_plain && !c.tree.columns[kid(c.tree, give.columns, j)].has_sum } }
+                if is_plain { return (n - 1, is_flat && n > 1) }
+                is_flat = false
+            }
+            .Union { .. } => {
+                has_union = true
+                is_flat = false
+            }
+            _ => is_flat = false
+        }
+    }
+    (n, is_flat)
+}
+
+/// The first columns of a question that many rows go through together: the number of the row, and what it needs from outside.
+priv fn plan_first_columns(mut p: Planner, things: [u64]) {
+    let _ = hold_own(mut p, new_column(mut p))
+    for thing in things { hold_thing(mut p, thing, new_column(mut p), 0) }
+}
+
+/// The step that every part of a question begins with. It gives one row, or in a question where many rows go through together, those.
+priv fn plan_start(mut p: Planner) { add_step(mut p, .Start, false) }
+
+/// Gives what comes from outside a column, when a pattern begins or ends there.
+priv fn bring_in(mut p: Planner, all: [u64], at: u64, time: u64) {
+    let (things, made): (Vec<u64>, Vec<u64>) = ([], [])
+    for thing in all { if p.spots[thing].at == NO_FORMULA && p.outside.contains(thing) && !things.contains(thing) {
+        things.push(thing)
+        made.push(thing_formula(mut p, thing, at) ?? NO_FORMULA)
+    } }
+    if made.is_empty() { return }
+    add_step(mut p, .Columns(add_list_of(mut p, made)))
+    for thing in things { hold_thing(mut p, thing, new_column(mut p), time) }
+}
+
+/// The formula for the whole question.
+priv fn inner_formula(mut p: Planner, c: Checker, e: u64) -> u64 fails { TextError } {
+    let at = expr_at(c.tree, e)
+    let i = inner_at(p, e) ?? fail unsupported_here(c, e)
+    let args: Vec<u64> = []
+    for thing in p.inners[i].things.clone() {
+        args.push(if p.spots[thing].at == NO_FORMULA && path_of_thing(p, thing) is .Some(path) { path_formula(mut p, c, path, at)? } else { thing_formula(mut p, thing, at) ?? fail unsupported_at(c, at, "${quoted(c.things[thing].name)} can't be used here yet") })
+    }
+    let needs = if p.inners[i].is_random { EVERY_LEVEL } else { needs_of(p, args) }
+    add_formula(mut p, .Inner { of: p.inners[i].at, args: add_list_of(mut p, args) }, at, needs)
+}
+
+/// Whether there's a question inside of an expression.
+priv fn has_question(p: Planner, c: Checker, e: u64) -> bool {
+    if p.inners.is_empty() { return false }
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if inner_at(p, part) is .Some(_) { return true }
+        add_inner(c.tree, part, mut parts)
+    }
+    false
+}

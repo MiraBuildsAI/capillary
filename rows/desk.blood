@@ -13,7 +13,10 @@ priv struct Desk {
     priv tolls: Vec<Toll> = []
     /// Everything here is for a single row. Then a limit is a limit, and else the batch is too big.
     priv is_single: bool = true
-    /// How many things are open that can end early, like `any(...)`. See [[STOPS_AT_ONCE]].
+    /// This is for a question inside of others, and there are several rows somewhere around it. So after an error or a limit, whoever has those
+    /// tries again with fewer, and nobody in here. Else, questions that are deep inside of each other would try far too often.
+    priv gives_up: bool = false
+    /// How many things are open that can end early, like `any(...)` and `EXISTS { }`. See [[STOPS_AT_ONCE]].
     priv stops: u64 = 0
     /// What that row takes outside of the loop that is open: bytes, and visits in parts of [[VISIT]].
     priv outside: u64 = 0
@@ -21,6 +24,9 @@ priv struct Desk {
     /// How many bytes were made for this batch, and how many that may be.
     priv made: u64 = 0
     priv most: u64
+    /// The fewest bytes that were left at any time, for a question inside of another one.
+    priv least: u64 = std.u64.MAX
+    priv is_inner: bool = false
     /// When the text began.
     priv moment: DateTime
     priv dice: RowDice
@@ -31,6 +37,8 @@ priv struct Desk {
 /// Values that are the same for all rows.
 priv struct Onces {
     priv params: Vec<Series> = []
+    /// What a question inside of another one gets from the row that asks it.
+    priv outside: Vec<Series> = []
     /// What was worked out so far, how many bytes that takes, and what it's for.
     priv all: Vec<Series> = []
     priv rooms: Vec<u64> = []
@@ -43,6 +51,8 @@ priv struct Onces {
     priv recent: Vec<ListTable> = []
     /// For properties without an index.
     priv values: Vec<ValueTable> = []
+    /// The same for each question inside of this one.
+    priv inner: Vec<Onces> = []
 }
 
 /// What something is for that was worked out once.
@@ -51,6 +61,8 @@ priv enum OnceFor {
     Formula(u64)
     /// A [[ValueTable]] for this step.
     Values(u64)
+    /// More was worked out in this question inside of the text, and `before` is how much there was already.
+    Inner { of: u64, before: u64 }
 }
 
 /// Random numbers, from a key that nobody else uses.
@@ -144,6 +156,12 @@ priv fn check_toll(mut d: Desk, t: Toll, makes: u64) fails { Error, TooWide } {
 @inline
 priv fn visits_left(d: Desk) -> u64 { d.work.left.saturating_mul(VISIT).saturating_add(VISIT - 1 - d.work.read) }
 
+/// Changes how many visits are left, also in parts of [[VISIT]].
+priv fn set_visits_left(mut w: Work, visits: u64) {
+    w.left = visits / VISIT
+    w.read = VISIT - 1 - visits % VISIT
+}
+
 /// Notes that a formula made this for a whole batch.
 @inline
 priv fn note_made(mut d: Desk, made: Series) fails { TooWide } {
@@ -207,5 +225,11 @@ priv fn settle_toll(mut d: Desk, t: Toll) fails { Error } {
         d.work.read %= VISIT
     }
     if t.high > d.work.bytes_left { fail .TooManyBytes { max: d.work.max_bytes } }
+    if d.is_inner { d.least = std.num.min(d.least, d.work.bytes_left - t.high) }
     hold(mut d.work, t.kept)?
+    note_least(mut d)
 }
+
+/// Has to follow whenever memory was counted that stays in use for a while.
+@inline
+priv fn note_least(mut d: Desk) { if d.is_inner { d.least = std.num.min(d.least, d.work.bytes_left) } }

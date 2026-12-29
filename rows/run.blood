@@ -1,7 +1,7 @@
 /// Runs the steps of a course, a batch of rows at a time.
 ///
 /// Rows wait in front of each step, and the last step that has some goes first. So nothing calls itself, however many steps there are,
-/// and a step that has enough ends all of those before it.
+/// and a step that has enough ends all of those before it. Only a question inside of an expression runs inside of this. See [[answers_for]].
 namespace capillary
 
 /// A batch of rows.
@@ -38,7 +38,9 @@ priv struct Station {
     priv owed: Toll = Toll {}
     /// For how many of the rows with lists that is so.
     priv owes: u64 = 0
-    /// The rows belong to those of an `OPTIONAL MATCH`, the [[OpenRows]] with this number. Then `owner` is the one that owes, and `late` has what others owed after their last row in here.
+    /// The rows belong to several others that ask something together, see [[Answers]], or to those of an `OPTIONAL MATCH`, the [[OpenRows]] with
+    /// this number. Then `owner` is the one that owes, and `late` has what others owed after their last row in here.
+    priv is_shared: bool = false
     priv inside: u64 = NO_FORMULA
     priv owner: u64 = 0
     priv late: Vec<(u64, Toll)> = []
@@ -86,6 +88,9 @@ priv struct Runner {
     priv regions: Vec<OpenRows> = []
     /// What the row took that a step just failed for.
     priv failed: Toll = Toll {}
+    /// When this is a question inside of another one, what it has found so far. Then there's no table.
+    priv is_inner: bool = false
+    priv asked: Answers = Answers {}
     /// How many bytes are in front of all steps.
     priv waiting: u64 = 0
     /// The step whose turn it is.
@@ -99,9 +104,9 @@ priv const MOST_IN_SHEETS: u64 = 67_108_864
 
 /// Runs a course and gives back its table. `asked` has the question for each of its walks.
 priv fn run_course(mut g: Graph, text: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
-    if text.matches.is_empty() { return run_ready(mut g, text, params, move asked, moment, options)? }
+    if text.matches.is_empty() && text.inners.is_empty() { return run_ready(mut g, text, params, move asked, moment, options)? }
     // Whoever runs out of time here hasn't found anything.
-    run_ready(mut g, ready_course(mut g, text, params)?, params, move asked, moment, options)?
+    run_ready(mut g, ready_course(mut g, text, text, params)?, params, move asked, moment, options)?
 }
 
 priv fn run_ready(mut g: Graph, c: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
@@ -169,6 +174,7 @@ priv fn drive(mut g: Graph, mut r: Runner, c: Course) -> Option<u64> needs { std
         }
         if move next is .Some(sheet) {
             pass_on(mut g, mut r, c, at, move sheet)?
+            if is_answered(r) { return .None }
             continue
         }
         r.stations[at].is_over = true
@@ -178,8 +184,8 @@ priv fn drive(mut g: Graph, mut r: Runner, c: Course) -> Option<u64> needs { std
 }
 
 /// Puts the rows of a step in front of the next one, or into the table after the last one.
-priv fn pass_on(mut g: Graph, mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { std.sys.Fs, Patience } fails { Error } {
-    if at == c.steps.len() - 1 { return fill_table(mut g, mut r, c, sheet)? }
+priv fn pass_on(mut g: Graph, mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    if at == c.steps.len() - 1 { return if r.is_inner { take_answers(mut r, c, sheet)? } else { fill_table(mut g, mut r, c, sheet)? } }
     sheet.bytes = sheet.columns.fold(0u64) { n, column => n + series_bytes(column) }
     r.waiting += sheet.bytes
     r.at = c.steps[at].next
@@ -306,6 +312,7 @@ priv fn next_sheet(mut g: Graph, mut r: Runner, c: Course, at: u64) -> Option<Sh
         return .None
     }
     loop {
+        if r.stations[at].is_shared { pass_over(mut r, at) }
         if r.stations[at].lists is .Some(_) {
             if next_rows(mut r.desk, mut r.stations[at], r.onces, c, at, r.waiting)? is .Some(sheet) { return .Some(move sheet) }
             continue
@@ -385,6 +392,7 @@ priv fn try_rows(mut g: Graph, mut r: Runner, c: Course, at: u64) -> (StepWork, 
         let f = Frame { columns: s.sheet.columns, from, rows: n }
         let work = try { step_work(mut g, mut r.desk, mut r.onces, c, c.steps[at].what, f)? } catch { e => {
             Patience.check()?
+            if n > 1 && r.desk.gives_up { fail e }
             if n == 1 {
                 // This row is the next one, so its error counts, unless it's over a limit already.
                 r.failed = after_toll(toll_at(s.sheet, from), toll_of(r.desk.tolls, 0))
@@ -507,7 +515,7 @@ priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move wo
                     next = row.to_u64() + 1
                     some.push(take_owed(mut s, from + row.to_u64()))
                 }
-                for i in next..n { if s.inside != NO_FORMULA { owe(mut s, from + i, tolls[i]) } else { tail = after_toll(tail, tolls[i]) } }
+                for i in next..n { if s.is_shared || s.inside != NO_FORMULA { owe(mut s, from + i, tolls[i]) } else { tail = after_toll(tail, tolls[i]) } }
             }
             let all = kept.len() == s.sheet.rows
             let columns: Vec<Series> = []

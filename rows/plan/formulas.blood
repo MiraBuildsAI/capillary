@@ -4,6 +4,8 @@ namespace capillary
 /// A [[Course]] while it's made, and where everything with a name is in its rows.
 priv struct Planner {
     priv course: Course
+    /// What it does, one after the other.
+    priv clauses: Kids = Kids { from: 0, n: 0 }
     /// For each formula, which rows it depends on: a bit for the rows of the text, and one for each loop around it. With no bit, it's the
     /// same for all rows.
     priv needs: Vec<u64> = []
@@ -43,6 +45,15 @@ priv struct Planner {
     priv hunts: Vec<Option<Hunt>> = []
     /// The names of whole patterns: what each stands for, and which pattern it is.
     priv paths: Vec<(u64, u64)> = []
+    // And this is for questions inside of expressions.
+    /// Those that are planned already, and for each expression that is one, one more than its place in there.
+    priv inners: Vec<InnerPlan> = []
+    priv inner_of: Vec<u64> = []
+    /// It's such a question itself. Then `outside` has what it needs from the rows around it, when these aren't columns.
+    priv is_inner: bool = false
+    priv outside: Vec<u64> = []
+    /// What it gives for each row after the last clause.
+    priv gives: u64 = NO_FORMULA
 }
 
 /// `at` is [[NO_FORMULA]] when the thing is in no column.
@@ -115,10 +126,8 @@ priv fn formula_from(mut p: Planner, c: Checker, e: u64) -> u64 fails { TextErro
         .Text(token) => add_known_cell(mut p, .Text(text_in(c.tree.text, c.tree.tokens[token])?), at)?
         .Param(i) => add_formula(mut p, .Param(i), at, 0)
         .Thing(i) => {
-            let spot = p.spots[i]
-            if spot.at == NO_FORMULA && path_of_thing(p, i) is .Some(path) { return path_formula(mut p, c, path, at)? }
-            if spot.at == NO_FORMULA { fail unsupported_here(c, e) }
-            add_formula(mut p, .Slot { up: p.level - spot.level, at: spot.at }, at, level_bit(spot.level))
+            if p.spots[i].at == NO_FORMULA && path_of_thing(p, i) is .Some(path) { return path_formula(mut p, c, path, at)? }
+            thing_formula(mut p, i, at) ?? fail unsupported_here(c, e)
         }
         .List(all) => {
             let parts = formulas_from(mut p, c, all)?
@@ -201,13 +210,14 @@ priv fn formula_from(mut p: Planner, c: Checker, e: u64) -> u64 fails { TextErro
             let from = formula_from(mut p, c, of)?
             add_formula(mut p, .IsNull(from), at, p.needs[from])
         }
-        .Call { function: .Exists, args, .. } if !(form_of(c.tree, kid(c.tree, args, 0)) is .Path(_)) => {
+        .Call { function: .Exists, args, .. } if form_of(c.tree, kid(c.tree, args, 0)) is .Path(_) => inner_formula(mut p, c, kid(c.tree, args, 0))?
+        .Call { function: .Exists, args, .. } => {
             let from = formula_from(mut p, c, kid(c.tree, args, 0))?
             let missing = add_formula(mut p, .IsNull(from), at, p.needs[from])
             add_formula(mut p, .Not(missing), at, p.needs[from])
         }
         .Call { function, args, .. } => {
-            if is_sum(function) || function is .Exists | .ElementId | .Localdatetime | .Time | .Localtime | .Duration { fail unsupported_here(c, e) }
+            if is_sum(function) || function is .ElementId | .Localdatetime | .Time | .Localtime | .Duration { fail unsupported_here(c, e) }
             let parts = formulas_from(mut p, c, args)?
             let needs = if function is .Rand | .RandomUUID { EVERY_LEVEL } else { needs_of(p, parts) }
             add_formula(mut p, .Call { function, args: add_list_of(mut p, parts) }, at, needs)
@@ -233,8 +243,18 @@ priv fn formula_from(mut p: Planner, c: Checker, e: u64) -> u64 fails { TextErro
             let (loop_at, needs) = loop_from(mut p, c, i)?
             add_formula(mut p, .Reduce(loop_at), at, needs)
         }
-        .Name(_) | .CountAll | .CallOther { .. } | .PathsOf(_) | .Path(_) | .Ask { .. } => fail unsupported_here(c, e)
+        .PathsOf(_) | .Path(_) | .Ask { .. } => inner_formula(mut p, c, e)?
+        .Name(_) | .CountAll | .CallOther { .. } => fail unsupported_here(c, e)
     }
+}
+
+/// Where a node, a link or a value with a name is.
+priv fn thing_formula(mut p: Planner, thing: u64, at: u64) -> Option<u64> {
+    let spot = p.spots[thing]
+    if spot.at != NO_FORMULA { return .Some(add_formula(mut p, .Slot { up: p.level - spot.level, at: spot.at }, at, level_bit(spot.level))) }
+    // It's the same for all rows in here, but not when the same question is asked again.
+    let i = p.outside.find_index({ other => other == thing })?
+    .Some(add_formula(mut p, .Outside(i), at, level_bit(0)))
 }
 
 /// The column that already has this, after the rows were put into groups.
