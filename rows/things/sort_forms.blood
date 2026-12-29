@@ -26,7 +26,7 @@ priv fn sort_forms(mut g: Graph, mut d: Desk, l: Lane, only_nodes: bool, f: Fram
     let names = IdBook { nodes: each_once(nodes).0 }
     let done: u64 = 0
     while done < names.nodes.len() {
-        done += read_nodes(mut g, names.nodes.view_of()[done..], only_id(), IDS_AT_ONCE, is_most(g, names.nodes.len()), mut names.ids)?
+        done += read_nodes_now(mut g, d.ledger, names.nodes.view_of()[done..], only_id(), IDS_AT_ONCE, is_most(g, names.nodes.len()), mut names.ids)?
         busy(mut d.work, names.ids.bytes.len() / 64)?
         // Every id gets into what comes out. So when all of them don't fit, that doesn't either.
         if p.n > 1 && names.ids.bytes.len() > std.num.max(d.most, LIGHT) { fail TooWide {} }
@@ -34,7 +34,7 @@ priv fn sort_forms(mut g: Graph, mut d: Desk, l: Lane, only_nodes: bool, f: Fram
     }
     let out = Series {}
     for j in 0..p.n {
-        let form = sort_form(g, names, peek(l, j))?
+        let form = sort_form(g, d, names, peek(l, j))?
         let size = cell_size(form)
         take_bytes(mut d, f, p, j, 0, size)?
         push_cell_of(mut out, move form, size)?
@@ -51,7 +51,7 @@ priv struct IdBook { priv nodes: Vec<NodeRef>, priv ids: Records = Records {} }
 priv fn id_in_book(b: IdBook, node: NodeRef) -> [u8] from { b } fails { Error } { node_id(record(b.ids, b.nodes.view_of().partition_point({ other => other.number < node.number })))? }
 
 /// Lists and maps can't be nested so deep that this runs out of stack.
-priv fn sort_form(g: Graph, b: IdBook, p: Peek) -> RowCell fails { Error } {
+priv fn sort_form(g: Graph, d: Desk, b: IdBook, p: Peek) -> RowCell fails { Error } {
     let key = std.bytes.Bytes.new()
     match p {
         .Node(node) => {
@@ -60,21 +60,21 @@ priv fn sort_form(g: Graph, b: IdBook, p: Peek) -> RowCell fails { Error } {
         }
         .Link(l) => {
             key.push_byte(LINK_RANK.to_u8())
-            push_link_form(mut key, g, b, l)?
+            push_link_form(mut key, g, d, b, l)?
         }
         .Path(path) => {
             key.push_byte(PATH_RANK.to_u8())
             push_sorted_text(mut key, id_in_book(b, path[0].from)?)
-            for l in path[1..] { push_link_form(mut key, g, b, l)? }
+            for l in path[1..] { push_link_form(mut key, g, d, b, l)? }
         }
         .List(items) => {
             let out: Vec<RowCell> = Vec.with_capacity(items.len)
-            for item in items { out.push(sort_form(g, b, peek_cell(item))?) }
+            for item in items { out.push(sort_form(g, d, b, peek_cell(item))?) }
             return .List(move out)
         }
         .Map(entries) => {
             let out: Vec<RowEntry> = Vec.with_capacity(entries.len)
-            for entry in entries { out.push(RowEntry { name: entry.name.clone(), value: sort_form(g, b, peek_cell(entry.value))? }) }
+            for entry in entries { out.push(RowEntry { name: entry.name.clone(), value: sort_form(g, d, b, peek_cell(entry.value))? }) }
             return .Map(move out)
         }
         _ => return cell_from(p)?
@@ -82,9 +82,9 @@ priv fn sort_form(g: Graph, b: IdBook, p: Peek) -> RowCell fails { Error } {
     .Named(std.bytes.Bytes.into_vec(move key))
 }
 
-priv fn push_link_form(mut key: std.bytes.Bytes, g: Graph, b: IdBook, l: LinkRef) fails { Error } {
+priv fn push_link_form(mut key: std.bytes.Bytes, g: Graph, d: Desk, b: IdBook, l: LinkRef) fails { Error } {
     push_sorted_text(mut key, id_in_book(b, l.from)?)
     push_sorted_text(mut key, id_in_book(b, l.to)?)
-    push_sorted_text(mut key, kind_name(g, l.kind)?)
-    key.push_u64_be(l.number)
+    push_sorted_text(mut key, kind_name_now(g, d, l.kind)?)
+    key.push_u64_be(shown_number(d, l))
 }

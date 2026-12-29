@@ -1,0 +1,63 @@
+/// `DELETE`: takes away nodes and links, and paths with everything on them.
+namespace capillary
+
+/// Deletes one thing. For null there's nothing to do.
+priv fn delete_thing(mut g: Graph, mut d: Desk, mut scan: ListScan, c: Course, at: u64, detach: bool, what: Peek, ahead: NodesAhead) needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    match what {
+        .Null => {}
+        .Node(node) => delete_node(mut g, mut d, ahead, node, at, detach)?
+        .Link(link) => delete_link(mut g, mut d, mut scan, link)?
+        .Path(path) => {
+            for link in path[1..] { delete_link(mut g, mut d, mut scan, link)? }
+            for node in path_nodes(path) { delete_node(mut g, mut d, ahead, node, at, detach)? }
+        }
+        other => fail wrong_at(c.text, at, "DELETE takes away nodes, links and paths, and this is ${peek_text(other)}")
+    }
+}
+
+/// The nodes that are about to be deleted.
+priv fn note_doomed(what: Peek, mut nodes: Vec<NodeRef>) {
+    match what {
+        .Node(node) => nodes.push(node)
+        .Path(path) => for node in path_nodes(path) { nodes.push(node) }
+        _ => {}
+    }
+}
+
+/// Deletes a node, and with `detach` its links too. Deleting it again does nothing.
+priv fn delete_node(mut g: Graph, mut d: Desk, ahead: NodesAhead, node: NodeRef, at: u64, detach: bool) needs { std.sys.Fs } fails { Error } {
+    count_work(mut d.work, 1)?
+    let i = know_node(mut d, ahead, node)?
+    let e = d.ledger[0].nodes[i]
+    if e.is_gone && (e.is_detached || !detach) { return }
+    if !e.is_gone {
+        let id = text_of(node_id(record_in(d.ledger[0], e.now))?)?
+        d.ledger[0].ids.insert(move id, i.to_u32())
+        if !detach { d.ledger[0].doomed.push((i.to_u32(), at)) }
+    }
+    e.is_gone = true
+    e.is_dirty = true
+    e.is_detached = detach
+    d.ledger[0].nodes.items.set(i, e)
+    d.ledger[0].has_gone = true
+    d.ledger[0].is_dirty = true
+    if detach && e.is_there { count_links_of(mut g, mut d.work, node)? }
+}
+
+priv fn delete_link(mut g: Graph, mut d: Desk, mut scan: ListScan, link: LinkRef) needs { std.sys.Fs, Patience } fails { Error } {
+    count_work(mut d.work, 1)?
+    if is_link_gone(d.ledger[0], link) { return }
+    let i = know_link(mut g, mut d, mut scan, link)?
+    let e = d.ledger[0].links[i]
+    e.is_gone = true
+    e.is_dirty = true
+    d.ledger[0].links.items.set(i, e)
+    d.ledger[0].has_gone = true
+    d.ledger[0].is_dirty = true
+    // Another link between the same two nodes has to get another number.
+    let like = LinkRef { number: 0, ..link }
+    let pair = d.ledger[0].pairs.lookup(like) ?? PairEntry {}
+    pair.next = std.num.max(pair.next, link.number + 1)
+    d.ledger[0].pairs.insert(like, pair)
+    if d.ledger[0].kind_names.lookup(link.kind.number) is .None { d.ledger[0].kind_names.insert(link.kind.number, kind_name(g, link.kind)?) }
+}

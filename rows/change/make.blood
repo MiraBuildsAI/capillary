@@ -1,0 +1,176 @@
+/// `CREATE`: makes nodes and links.
+namespace capillary
+
+/// Makes everything in these parts for row `j`, and adds each of it to its column in `new`. `got` has the values of the formulas in the order of
+/// [[formulas_of]]. With `is_free`, somebody has looked already that no node has these ids.
+priv fn make_row(mut g: Graph, mut d: Desk, c: Course, o: Onces, parts: [NewThing], got: [Worked], f: Frame, j: u64, by: MadeBy, mut new: Vec<Series>) needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let k: u64 = 0
+    for i in 0..parts.len {
+        match parts[i] {
+            .Node(part) => {
+                let node = make_node(mut g, mut d, c, o, part, got[k..], f, j, by)?
+                push_node_ref(mut new[i], node)
+                k += if part.id == NO_FORMULA { 0 } else { 1 }
+                k += count_values(part.props)
+            }
+            .Link(part) => {
+                let ends = [NodeRef { number: 0 }, NodeRef { number: 0 }]
+                for side in 0..2 { ends[side] = end_of_new(d, c, part, side, f, new, j)? }
+                let link = make_link(mut g, mut d, c, o, part, ends, got[k..], f, j)?
+                push_link_ref(mut new[i], link)
+                k += count_values(part.props)
+            }
+        }
+    }
+}
+
+priv fn count_values(p: NewProps) -> u64 { p.values.len() + (if p.whole == NO_FORMULA { 0 } else { 1 }) }
+
+/// A value of a formula for row `j`.
+@inline(always)
+priv fn value_got(got: Worked, c: Course, o: Onces, f: Frame, j: u64) -> Peek from { got, c, o, f } {
+    let l = lane_of(got, c, o, f)
+    peek_at(l.of, spot_in(l, j))
+}
+
+priv fn make_node(mut g: Graph, mut d: Desk, c: Course, o: Onces, part: NewNodePart, got: [Worked], f: Frame, j: u64, by: MadeBy) -> NodeRef needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let one = std.mem.take(mut d.ledger[0].one)
+    one.clear()
+    let k: u64 = 0
+    if part.id != NO_FORMULA {
+        let id = id_from(c.text, c.formulas[part.id].at, value_got(got[0], c, o, f, j))?
+        if !(by is .MergeById) { refuse_taken(mut g, d.ledger[0], c.text, part.at, id, f.rows > MANY_IDS, by)? }
+        push_sized(mut one, id)
+        k = 1
+    } else if part.props.whole != NO_FORMULA && value_got(got[0], c, o, f, j) is .Map(entries) && !(entry_in(entries, "id") is .Null) {
+        let id = id_from(c.text, c.formulas[part.props.whole].at, entry_in(entries, "id"))?
+        refuse_taken(mut g, d.ledger[0], c.text, part.at, id, f.rows > MANY_IDS, by)?
+        push_sized(mut one, id)
+    } else { push_sized(mut one, fresh_id(mut g, mut d)?) }
+    push_sized(mut one, part.labels.view_of())
+    let n = push_new_props(mut one, c, o, part.props, got[k..], f, j, true)?
+    let node = add_made_node(mut g, mut d, one.view_of(), c.text, part.at, n)?
+    d.ledger[0].one = move one
+    node
+}
+
+/// From so many rows on, it's worth it to read more of the ids at once.
+priv const MANY_IDS: u64 = 256
+
+/// The id for a new node.
+@inline
+priv fn id_from(text: str, at: u64, value: Peek) -> [u8] from { value } fails { TextError } {
+    match value {
+        .Text(id) => {
+            if id.len == 0 || id.len > MAX_NAME || std.bytes.find_byte(id, 0, id.len, 0) < id.len { fail wrong_at(text, at, refusal_of(.BadName { name: "" })) }
+            id
+        }
+        .Null => fail wrong_at(text, at, "a new node needs an id, and this is null")
+        _ => fail wrong_at(text, at, "an id has to be a text")
+    }
+}
+
+/// What to say when `MERGE` finds a node, but not the rest of its pattern.
+@cold
+priv fn not_all_of(name: str) -> str { "there's already a node with the id $name, but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first" }
+
+/// Fails when a node has this id already.
+priv fn refuse_taken(mut g: Graph, l: Ledger, text: str, at: u64, id: [u8], sweep: bool, by: MadeBy) needs { std.sys.Fs } fails { Error, TextError } {
+    let .Some(node) = node_named(mut g, l, id, sweep)? else { return }
+    let name = quoted(text_of(id)?)
+    if !(by is .Create) { fail wrong_at(text, at, not_all_of(name)) }
+    fail wrong_at(text, at, if node.number >= l.first { "this makes the node $name a second time. CREATE runs once for each row" } else { "there's already a node with the id $name. MERGE finds it when it has these labels and properties, and SET changes it" })
+}
+
+/// An id that no node has.
+priv fn fresh_id(mut g: Graph, mut d: Desk) -> str needs { std.sys.Fs } fails { Error } {
+    let millis = std.num.max(d.moment.micros, 0).to_u64() / 1000
+    let id = new_id(mut g, millis)
+    // Someone could have chosen this one, or the clock and the random numbers are the same each time, as in a test.
+    while node_named(mut g, d.ledger[0], id, false)? is .Some(_) {
+        count_work(mut d.work, 1)?
+        id = new_id(mut g, millis)
+    }
+    id
+}
+
+/// Adds the properties of something new, and returns how many there are. A node has its `id` somewhere else.
+priv fn push_new_props(mut out: std.bytes.Bytes, c: Course, o: Onces, props: NewProps, got: [Worked], f: Frame, j: u64, on_node: bool) -> u64 fails { Error, TextError } {
+    let n: u64 = 0
+    for i in 0..props.names.len() {
+        let value = value_got(got[i], c, o, f, j)
+        if value is .Null { continue }
+        push_prop_from(mut out, props.names[i], value, c.text, c.formulas[props.values[i]].at)?
+        n += 1
+    }
+    if props.whole == NO_FORMULA { return n }
+    let at = c.formulas[props.whole].at
+    match value_got(got[0], c, o, f, j) {
+        .Null => {}
+        .Map(entries) => for entry in entries {
+            if on_node && entry.name == "id" || entry.value is .Null { continue }
+            check_prop_name(entry.name, c.text, at)?
+            push_prop_from(mut out, entry.name, peek_cell(entry.value), c.text, at)?
+            n += 1
+        }
+        other => fail wrong_at(c.text, at, "expected all properties as a map here, and this is ${peek_text(other)}")
+    }
+    n
+}
+
+/// Puts a finished record of a new node into the ledger. It has so many labels and properties.
+priv fn add_made_node(mut g: Graph, mut d: Desk, record: [u8], text: str, at: u64, parts: u64) -> NodeRef needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    check_node_record(record, text, at)?
+    count_work(mut d.work, visits_to_write(parts, record.len))?
+    busy(mut d.work, record.len)?
+    hold(mut d.work, ENTRY_COST)?
+    let id = text_of(node_id(record)?)?
+    if d.ledger[0].ids.get_cloned_str(id) is .Some(old) { note_again(mut g, mut d, old.to_u64())? }
+    let now = add_bytes(mut d.ledger[0], mut d.work, record)?
+    let number = take_number(mut d.ledger[0].next, "node")?
+    let i = add_node_entry(mut d.ledger[0], NodeEntry { number, now, is_there: false, is_dirty: true })
+    d.ledger[0].ids.insert(move id, i.to_u32())
+    d.ledger[0].is_dirty = true
+    NodeRef { number }
+}
+
+/// The node at an end of a new link: 0 is where it starts.
+priv fn end_of_new(d: Desk, c: Course, part: NewLinkPart, side: u64, f: Frame, new: Vec<Series>, j: u64) -> NodeRef fails { TextError } {
+    let column = if side == 0 { part.from } else { part.to }
+    let value = if column < f.columns.len { peek(Lane { of: f.columns[column], from: f.from }, j) } else { peek(Lane { of: new[column - f.columns.len] }, new[column - f.columns.len].len - 1) }
+    match value {
+        .Node(node) => {
+            if is_node_gone(d.ledger[0], node) { fail wrong_at(c.text, part.at, "${quoted(part.called[side])} is deleted before this") }
+            node
+        }
+        .Null => fail wrong_at(c.text, part.at, "${if part.called[side].is_empty() { "one end of this link" } else { quoted(part.called[side]) }} is null, and a link needs a node at both ends")
+        other => fail wrong_at(c.text, part.at, "a link needs a node at both ends, and this is ${peek_text(other)}")
+    }
+}
+
+priv fn make_link(mut g: Graph, mut d: Desk, c: Course, o: Onces, part: NewLinkPart, ends: [NodeRef; 2], got: [Worked], f: Frame, j: u64) -> LinkRef needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let one = std.mem.take(mut d.ledger[0].one)
+    one.clear()
+    let n = push_new_props(mut one, c, o, part.props, got, f, j, false)?
+    let link = add_made_link(mut g, mut d, ends, d.ledger[0].kinds[part.kind], one.view_of(), c, part, n)?
+    d.ledger[0].one = move one
+    link
+}
+
+/// Puts a new link into the ledger.
+priv fn add_made_link(mut g: Graph, mut d: Desk, ends: [NodeRef; 2], kind: KindRef, props: [u8], c: Course, part: NewLinkPart, parts: u64) -> LinkRef needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    check_link_record(props, c.text, part.at)?
+    count_work(mut d.work, visits_to_write(parts, props.len))?
+    busy(mut d.work, props.len)?
+    hold(mut d.work, ENTRY_COST)?
+    let like = LinkRef { from: ends[0], kind, to: ends[1], number: 0 }
+    let (inside, number) = next_link_numbers(mut g, mut d.ledger[0], like)?
+    if number > MAX_NUMBER { fail wrong_at(c.text, part.at, "a ${quoted(c.kinds[part.kind])} link between these two has the highest number there is, so there can't be one after it") }
+    let now = add_bytes(mut d.ledger[0], mut d.work, props)?
+    let link = LinkRef { number: inside, ..like }
+    let pair = d.ledger[0].pairs.lookup(like) ?? PairEntry {}
+    let i = add_link_entry(mut d.ledger[0], LinkEntry { link, now, is_old: false, is_there: false, is_dirty: true, number, before: pair.made }, Span {})
+    d.ledger[0].pairs.insert(like, PairEntry { made: i.to_u32(), next: inside + 1, is_known: true })
+    d.ledger[0].is_dirty = true
+    link
+}

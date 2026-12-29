@@ -1,0 +1,148 @@
+/// What the clauses that change the graph do for each row, as plain data. Every number for a value is a formula.
+namespace capillary
+
+/// `CREATE`, `MERGE`, `SET`, `REMOVE` or `DELETE`, or a part of one.
+priv struct RowChange {
+    priv what: ChangeWhat
+    /// Something before it looks at the graph, or at what is new in it. So all of its rows have to be there before anything changes.
+    priv waits: bool = false
+    /// Nobody needs its rows.
+    priv is_last: bool = false
+}
+
+priv enum ChangeWhat {
+    /// Makes nodes and links. Each of them is a new column.
+    Make(Vec<NewThing>)
+    Set(Setter)
+    Delete { items: Vec<LostThing>, detach: bool }
+    Merge(Merger)
+}
+
+/// `MERGE`: finds a whole pattern for each row, or makes everything in it that isn't known already. Each row sees what the ones before it made.
+priv struct Merger {
+    priv find: MergeFind
+    /// What else has to be true for a node or a link that was found, besides what [[Merger.find]] looks for. These can ask for the new columns.
+    priv tests: Vec<u64> = []
+    /// What there is to make. Each of them is a new column, also when it's found.
+    priv parts: Vec<NewThing>
+    /// Where each of them is among the things that [[MergeFind.Pattern]] gives.
+    priv shown: Vec<u64>
+    /// What comes after `ON CREATE SET` and `ON MATCH SET`.
+    priv made: Setter
+    priv found: Setter
+    /// What a row changes can matter to how the next one looks for its pattern.
+    priv in_order: bool = false
+    /// Those changes ask the graph something.
+    priv asks: bool = false
+}
+
+@derive(Copy)
+priv enum MergeFind {
+    /// There's only one new node, and it has an id.
+    ById
+    /// There's only one link, between two nodes that are known. It can go in both directions.
+    Between { both: bool }
+    /// A formula that gives a list of everything that fits. When there's more than one new thing, each item is a list of those.
+    Pattern(u64)
+}
+
+priv enum NewThing { Node(NewNodePart), Link(NewLinkPart) }
+
+priv struct NewNodePart {
+    priv at: u64
+    /// Each with its length, as in the record of a node.
+    priv labels: std.bytes.Bytes
+    /// The id, or [[NO_FORMULA]] when the graph makes one up.
+    priv id: u64
+    priv props: NewProps
+}
+
+priv struct NewLinkPart {
+    priv at: u64
+    /// The columns of both ends, and what those are called.
+    priv from: u64
+    priv to: u64
+    priv called: [str; 2]
+    /// By its place in `Course.kinds`.
+    priv kind: u64
+    priv props: NewProps
+}
+
+/// The properties of something new: each name with its value, or all of them together in one map.
+priv struct NewProps { priv names: Vec<str> = [], priv values: Vec<u64> = [], priv whole: u64 = NO_FORMULA }
+
+/// What `SET` or `REMOVE` changes, one after the other.
+///
+/// Each row sees what the ones before it changed, and each item sees the ones before it. Formulas are still worked out for many rows at once, as
+/// long as nobody can tell.
+priv struct Setter {
+    priv items: Vec<SetItem>
+    /// An item reads what one before it can change. So it goes item by item, and one row after the other.
+    priv in_order: bool = false
+    /// The columns of nodes and links that the formulas read something of that changes here too. A row that reads what one before it changes
+    /// waits for that one.
+    priv reads: Vec<u64> = []
+    /// The columns that something is read from in a way that doesn't say of which node or link, as in `list[0].name`. When there are any in there,
+    /// it goes one row after the other as well.
+    priv deep: Vec<u64> = []
+}
+
+priv struct SetItem {
+    priv at: u64
+    /// The node or the link, and its name.
+    priv of: u64
+    priv called: str
+    priv what: SetWhat
+}
+
+priv enum SetWhat {
+    /// Null takes the property away.
+    Prop { name: str, value: u64 }
+    /// All properties of a map, a node or a link. With `keep`, the others stay.
+    Props { value: u64, keep: bool }
+    Labels { labels: Vec<str>, add: bool }
+}
+
+@derive(Copy)
+priv struct LostThing { priv of: u64, priv at: u64 }
+
+/// How many formulas a change has. They are worked out for a whole batch before anything changes.
+priv fn formulas_of(what: ChangeWhat) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match what {
+        .Make(parts) => for part in parts { add_new_formulas(part, mut out) }
+        .Merge(m) => for part in m.parts { add_new_formulas(part, mut out) }
+        .Set(s) => for item in s.items { add_item_formulas(item, mut out) }
+        .Delete { items, .. } => for item in items { out.push(item.of) }
+    }
+    out
+}
+
+priv fn add_new_formulas(part: NewThing, mut out: Vec<u64>) {
+    let props: view NewProps = match part {
+        .Node(node) => {
+            if node.id != NO_FORMULA { out.push(node.id) }
+            node.props
+        }
+        .Link(link) => link.props
+    }
+    out.append_copy(props.values)
+    if props.whole != NO_FORMULA { out.push(props.whole) }
+}
+
+priv fn add_item_formulas(item: SetItem, mut out: Vec<u64>) {
+    out.push(item.of)
+    match item.what {
+        .Prop { value, .. } | .Props { value, .. } => out.push(value)
+        .Labels { .. } => {}
+    }
+}
+
+/// Who makes new nodes and links.
+@derive(Copy)
+priv enum MadeBy {
+    Create
+    Merge
+    /// A `MERGE` that has looked for the id already.
+    MergeById
+}

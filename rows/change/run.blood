@@ -1,0 +1,176 @@
+/// Runs the steps that change the graph.
+///
+/// Such a step only gives its rows once it's done with all of them. So whatever comes after it sees everything that it changed, and a `LIMIT`
+/// later on never cuts a change short. When something before it looks at the graph, it also waits until all rows are there, and nothing that it
+/// changes can lead to more of them.
+namespace capillary
+
+/// A step for a change, with the rows that wait and those that it's done with.
+priv struct ChangeState {
+    priv waiting: Vec<Sheet> = []
+    priv ready: Vec<Sheet> = []
+    priv given: u64 = 0
+    /// What all of these take in memory. That counts until the last one is through, no matter how many rows go at once.
+    priv room: u64 = 0
+    priv is_closed: bool = false
+    /// Nobody needs its rows anymore.
+    priv is_muted: bool = false
+}
+
+/// Takes the rows in front of a change.
+priv fn take_for_change(mut g: Graph, mut r: Runner, c: Course, at: u64, i: u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let sheet = take_sheet(mut r, at)
+    r.stations[at].done = 0
+    if !c.changes[i].waits { return change_all(mut g, mut r, c, at, c.changes[i], move sheet)? }
+    // What a row took counts now, and from here on it's kept.
+    let all: Vec<u64> = [k for k in 0..sheet.columns.len()]
+    for j in 0..sheet.rows {
+        settle_toll(mut r.desk, toll_at(sheet, j))?
+        hold(mut r.desk.work, SORT_ROOM + row_room(sheet.columns, all, j))?
+    }
+    settle_toll(mut r.desk, sheet.tail)?
+    sheet.tolls = []
+    sheet.tail = Toll {}
+    r.stations[at].change.waiting.push(move sheet)
+}
+
+/// The next rows of a change, once no other row will come.
+priv fn next_changed(mut g: Graph, mut r: Runner, c: Course, at: u64, i: u64) -> Option<Sheet> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    if !r.stations[at].change.is_closed {
+        r.stations[at].change.is_closed = true
+        for sheet in move std.mem.take(mut r.stations[at].change.waiting) { change_all(mut g, mut r, c, at, c.changes[i], move sheet)? }
+    }
+    let given = r.stations[at].change.given
+    if given == r.stations[at].change.ready.len() {
+        free(mut r.desk.work, std.mem.take(mut r.stations[at].change.room))
+        return .None
+    }
+    r.stations[at].change.given += 1
+    .Some(std.mem.replace(mut r.stations[at].change.ready[given], Sheet {}))
+}
+
+/// Nobody needs what comes out of a change, but it still has to happen.
+priv fn mute_change(mut r: Runner, at: u64) {
+    r.stations[at].change.is_muted = true
+    r.stations[at].change.ready = []
+    r.stations[at].change.given = 0
+    free(mut r.desk.work, std.mem.take(mut r.stations[at].change.room))
+}
+
+/// The last change before this step that isn't done yet. When nobody needs the rows between them, nobody else asks for it.
+priv fn change_before(r: Runner, c: Course, at: u64) -> Option<u64> {
+    let i = at
+    while c.steps[i].before.n > 0 {
+        i = c.kids[c.steps[i].before.from]
+        if c.steps[i].what is .Change(_) && !r.stations[i].is_over { return .Some(i) }
+    }
+    .None
+}
+
+/// What the formulas of a change gave for some rows, and the nodes that these are about to change.
+priv struct ReadyChange { priv got: Vec<Worked> = [], priv ahead: NodesAhead = NodesAhead {} }
+
+/// Makes a change for all rows of a sheet, one after the other.
+priv fn change_all(mut g: Graph, mut r: Runner, c: Course, at: u64, change: RowChange, move sheet: Sheet) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    if change.what is .Merge(m) { return merge_all(mut g, mut r, c, at, change, m, move sheet)? }
+    let new: Vec<Series> = if change.what is .Make(parts) { [Series {} for _ in parts] } else { [] }
+    let old = sheet.columns.len()
+    let all: Vec<u64> = [k for k in 0..old]
+    // The columns that go on.
+    let order = column_order(c, c.steps[at], old + new.len())
+    let kept: Vec<u64> = [k for k in order if k < old]
+    let is_kept = !change.is_last && !r.stations[at].change.is_muted
+    let more = SORT_ROOM + ITEM_ROOM * (order.len() - kept.len())
+    let formulas = formulas_of(change.what)
+    let room: u64 = 0
+    let scan = ListScan {}
+    let from: u64 = 0
+    while from < sheet.rows {
+        Patience.check()?
+        let n = std.num.min(r.stations[at].size, sheet.rows - from)
+        let in_order = false
+        if change.what is .Set(s) {
+            n = rows_apart(s, c, sheet.columns, from, n)
+            in_order = goes_in_order(s, sheet.columns, from)
+        }
+        let onces = r.onces.all.len()
+        ready_desk(mut r.desk, sheet, from, n, r.waiting)
+        let f = Frame { columns: sheet.columns, from, rows: n }
+        let ready = try { ready_change(mut g, mut r.desk, mut r.onces, c, change.what, if in_order { formulas.view_of()[..0] } else { formulas.view_of() }, f)? } catch { e => {
+            if n == 1 {
+                note_failed(mut r, toll_at(sheet, from), toll_of(r.desk.tolls, 0))
+                fail e
+            }
+            // The rows before the one that fails go first.
+            forget_onces(mut r.onces, onces)
+            r.stations[at].size = n / 2
+            continue
+        } }
+        let tolls = std.mem.take(mut r.desk.tolls)
+        for j in 0..n {
+            settle_toll(mut r.desk, after_toll(toll_at(sheet, from + j), toll_of(tolls, j)))?
+            match change.what {
+                .Make(parts) => make_row(mut g, mut r.desk, c, r.onces, parts, ready.got, f, j, .Create, mut new)?
+                .Set(s) => if in_order { set_in_order(mut g, mut r.desk, mut r.onces, mut scan, c, s, sheet, f)? } else {
+                    for k in 0..s.items.len() { set_item(mut g, mut r.desk, mut scan, c, s.items[k], value_got(ready.got[formula_place(s, k)], c, r.onces, f, j), if s.items[k].what is .Labels { .. } { .Null } else { value_got(ready.got[formula_place(s, k) + 1], c, r.onces, f, j) }, ready.ahead)? }
+                }
+                .Merge(_) => {}
+                .Delete { items, detach } => for k in 0..items.len() { delete_thing(mut g, mut r.desk, mut scan, c, items[k].at, detach, value_got(ready.got[k], c, r.onces, f, j), ready.ahead)? }
+            }
+            if change.waits { free(mut r.desk.work, SORT_ROOM + row_room(sheet.columns, all, from + j)) }
+            if is_kept {
+                let bytes = more + row_room(sheet.columns, kept, from + j)
+                hold(mut r.desk.work, bytes)?
+                room += bytes
+            }
+        }
+        from += n
+        if r.desk.made < r.desk.most / 4 { r.stations[at].size = std.num.min(r.stations[at].size.saturating_mul(2), std.num.max(r.desk.work.sizes.batch, 1)) }
+    }
+    settle_toll(mut r.desk, sheet.tail)?
+    if !is_kept || sheet.rows == 0 { return }
+    let columns: Vec<Series> = [if k < old { std.mem.replace(mut sheet.columns[k], Series {}) } else { std.mem.replace(mut new[k - old], Series {}) } for k in order]
+    r.stations[at].change.ready.push(Sheet { rows: sheet.rows, columns: move columns })
+    r.stations[at].change.room += room
+}
+
+/// Where the values of item `k` begin among those of [[formulas_of]].
+priv fn formula_place(s: Setter, k: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..k { out += if s.items[i].what is .Labels { .. } { 1 } else { 2 } }
+    out
+}
+
+/// Works out these formulas for a batch, and reads the nodes that it's about to change. Nothing changes in here, so it can be tried again with fewer
+/// rows.
+priv fn ready_change(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, what: ChangeWhat, formulas: [u64], f: Frame) -> ReadyChange needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let out = ReadyChange {}
+    for e in formulas { out.got.push(work_out(mut g, mut d, mut o, c, e, f, Picked { n: f.rows })?) }
+    if formulas.len == 0 { return out }
+    let nodes: Vec<NodeRef> = []
+    match what {
+        .Set(s) => for k in 0..s.items.len() {
+            let l = lane_of(out.got[formula_place(s, k)], c, o, f)
+            for j in 0..f.rows { if peek(l, j) is .Node(node) { nodes.push(node) } }
+        }
+        .Delete { .. } => for got in out.got {
+            let l = lane_of(got, c, o, f)
+            for j in 0..f.rows { note_doomed(peek(l, j), mut nodes) }
+        }
+        .Make(_) | .Merge(_) => {}
+    }
+    if !nodes.is_empty() { out.ahead = read_nodes_ahead(mut g, mut d, nodes)? }
+    out
+}
+
+/// Makes the changes of a `SET` for the only row of a frame, one after the other.
+priv fn set_in_order(mut g: Graph, mut d: Desk, mut o: Onces, mut scan: ListScan, c: Course, s: Setter, sheet: Sheet, f: Frame) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    for item in s.items {
+        ready_desk(mut d, sheet, f.from, 1, 0)
+        let all: Vec<u64> = []
+        add_item_formulas(item, mut all)
+        let ready = ready_change(mut g, mut d, mut o, c, .Delete { items: [], detach: false }, all, f)?
+        settle_toll(mut d, toll_of(d.tolls, 0))?
+        set_item(mut g, mut d, mut scan, c, item, value_got(ready.got[0], c, o, f, 0), if ready.got.len() == 1 { .Null } else { value_got(ready.got[1], c, o, f, 0) }, ready.ahead)?
+    }
+}

@@ -1,0 +1,54 @@
+/// Nodes and links as the rows of a changing text see them: with everything that the text changed so far.
+namespace capillary
+
+/// Like [[read_nodes]], but with what the text changed. A node that it deleted only has its id.
+priv fn read_nodes_now(mut g: Graph, ledger: [Ledger], nodes: [NodeRef], w: Parts, most: u64, sweep: bool, mut into: Records) -> u64 needs { std.sys.Fs } fails { Error } {
+    if ledger.len == 0 || ledger[0].nodes.is_empty() { return read_nodes(mut g, nodes, w, most, sweep, mut into)? }
+    let l: view Ledger = ledger[0]
+    let done: u64 = 0
+    while done < nodes.len {
+        if done > 0 && into.bytes.len() >= most { break }
+        if node_place(l, nodes[done]) is .Some(i) {
+            push_parts(mut into.bytes, record_in(l, l.nodes[i].now), if l.nodes[i].is_gone { only_id() } else { w })?
+            into.ends.push(into.bytes.len())
+            done += 1
+            continue
+        }
+        let to = done + 1
+        while to < nodes.len && node_place(l, nodes[to]) is .None { to += 1 }
+        let n = read_nodes(mut g, nodes[done..to], w, most, sweep, mut into)?
+        done += n
+        if done < to { break }
+    }
+    done
+}
+
+/// Reads the properties of a link. Of a deleted one, it's nothing.
+priv fn read_link_now(mut g: Graph, ledger: [Ledger], mut scan: ListScan, link: LinkRef, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if ledger.len > 0 {
+        if is_link_gone(ledger[0], link) { return out.clear() }
+        if link_place(ledger[0], link) is .Some(i) {
+            out.clear()
+            return out.push_bytes(record_in(ledger[0], ledger[0].links[i].now))
+        }
+    }
+    if !read_link(mut g, mut scan, link, mut out)? { fail damaged("link") }
+}
+
+/// Whether the text has deleted this node.
+@inline
+priv fn is_lost_node(d: Desk, node: NodeRef) -> bool { !d.ledger.is_empty() && is_node_gone(d.ledger[0], node) }
+
+/// Fails when the text has deleted one of the nodes or links in a lane. Its id, its kind and its ends are still known, but nothing else.
+@inline
+priv fn need_there(d: Desk, text: str, at: u64, l: Lane, n: u64) fails { TextError } { if !d.ledger.is_empty() && d.ledger[0].has_gone { refuse_gone(d.ledger[0], text, at, l, n)? } }
+
+priv fn refuse_gone(ledger: Ledger, text: str, at: u64, l: Lane, n: u64) fails { TextError } {
+    for j in 0..n {
+        match peek(l, j) {
+            .Node(node) if is_node_gone(ledger, node) => fail wrong_at(text, at, "this node is deleted before this")
+            .Link(link) if is_link_gone(ledger, link) => fail wrong_at(text, at, "this link is deleted before this")
+            _ => {}
+        }
+    }
+}

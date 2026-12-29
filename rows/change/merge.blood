@@ -1,0 +1,309 @@
+/// `MERGE`: finds what is there, and makes what isn't.
+///
+/// Many rows look together for a node with an id, and for a link between two nodes that they know. A table with what the text made says what the
+/// graph doesn't have yet. Any other pattern is looked for in the graph itself, and as soon as a row makes something, the next one looks again.
+namespace capillary
+
+/// What a batch has found before any of its rows makes something.
+priv struct MergeReady {
+    /// The values for whatever may have to be made.
+    priv got: Vec<Worked> = []
+    /// For [[MergeFind.ById]]: the node of each row with this id, or 0, and whether the rest of the pattern is right for it.
+    priv nodes: Vec<u32> = []
+    priv fits: Vec<bool> = []
+    /// For [[MergeFind.Between]]: the links of each row that are right.
+    priv spans: Vec<Span> = []
+    priv links: Vec<LinkRef> = []
+    /// For [[MergeFind.Pattern]].
+    priv lists: Option<Worked> = .None
+    /// How many links the ledger had then.
+    priv known: u64 = 0
+}
+
+/// Does all rows of a sheet, one after the other.
+priv fn merge_all(mut g: Graph, mut r: Runner, c: Course, at: u64, change: RowChange, m: Merger, move sheet: Sheet) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let old = sheet.columns.len()
+    let all: Vec<u64> = [k for k in 0..old]
+    let order = column_order(c, c.steps[at], old + m.parts.len())
+    let kept: Vec<u64> = [k for k in order if k < old]
+    let is_kept = !change.is_last && !r.stations[at].change.is_muted
+    let more = SORT_ROOM + ITEM_ROOM * (order.len() - kept.len())
+    let formulas = formulas_of(change.what)
+    // Behind the columns of a row comes what it's about now, so that formulas can ask for that.
+    for part in m.parts { sheet.columns.push(if part is .Node(_) { Series { kind: .Node, len: sheet.rows, numbers: Vec.filled(sheet.rows, 0) } } else { Series { kind: .Link, len: sheet.rows, links: Vec.filled(sheet.rows, NO_LINK) } }) }
+    let new: Vec<Series> = [Series {} for _ in m.parts]
+    // Which row each of the new ones is from.
+    let taken: Vec<u32> = []
+    let room: u64 = 0
+    let scan = ListScan {}
+    let from: u64 = 0
+    while from < sheet.rows {
+        Patience.check()?
+        let n = if m.in_order { 1 } else { std.num.min(r.stations[at].size, sheet.rows - from) }
+        let onces = r.onces.all.len()
+        if m.find is .Pattern(_) && has_unwritten(r.desk) { write_and_forget(mut g, mut r, c)? }
+        ready_desk(mut r.desk, sheet, from, n, r.waiting)
+        let ready = try { ready_merge(mut g, mut r.desk, mut r.onces, mut scan, c, m, formulas, mut sheet.columns, old, from, n)? } catch { e => {
+            if n == 1 {
+                note_failed(mut r, toll_at(sheet, from), toll_of(r.desk.tolls, 0))
+                fail e
+            }
+            forget_onces(mut r.onces, onces)
+            r.stations[at].size = n / 2
+            continue
+        } }
+        if ready.lists is .Some(lists) && n > 1 {
+            // Once a row makes something, those after it have to look again. So the rows up to there go first.
+            let found = rows_with_items(lists, c, r.onces, Frame { columns: sheet.columns, from, rows: n })
+            if found < n {
+                forget_onces(mut r.onces, onces)
+                r.stations[at].size = std.num.max(found, 1)
+                continue
+            }
+        }
+        let tolls = std.mem.take(mut r.desk.tolls)
+        let has_made = false
+        for j in 0..n {
+            settle_toll(mut r.desk, after_toll(toll_at(sheet, from + j), toll_of(tolls, j)))?
+            if first_null(m, ready.got, c, r.onces, Frame { columns: sheet.columns, from, rows: n }, j) is .Some(e) { fail wrong_at(c.text, c.formulas[formulas[e]].at, "MERGE can't look for null") }
+            let before = taken.len()
+            let found = found_for(mut g, mut r.desk, mut r.onces, c, m, mut ready, mut sheet, old, from, n, j, toll_of(tolls, j))?
+            for i in 0..found {
+                if found > 1 || !(m.find is .ById) { show_found(ready, m, c, r.onces, r.desk, mut sheet, old, from, n, j, i) }
+                for k in 0..m.parts.len() { push_at(mut new[k], sheet.columns[old + k], from + j)? }
+                taken.push((from + j).to_u32())
+                change_found(mut g, mut r, mut scan, c, m, m.found, sheet, from + j)?
+            }
+            if found == 0 {
+                has_made = true
+                make_row(mut g, mut r.desk, c, r.onces, m.parts, ready.got, Frame { columns: sheet.columns.view_of()[..old], from, rows: n }, j, if m.find is .ById { .MergeById } else { .Merge }, mut new)?
+                taken.push((from + j).to_u32())
+                for k in 0..m.parts.len() { put_thing(mut sheet.columns[old + k], from + j, peek(Lane { of: new[k] }, new[k].len - 1)) }
+                change_found(mut g, mut r, mut scan, c, m, m.made, sheet, from + j)?
+            }
+            if change.waits { free(mut r.desk.work, SORT_ROOM + row_room(sheet.columns, all, from + j)) }
+            if is_kept {
+                let bytes = (more + row_room(sheet.columns, kept, from + j)).saturating_mul(taken.len() - before)
+                hold(mut r.desk.work, bytes)?
+                room += bytes
+            }
+        }
+        from += n
+        if m.find is .Pattern(_) && has_made { r.stations[at].size = 1 } else if r.desk.made < r.desk.most / 4 { r.stations[at].size = std.num.min(r.stations[at].size.saturating_mul(2), std.num.max(r.desk.work.sizes.batch, 1)) }
+    }
+    settle_toll(mut r.desk, sheet.tail)?
+    if !is_kept || sheet.rows == 0 { return }
+    // Mostly there's one for each row, and then nothing has to be copied.
+    let is_same = taken.len() == sheet.rows
+    for i in 0..taken.len() { is_same = is_same && taken[i].to_u64() == i }
+    let columns: Vec<Series> = [if k >= old { std.mem.replace(mut new[k - old], Series {}) } else if is_same { std.mem.replace(mut sheet.columns[k], Series {}) } else { gathered(sheet.columns[k], 0, taken) } for k in order]
+    r.stations[at].change.ready.push(Sheet { rows: taken.len(), columns: move columns })
+    r.stations[at].change.room += room
+}
+
+/// Puts a node or a link into a row of a column.
+priv fn put_thing(mut s: Series, row: u64, thing: Peek) {
+    match thing {
+        .Node(node) => s.numbers.items.set(row, node.number.to_u64())
+        .Link(link) => s.links.items.set(row, link)
+        _ => {}
+    }
+}
+
+/// The first value of the pattern that is null for this row. That can't be found, and it can't be made either.
+priv fn first_null(m: Merger, got: [Worked], c: Course, o: Onces, f: Frame, j: u64) -> Option<u64> {
+    for e in 0..got.len { if value_got(got[e], c, o, f, j) is .Null { return .Some(e) } }
+    .None
+}
+
+/// Works out the values of a batch and looks for what is there. Nothing changes in here, so it can be tried again with fewer rows.
+priv fn ready_merge(mut g: Graph, mut d: Desk, mut o: Onces, mut scan: ListScan, c: Course, m: Merger, formulas: [u64], mut columns: Vec<Series>, old: u64, from: u64, n: u64) -> MergeReady needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let out = MergeReady { known: d.ledger[0].links.len() }
+    for e in formulas { out.got.push(work_out(mut g, mut d, mut o, c, e, Frame { columns, from, rows: n }, Picked { n })?) }
+    match m.find {
+        .Pattern(e) => out.lists = .Some(work_out(mut g, mut d, mut o, c, e, Frame { columns, from, rows: n }, Picked { n })?)
+        .ById => {
+            let picks: Vec<u32> = []
+            for j in 0..n {
+                let f = Frame { columns, from, rows: n }
+                take_found(mut d, f, j, 1, 0)?
+                let node: Option<NodeRef> = if value_got(out.got[0], c, o, f, j) is .Text(id) { node_named(mut g, d.ledger[0], id, n > MANY_IDS)? } else { .None }
+                out.fits.push(false)
+                out.nodes.push(if node is .Some(there) { there.number } else { 0 })
+                if node is .Some(there) {
+                    put_thing(mut columns[old], from + j, .Node(there))
+                    picks.push(j.to_u32())
+                }
+            }
+            busy(mut d.work, 64 * n)?
+            for j in picks_that_fit(mut g, mut d, mut o, c, m, Frame { columns, from, rows: n }, move picks)? { out.fits.items.set(j.to_u64(), true) }
+        }
+        .Between { both } => {
+            let .Link(part) = m.parts[0] else { return out }
+            let kind = d.ledger[0].kinds[part.kind]
+            let hop = RowHop { from: part.from, to: part.to, link: old, kinds: if kind.number < g.next_kind { [.Some(kind)] } else { [] }, way: if both { .Both } else { .Out }, closes: true, at: part.at }
+            let stored = close_rows(mut g, mut d, c, hop, Frame { columns, from, rows: n })?
+            for j in 0..n {
+                let first = out.links.len()
+                for k in stored.spans[j].from..stored.spans[j].to { if !is_link_gone(d.ledger[0], stored.links[k]) { out.links.push(stored.links[k]) } }
+                let known = out.links.len()
+                add_made_between(d.ledger[0], columns, part, kind, both, from + j, 0, mut out.links)
+                if out.links.len() > known { take_found(mut d, Frame { columns, from, rows: n }, j, out.links.len() - known, (out.links.len() - first) * LINK_ROOM)? }
+                out.spans.push(Span { from: first, to: out.links.len() })
+            }
+            if !m.tests.is_empty() { leave_out_unfit(mut g, mut d, mut o, c, m, mut columns, old, from, n, mut out)? }
+        }
+    }
+    out
+}
+
+/// Adds the links between the two nodes of a row that aren't in the graph yet, in the order in which the text made them. Only those count that
+/// are at place `first` in the ledger or after it.
+priv fn add_made_between(l: Ledger, columns: [Series], part: NewLinkPart, kind: KindRef, both: bool, row: u64, first: u64, mut out: Vec<LinkRef>) {
+    if l.pairs.len() == 0 { return }
+    let .Node(one) = peek(Lane { of: columns[part.from] }, row) else { return }
+    let .Node(two) = peek(Lane { of: columns[part.to] }, row) else { return }
+    for (from, to) in [(one, two), (two, one)] {
+        let at = out.len()
+        let made = (l.pairs.lookup(LinkRef { from, kind, to, number: 0 }) ?? PairEntry {}).made
+        while made != NO_ENTRY && made.to_u64() >= first {
+            let e = l.links[made.to_u64()]
+            if !(e.is_there && first == 0) && !is_link_gone(l, e.link) { out.push(e.link) }
+            made = e.before
+        }
+        // The newest one came first.
+        for i in 0..(out.len() - at) / 2 { out.items.swap(at + i, out.len() - 1 - i) }
+        if !both || one == two { return }
+    }
+}
+
+/// Which of these rows have something in the new columns that the rest of the pattern is right for.
+priv fn picks_that_fit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, m: Merger, f: Frame, move picks: Vec<u32>) -> Vec<u32> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    for e in m.tests {
+        if picks.is_empty() { break }
+        let got = work_out(mut g, mut d, mut o, c, e, f, Picked { n: picks.len(), pick: .Some(picks) })?
+        let l = lane_of(got, c, o, f)
+        let some: Vec<u32> = []
+        for k in 0..picks.len() { if peek(l, k) is .Bool(true) { some.push(picks[k]) } }
+        picks = move some
+    }
+    picks
+}
+
+/// Leaves out the links that the properties in the pattern aren't right for. A row can have several, and each round looks at one more.
+priv fn leave_out_unfit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, m: Merger, mut columns: Vec<Series>, old: u64, from: u64, n: u64, mut ready: MergeReady) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let fits: Vec<bool> = Vec.filled(ready.links.len(), false)
+    let round: u64 = 0
+    loop {
+        let picks: Vec<u32> = []
+        for j in 0..n {
+            let at = ready.spans[j].from + round
+            if at >= ready.spans[j].to { continue }
+            put_thing(mut columns[old], from + j, .Link(ready.links[at]))
+            picks.push(j.to_u32())
+        }
+        if picks.is_empty() { break }
+        for j in picks_that_fit(mut g, mut d, mut o, c, m, Frame { columns, from, rows: n }, move picks)? { fits.items.set(ready.spans[j.to_u64()].from + round, true) }
+        round += 1
+    }
+    let links: Vec<LinkRef> = []
+    for span in mut ready.spans {
+        let first = links.len()
+        for k in span.from..span.to { if fits[k] { links.push(ready.links[k]) } }
+        span = Span { from: first, to: links.len() }
+    }
+    ready.links = move links
+}
+
+/// How many of the first rows have found something.
+priv fn rows_with_items(lists: Worked, c: Course, o: Onces, f: Frame) -> u64 {
+    let l = lane_of(lists, c, o, f)
+    for j in 0..f.rows { if !(peek(l, j) is .List(items) && items.len > 0) { return j } }
+    f.rows
+}
+
+/// How many things or groups of things a row has found. When it's a node with an id, that's in the new column.
+priv fn found_for(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, m: Merger, mut ready: MergeReady, mut sheet: Sheet, old: u64, from: u64, n: u64, j: u64, toll: Toll) -> u64 needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    match m.find {
+        .Pattern(_) => {
+            let .Some(lists) = ready.lists else { return 0 }
+            let f = Frame { columns: sheet.columns, from, rows: n }
+            let l = lane_of(lists, c, o, f)
+            if peek(l, j) is .List(items) { items.len } else { 0 }
+        }
+        .ById => {
+            let node = ready.nodes[j]
+            let fits = ready.fits[j]
+            let .Node(part) = m.parts[0] else { return 0 }
+            let id = id_from(c.text, c.formulas[part.id].at, value_got(ready.got[0], c, o, Frame { columns: sheet.columns, from, rows: n }, j))?.to_vec()
+            if node == 0 {
+                // A row before this one may have made it.
+                let .Some(i) = d.ledger[0].ids.get_cloned_str(text_of(id)?) else { return 0 }
+                let e = d.ledger[0].nodes[i.to_u64()]
+                if e.is_gone { return 0 }
+                node = e.number
+                put_thing(mut sheet.columns[old], from + j, .Node(NodeRef { number: node }))
+                fits = is_fitting(mut g, mut d, mut o, c, m, sheet, from + j, toll)?
+            }
+            if !fits { fail wrong_at(c.text, part.at, not_all_of(quoted(text_of(id)?))) }
+            1
+        }
+        .Between { both } => {
+            let .Link(part) = m.parts[0] else { return 0 }
+            if d.ledger[0].links.len() > ready.known {
+                let more: Vec<LinkRef> = []
+                add_made_between(d.ledger[0], sheet.columns, part, d.ledger[0].kinds[part.kind], both, from + j, ready.known, mut more)
+                if !more.is_empty() {
+                    count_work(mut d.work, more.len())?
+                    let all: Vec<LinkRef> = [ready.links[k] for k in ready.spans[j].from..ready.spans[j].to]
+                    for link in more {
+                        put_thing(mut sheet.columns[old], from + j, .Link(link))
+                        if is_fitting(mut g, mut d, mut o, c, m, sheet, from + j, toll)? { all.push(link) }
+                    }
+                    ready.spans.items.set(j, Span { from: ready.links.len(), to: ready.links.len() + all.len() })
+                    ready.links.append_move(move all)
+                }
+            }
+            ready.spans[j].to - ready.spans[j].from
+        }
+    }
+}
+
+/// The same as [[picks_that_fit]] for a single row, which is worked out now. The row itself has been counted before, with this toll.
+priv fn is_fitting(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, m: Merger, sheet: Sheet, row: u64, toll: Toll) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    if m.tests.is_empty() { return true }
+    ready_desk(mut d, sheet, row, 1, 0)
+    d.tolls = [Toll { visits: 0, kept: 0, ..toll }]
+    let fits = !picks_that_fit(mut g, mut d, mut o, c, m, Frame { columns: sheet.columns, from: row, rows: 1 }, [0])?.is_empty()
+    settle_toll(mut d, toll_of(d.tolls, 0))?
+    fits
+}
+
+/// Puts what row `j` found into its new columns: number `i` of all that fits.
+priv fn show_found(ready: MergeReady, m: Merger, c: Course, o: Onces, d: Desk, mut sheet: Sheet, old: u64, from: u64, n: u64, j: u64, i: u64) {
+    if m.find is .Between { .. } { return put_thing(mut sheet.columns[old], from + j, .Link(ready.links[ready.spans[j].from + i])) }
+    let .Some(lists) = ready.lists else { return }
+    let things: Vec<RowCell> = []
+    {
+        let f = Frame { columns: sheet.columns, from, rows: n }
+        let l = lane_of(lists, c, o, f)
+        if peek(l, j) is .List(items) { if m.parts.len() == 1 { things.push(items[i].clone()) } else if items[i] is .List(some) { things = some.clone() } }
+    }
+    for k in 0..m.parts.len() { put_thing(mut sheet.columns[old + k], from + j, peek_cell(things[m.shown[k]])) }
+}
+
+/// Makes the changes after `ON CREATE SET` or `ON MATCH SET` for a row.
+priv fn change_found(mut g: Graph, mut r: Runner, mut scan: ListScan, c: Course, m: Merger, s: Setter, sheet: Sheet, row: u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    if s.items.is_empty() { return }
+    if m.asks && has_unwritten(r.desk) { write_and_forget(mut g, mut r, c)? }
+    set_in_order(mut g, mut r.desk, mut r.onces, mut scan, c, s, sheet, Frame { columns: sheet.columns, from: row, rows: 1 })?
+}
+
+/// Writes everything so far. What the questions of a `MERGE` remember about the graph isn't right anymore then.
+priv fn write_and_forget(mut g: Graph, mut r: Runner, c: Course) needs { std.sys.Fs, Patience } fails { Error } {
+    write_so_far(mut g, mut r.desk, c)?
+    for i in 0..r.onces.inner.len() {
+        free(mut r.desk.work, room_of_onces(r.onces.inner[i], 0))
+        forget_onces(mut r.onces.inner[i], 0)
+    }
+}

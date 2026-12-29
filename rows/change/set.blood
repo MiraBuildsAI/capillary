@@ -1,0 +1,198 @@
+/// `SET` and `REMOVE`: changes the properties of nodes and links, and the labels of nodes.
+namespace capillary
+
+/// Nodes that a batch is about to change, as they are in the graph.
+priv struct NodesAhead { priv nodes: Vec<NodeRef> = [], priv records: Records = Records {} }
+
+/// Reads those of these nodes that the text hasn't changed yet. For a batch of several rows, that may be too much.
+priv fn read_nodes_ahead(mut g: Graph, mut d: Desk, nodes: [NodeRef]) -> NodesAhead needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let new: Vec<NodeRef> = []
+    for node in nodes { if node_place(d.ledger[0], node) is .None { new.push(node) } }
+    let out = NodesAhead { nodes: each_once(new).0 }
+    let done: u64 = 0
+    let most = if d.is_single { d.work.bytes_left.saturating_add(1) } else { read_ahead(d.work) }
+    while done < out.nodes.len() {
+        done += read_nodes(mut g, out.nodes.view_of()[done..], whole_node(), most, is_most(g, out.nodes.len()), mut out.records)?
+        if done < out.nodes.len() && out.records.bytes.len() >= most { if d.is_single { fail Error.TooManyBytes { max: d.work.max_bytes } } else { fail TooWide {} } }
+    }
+    busy(mut d.work, out.records.bytes.len())?
+    out
+}
+
+/// Where this node is in the ledger. If it isn't there yet, it's among those that were read.
+priv fn know_node(mut d: Desk, ahead: NodesAhead, node: NodeRef) -> u64 fails { Error } {
+    if node_place(d.ledger[0], node) is .Some(i) { return i }
+    let at = ahead.nodes.view_of().partition_point({ other => other.number < node.number })
+    hold(mut d.work, ENTRY_COST)?
+    let was = add_bytes(mut d.ledger[0], mut d.work, record(ahead.records, at))?
+    add_node_entry(mut d.ledger[0], NodeEntry { number: node.number, was, now: was, is_there: true })
+}
+
+/// Whether the changes for this row go one after the other, because one of them can read what another one changed.
+priv fn goes_in_order(s: Setter, columns: [Series], row: u64) -> bool { s.in_order || s.deep.any({ at => may_hold_things(columns[at], row) }) }
+
+/// How many of the next `most` rows can be worked out together: those that read nothing which one before them changes.
+priv fn rows_apart(s: Setter, c: Course, columns: [Series], from: u64, most: u64) -> u64 {
+    if goes_in_order(s, columns, from) { return 1 }
+    let n = most
+    if !s.deep.is_empty() { for j in 1..n { if goes_in_order(s, columns, from + j) {
+        n = j
+        break
+    } } }
+    if s.reads.is_empty() || n < 2 { return n }
+    let targets: Vec<u64> = []
+    for item in s.items { if c.formulas[item.of].what is .Slot { at, .. } && !targets.contains(at) { targets.push(at) } }
+    if targets.len() == 1 && s.reads.len() == 1 && targets[0] == s.reads[0] && is_rising(columns[targets[0]], from, n) { return n }
+    let changed: Set<LinkRef> = Set.new()
+    for j in 0..n {
+        for at in s.reads { if ref_in(columns[at], from + j) is .Some(link) && changed.contains(link) { return j } }
+        for at in targets { if ref_in(columns[at], from + j) is .Some(link) { let _ = changed.insert(link) } }
+    }
+    n
+}
+
+/// Whether a row has a node or a link in this column, or a list or a map with some inside.
+priv fn may_hold_things(s: Series, row: u64) -> bool { s.kind is .Node | .Link || s.kind is .Cells && is_or_has_thing(s.cells[cell_place(s, row)]) }
+
+/// Whether each row has a node with a higher number than the row before it.
+priv fn is_rising(s: Series, from: u64, n: u64) -> bool {
+    if !(s.kind is .Node) || !s.nulls.is_empty() { return false }
+    let numbers = s.numbers.view_of()[from..from + n]
+    let out = true
+    for i in 1..n { out = out && numbers[i - 1] < numbers[i] }
+    out
+}
+
+/// The node or the link of a row, as something to compare. For a node, there's no kind.
+priv fn ref_in(s: Series, i: u64) -> Option<LinkRef> {
+    match peek(Lane { of: s }, i) {
+        .Node(node) => .Some(LinkRef { from: node, kind: KindRef { number: 0 }, to: node, number: 0 })
+        .Link(link) => .Some(link)
+        _ => .None
+    }
+}
+
+/// Makes one of the changes for a row. A null in the place of the node or the link means that there's nothing to do.
+priv fn set_item(mut g: Graph, mut d: Desk, mut scan: ListScan, c: Course, item: SetItem, target: Peek, value: Peek, ahead: NodesAhead) needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    match target {
+        .Null => {}
+        .Node(node) => {
+            let i = know_node(mut d, ahead, node)?
+            if d.ledger[0].nodes[i].is_gone { fail wrong_at(c.text, item.at, gone_text(item.called)) }
+            let one = std.mem.take(mut d.ledger[0].one)
+            one.clear()
+            let parts = set_node_record(mut one, record_in(d.ledger[0], d.ledger[0].nodes[i].now), c, item, value)?
+            count_work(mut d.work, visits_to_write(parts, one.len()))?
+            busy(mut d.work, one.len())?
+            if !std.bytes.eq(one, record_in(d.ledger[0], d.ledger[0].nodes[i].now)) {
+                check_node_record(one.view_of(), c.text, item.at)?
+                change_node(mut d.ledger[0], mut d.work, i, one.view_of())?
+            }
+            d.ledger[0].one = move one
+        }
+        .Link(link) => {
+            if is_link_gone(d.ledger[0], link) { fail wrong_at(c.text, item.at, gone_text(item.called)) }
+            let i = know_link(mut g, mut d, mut scan, link)?
+            let one = std.mem.take(mut d.ledger[0].one)
+            one.clear()
+            let parts = set_props(mut one, record_in(d.ledger[0], d.ledger[0].links[i].now), c, item, value, .None)?
+            count_work(mut d.work, visits_to_write(parts, one.len()))?
+            busy(mut d.work, one.len())?
+            if !std.bytes.eq(one, record_in(d.ledger[0], d.ledger[0].links[i].now)) {
+                check_link_record(one.view_of(), c.text, item.at)?
+                change_link(mut d.ledger[0], mut d.work, i, one.view_of())?
+            }
+            d.ledger[0].one = move one
+        }
+        other => fail wrong_at(c.text, item.at, "only a node or a link can be changed, and this is ${peek_text(other)}")
+    }
+}
+
+priv fn gone_text(name: str) -> str { "${if name.is_empty() { "this" } else { quoted(name) }} is deleted before this" }
+
+/// Adds the new record of a node, and returns how many labels and properties were about to change.
+priv fn set_node_record(mut out: std.bytes.Bytes, old: [u8], c: Course, item: SetItem, value: Peek) -> u64 fails { Error, TextError } {
+    let id = node_id(old)?
+    push_sized(mut out, id)
+    let labels = node_labels(old)?
+    let .Labels { labels: names, add } = item.what else {
+        push_sized(mut out, labels)
+        return set_props(mut out, node_props(old)?, c, item, value, .Some(id))?
+    }
+    let new = std.bytes.Bytes.with_capacity(labels.len + 32)
+    let at: u64 = 0
+    while at < labels.len {
+        let label = read_sized(labels, mut at)?
+        if add || !names.any({ name => std.bytes.eq(name, label) }) { push_sized(mut new, label) }
+    }
+    if add { for name in names { if !has_sized(new.view_of(), name)? { push_sized(mut new, name) } } }
+    push_sized(mut out, new.view_of())
+    out.push_bytes(node_props(old)?)
+    names.len()
+}
+
+/// Whether a list of names that each have their length has this one.
+priv fn has_sized(names: [u8], name: [u8]) -> bool fails { Error } {
+    let at: u64 = 0
+    while at < names.len { if std.bytes.eq(read_sized(names, mut at)?, name) { return true } }
+    false
+}
+
+/// Adds the new properties. A node has an `id`, which can't change.
+priv fn set_props(mut out: std.bytes.Bytes, old: [u8], c: Course, item: SetItem, value: Peek, id: Option<[u8]>) -> u64 fails { Error, TextError } {
+    match item.what {
+        .Prop { name, value: formula } => {
+            let at = c.formulas[formula].at
+            let is_there = false
+            let i: u64 = 0
+            while i < old.len {
+                let from = i
+                let other = read_sized(old, mut i)?
+                step_over(old, mut i)?
+                if std.bytes.eq(other, name) {
+                    is_there = true
+                    push_prop_from(mut out, name, value, c.text, at)?
+                } else { out.push_bytes(old[from..i]) }
+            }
+            if !is_there { push_prop_from(mut out, name, value, c.text, at)? }
+            1
+        }
+        .Props { value: formula, keep } => {
+            let at = c.formulas[formula].at
+            let .Map(entries) = value else { fail wrong_at(c.text, at, "expected properties, like {age: 41}, and this is ${peek_text(value)}") }
+            if id is .Some(own) && find_entry(entries, "id") is .Some(k) && !(peek_cell(entries[k].value) is .Text(text) && std.bytes.eq(text, own)) { fail wrong_at(c.text, at, fixed_id()) }
+            let i: u64 = 0
+            while i < old.len {
+                let from = i
+                let name = read_sized(old, mut i)?
+                step_over(old, mut i)?
+                // In a text, `id` always means the one that can't change, so nobody sees that this one would go.
+                if id is .Some(own) && !keep && std.bytes.eq(name, "id") { fail wrong_at(c.text, item.at, "${quoted(text_of(own)?)} has a property that is called \"id\", and this would take it away. Write SET ${in_text(item.called)} += {...}, and it stays") }
+                if !keep || find_entry(entries, name) is .Some(_) && !(id is .Some(_) && std.bytes.eq(name, "id")) {
+                    if keep && find_entry(entries, name) is .Some(k) { push_prop_from(mut out, name, peek_cell(entries[k].value), c.text, at)? }
+                } else { out.push_bytes(old[from..i]) }
+            }
+            let n: u64 = 0
+            for entry in entries {
+                if id is .Some(_) && entry.name == "id" { continue }
+                check_prop_name(entry.name, c.text, at)?
+                n += 1
+                if keep && has_prop(old, entry.name)? { continue }
+                push_prop_from(mut out, entry.name, peek_cell(entry.value), c.text, at)?
+            }
+            n
+        }
+        .Labels { .. } => fail wrong_at(c.text, item.at, "a link has no labels, and its kind can't change")
+    }
+}
+
+/// The place of the entry with this name.
+priv fn find_entry(entries: [RowEntry], name: [u8]) -> Option<u64> {
+    let i = entries.partition_point({ entry => std.bytes.cmp(entry.name, name) is .Less })
+    if i < entries.len && std.bytes.eq(entries[i].name, name) { .Some(i) } else { .None }
+}
+
+priv fn has_prop(props: [u8], name: str) -> bool fails { Error } {
+    let read: u64 = 0
+    find_span(props, name, mut read)?.to > 0
+}

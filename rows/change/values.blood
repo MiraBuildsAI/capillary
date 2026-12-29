@@ -1,0 +1,60 @@
+/// Puts values from the rows into records.
+namespace capillary
+
+/// Adds a property, unless its value is null. The name is checked already.
+priv fn push_prop_from(mut out: std.bytes.Bytes, name: [u8], value: Peek, text: str, at: u64) fails { Error, TextError } {
+    if value is .Null { return }
+    push_sized(mut out, name)
+    push_value_from(mut out, value, text, at)?
+}
+
+/// Adds a value in its stored form, as [[push_value]] does.
+priv fn push_value_from(mut out: std.bytes.Bytes, value: Peek, text: str, at: u64) fails { Error, TextError } {
+    match value {
+        .Text(s) => push_text(mut out, s)
+        .List(items) => {
+            out.push_byte(LIST)
+            push_count(mut out, items.len)
+            for item in items {
+                match item {
+                    .Null => fail wrong_at(text, at, "a list can't hold null", .Unsupported)
+                    .List(_) => fail wrong_at(text, at, "a list can't hold another list", .Unsupported)
+                    _ => push_value_from(mut out, peek_cell(item), text, at)?
+                }
+            }
+        }
+        .Bool(yes) => push_value(mut out, .Bool(yes))
+        .Int(n) => push_value(mut out, .Int(n))
+        .Float(x) => {
+            if !x.is_finite() { fail wrong_at(text, at, "a property has to be a finite number") }
+            push_value(mut out, .Float(x))
+        }
+        .Date(day) => push_value(mut out, .Date(day))
+        .DateTime(moment) => push_value(mut out, .DateTime(moment))
+        other => fail wrong_at(text, at, "a property can't be ${peek_text(other)}")
+    }
+}
+
+/// Fails for a name of a property that a graph can't have. Names in a map can be anything.
+@inline
+priv fn check_prop_name(name: str, text: str, at: u64) fails { TextError } { if !can_name(name) { fail wrong_at(text, at, refusal_of(.BadName { name: "" })) } }
+
+/// Fails when a node with this record is more than one can hold. Everything else about it is checked already.
+priv fn check_node_record(record: [u8], text: str, at: u64) fails { Error, TextError } {
+    if record.len < SURELY_FITS { return }
+    let n = Node { id: text_of(node_id(record)?)?, labels: read_labels(record)?, props: read_props(node_props(record)?)? }
+    try { check_node(n)? } catch { e => fail wrong_at(text, at, refusal_of(e)) }
+}
+
+/// The same for the properties of a link.
+priv fn check_link_record(record: [u8], text: str, at: u64) fails { TextError } {
+    if record.len < SURELY_FITS { return }
+    try { let _ = check_props(read_props(record)?)? } catch { e => fail wrong_at(text, at, refusal_of(e)) }
+}
+
+/// No byte of a record counts for more than eight.
+priv const SURELY_FITS: u64 = MAX_RECORD / 8
+
+/// The visits for writing something: one for the node or the link, one for each of its parts, and one more for every 64 bytes.
+@inline
+priv fn visits_to_write(parts: u64, bytes: u64) -> u64 { 1 + parts + bytes / 64 }

@@ -1,0 +1,291 @@
+/// What a text has changed so far.
+///
+/// Changes only go into the graph before something looks for nodes or links there, and at the end. Until then they are here, and whoever asks
+/// for a property, a label or an id of a node or a link looks here first. So a text that changes a million nodes and gives them back writes
+/// all of them once, and a second row that changes the same node sees what the first one did.
+///
+/// It also remembers how everything was before the text, for the list of changes at the end.
+namespace capillary
+
+priv struct Ledger {
+    priv nodes: Vec<NodeEntry> = []
+    /// Where the nodes are in that list: those that the graph had by their numbers, and those that the text made one after the other, because
+    /// their numbers begin at `first`.
+    priv node_at: Map<u32, u32> = Map.new()
+    priv made_at: Vec<u32> = []
+    priv first: u32
+    priv next: u32
+    /// The last node here for each id that the text gave to a node or took away.
+    priv ids: std.SecureMap<str, u32>
+    priv links: Vec<LinkEntry> = []
+    /// The properties of each of those before the text. It's empty for a link that the text made.
+    priv links_were: Vec<Span> = []
+    priv link_at: Map<LinkRef, u32> = Map.new()
+    /// What is known about all links of one kind from one node to another. In the key, the number is 0.
+    priv pairs: Map<LinkRef, PairEntry> = Map.new()
+    /// The records of the nodes, and the properties of the links, all in their stored form.
+    priv records: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many of those bytes somebody still needs.
+    priv live: u64 = 0
+    /// The kinds of the links that the text can make, in the order of `Course.kinds`.
+    priv kinds: Vec<KindRef> = []
+    /// Names of kinds that the graph may not have now.
+    priv kind_names: Map<u32, str> = Map.new()
+    priv next_kind: u32
+    /// Not everything in here is in the graph.
+    priv is_dirty: bool = false
+    /// There are nodes or links here that are deleted.
+    priv has_gone: bool = false
+    /// The nodes that were deleted without their links, and where the text says so.
+    priv doomed: Vec<(u32, u64)> = []
+    /// The text made a node with an id that it took away before.
+    priv has_again: bool = false
+    /// What was written already is in a transaction that this text began.
+    priv is_written: bool = false
+    /// For hashes of ids.
+    priv key: std.crypto.SipKey
+    /// Room for a record while it's made.
+    priv one: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A node that the text made, changed or deleted.
+@derive(Copy)
+priv struct NodeEntry {
+    priv number: u32
+    /// Its record before the text, and now. The first one is empty for a node that the text made. After it's deleted, the second one is how it
+    /// was last.
+    priv was: Span = Span {}
+    priv now: Span
+    priv is_gone: bool = false
+    /// Its links went with it.
+    priv is_detached: bool = false
+    priv is_dirty: bool = false
+    /// The graph has it, as far as that's written.
+    priv is_there: bool
+}
+
+/// The same for a link. Its records are only its properties.
+@derive(Copy)
+priv struct LinkEntry {
+    priv link: LinkRef
+    priv now: Span
+    /// The graph had it before the text.
+    priv is_old: bool
+    priv is_gone: bool = false
+    priv is_dirty: bool = false
+    priv is_there: bool
+    /// The number that others see. It's another one than in `link` when the text deleted a link with this number before.
+    priv number: u64
+    /// The link of the same kind between the same two nodes that the text made before this one, or [[NO_ENTRY]].
+    priv before: u32 = NO_ENTRY
+}
+
+@derive(Copy)
+priv struct PairEntry {
+    /// The last link that the text made between these two.
+    priv made: u32 = NO_ENTRY
+    /// One more than the highest number that any of them ever had, also one that is gone. `is_known` says that the graph was asked.
+    priv next: u64 = 0
+    priv is_known: bool = false
+}
+
+priv const NO_ENTRY: u32 = std.u32.MAX
+
+/// What an entry for a node or a link takes in memory, without its records.
+priv const ENTRY_COST: u64 = 240
+
+/// The course says which kinds of link the text can make. Those that the graph doesn't have get their numbers now, so that every step knows
+/// them.
+priv fn new_ledger(mut g: Graph, kinds: [str]) -> Ledger fails { Error } {
+    let l = Ledger { first: g.next_node, next: g.next_node, ids: std.SecureMap.with_key(g.key), next_kind: g.next_kind, key: g.key }
+    for name in kinds { l.kinds.push(find_kind(g, name) ?? new_kind(mut l, name)?) }
+    l
+}
+
+priv fn new_kind(mut l: Ledger, name: str) -> KindRef fails { Error } {
+    let number = take_number(mut l.next_kind, "kind of link")?
+    l.kind_names.insert(number, name.clone())
+    KindRef { number }
+}
+
+/// Where a node is in the ledger, if the text has changed it.
+@inline
+priv fn node_place(l: Ledger, node: NodeRef) -> Option<u64> {
+    if node.number >= l.first {
+        let i = (node.number - l.first).to_u64()
+        return if i < l.made_at.len() { .Some(l.made_at[i].to_u64()) } else { .None }
+    }
+    if l.node_at.len() == 0 { return .None }
+    if l.node_at.lookup(node.number) is .Some(i) { .Some(i.to_u64()) } else { .None }
+}
+
+@inline
+priv fn link_place(l: Ledger, link: LinkRef) -> Option<u64> {
+    if l.link_at.len() == 0 { return .None }
+    if l.link_at.lookup(link) is .Some(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// Whether the text has deleted this node.
+/// Whether a link is gone, or a node at one of its ends. No pattern can have it then.
+priv fn is_link_lost(l: Ledger, link: LinkRef) -> bool { is_link_gone(l, link) || is_node_gone(l, link.from) || is_node_gone(l, link.to) }
+
+priv fn is_node_gone(l: Ledger, node: NodeRef) -> bool { l.has_gone && (if node_place(l, node) is .Some(i) { l.nodes[i].is_gone } else { false }) }
+
+/// Whether the text has deleted this link, alone or together with a node at one of its ends.
+priv fn is_link_gone(l: Ledger, link: LinkRef) -> bool {
+    if !l.has_gone { return false }
+    if link_place(l, link) is .Some(i) && l.links[i].is_gone { return true }
+    is_node_detached(l, link.from) || is_node_detached(l, link.to)
+}
+
+priv fn is_node_detached(l: Ledger, node: NodeRef) -> bool { if node_place(l, node) is .Some(i) { l.nodes[i].is_detached } else { false } }
+
+@inline
+priv fn record_in(l: Ledger, s: Span) -> [u8] from { l } { l.records.view_range(s.from, s.to) }
+
+priv fn is_same_span(a: Span, b: Span) -> bool { a.from == b.from && a.to == b.to }
+
+/// Adds a record, which costs memory from now on.
+priv fn add_bytes(mut l: Ledger, mut w: Work, bytes: [u8]) -> Span fails { Error } {
+    hold(mut w, bytes.len)?
+    tidy_records(mut l)
+    let from = l.records.len()
+    l.records.push_bytes(bytes)
+    l.live += bytes.len
+    Span { from, to: l.records.len() }
+}
+
+/// Nobody needs this record anymore.
+priv fn drop_bytes(mut l: Ledger, mut w: Work, s: Span) {
+    free(mut w, s.to - s.from)
+    l.live -= s.to - s.from
+}
+
+/// Leaves out old records once they are most of all.
+priv fn tidy_records(mut l: Ledger) {
+    if l.records.len() < 4 * l.live + MIN_RECORDS { return }
+    let old = std.mem.replace(mut l.records, std.bytes.Bytes.with_capacity(2 * l.live))
+    for node in mut l.nodes {
+        let is_same = is_same_span(node.was, node.now)
+        node.was = moved_span(mut l.records, old, node.was)
+        node.now = if is_same { node.was } else { moved_span(mut l.records, old, node.now) }
+    }
+    for i in 0..l.links.len() {
+        let e = l.links[i]
+        let is_same = is_same_span(l.links_were[i], e.now)
+        l.links_were.items.set(i, moved_span(mut l.records, old, l.links_were[i]))
+        e.now = if is_same { l.links_were[i] } else { moved_span(mut l.records, old, e.now) }
+        l.links.items.set(i, e)
+    }
+}
+
+/// Fewer bytes than this are never worth it.
+priv const MIN_RECORDS: u64 = 1_048_576
+
+priv fn moved_span(mut into: std.bytes.Bytes, old: std.bytes.Bytes, s: Span) -> Span {
+    let from = into.len()
+    into.push_bytes(old.view_range(s.from, s.to))
+    Span { from, to: into.len() }
+}
+
+// Nodes.
+
+priv fn add_node_entry(mut l: Ledger, e: NodeEntry) -> u64 {
+    let i = l.nodes.len().to_u32()
+    if e.number >= l.first { l.made_at.push(i) } else { l.node_at.insert(e.number, i) }
+    l.nodes.push(e)
+    i.to_u64()
+}
+
+/// Gives a node another record.
+priv fn change_node(mut l: Ledger, mut w: Work, i: u64, record: [u8]) fails { Error } {
+    let now = add_bytes(mut l, mut w, record)?
+    let e = l.nodes[i]
+    if !is_same_span(e.was, e.now) { drop_bytes(mut l, mut w, e.now) }
+    e.now = now
+    e.is_dirty = true
+    l.nodes.items.set(i, e)
+    l.is_dirty = true
+}
+
+/// The node that has this id now, as far as the text knows, and else the graph.
+priv fn node_named(mut g: Graph, l: Ledger, id: [u8], sweep: bool) -> Option<NodeRef> needs { std.sys.Fs } fails { Error } {
+    if !l.ids.is_empty() && l.ids.get_cloned_str(text_of(id)?) is .Some(i) {
+        let e = l.nodes[i.to_u64()]
+        return if e.is_gone { .None } else { .Some(NodeRef { number: e.number }) }
+    }
+    find_node(mut g, id, sweep)?
+}
+
+// Links.
+
+/// Makes sure that this link is in the ledger, and returns where.
+priv fn know_link(mut g: Graph, mut d: Desk, mut scan: ListScan, link: LinkRef) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    if link_place(d.ledger[0], link) is .Some(i) { return i }
+    let props = std.mem.take(mut d.ledger[0].one)
+    props.clear()
+    if !read_link(mut g, mut scan, link, mut props)? { fail damaged("link") }
+    busy(mut d.work, props.len())?
+    hold(mut d.work, ENTRY_COST)?
+    let was = add_bytes(mut d.ledger[0], mut d.work, props.view_of())?
+    d.ledger[0].one = move props
+    add_link_entry(mut d.ledger[0], LinkEntry { link, now: was, is_old: true, is_there: true, number: link.number }, was)
+}
+
+priv fn add_link_entry(mut l: Ledger, e: LinkEntry, was: Span) -> u64 {
+    let i = l.links.len()
+    l.link_at.insert(e.link, i.to_u32())
+    l.links.push(e)
+    l.links_were.push(was)
+    i
+}
+
+/// Gives a link other properties.
+priv fn change_link(mut l: Ledger, mut w: Work, i: u64, props: [u8]) fails { Error } {
+    let now = add_bytes(mut l, mut w, props)?
+    let e = l.links[i]
+    if !is_same_span(l.links_were[i], e.now) { drop_bytes(mut l, mut w, e.now) }
+    e.now = now
+    e.is_dirty = true
+    l.links.items.set(i, e)
+    l.is_dirty = true
+}
+
+/// The numbers for one more link between two nodes: one that no other link had since the text began, and the one that others see. That's the
+/// first one after all links that are there now.
+priv fn next_link_numbers(mut g: Graph, mut l: Ledger, like: LinkRef) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let pair = l.pairs.lookup(like) ?? PairEntry {}
+    // Nodes and kinds that the text made have no links but its own.
+    let may_be_stored = like.from.number < l.first && like.to.number < l.first && like.kind.number < g.next_kind
+    if !pair.is_known {
+        if may_be_stored && last_number(mut g, like.from, like.kind, like.to, MAX_NUMBER + 1)? is .Some(last) { pair.next = std.num.max(pair.next, last + 1) }
+        pair.is_known = true
+        l.pairs.insert(like, pair)
+    }
+    if !l.has_gone { return (pair.next, pair.next) }
+    let made = pair.made
+    while made != NO_ENTRY {
+        let e = l.links[made.to_u64()]
+        if !is_link_gone(l, e.link) { return (pair.next, e.number + 1) }
+        made = e.before
+    }
+    let below = MAX_NUMBER + 1
+    while may_be_stored {
+        let .Some(last) = last_number(mut g, like.from, like.kind, like.to, below)? else { break }
+        if !is_link_gone(l, LinkRef { number: last, ..like }) { return (pair.next, last + 1) }
+        below = last
+    }
+    (pair.next, 0)
+}
+
+/// The number of a link that others see.
+priv fn shown_number(d: Desk, link: LinkRef) -> u64 {
+    if d.ledger.is_empty() { return link.number }
+    if link_place(d.ledger[0], link) is .Some(i) { d.ledger[0].links[i].number } else { link.number }
+}
+
+/// The name of a kind, also when the graph has no link of that kind now.
+priv fn kind_name_now(g: Graph, d: Desk, kind: KindRef) -> str fails { Error } {
+    if !d.ledger.is_empty() && d.ledger[0].kind_names.lookup(kind.number) is .Some(name) { return name }
+    kind_name(g, kind)?
+}

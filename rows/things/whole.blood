@@ -48,7 +48,7 @@ priv fn is_or_has_thing(c: RowCell) -> bool {
 }
 
 /// Reads all of these nodes and links, together with the ids at the ends of the links. It gives `.None` when that is more than `most` bytes.
-priv fn read_whole(mut g: Graph, mut work: Work, move nodes: Vec<NodeRef>, move links: Vec<LinkRef>, most: u64) -> Option<WholeThings> needs { std.sys.Fs, Patience } fails { Error } {
+priv fn read_whole(mut g: Graph, ledger: [Ledger], mut work: Work, move nodes: Vec<NodeRef>, move links: Vec<LinkRef>, most: u64) -> Option<WholeThings> needs { std.sys.Fs, Patience } fails { Error } {
     for l in links {
         nodes.push(l.from)
         nodes.push(l.to)
@@ -57,14 +57,14 @@ priv fn read_whole(mut g: Graph, mut work: Work, move nodes: Vec<NodeRef>, move 
     let whole = whole_node()
     let done: u64 = 0
     while done < out.nodes.len() {
-        done += read_nodes(mut g, out.nodes.view_of()[done..], whole, most, is_most(g, out.nodes.len()), mut out.of_nodes)?
+        done += read_nodes_now(mut g, ledger, out.nodes.view_of()[done..], whole, most, is_most(g, out.nodes.len()), mut out.of_nodes)?
         busy(mut work, out.of_nodes.bytes.len())?
         if out.of_nodes.bytes.len() >= most && done < out.nodes.len() { return .None }
     }
     let scan = ListScan {}
     let props = std.bytes.Bytes.new()
     for l in out.links {
-        if !read_link(mut g, mut scan, l, mut props)? { fail damaged("link") }
+        read_link_now(mut g, ledger, mut scan, l, mut props)?
         add_record(mut out.of_links, props.view_of())
         busy(mut work, props.len())?
         if out.of_nodes.bytes.len() + out.of_links.bytes.len() >= most && out.of_links.ends.len() < out.links.len() { return .None }
@@ -152,7 +152,7 @@ priv fn whole_props_room(props: [u8]) -> u64 fails { Error } {
 }
 
 /// The value for an answer.
-priv fn whole_cell(g: Graph, w: WholeThings, p: Peek) -> Cell fails { Error } {
+priv fn whole_cell(g: Graph, d: Desk, w: WholeThings, p: Peek) -> Cell fails { Error } {
     match p {
         .Null => .Null
         .Bool(yes) => .Bool(yes)
@@ -163,21 +163,21 @@ priv fn whole_cell(g: Graph, w: WholeThings, p: Peek) -> Cell fails { Error } {
         .Text(text) => .Text(whole_text(text))
         .List(items) => {
             let out: Vec<Cell> = Vec.with_capacity(items.len)
-            for item in items { out.push(whole_cell(g, w, peek_cell(item))?) }
+            for item in items { out.push(whole_cell(g, d, w, peek_cell(item))?) }
             .List(move out)
         }
         .Map(entries) => {
             let out: Vec<Cell.Entry> = Vec.with_capacity(entries.len)
-            for entry in entries { out.push(Cell.Entry { name: entry.name.clone(), value: whole_cell(g, w, peek_cell(entry.value))? }) }
+            for entry in entries { out.push(Cell.Entry { name: entry.name.clone(), value: whole_cell(g, d, w, peek_cell(entry.value))? }) }
             .Map(move out)
         }
         .Node(node) => .Node(Box.new(to_node(record_of(w, node))?))
-        .Link(l) => .Link(Box.new(link_for_answer(g, w, l)?))
+        .Link(l) => .Link(Box.new(link_for_answer(g, d, w, l)?))
         .Path(path) => {
             let nodes: Vec<Node> = Vec.with_capacity(path.len)
             let links: Vec<Link> = Vec.with_capacity(path.len - 1)
             for node in path_nodes(path) { nodes.push(to_node(record_of(w, node))?) }
-            for l in path[1..] { links.push(link_for_answer(g, w, l)?) }
+            for l in path[1..] { links.push(link_for_answer(g, d, w, l)?) }
             .Path(Box.new(Path { nodes: move nodes, links: move links }))
         }
         // Nobody sees what rows are sorted by.
@@ -185,6 +185,6 @@ priv fn whole_cell(g: Graph, w: WholeThings, p: Peek) -> Cell fails { Error } {
     }
 }
 
-priv fn link_for_answer(g: Graph, w: WholeThings, l: LinkRef) -> Link fails { Error } {
-    Link { from: text_of(node_id(record_of(w, l.from))?)?, kind: kind_name(g, l.kind)?, to: text_of(node_id(record_of(w, l.to))?)?, props: link_props(record_of_link(w, l))?, number: l.number }
+priv fn link_for_answer(g: Graph, d: Desk, w: WholeThings, l: LinkRef) -> Link fails { Error } {
+    Link { from: text_of(node_id(record_of(w, l.from))?)?, kind: kind_name_now(g, d, l.kind)?, to: text_of(node_id(record_of(w, l.to))?)?, props: link_props(record_of_link(w, l))?, number: shown_number(d, l) }
 }

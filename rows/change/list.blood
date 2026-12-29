@@ -1,0 +1,136 @@
+/// The list of everything that is different after a text, in an order in which `Graph.apply` can take it: what goes, then nodes, and then links.
+namespace capillary
+
+/// Each node and each link that isn't as before comes once, as it is now. What came and went, or is the same again in the end, isn't in it.
+priv fn changes_since(mut g: Graph, mut d: Desk) -> Vec<Change> needs { std.sys.Fs, Patience } fails { Error } {
+    let out: Vec<Change> = []
+    let before = nodes_before(d.ledger[0])?
+    let cost = WholeCost {}
+    for i in 0..d.ledger[0].nodes.len() {
+        let e = d.ledger[0].nodes[i]
+        if !e.is_gone || e.number >= d.ledger[0].first { continue }
+        let id = text_of(node_id(record_in(d.ledger[0], e.now))?)?
+        if d.ledger[0].has_again && now_with_id(d.ledger[0], id) is .Some(_) { continue }
+        hold(mut d.work, CHANGE_ROOM + id.len())?
+        out.push(.Remove { id })
+    }
+    for i in 0..d.ledger[0].nodes.len() {
+        let e = d.ledger[0].nodes[i]
+        if e.is_gone { continue }
+        let is_old = e.number < d.ledger[0].first
+        let was: Option<Span> = if is_old { .Some(e.was) } else if d.ledger[0].has_again && before.get_cloned_str(text_of(node_id(record_in(d.ledger[0], e.now))?)?) is .Some(j) { .Some(d.ledger[0].nodes[j.to_u64()].was) } else { .None }
+        if was is .Some(span) && is_same_node(record_in(d.ledger[0], span), record_in(d.ledger[0], e.now))? {
+            // Its properties may be in another order now, and nobody should see that.
+            e.now = span
+            e.is_dirty = !is_old || d.ledger[0].is_written
+            d.ledger[0].nodes.items.set(i, e)
+            continue
+        }
+        let record = record_in(d.ledger[0], e.now)
+        hold(mut d.work, CHANGE_ROOM + stored_room(record, mut cost)?)?
+        busy(mut d.work, record.len)?
+        out.push(.Put(Node { id: text_of(node_id(record)?)?, labels: read_labels(record)?, props: read_props(node_props(record)?)? }))
+    }
+    add_link_changes(mut g, mut d, mut out)?
+    out
+}
+
+/// Where the nodes are that the text deleted and that were there before it, by their ids. That's only needed when one of those ids came again.
+priv fn nodes_before(l: Ledger) -> std.SecureMap<str, u32> fails { Error } {
+    let out: std.SecureMap<str, u32> = std.SecureMap.with_key(l.key)
+    if !l.has_again { return out }
+    for i in 0..l.nodes.len() { if l.nodes[i].is_gone && l.nodes[i].number < l.first { out.insert(text_of(node_id(record_in(l, l.nodes[i].now))?)?, i.to_u32()) } }
+    out
+}
+
+/// The node that has this id at the end, when that's one of the ledger.
+priv fn now_with_id(l: Ledger, id: str) -> Option<NodeRef> {
+    let i = l.ids.get_cloned_str(id)?.to_u64()
+    if l.nodes[i].is_gone { .None } else { .Some(NodeRef { number: l.nodes[i].number }) }
+}
+
+/// The node that others see in the place of this one at the end: the same, or another one that got its id.
+priv fn node_at_end(l: Ledger, node: NodeRef) -> Option<NodeRef> fails { Error } {
+    let .Some(i) = node_place(l, node) else { return .Some(node) }
+    if !l.nodes[i].is_gone { return .Some(node) }
+    if l.has_again { now_with_id(l, text_of(node_id(record_in(l, l.nodes[i].now))?)?) } else { .None }
+}
+
+/// Which links of a ledger aren't as before.
+priv struct ChangedLinks {
+    /// Those that are gone, up to `cut`, and then the ones that are there.
+    priv some: Vec<u64> = []
+    priv cut: u64 = 0
+    /// Links that are the same again, and how they were.
+    priv same: Vec<(u64, Span)> = []
+}
+
+priv fn changed_links(l: Ledger) -> ChangedLinks fails { Error } {
+    let out = ChangedLinks {}
+    // Links that the text made, the way others see them. One of those can take the place of a link that is gone.
+    let made: Map<LinkRef, u64> = Map.new()
+    let was: Map<u64, u64> = Map.new()
+    if l.has_gone {
+        for i in 0..l.links.len() {
+            let e = l.links[i]
+            if !e.is_old && !is_link_gone(l, e.link) { made.insert(LinkRef { number: e.number, ..e.link }, i) }
+        }
+        for i in 0..l.links.len() {
+            let e = l.links[i]
+            if !e.is_old || !is_link_gone(l, e.link) { continue }
+            let .Some(from) = node_at_end(l, e.link.from)? else { continue }
+            let .Some(to) = node_at_end(l, e.link.to)? else { continue }
+            if made.lookup(LinkRef { from, to, ..e.link }) is .Some(new) { was.insert(new, i) } else { out.some.push(i) }
+        }
+    }
+    out.cut = out.some.len()
+    for i in 0..l.links.len() {
+        let e = l.links[i]
+        if is_link_gone(l, e.link) { continue }
+        let old: Option<Span> = if e.is_old { .Some(l.links_were[i]) } else if was.lookup(i) is .Some(j) { .Some(l.links_were[j]) } else { .None }
+        if old is .Some(span) && is_same_props(record_in(l, span), record_in(l, e.now))? { out.same.push((i, span)) } else { out.some.push(i) }
+    }
+    out
+}
+
+priv fn add_link_changes(mut g: Graph, mut d: Desk, mut out: Vec<Change>) needs { std.sys.Fs, Patience } fails { Error } {
+    if d.ledger[0].links.is_empty() { return }
+    let links = changed_links(d.ledger[0])?
+    // The properties of the others may be in another order now, too.
+    for (i, span) in links.same {
+        let e = d.ledger[0].links[i]
+        e.now = span
+        e.is_dirty = !e.is_old || d.ledger[0].is_written
+        d.ledger[0].links.items.set(i, e)
+    }
+    let nodes: Vec<NodeRef> = []
+    for i in links.some { nodes.append_copy([d.ledger[0].links[i].link.from, d.ledger[0].links[i].link.to]) }
+    let names = IdBook { nodes: each_once(nodes).0 }
+    let done: u64 = 0
+    while done < names.nodes.len() {
+        done += read_nodes_now(mut g, d.ledger, names.nodes.view_of()[done..], only_id(), names.ids.bytes.len() + IDS_AT_ONCE, is_most(g, names.nodes.len()), mut names.ids)?
+        if names.ids.bytes.len() > d.work.bytes_left { fail .TooManyBytes { max: d.work.max_bytes } }
+        busy(mut d.work, IDS_AT_ONCE)?
+    }
+    for k in 0..links.some.len() {
+        let e = d.ledger[0].links[links.some[k]]
+        let (from, to) = (text_of(id_in_book(names, e.link.from)?)?, text_of(id_in_book(names, e.link.to)?)?)
+        let kind = kind_name_now(g, d, e.link.kind)?
+        let props = record_in(d.ledger[0], e.now)
+        hold(mut d.work, CHANGE_ROOM + from.len() + kind.len() + to.len() + (if k < links.cut { 0 } else { props.len + whole_props_room(props)? }))?
+        busy(mut d.work, props.len)?
+        out.push(if k < links.cut { .Disconnect { from, kind, to, number: e.number } } else { .Connect(Link { from, kind, to, props: read_props(props)?, number: e.number }) })
+    }
+}
+
+/// Whether two records say the same about a node, in any order.
+priv fn is_same_node(a: [u8], b: [u8]) -> bool fails { Error } {
+    if std.bytes.eq(a, b) { return true }
+    same_labels(read_labels(a)?, read_labels(b)?) && is_same_props(node_props(a)?, node_props(b)?)?
+}
+
+priv fn is_same_props(a: [u8], b: [u8]) -> bool fails { Error } {
+    // Every value has only one stored form, so when these aren't as long, something is another one.
+    if std.bytes.eq(a, b) || a.len != b.len { return std.bytes.eq(a, b) }
+    same_props(read_props(a)?, read_props(b)?)
+}
