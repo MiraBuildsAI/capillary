@@ -13,6 +13,8 @@ priv struct Desk {
     priv tolls: Vec<Toll> = []
     /// Everything here is for a single row. Then a limit is a limit, and else the batch is too big.
     priv is_single: bool = true
+    /// How many things are open that can end early, like `any(...)`. See [[STOPS_AT_ONCE]].
+    priv stops: u64 = 0
     /// What that row takes outside of the loop that is open: bytes, and visits in parts of [[VISIT]].
     priv outside: u64 = 0
     priv outside_visits: u64 = 0
@@ -150,12 +152,16 @@ priv fn note_made(mut d: Desk, made: Series) fails { TooWide } {
     if d.made > d.most { fail TooWide {} }
 }
 
+/// Whatever can end early looks at many rows at once, and may not need most of them. When so many of those are inside of each other, the next
+/// one goes row by row. Else the work that nobody needs would grow with each of them, and no limit would see it.
+priv const STOPS_AT_ONCE: u64 = 2
+
 /// What was going on before something inside of a row began.
-priv struct OuterDesk { priv tolls: Vec<Toll>, priv is_single: bool, priv outside: u64, priv outside_visits: u64, priv made: u64 }
+priv struct OuterDesk { priv tolls: Vec<Toll>, priv is_single: bool, priv outside: u64, priv outside_visits: u64, priv made: u64, priv stops: u64 }
 
 /// Begins to work on `rows` rows inside of others.
 priv fn go_in(mut d: Desk, rows: u64) -> OuterDesk {
-    let before = OuterDesk { tolls: std.mem.take(mut d.tolls), is_single: d.is_single, outside: d.outside, outside_visits: d.outside_visits, made: d.made }
+    let before = OuterDesk { tolls: std.mem.take(mut d.tolls), is_single: d.is_single, outside: d.outside, outside_visits: d.outside_visits, made: d.made, stops: d.stops }
     if d.is_single && before.tolls.get_view(0) is .Some(t) {
         d.outside = d.outside.saturating_add(t.now)
         d.outside_visits = d.outside_visits.saturating_add(t.visits)
@@ -172,6 +178,7 @@ priv fn go_out(mut d: Desk, move before: OuterDesk) -> Vec<Toll> {
     d.outside = before.outside
     d.outside_visits = before.outside_visits
     d.made = before.made
+    d.stops = before.stops
     std.mem.replace(mut d.tolls, move before.tolls)
 }
 
