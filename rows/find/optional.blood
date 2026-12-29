@@ -1,0 +1,74 @@
+/// `OPTIONAL MATCH`: rows for which nothing is found stay, with nothing in the new columns.
+///
+/// One step remembers a batch of rows and gives each a number. All steps after it keep the order of the rows, so whoever sees the numbers at
+/// the end knows which ones are missing.
+namespace capillary
+
+/// The rows that wait for what is found for them.
+priv struct OpenRows {
+    priv is_open: bool = false
+    priv sheet: Sheet = Sheet {}
+    /// The first one that nobody has seen again so far.
+    priv next: u64 = 0
+}
+
+priv fn open_rows(mut r: Runner, i: u64, move sheet: Sheet) -> Sheet {
+    let bytes = sheet.columns.fold(0u64) { n, column => n + series_bytes(column) }
+    r.waiting += bytes
+    let given = Sheet { rows: sheet.rows, columns: sheet.columns.clone(), tolls: std.mem.take(mut sheet.tolls), tail: sheet.tail }
+    given.columns.push(Series { kind: .Int, len: sheet.rows, numbers: [row for row in 0..sheet.rows] })
+    r.regions[i] = OpenRows { is_open: true, sheet: Sheet { rows: sheet.rows, columns: move sheet.columns, bytes } }
+    given
+}
+
+priv fn close_region(mut r: Runner, i: u64) {
+    if !r.regions[i].is_open { return }
+    r.waiting -= r.regions[i].sheet.bytes
+    r.regions[i] = OpenRows {}
+}
+
+/// Puts the rows that found nothing in between the others.
+priv fn with_left_out(mut r: Runner, c: Course, i: u64, at: u64, move sheet: Sheet) -> Sheet fails { Error } {
+    let numbers = sheet.columns.pop() ?? Series {}
+    // Which rows come next: from those that were found, or a missing one.
+    let order: Vec<(bool, u32)> = []
+    let next = r.regions[i].next
+    for row in 0..sheet.rows {
+        let number = numbers.numbers[row]
+        while next < number {
+            order.push((true, next.to_u32()))
+            next += 1
+        }
+        next = std.num.max(next, number + 1)
+        order.push((false, row.to_u32()))
+    }
+    r.regions[i].next = next
+    let step = c.steps[at]
+    if order.len() > sheet.rows {
+        let columns: Vec<Series> = []
+        for k in 0..sheet.columns.len() {
+            let out = Series {}
+            for (is_missing, row) in order { push_at(mut out, if is_missing { r.regions[i].sheet.columns[k] } else { sheet.columns[k] }, row.to_u64())? }
+            columns.push(move out)
+        }
+        if !sheet.tolls.is_empty() { sheet.tolls = [if is_missing { Toll {} } else { sheet.tolls[row.to_u64()] } for (is_missing, row) in order] }
+        sheet.columns = move columns
+        sheet.rows = order.len()
+    }
+    in_new_order(c, step, move sheet)
+}
+
+/// The rows at the end that found nothing, once all others are through.
+priv fn last_left_out(mut r: Runner, c: Course, i: u64, at: u64) -> Option<Sheet> {
+    let open: view OpenRows = r.regions[i]
+    let (from, to) = (open.next, open.sheet.rows)
+    let out = Sheet { rows: to - from, columns: [rows_between(column, from, to) for column in open.sheet.columns] }
+    close_region(mut r, i)
+    if from == to { .None } else { .Some(in_new_order(c, c.steps[at], move out)) }
+}
+
+/// The same rows without the columns that a step drops.
+priv fn in_new_order(c: Course, step: RowStep, move sheet: Sheet) -> Sheet {
+    if step.drops.n > 0 { sheet.columns = [std.mem.replace(mut sheet.columns[k], Series {}) for k in column_order(c, step, sheet.columns.len())] }
+    sheet
+}

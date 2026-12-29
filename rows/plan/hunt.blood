@@ -1,0 +1,312 @@
+/// Turns a `MATCH` that begins with the rows before it into a [[RowMatch]].
+namespace capillary
+
+/// What has to be true in a `MATCH`, as expressions, and what an index can look for.
+priv struct Hunt {
+    /// The conditions after `WHERE`, and one for each property in a pattern.
+    priv tests: Vec<u64> = []
+    /// Conditions about one thing with constants only.
+    priv conds: Vec<(u64, Cond)> = []
+    /// For each link, by its place in the tree: the loop with the conditions for each link of a walk.
+    priv loops: Vec<(u64, u64)> = []
+}
+
+priv fn hunt_for(mut c: Checker, paths: Kids, filter: u64) -> Hunt fails { TextError } {
+    let out = Hunt {}
+    for j in 0..paths.n {
+        let path = c.tree.paths[kid(c.tree, paths, j)]
+        refuse_special(c, path)?
+        for k in 0..path.parts.n {
+            let part = kid(c.tree, path.parts, k)
+            if k % 2 == 0 { hunt_node(mut c, mut out, part) } else { hunt_link(mut c, mut out, part) }
+        }
+    }
+    if is_missing(c.tree, filter) { return out }
+    let parts: Vec<u64> = [filter]
+    while !parts.is_empty() {
+        let e = parts.pop() ?? break
+        if form_of(c.tree, e) is .And(all) { for i in 0..all.n { parts.push(kid(c.tree, all, all.n - 1 - i)) } } else {
+            out.tests.push(e)
+            add_cond(mut c, mut out, e)
+        }
+    }
+    out
+}
+
+priv fn hunt_node(mut c: Checker, mut out: Hunt, part: u64) {
+    let (thing, at, labels, props) = (c.tree.nodes[part].thing, c.tree.nodes[part].at, c.tree.nodes[part].labels, c.tree.nodes[part].props)
+    for i in 0..labels.n { out.conds.push((thing, labelled(at, thing, token_name(c.tree, kid(c.tree, labels, i))))) }
+    for e in prop_tests(mut c, thing, props) {
+        out.tests.push(e)
+        add_cond(mut c, mut out, e)
+    }
+}
+
+priv fn hunt_link(mut c: Checker, mut out: Hunt, part: u64) {
+    let (thing, at, props) = (c.tree.links[part].thing, c.tree.links[part].at, c.tree.links[part].props)
+    if c.tree.links[part].hops is .None {
+        out.tests.append_copy(prop_tests(mut c, thing, props))
+        return
+    }
+    let item = add_thing(mut c, Thing { name: "", sort: .Value, sorts: Sorts { can: IS_LINK }, origin: .Item })
+    let tests = prop_tests(mut c, item, props)
+    if tests.is_empty() { return }
+    let from = c.tree.kids.len()
+    for e in tests { c.tree.kids.push(e) }
+    let all = c.tree.exprs.len()
+    c.tree.exprs.push(Expr { form: .And(Kids { from, n: tests.len() }), at, depth: 4 })
+    c.tree.exprs.push(Expr { form: .Missing, at, depth: 1 })
+    c.tree.loops.push(Loop { at, list: all + 1, filter: if tests.len() == 1 { tests[0] } else { all }, then: all + 1, thing: item })
+    out.loops.push((part, c.tree.loops.len() - 1))
+}
+
+/// An expression for each property in a pattern: that the thing has this value.
+priv fn prop_tests(mut c: Checker, thing: u64, props: u64) -> Vec<u64> {
+    let .Map(entries) = form_of(c.tree, props) else { return [] }
+    let out: Vec<u64> = []
+    for i in 0..entries.n { out.push(prop_is(mut c.tree, thing, c.tree.entries[kid(c.tree, entries, i)])) }
+    out
+}
+
+/// Notes a condition that an index can help with.
+priv fn add_cond(mut c: Checker, mut out: Hunt, e: u64) {
+    let was_exact = c.is_exact
+    c.is_exact = true
+    let cond: Option<Cond> = try { .Some(cond_from(mut c, e)?) } catch { TextError { .. } => .None }
+    c.is_exact = was_exact
+    c.each = .None
+    if move cond is .Some(cond) && thing_of_cond(cond) is .Some(thing) { out.conds.push((thing, move cond)) }
+}
+
+/// The one thing that a condition is about, if an index may know the answer.
+priv fn thing_of_cond(cond: Cond) -> Option<u64> {
+    match cond.what {
+        .Compare { spot, .. } | .Text { spot, .. } | .Among { spot, .. } | .Has(spot) => .Some(spot.thing)
+        .Labelled { thing, .. } => .Some(thing)
+        .Any(all) | .All(all) => {
+            let one: Option<u64> = .None
+            for inner in all {
+                let thing = thing_of_cond(inner)?
+                if one is .Some(other) && other != thing { return .None }
+                one = .Some(thing)
+            }
+            one
+        }
+        _ => .None
+    }
+}
+
+/// Notes everything that a `MATCH` needs: the things in it that are known already, and those in its conditions.
+priv fn note_hunt(mut p: Planner, mut c: Checker, clause: u64, paths: Kids, time: u64) fails { TextError } {
+    for j in 0..paths.n {
+        let parts = c.tree.paths[kid(c.tree, paths, j)].parts
+        for k in 0..parts.n {
+            let part = kid(c.tree, parts, k)
+            if k % 2 == 0 { note_thing(mut p, mut c, c.tree.nodes[part].thing, time) } else if !c.tree.links[part].is_new { note_thing(mut p, mut c, c.tree.links[part].thing, time) }
+        }
+    }
+    let .Some(hunt) = p.hunts[clause] else { return }
+    let all = hunt.tests.clone()
+    for (_, at) in hunt.loops { all.push(c.tree.loops[at].filter) }
+    for e in all { note_uses(mut p, mut c, e, time)? }
+}
+
+/// Where the things of a `MATCH` are in its [[RowMatch]].
+priv struct HuntPlaces { priv nodes: Vec<u64> = [], priv links: Vec<u64> = [] }
+
+/// Adds the step for a `MATCH`.
+priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optional: bool, begins: bool, time: u64) fails { TextError } {
+    let hunt = std.mem.take(mut p.hunts[clause]) ?? return
+    let m = RowMatch { width: p.held.len(), optional, is_first: begins }
+    let where = HuntPlaces {}
+    let own: Vec<u64> = []
+    for j in 0..paths.n {
+        let path = c.tree.paths[kid(c.tree, paths, j)]
+        for k in 0..path.parts.n / 2 + 1 {
+            let node: view NodePart = c.tree.nodes[kid(c.tree, path.parts, 2 * k)]
+            let at = where.nodes.find_index({ thing => thing == node.thing }) ?? where.nodes.len()
+            if at == where.nodes.len() {
+                let is_known = p.spots[node.thing].at != NO_FORMULA
+                where.nodes.push(node.thing)
+                m.nodes.push(MatchNode { is_known, column: if is_known { p.spots[node.thing].at } else { new_thing_column(mut p, node.thing, time, mut own) } })
+                // Nothing else says that it has to be there.
+                if is_known && path.parts.n == 1 && node.labels.n == 0 { add_label_test(mut p, c, mut m, at, node.at, node.labels) }
+            }
+            if node.labels.n > 0 { add_label_test(mut p, c, mut m, at, node.at, node.labels) }
+        }
+    }
+    for j in 0..paths.n {
+        let path = c.tree.paths[kid(c.tree, paths, j)]
+        for k in 0..path.parts.n / 2 {
+            let part = kid(c.tree, path.parts, 2 * k + 1)
+            let link: view LinkPart = c.tree.links[part]
+            let ends: [u64; 2] = [0, 0]
+            for end in 0..2 { ends[end] = where.nodes.find_index({ thing => thing == c.tree.nodes[kid(c.tree, path.parts, 2 * (k + end))].thing }) ?? 0 }
+            let hops: Option<HopRange> = if link.hops is .Some(hops) { .Some(hop_range(hops)) } else { .None }
+            where.links.push(link.thing)
+            m.links.push(MatchLink { column: p.spots[link.thing].at, is_known: !link.is_new, from: ends[0], to: ends[1], kinds: kid_names(c.tree, link.kinds), way: link.way, hops, how: path.how, at: link.at })
+        }
+    }
+    for i in 0..m.links.len() {
+        for j in 0..m.links.len() { if i != j && may_be_same(m.links[i], m.links[j]) { m.links[i].others.push(j) } }
+        if !m.links[i].is_known && (p.last[where.links[i]] > time || !m.links[i].others.is_empty()) { m.links[i].column = new_thing_column(mut p, where.links[i], time, mut own) }
+    }
+    for (thing, cond) in hunt.conds { if where.nodes.find_index({ other => other == thing }) is .Some(at) && !m.nodes[at].is_known { m.nodes[at].conds.push(cond.clone()) } }
+    let i: u64 = 0
+    for j in 0..paths.n {
+        let path = c.tree.paths[kid(c.tree, paths, j)]
+        for k in 0..path.parts.n / 2 {
+            let part = kid(c.tree, path.parts, 2 * k + 1)
+            for (of, at) in hunt.loops { if of == part {
+                let (loop_at, _) = loop_from(mut p, c, at)?
+                m.links[i].each = .Some(loop_at)
+                m.links[i].each_needs = needs_in(p, c, where, c.tree.loops[at].filter)
+            } }
+            i += 1
+        }
+    }
+    for e in hunt.tests {
+        let formula = formula_from(mut p, c, e)?
+        let needs = needs_in(p, c, where, e)
+        add_keys(mut p, c, mut m, where, hunt, e, needs)?
+        m.tests.push(MatchTest { formula, needs, needs_row: needs_row(p, c, where, e), can_fail: !never_fails(p, c, e) })
+    }
+    m.adds = p.held.len() - m.width
+    p.course.matches.push(move m)
+    add_step(mut p, .Match(p.course.matches.len() - 1))
+    // Those that nobody needs later have no holder.
+    for thing in own { if p.last[thing] <= time { p.spots.items.set(thing, ThingSpot {}) } }
+    drop_old(mut p, time + 2)
+}
+
+/// A column for something that this `MATCH` finds.
+priv fn new_thing_column(mut p: Planner, thing: u64, time: u64, mut own: Vec<u64>) -> u64 {
+    let column = new_column(mut p)
+    if p.last[thing] > time { hold_thing(mut p, thing, column, time) } else { p.spots.items.set(thing, ThingSpot { at: column }) }
+    own.push(thing)
+    column
+}
+
+priv fn hop_range(hops: Hops) -> HopRange {
+    let least = hops.least ?? 1
+    HopRange { least, most: hops.most ?? std.u64.MAX }
+}
+
+/// Whether two links of a pattern can be the same one, as far as their kinds say.
+priv fn may_be_same(a: MatchLink, b: MatchLink) -> bool { a.how is .Every && b.how is .Every && (a.kinds.is_empty() || b.kinds.is_empty() || a.kinds.any({ kind => b.kinds.contains(kind) })) }
+
+/// The condition that a node has some labels, or with none of them, that it's there at all.
+priv fn add_label_test(mut p: Planner, c: Checker, mut m: RowMatch, node: u64, at: u64, labels: Kids) {
+    let of = add_formula(mut p, .Slot { up: 0, at: m.nodes[node].column }, at, level_bit(0))
+    let words = [add_word(mut p, token_name(c.tree, kid(c.tree, labels, i))) for i in 0..labels.n]
+    m.tests.push(MatchTest { formula: add_formula(mut p, .Labelled { of, labels: add_list_of(mut p, words) }, at, level_bit(0)), needs: [2 * node], can_fail: false })
+}
+
+/// The things of this `MATCH` that an expression needs, as in [[MatchTest]].
+priv fn needs_in(p: Planner, c: Checker, where: HuntPlaces, e: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for thing in things_used(p, c, e) {
+        if where.nodes.find_index({ other => other == thing }) is .Some(i) && !out.contains(2 * i) { out.push(2 * i) }
+        if where.links.find_index({ other => other == thing }) is .Some(i) && !out.contains(2 * i + 1) { out.push(2 * i + 1) }
+    }
+    out
+}
+
+/// Whether an expression needs something that is there already, and not a part of this `MATCH`.
+priv fn needs_row(p: Planner, c: Checker, where: HuntPlaces, e: u64) -> bool { things_used(p, c, e).any({ thing => p.spots[thing].at != NO_FORMULA && p.spots[thing].level == 0 && !where.nodes.contains(thing) && !where.links.contains(thing) }) }
+
+/// Every thing in an expression. The name of a pattern stands for everything in that.
+priv fn things_used(p: Planner, c: Checker, e: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if thing_in(c.tree, part) is .Some(thing) {
+            if path_of_thing(p, thing) is .Some(path) && p.spots[thing].at == NO_FORMULA { add_things_of_path(c, path, mut out) } else { out.push(thing) }
+        }
+        add_inner(c.tree, part, mut parts)
+    }
+    out
+}
+
+priv fn add_things_of_path(c: Checker, path: u64, mut out: Vec<u64>) {
+    let parts = c.tree.paths[path].parts
+    for j in 0..parts.n { out.push(if j % 2 == 0 { c.tree.nodes[kid(c.tree, parts, j)].thing } else { c.tree.links[kid(c.tree, parts, j)].thing }) }
+}
+
+/// The path that a name stands for, made out of the columns with its nodes and links.
+priv fn path_formula(mut p: Planner, c: Checker, path: u64, at: u64) -> u64 fails { TextError } {
+    let things: Vec<u64> = []
+    add_things_of_path(c, path, mut things)
+    let parts: Vec<u64> = []
+    for j in 0..things.len() {
+        if j > 0 && j % 2 == 0 { continue }
+        let spot = p.spots[things[j]]
+        if spot.at == NO_FORMULA { fail unsupported_at(c, at, "${quoted(c.tree.names.list[c.tree.paths[path].name ?? 0])} can't be used here yet") }
+        parts.push(add_formula(mut p, .Slot { up: p.level - spot.level, at: spot.at }, at, level_bit(spot.level)))
+    }
+    add_formula(mut p, .PathOf(add_list_of(mut p, parts)), at, needs_of(p, parts))
+}
+
+/// When a condition says that a node, its id or a property of it is the same as something else, that node can be looked for with it.
+priv fn add_keys(mut p: Planner, c: Checker, mut m: RowMatch, where: HuntPlaces, hunt: Hunt, e: u64, needs: Vec<u64>) fails { TextError } {
+    let .Compare(parts) = form_of(c.tree, e) else { return }
+    if parts.n != 2 || c.tree.chained[kid(c.tree, parts, 1)].sign != .Mark('=') { return }
+    let sides = [c.tree.chained[kid(c.tree, parts, 0)].expr, c.tree.chained[kid(c.tree, parts, 1)].expr]
+    for i in 0..2 {
+        let (of, name): (u64, Option<str>) = match form_of(c.tree, sides[i]) {
+            .Prop { of, name } => (of, if token_name(c.tree, name) == "id" { .None } else { .Some(token_name(c.tree, name)) })
+            .Call { function: .Id | .ElementId, args, .. } => (kid(c.tree, args, 0), .None)
+            .Thing(_) => (sides[i], .None)
+            _ => continue
+        }
+        let thing = thing_in(c.tree, of) ?? continue
+        let node = where.nodes.find_index({ other => other == thing }) ?? continue
+        if m.nodes[node].is_known { continue }
+        let others = needs_in(p, c, where, sides[1 - i])
+        if others.contains(2 * node) { continue }
+        // With constants only, there's a condition for it already.
+        if others.is_empty() && is_constant(c, sides[1 - i]) { continue }
+        let formula = formula_from(mut p, c, sides[1 - i])?
+        // Random numbers would be others when the condition is checked.
+        if p.needs[formula] != EVERY_LEVEL { m.nodes[node].keys.push(MatchKey { name, formula, needs: others }) }
+    }
+}
+
+priv fn is_constant(c: Checker, e: u64) -> bool { form_of(c.tree, e) is .Null | .Bool(_) | .Int(_) | .Float(_) | .Text(_) | .Param(_) }
+
+/// Whether working out an expression can never be an error, whatever is in the rows. Such a condition can be checked early, because nobody
+/// can see that.
+priv fn never_fails(p: Planner, c: Checker, e: u64) -> bool {
+    match form_of(c.tree, e) {
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Text(_) | .Param(_) | .Thing(_) => true
+        .Prop { of, .. } => is_thing_for_sure(c, of)
+        .Labelled { of, .. } => thing_in(c.tree, of) is .Some(i) && c.things[i].sorts.can & (ANYTHING ^ (IS_NODE | IS_NULL)) == 0
+        .Call { function: .Id | .Labels, args, .. } => thing_in(c.tree, kid(c.tree, args, 0)) is .Some(i) && c.things[i].sorts.can & (ANYTHING ^ (IS_NODE | IS_NULL)) == 0
+        .Call { function: .Type, args, .. } => thing_in(c.tree, kid(c.tree, args, 0)) is .Some(i) && c.things[i].sorts.can & (ANYTHING ^ (IS_LINK | IS_NULL)) == 0
+        .Compare(parts) => {
+            for i in 0..parts.n { if !never_fails(p, c, c.tree.chained[kid(c.tree, parts, i)].expr) { return false } }
+            true
+        }
+        .Or(all) | .And(all) | .Xor(all) => {
+            for i in 0..all.n { if !is_safe_condition(p, c, kid(c.tree, all, i)) { return false } }
+            true
+        }
+        .Not(of) => is_safe_condition(p, c, of)
+        .IsNull(of) => never_fails(p, c, of)
+        .Match { whole, part, .. } => never_fails(p, c, whole) && never_fails(p, c, part)
+        .In { item, list } => never_fails(p, c, item) && form_of(c.tree, list) is .List(all) && are_constant(c, all)
+        .List(all) => are_constant(c, all)
+        _ => false
+    }
+}
+
+priv fn are_constant(c: Checker, all: Kids) -> bool {
+    for i in 0..all.n { if !is_constant(c, kid(c.tree, all, i)) { return false } }
+    true
+}
+
+priv fn is_thing_for_sure(c: Checker, of: u64) -> bool { thing_in(c.tree, of) is .Some(i) && c.things[i].sorts.can & (ANYTHING ^ (IS_NODE | IS_LINK | IS_NULL)) == 0 }
+
+/// Whether it's surely true, false or null, and nothing in it can go wrong.
+priv fn is_safe_condition(p: Planner, c: Checker, e: u64) -> bool { form_of(c.tree, e) is .Compare(_) | .Or(_) | .And(_) | .Xor(_) | .Not(_) | .IsNull(_) | .Match { .. } | .In { .. } | .Labelled { .. } | .Bool(_) | .Null && never_fails(p, c, e) }

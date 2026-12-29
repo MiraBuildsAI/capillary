@@ -1,0 +1,65 @@
+/// Whether anybody can see how many ways there are.
+///
+/// `*1..3` stands for a row for each way, and there can be very many of those. In `count(DISTINCT f)` or `RETURN DISTINCT f.name` it makes no
+/// difference how many lead to `f`. Then a walk that visits each node once finds the same, and takes no longer than there are links.
+namespace capillary
+
+/// Fails when a walk along several links can't be a [[Follow]] with `hops`, which visits each node once. `i` is the place of the clause.
+priv fn need_no_ways(c: Checker, i: u64, path: PathPart, filter: u64) fails { TextError } {
+    for j in 0..path.parts.n / 2 {
+        let link: view LinkPart = c.tree.links[kid(c.tree, path.parts, 2 * j + 1)]
+        let .Some(hops) = link.hops else { continue }
+        let kinds = kid_names(c.tree, link.kinds)
+        for k in 0..path.parts.n / 2 {
+            if k == j { continue }
+            let others = kid_names(c.tree, c.tree.links[kid(c.tree, path.parts, 2 * k + 1)].kinds)
+            if kinds.is_empty() || others.is_empty() || others.any({ kind => kinds.contains(kind) }) { fail sees_ways(c, hops) }
+        }
+        if (hops.least ?? 1u64) != 1 || hops.most == .Some(0) || !link.is_new || path.name is .Some(_) || is_shown(c, link.thing, filter) || !hides_ways(c, i + 1) { fail sees_ways(c, hops) }
+    }
+}
+
+/// Whether a walk along several links goes both ways. It has to know the way back to where it began then, and a [[Query]] can't say that.
+priv fn walks_both_ways(c: Checker, path: PathPart) -> bool {
+    for j in 0..path.parts.n / 2 {
+        let link: view LinkPart = c.tree.links[kid(c.tree, path.parts, 2 * j + 1)]
+        if link.hops is .Some(_) && link.way is .Both { return true }
+    }
+    false
+}
+
+@cold
+priv fn sees_ways(c: Checker, hops: Hops) -> TextError { unsupported_at(c, hops.at, "a `Query` can only follow several links in a row when nobody sees how many ways there are") }
+
+/// Whether anything but a condition about each link asks for the links of a walk.
+priv fn is_shown(c: Checker, thing: u64, filter: u64) -> bool {
+    let all: u64 = 0
+    for e in c.tree.exprs { if e.form is .Thing(i) && i == thing { all += 1 } }
+    for give in c.tree.gives { for j in 0..give.stars.n { if kid(c.tree, give.stars, j) == thing { return true } } }
+    let known: u64 = 0
+    for link in c.tree.links { if link.thing == thing { known += 1 } }
+    if known > 1 { return true }
+    if is_missing(c.tree, filter) { return all > 0 }
+    let parts: Vec<u64> = [filter]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        match form_of(c.tree, part) {
+            .And(some) => for j in 0..some.n { parts.push(kid(c.tree, some, j)) }
+            .Each(.All, at) if thing_in(c.tree, c.tree.loops[at].list) == .Some(thing) => all -= 1
+            _ => {}
+        }
+    }
+    all > 0
+}
+
+/// Whether a clause gives the same however often each row comes to it.
+priv fn hides_ways(c: Checker, i: u64) -> bool {
+    if i >= c.tree.whole.n { return false }
+    let (.With(at) | .Return(at)) = clause_at(c, i).what else { return false }
+    let give = c.tree.gives[at]
+    let sums: Vec<u64> = []
+    for j in 0..give.columns.n { find_sums(c, c.tree.columns[kid(c.tree, give.columns, j)].expr, mut sums) }
+    for j in 0..give.order.n { find_sums(c, c.tree.columns[kid(c.tree, give.order, j)].expr, mut sums) }
+    if sums.is_empty() { return give.distinct }
+    sums.all({ e => form_of(c.tree, e) is .Call { function, distinct, .. } && (distinct || function is .Min | .Max) })
+}

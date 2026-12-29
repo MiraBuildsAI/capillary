@@ -1,0 +1,80 @@
+/// Patterns with a link that is known already, like `MATCH (a)-[r]->(b)` when `r` comes from a row before.
+namespace capillary
+
+/// Which nodes each row gets with its link or its list of links, or whether it fits between those that are known.
+priv fn trace_rows(g: Graph, mut d: Desk, c: Course, t: RowTrace, f: Frame) -> Vec<TraceEnds> needs { Patience } fails { Error, TextError } {
+    let out: Vec<TraceEnds> = []
+    for j in 0..f.rows {
+        let row = f.from + j
+        let links: Vec<LinkRef> = []
+        match peek(Lane { of: f.columns[t.link] }, row) {
+            .Null => continue
+            .Link(l) if t.hops is .None => links.push(l)
+            .List(items) if t.hops is .Some(_) => {
+                let is_null = false
+                for item in items { if item is .Link(l) { links.push(l) } else if item is .Null { is_null = true } else { fail wrong_at(c.text, t.at, "this has to be a list of links, and ${peek_text(peek_cell(item))} is in it") } }
+                if is_null { continue }
+            }
+            other => fail wrong_at(c.text, t.at, "this has to be ${if t.hops is .None { "a link" } else { "a list of links" }}, and it's ${peek_text(other)}")
+        }
+        busy(mut d.work, 24 * links.len())?
+        if t.hops is .Some(hops) && (links.len() < hops.least || links.len() > hops.most) { continue }
+        if !links.all({ l => t.kinds.any({ kind => kind is .None || kind == .Some(l.kind) }) }) { continue }
+        if links.any({ l => has_link_already(f.columns, t.others, row, l) }) || has_twice(links) { continue }
+        let from: Option<NodeRef> = if t.knows_from { node_of_row(f.columns[t.from], row) } else { .None }
+        let to: Option<NodeRef> = if t.knows_to { node_of_row(f.columns[t.to], row) } else { .None }
+        if t.knows_from && from is .None || t.knows_to && to is .None { continue }
+        if links.is_empty() {
+            // The way without links begins and ends at the same node, and that has to be known.
+            let known = if from is .Some(_) { from } else { to }
+            if known is .Some(node) && (from is .None || to is .None || from == to) { out.push(TraceEnds { row: j.to_u32(), from: node, to: node }) }
+            continue
+        }
+        for turned in [false, true] {
+            if turned && (!(t.way is .Both) || links[0].from == links[0].to) { continue }
+            let start = if t.way is .Back || turned { links[0].to } else { links[0].from }
+            let node = start
+            let fits = from is .None || from == .Some(start)
+            for l in links {
+                fits = fits && match t.way {
+                    .Out => l.from == node
+                    .Back => l.to == node
+                    .Both => l.from == node || l.to == node
+                }
+                node = other_end(l, node)
+            }
+            if fits && (to is .None || to == .Some(node)) { out.push(TraceEnds { row: j.to_u32(), from: start, to: node }) }
+        }
+    }
+    out
+}
+
+/// A row that has its link between these two nodes.
+@derive(Copy)
+priv struct TraceEnds { priv row: u32, priv from: NodeRef, priv to: NodeRef }
+
+priv fn has_twice(links: [LinkRef]) -> bool {
+    if links.len < 2 { return false }
+    let sorted = links.to_vec()
+    sorted.sort_by { a, b => order_links(a, b) }
+    for i in 1..sorted.len() { if sorted[i - 1] == sorted[i] { return true } }
+    false
+}
+
+priv fn node_of_row(s: Series, row: u64) -> Option<NodeRef> { if peek(Lane { of: s }, row) is .Node(node) { .Some(node) } else { .None } }
+
+/// The same as [[RowFinds]]. A link gets both of its nodes at once.
+priv fn traced(t: RowTrace, ends: Vec<TraceEnds>, rows: u64) -> RowFinds {
+    let out = RowFinds { node_column: if t.knows_from { NO_FORMULA } else { t.from }, second_column: if t.knows_to { NO_FORMULA } else { t.to } }
+    let at: u64 = 0
+    for row in 0..rows {
+        let from = at
+        while at < ends.len() && ends[at].row.to_u64() == row {
+            out.nodes.push(ends[at].from)
+            out.seconds.push(ends[at].to)
+            at += 1
+        }
+        out.spans.push(Span { from, to: at })
+    }
+    out
+}

@@ -43,14 +43,17 @@ priv fn walk_for(mut g: Graph, move flow: Flow, step: u64, asked: [Query]) -> Fl
     flow.wants = .None
     if step + 1 < flow.course.steps.len() {
         flow.runner.at = flow.course.steps[step].next
-        flow.wants = drive(mut flow.runner, flow.course)?
+        flow.wants = drive(mut g, mut flow.runner, flow.course)?
     }
     flow
 }
 
+/// Which columns of the walk that is on its way are nodes and links themselves.
+priv fn whole_columns(f: Flow) -> Vec<u64> { if f.course.steps[f.step].what is .Find(i) { f.course.finds[i].whole.clone() } else { [] } }
+
 /// The walk gives its rows while it's on its way.
 priv fn give_found(mut g: Graph, move flow: Flow, q: Query, stops: bool) -> Flow needs { std.sys.Fs, Patience } fails { Error } {
-    let w = Walk { work: work_for(g, Options {}) }
+    let w = Walk { work: work_for(g, Options {}), whole: whole_columns(flow), only_trails: true }
     trade_work(mut w.work, mut flow.runner.desk.work)
     let before = w.work.bytes_left
     flow.held = 0
@@ -60,13 +63,14 @@ priv fn give_found(mut g: Graph, move flow: Flow, q: Query, stops: bool) -> Flow
     // Whatever the walk itself used is free again.
     w.work.bytes_left = (before.to_i64() - out.held).to_u64()
     trade_work(mut w.work, mut out.runner.desk.work)
-    if out.sheet.rows > 0 && out.wants == .Some(out.step) && out.failed is .None { let _ = give_batch(mut out)? }
+    if out.sheet.rows > 0 && out.wants == .Some(out.step) && out.failed is .None { let _ = give_batch(mut g, mut out)? }
     out
 }
 
 /// The walk keeps its rows until it's done, because it sorts them or puts them into groups.
 priv fn give_kept(mut g: Graph, move flow: Flow, q: Query) -> Flow needs { std.sys.Fs, Patience } fails { Error } {
-    let w = Walk { work: work_for(g, Options {}) }
+    let whole = whole_columns(flow)
+    let w = Walk { work: work_for(g, Options {}), whole: whole.clone(), only_trails: true }
     trade_work(mut w.work, mut flow.runner.desk.work)
     let before = w.work.bytes_left
     let rows = walk_on(mut g, q, .Rows, false, true, mut w)?
@@ -74,16 +78,17 @@ priv fn give_kept(mut g: Graph, move flow: Flow, q: Query) -> Flow needs { std.s
     trade_work(mut w.work, mut flow.runner.desk.work)
     for row in move rows {
         for i in 0..row.table.len() {
-            let cell = std.mem.replace(mut row.table[i], .Null)
+            let given = std.mem.replace(mut row.table[i], .Null)
+            let cell = if whole.contains(i) { whole_from_cell(given) } else { row_cell(move given) }
             let size = cell_size(cell)
             flow.bytes += size + 8
             push_cell_of(mut flow.sheet.columns[i], move cell, size)?
         }
         flow.sheet.rows += 1
         free(mut flow.runner.desk.work, row.held)
-        if has_batch(flow) && !give_batch(mut flow)? { return flow }
+        if has_batch(flow) && !give_batch(mut g, mut flow)? { return flow }
     }
-    if flow.sheet.rows > 0 { let _ = give_batch(mut flow)? }
+    if flow.sheet.rows > 0 { let _ = give_batch(mut g, mut flow)? }
     flow
 }
 
@@ -96,7 +101,7 @@ priv fn trade_work(mut a: Work, mut b: Work) {
 priv fn has_batch(f: Flow) -> bool { f.sheet.rows >= f.size || f.bytes >= f.room }
 
 /// Gives the rows that were found to the steps, and lets those work until they need more. Returns false when they need no more.
-priv fn give_batch(mut f: Flow) -> bool needs { Patience } fails { Error } {
+priv fn give_batch(mut g: Graph, mut f: Flow) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let n = f.sheet.columns.len()
     let sheet = std.mem.replace(mut f.sheet, Sheet { columns: [Series {} for _ in 0..n] })
     f.bytes = 0
@@ -104,8 +109,8 @@ priv fn give_batch(mut f: Flow) -> bool needs { Patience } fails { Error } {
     let step: view RowStep = f.course.steps[f.step]
     if step.drops.n > 0 { sheet.columns = [std.mem.replace(mut sheet.columns[i], Series {}) for i in column_order(f.course, step, n)] }
     let wants: Option<u64> = try {
-        pass_on(mut f.runner, f.course, f.step, move sheet)?
-        if f.step + 1 == f.course.steps.len() { Option.Some(f.step) } else { drive(mut f.runner, f.course)? }
+        pass_on(mut g, mut f.runner, f.course, f.step, move sheet)?
+        if f.step + 1 == f.course.steps.len() { Option.Some(f.step) } else { drive(mut g, mut f.runner, f.course)? }
     } catch {
         TextError { kind, why, line, column, shown } => {
             f.failed = .Some(TextError { kind, why, line, column, shown })
@@ -119,10 +124,10 @@ priv fn give_batch(mut f: Flow) -> bool needs { Patience } fails { Error } {
 }
 
 /// The same while the walk is on its way.
-priv fn send_found(mut work: Work, mut f: Flow) -> bool needs { Patience } fails { Error } {
+priv fn send_found(mut g: Graph, mut work: Work, mut f: Flow) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let before = work.bytes_left
     trade_work(mut work, mut f.runner.desk.work)
-    let goes_on = give_batch(mut f)?
+    let goes_on = give_batch(mut g, mut f)?
     trade_work(mut work, mut f.runner.desk.work)
     f.held += before.to_i64() - work.bytes_left.to_i64()
     goes_on
@@ -134,22 +139,22 @@ priv const MOST_PLAIN: u64 = 65_536
 /// Adds the places in `passed` to the rows of a walk. Returns false when the steps need no more.
 priv fn add_found(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let f = w.answer.flow.pop() ?? return false
-    let goes_on = if plan.output.parts.is_empty() { add_plain(mut w.work, mut f, batch, passed)? } else if add_known_rows(mut g, plan, mut w.work, mut f, batch, passed)? is .Some(more) { more } else { add_with_records(mut g, plan, mut w.work, mut f, batch, passed)? }
+    let goes_on = if plan.output.parts.is_empty() { add_plain(mut g, mut w.work, mut f, batch, passed)? } else if add_known_rows(mut g, plan, mut w.work, mut f, batch, passed)? is .Some(more) { more } else { add_with_records(mut g, plan, mut w.work, mut f, batch, passed)? }
     // With a limit, the next one can be far away. So what is there goes on now.
-    if goes_on && plan.early && f.sheet.rows > 0 { goes_on = send_found(mut w.work, mut f)? }
+    if goes_on && plan.early && f.sheet.rows > 0 { goes_on = send_found(mut g, mut w.work, mut f)? }
     w.answer.flow.push(move f)
     goes_on
 }
 
 /// Adds rows without any column.
-priv fn add_plain(mut work: Work, mut f: Flow, batch: Batch, passed: [u64]) -> bool needs { Patience } fails { Error } {
+priv fn add_plain(mut g: Graph, mut work: Work, mut f: Flow, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let rows: u64 = 0
     for j in passed { rows = add_ways(rows, batch.ways[j]) }
     while rows > 0 {
         let n = std.num.min(rows, MOST_PLAIN - f.sheet.rows)
         f.sheet.rows += n
         rows -= n
-        if f.sheet.rows == MOST_PLAIN && !send_found(mut work, mut f)? { return false }
+        if f.sheet.rows == MOST_PLAIN && !send_found(mut g, mut work, mut f)? { return false }
     }
     true
 }
@@ -170,7 +175,7 @@ priv fn add_with_records(mut g: Graph, plan: Plan, mut work: Work, mut f: Flow, 
             find_cells(mut work, out, p, mut row.spans)?
             for _ in 0..p.ways {
                 add_found_row(g, mut work, mut f, out, p, row.spans)?
-                if has_batch(f) && !send_found(mut work, mut f)? { return false }
+                if has_batch(f) && !send_found(mut g, mut work, mut f)? { return false }
             }
         }
         done += n
@@ -184,7 +189,13 @@ priv fn add_found_row(g: Graph, mut work: Work, mut f: Flow, out: Output, p: Pla
     let before = f.bytes
     for i in 0..out.parts.len() {
         let part: view Part = out.parts[i]
-        if part.field is .Prop(_) {
+        if part.is_whole {
+            f.bytes += if part.field is .Id { 8 } else { LINK_ROOM }
+            match mark_of(p, part.source) {
+                .Node(node) => push_node_ref(mut f.sheet.columns[i], node)
+                .Link(l) => push_link_ref(mut f.sheet.columns[i], l)
+            }
+        } else if part.field is .Prop(_) {
             let stored = stored_at(p, part.source, spans[i])?
             f.bytes += stored.len + 8
             push_stored(mut f.sheet.columns[i], stored)?
@@ -215,7 +226,7 @@ priv fn push_stored(mut s: Series, stored: [u8]) fails { Error } {
         FALSE => push_bool(mut s, false)
         TRUE => push_bool(mut s, true)
         _ => {
-            let cell = Cell.of(value_of(stored)?)
+            let cell = row_value(value_of(stored)?)
             let size = cell_size(cell)
             push_cell_of(mut s, move cell, size)?
         }

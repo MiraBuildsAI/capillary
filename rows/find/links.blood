@@ -1,0 +1,98 @@
+/// Reads the links of the nodes in some rows together.
+namespace capillary
+
+/// The links of some nodes, which are in order and each there once.
+priv struct NodeLinks {
+    /// Those of node `i` are from `first[i]` up to `first[i + 1]`.
+    priv first: Vec<u64> = []
+    /// Where they lead.
+    priv others: Vec<NodeRef> = []
+    /// The links themselves, when somebody needs those.
+    priv links: Vec<LinkRef> = []
+}
+
+/// The links of one kind and one way that a node has, or some of them.
+@derive(Copy)
+priv struct LinkRun { priv at: u64, priv from: u64, priv to: u64 }
+
+/// The kinds with these names, or all of them when there are no names. A kind that no link has is left out.
+priv fn kinds_named(g: Graph, names: [str]) -> Vec<Option<KindRef>> {
+    if names.len == 0 { return [.None] }
+    let out: Vec<Option<KindRef>> = []
+    for name in names { if find_kind(g, name) is .Some(kind) && !out.contains(.Some(kind)) { out.push(.Some(kind)) } }
+    out
+}
+
+/// Reads all links of these nodes. It gives `.None` when there are more than `most`, unless they are all from the same node.
+priv fn links_from(mut g: Graph, mut d: Desk, kinds: [Option<KindRef>], way: Way, nodes: [NodeRef], whole: bool, most: u64) -> Option<NodeLinks> needs { std.sys.Fs, Patience } fails { Error } {
+    let out = NodeLinks {}
+    let runs: Vec<LinkRun> = []
+    let numbers: Vec<u64> = []
+    let is_sweep = is_most(g, nodes.len)
+    for back in [false, true] {
+        if way is .Out && back || way is .Back && !back || kinds.is_empty() { continue }
+        let lists = scan_lists(g, kinds, back, is_sweep)
+        while next_list(mut g, mut lists, nodes)? is .Some(f) {
+            let from = out.others.len()
+            add_others(g, lists, f, mut out.others)?
+            if whole {
+                numbers.clear()
+                add_link_numbers(row_at(g, lists, f.place), f.span, mut numbers)
+                for k in 0..numbers.len() {
+                    let other = out.others[from + k]
+                    out.links.push(if back { LinkRef { from: other, kind: f.kind, to: f.node, number: numbers[k] } } else { LinkRef { from: f.node, kind: f.kind, to: other, number: numbers[k] } })
+                }
+            }
+            if back && way is .Both { leave_out_self(mut out, from, f.node) }
+            busy(mut d.work, 8 * (out.others.len() - from))?
+            if out.others.len() > from { runs.push(LinkRun { at: f.at, from, to: out.others.len() }) }
+            if out.others.len() > most && nodes.len > 1 { return .None }
+        }
+    }
+    put_in_order(mut out, runs, nodes.len)
+    .Some(move out)
+}
+
+/// Both ways, a link from a node to itself was already there going forwards.
+priv fn leave_out_self(mut l: NodeLinks, from: u64, node: NodeRef) {
+    let to = from
+    for k in from..l.others.len() {
+        if l.others[k] == node { continue }
+        l.others.items.set(to, l.others[k])
+        if !l.links.is_empty() { l.links.items.set(to, l.links[k]) }
+        to += 1
+    }
+    l.others.truncate(to)
+    if !l.links.is_empty() { l.links.truncate(to) }
+}
+
+/// Puts the links of each node together. The runs of a node stay in the order in which they were read.
+priv fn put_in_order(mut l: NodeLinks, runs: [LinkRun], nodes: u64) {
+    let counts = Vec.filled(nodes + 1, 0u64)
+    let is_sorted = true
+    for i in 0..runs.len {
+        counts.items.set(runs[i].at, counts[runs[i].at] + runs[i].to - runs[i].from)
+        is_sorted = is_sorted && (i == 0 || runs[i - 1].at <= runs[i].at)
+    }
+    let sum: u64 = 0
+    for i in 0..=nodes {
+        let n = counts[i]
+        counts.items.set(i, sum)
+        sum += n
+    }
+    l.first = move counts
+    if is_sorted { return }
+    let next = l.first.clone()
+    let others = Vec.filled(l.others.len(), NodeRef { number: 0 })
+    let links = if l.links.is_empty() { [] } else { Vec.filled(l.links.len(), NO_LINK) }
+    for run in runs {
+        let to = next[run.at]
+        for k in run.from..run.to {
+            others.items.set(to + k - run.from, l.others[k])
+            if !links.is_empty() { links.items.set(to + k - run.from, l.links[k]) }
+        }
+        next.items.set(run.at, to + run.to - run.from)
+    }
+    l.others = move others
+    l.links = move links
+}

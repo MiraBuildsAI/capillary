@@ -1,0 +1,242 @@
+/// What nodes and links in the rows have: their properties, labels and ids.
+///
+/// Rows only say which node or link it is. So whatever a formula needs of them is read here, for a whole batch at once, and what several
+/// rows need is read one time.
+namespace capillary
+
+/// What to read of a node or a link.
+priv enum ThingPart {
+    Prop(str)
+    /// The names of all properties, sorted, and all of them as a map.
+    Names
+    Map
+    /// Only a node has these.
+    Labels
+    Id
+}
+
+/// The nodes and links in a lane, and which of the picked rows each of them is from.
+priv struct ThingRows {
+    priv nodes: Vec<NodeRef> = []
+    priv node_rows: Vec<u32> = []
+    priv links: Vec<LinkRef> = []
+    priv link_rows: Vec<u32> = []
+}
+
+priv fn things_in(l: Lane, n: u64) -> ThingRows {
+    let out = ThingRows {}
+    if !(l.of.kind is .Node | .Link | .Cells) { return out }
+    for j in 0..n {
+        match peek(l, j) {
+            .Node(node) => {
+                out.nodes.push(node)
+                out.node_rows.push(j.to_u32())
+            }
+            .Link(link) => {
+                out.links.push(link)
+                out.link_rows.push(j.to_u32())
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn has_things(l: Lane, n: u64) -> bool {
+    if l.of.kind is .Node | .Link { return true }
+    if l.of.kind is .Cells { for j in 0..n { if peek(l, j) is .Node(_) | .Link(_) { return true } } }
+    false
+}
+
+priv fn has_nodes(l: Lane, n: u64) -> bool {
+    if l.of.kind is .Cells { for j in 0..n { if peek(l, j) is .Node(_) { return true } } }
+    l.of.kind is .Node && n > 0
+}
+
+/// A part of each of these nodes, which are from these rows. Each of them is a visit.
+priv fn parts_of_nodes(mut g: Graph, mut d: Desk, asked: ThingPart, nodes: [NodeRef], rows: [u32], f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let part = if asked is .Prop(name) && name == "id" { ThingPart.Id } else { asked.clone() }
+    if d.counts { for row in rows { take_visits(mut d, f.rows, row_in(p, row.to_u64()), 1)? } }
+    let (once, places) = each_once(nodes)
+    let needs: Parts = match part {
+        .Prop(name) => Parts { names: [name.clone()] }
+        .Names | .Map => Parts { all: true }
+        .Labels => Parts { labels: true }
+        .Id => only_id()
+    }
+    let values = Series {}
+    let done: u64 = 0
+    while done < once.len() {
+        let records = Records {}
+        let n = read_nodes(mut g, once.view_of()[done..], needs, d.most, is_most(g, once.len()), mut records)?
+        busy(mut d.work, records.bytes.len())?
+        let before = series_bytes(values)
+        for i in 0..n { push_node_part(mut values, part, record(records, i))? }
+        done += n
+        note_grown(mut d, series_bytes(values) - before)?
+    }
+    given_to_rows(mut d, move values, places, rows, f, p)?
+}
+
+/// The same for links, which have no labels and no id.
+priv fn parts_of_links(mut g: Graph, mut d: Desk, part: ThingPart, links: [LinkRef], rows: [u32], f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    if d.counts { for row in rows { take_visits(mut d, f.rows, row_in(p, row.to_u64()), 1)? } }
+    let (once, places) = each_link_once(links)
+    let values = Series {}
+    let scan = ListScan {}
+    let props = std.bytes.Bytes.new()
+    for l in once {
+        if !read_link(mut g, mut scan, l, mut props)? { fail damaged("link") }
+        busy(mut d.work, props.len())?
+        let before = series_bytes(values)
+        push_props_part(mut values, part, props.view_of())?
+        note_grown(mut d, series_bytes(values) - before)?
+    }
+    given_to_rows(mut d, move values, places, rows, f, p)?
+}
+
+/// Notes that a batch made this much more.
+@inline
+priv fn note_grown(mut d: Desk, bytes: u64) fails { TooWide } {
+    if d.is_single { return }
+    d.made = d.made.saturating_add(bytes)
+    if d.made > d.most { fail TooWide {} }
+}
+
+/// One value for each row, from those that were read once each.
+priv fn given_to_rows(mut d: Desk, move values: Series, places: [u32], rows: [u32], f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TooWide } {
+    if may_be_heavy(values) { for k in 0..rows.len { take_bytes(mut d, f, p, rows[k].to_u64(), 0, size_at(values, places[k].to_u64()))? } }
+    if values.len == places.len {
+        let is_same = true
+        for k in 0..places.len { is_same = is_same && places[k] == k.to_u32() }
+        if is_same { return values }
+    }
+    gathered(values, 0, places)
+}
+
+/// These nodes in the order in which they are stored, each one time, and where each of the given ones is among them.
+priv fn each_once(nodes: [NodeRef]) -> (Vec<NodeRef>, Vec<u32>) {
+    let is_sorted = true
+    for i in 1..nodes.len { is_sorted = is_sorted && nodes[i - 1].number < nodes[i].number }
+    if is_sorted { return (nodes.to_vec(), [i.to_u32() for i in 0..nodes.len]) }
+    let order: Vec<u64> = Vec.with_capacity(nodes.len)
+    for i in 0..nodes.len { order.push(nodes[i].number.to_u64() << 32 | i) }
+    order.sort_u64()
+    let once: Vec<NodeRef> = []
+    let places = Vec.filled(nodes.len, 0u32)
+    for o in order {
+        let node = NodeRef { number: (o >> 32).to_u32() }
+        if once.is_empty() || once[once.len() - 1] != node { once.push(node) }
+        places.items.set(o & 0xffff_ffff, (once.len() - 1).to_u32())
+    }
+    (move once, move places)
+}
+
+/// The same for links. Those from one node come one after the other.
+priv fn each_link_once(links: [LinkRef]) -> (Vec<LinkRef>, Vec<u32>) {
+    let order: Vec<u32> = [i.to_u32() for i in 0..links.len]
+    order.sort_by { a, b => order_stored(links[a.to_u64()], links[b.to_u64()]) }
+    let once: Vec<LinkRef> = []
+    let places = Vec.filled(links.len, 0u32)
+    for i in order {
+        let l = links[i.to_u64()]
+        if once.is_empty() || once[once.len() - 1] != l { once.push(l) }
+        places.items.set(i.to_u64(), (once.len() - 1).to_u32())
+    }
+    (move once, move places)
+}
+
+/// The order in which links are stored: by their kind, then by the node where they start.
+priv fn order_stored(a: LinkRef, b: LinkRef) -> Ordering { if a.kind != b.kind { a.kind.number.cmp(b.kind.number) } else { order_links(a, b) } }
+
+/// Adds a part of a node from its record.
+priv fn push_node_part(mut s: Series, part: ThingPart, record: [u8]) fails { Error } {
+    match part {
+        .Id => push_text_bytes(mut s, node_id(record)?)?
+        .Labels => {
+            let labels: Vec<RowCell> = [.Text(label.clone()) for label in read_labels(record)?]
+            let size = items_size(labels)
+            append_list(mut s, move labels, size)
+        }
+        _ => push_props_part(mut s, part, node_props(record)?)?
+    }
+}
+
+/// Adds a part of a node or a link from its stored properties.
+priv fn push_props_part(mut s: Series, part: ThingPart, props: [u8]) fails { Error } {
+    match part {
+        .Prop(name) => {
+            let read: u64 = 0
+            push_stored(mut s, find_prop(props, name, mut read)? ?? b"")?
+        }
+        .Names => {
+            let names: Vec<RowCell> = [.Text(entry.name.clone()) for entry in props_as_entries(props)?]
+            let size = items_size(names)
+            append_list(mut s, move names, size)
+        }
+        _ => {
+            let entries = props_as_entries(props)?
+            let size = entries_size(entries)
+            let _ = take_kind(mut s, .Cells)
+            append_cell(mut s, .Map(move entries), size)
+        }
+    }
+}
+
+/// All properties as the entries of a map.
+priv fn props_as_entries(props: [u8]) -> Vec<RowEntry> fails { Error } {
+    let out: Vec<RowEntry> = []
+    for prop in move read_props(props)? {
+        let Prop { name, value } = move prop
+        out.push(RowEntry { name: move name, value: row_value(move value) })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Whether nodes have all of these labels, or links are of this one kind.
+priv fn label_tests(mut g: Graph, mut d: Desk, c: Course, at: u64, labels: Kids, l: Lane, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let things = things_in(l, p.n)
+    let states: Vec<u8> = Vec.filled(p.n, IS_UNKNOWN)
+    if things.nodes.len() + things.links.len() < p.n {
+        for j in 0..p.n { if !(peek(l, j) is .Null | .Node(_) | .Link(_)) { fail wrong_at(c.text, at, "only a node can have a label, and this is ${peek_text(peek(l, j))}") } }
+    }
+    if d.counts { for row in things.node_rows { take_visits(mut d, f.rows, row_in(p, row.to_u64()), 1)? } }
+    for row in things.node_rows { states.items.set(row.to_u64(), IS_TRUE) }
+    let asked: Vec<str> = []
+    for i in 0..labels.n {
+        let label: view str = c.words[c.kids[labels.from + i]]
+        let known = learn_label(mut g, label, things.nodes.len() >= MANY_LABELLED)?
+        if known is .Nothing {
+            asked.push(label.to_owned())
+            continue
+        }
+        for k in 0..things.nodes.len() { if !is_labelled(g, known, things.nodes[k]) { states.items.set(things.node_rows[k].to_u64(), IS_FALSE) } }
+    }
+    if !asked.is_empty() && !things.nodes.is_empty() {
+        let (once, places) = each_once(things.nodes)
+        let has: Vec<bool> = []
+        while has.len() < once.len() {
+            let records = Records {}
+            let n = read_nodes(mut g, once.view_of()[has.len()..], Parts { labels: true }, read_ahead(d.work), is_most(g, once.len()), mut records)?
+            busy(mut d.work, records.bytes.len())?
+            for i in 0..n {
+                let all = true
+                for label in asked { all = all && has_label(record(records, i), label)? }
+                has.push(all)
+            }
+        }
+        g.labels.looked += once.len()
+        for k in 0..places.len() { if !has[places[k].to_u64()] { states.items.set(things.node_rows[k].to_u64(), IS_FALSE) } }
+    }
+    for k in 0..things.links.len() {
+        let kind = kind_name(g, things.links[k].kind)?
+        let is_all = true
+        for i in 0..labels.n { is_all = is_all && c.words[c.kids[labels.from + i]] == kind }
+        states.items.set(things.link_rows[k].to_u64(), if is_all { IS_TRUE } else { IS_FALSE })
+    }
+    state_series(states)
+}
+
+/// From so many nodes on, it's worth it to read which nodes have a label.
+priv const MANY_LABELLED: u64 = 512

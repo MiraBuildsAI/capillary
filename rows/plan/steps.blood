@@ -4,8 +4,10 @@ namespace capillary
 /// The steps for a whole text, or the error for the first thing in it that they can't say yet.
 priv fn course_from(mut c: Checker) -> Course fails { TextError } {
     let whole = c.tree.whole
-    let p = Planner { course: Course { text: c.tree.text.clone(), params: c.tree.params.clone() }, spots: Vec.filled(c.things.len(), ThingSpot {}), last: Vec.filled(c.things.len(), 0u64), ending: [[] for _ in 0..PHASES * (whole.n + 1)], is_bare: c.is_bare }
+    let p = Planner { course: Course { text: c.tree.text.clone(), params: c.tree.params.clone() }, ending: [[] for _ in 0..PHASES * (whole.n + 1)], is_bare: c.is_bare }
     plan_routes(mut p, mut c)?
+    p.spots = Vec.filled(c.things.len(), ThingSpot {})
+    p.last = Vec.filled(c.things.len(), 0)
     find_last_uses(mut p, mut c)?
     // The last step of each part of a `UNION`, and whether equal rows only come once.
     let ends: Vec<u64> = []
@@ -14,14 +16,16 @@ priv fn course_from(mut c: Checker) -> Course fails { TextError } {
     let is_first = true
     for i in 0..whole.n {
         let clause = clause_at(c, i)
-        if is_first && clause.what is .Match { optional: false, .. } {
+        if clause.what is .Match { .. } && p.hunts[i] is .None {
             plan_find(mut p, c, PHASES * i)?
             is_first = false
             continue
         }
+        let begins = is_first
         if is_first { add_step(mut p, .Start, false) }
         is_first = false
         match clause.what {
+            .Match { optional, paths, .. } => plan_match(mut p, c, i, paths, optional, begins, PHASES * i)?
             .Unwind { list, thing, .. } => plan_unwind(mut p, c, list, thing, PHASES * i)?
             .With(give) => { let _ = plan_give(mut p, c, c.tree.gives[give], false, PHASES * i)? }
             .Return(give) => {
@@ -65,39 +69,65 @@ priv const PHASES: u64 = 4
 
 /// Finds out when each thing is needed for the last time, and what the steps need from the graph.
 priv fn find_last_uses(mut p: Planner, mut c: Checker) fails { TextError } {
-    let is_first = true
     let finds: u64 = 0
     for i in 0..c.tree.whole.n {
         let clause = clause_at(c, i)
-        if is_first && clause.what is .Match { optional: false, .. } {
+        if clause.what is .Match { paths, .. } && p.hunts[i] is .Some(_) { note_hunt(mut p, mut c, i, paths, PHASES * i + 2)? } else if clause.what is .Match { .. } {
             p.route_at = finds
             finds += 1
             p.end = p.routes[p.route_at].stops[p.routes[p.route_at].stops.len() - 1].thing
             for e in p.routes[p.route_at].rest.clone() { note_uses(mut p, mut c, e, PHASES * i + 2)? }
         }
-        is_first = clause.what is .Union { .. }
         match clause.what {
             .Unwind { list, .. } => note_uses(mut p, mut c, list, PHASES * i)?
             .With(give) | .Return(give) => {
                 let give = c.tree.gives[give].clone()
-                for j in 0..give.stars.n { p.last.items.set(kid(c.tree, give.stars, j), PHASES * i) }
-                for j in 0..give.columns.n { note_uses(mut p, mut c, c.tree.columns[kid(c.tree, give.columns, j)].expr, PHASES * i)? }
-                for j in 0..give.order.n { note_uses(mut p, mut c, c.tree.columns[kid(c.tree, give.order, j)].expr, PHASES * i + 1)? }
+                for j in 0..give.stars.n { note_thing(mut p, mut c, kid(c.tree, give.stars, j), PHASES * i) }
+                let columns: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.columns, j)] for j in 0..give.columns.n]
+                for column in columns { note_uses(mut p, mut c, column.expr, PHASES * i)? }
+                p.grouped_by.clear()
+                let has_groups = columns.any({ column => column.has_sum })
+                let order: Vec<u64> = [c.tree.columns[kid(c.tree, give.order, j)].expr for j in 0..give.order.n]
+                if has_groups {
+                    // What to sort by can add up more, and that belongs to the groups, too.
+                    let calls: Vec<u64> = []
+                    for e in order { find_sums(c, e, mut calls) }
+                    for e in calls { note_uses(mut p, mut c, e, PHASES * i)? }
+                    p.is_grouped = true
+                    for column in columns { if !column.has_sum { p.grouped_by.push(column.expr) } }
+                }
+                for e in order { note_uses(mut p, mut c, e, PHASES * i + 1, has_groups)? }
                 note_uses(mut p, mut c, give.filter, PHASES * i + 2)?
+                p.grouped_by.clear()
             }
+            .Union { .. } => p.is_grouped = false
             _ => {}
         }
     }
     for thing in 0..p.last.len() { p.ending[p.last[thing]].push(thing) }
 }
 
-priv fn note_uses(mut p: Planner, mut c: Checker, e: u64, time: u64) fails { TextError } {
+/// Notes when everything in an expression is needed. With `after_groups`, what adds up rows has been worked out already.
+priv fn note_uses(mut p: Planner, mut c: Checker, e: u64, time: u64, after_groups: bool = false) fails { TextError } {
     let parts: Vec<u64> = [e]
     while !parts.is_empty() {
         let part = parts.pop() ?? break
+        if after_groups && is_sum_alone(c.tree, part) { continue }
         if !p.field_of.is_empty() && note_field(mut p, mut c, part, time)? { continue }
-        if thing_in(c.tree, part) is .Some(i) { p.last.items.set(i, time) }
+        if thing_in(c.tree, part) is .Some(i) { note_thing(mut p, mut c, i, time) }
         add_inner(c.tree, part, mut parts)
+    }
+}
+
+/// The name of a whole pattern needs everything in it.
+priv fn note_thing(mut p: Planner, mut c: Checker, thing: u64, time: u64) {
+    if is_drawn(p, thing) && !p.is_grouped { return need_whole(mut p, mut c, thing, time) }
+    p.last.items.set(thing, time)
+    let .Some(path) = path_of_thing(p, thing) else { return }
+    let parts = c.tree.paths[path].parts
+    for j in 0..parts.n {
+        let part = kid(c.tree, parts, j)
+        note_thing(mut p, mut c, if j % 2 == 0 { c.tree.nodes[part].thing } else { c.tree.links[part].thing }, time)
     }
 }
 

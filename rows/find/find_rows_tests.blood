@@ -1,0 +1,104 @@
+/// Every way in which a `MATCH` can go on with rows.
+namespace capillary
+
+/// The village, asked with batches of the usual size and with tiny ones, and with rows that carry everything along.
+priv fn village_says(all: [(str, str)]) -> str fails { Error, TextError } {
+    let wrong: Vec<str> = []
+    for sizes in [Sizes {}, Sizes { batch: 1, first_batch: 1, entries: 1, links: 1 }, Sizes { batch: 3, first_batch: 2, entries: 2, bytes: 200, in_blocks: false }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = village(sizes)?
+            defer g.close_quiet()
+            let some = other_answers(mut g, all)
+            if !some.is_empty() { wrong.push("batch ${sizes.batch}: $some") }
+        }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "a MATCH goes on with the rows before it" {
+    assert village_says([
+        ("UNWIND ['a', 'x', 'c', null] AS i MATCH (p {id: i}) RETURN p.name", "'Ann' | 'Cat'")
+        ("UNWIND ['a', 'x', 'c'] AS i MATCH (p:Person {id: '' + i}) RETURN p.name", "'Ann' | 'Cat'")
+        ("UNWIND ['a', {x: 1}] AS i MATCH (p:Person {id: '' + i}) RETURN p.name", "1:51 + needs numbers, texts or lists, and here a text comes before it and a map after it")
+        ("UNWIND ['a', {x: 1}] AS i MATCH (p:Nobody {id: '' + i}) RETURN p.name", "")
+        ("UNWIND ['a', 'c'] AS i MATCH (p) WHERE i + '' = p.id RETURN p.name", "'Ann' | 'Cat'")
+        ("UNWIND ['Leeds', 'York', 'Hull'] AS city MATCH (p:Person {city: city}) RETURN city, p.name ORDER BY city, p.name", "'Leeds', 'Ann' | 'Leeds', 'Cat' | 'York', 'Ben'")
+        ("UNWIND [35, 41.0, 'old', [1]] AS x MATCH (p) WHERE p.age = x RETURN p.name", "'Ben' | 'Ann' | 'Eve'")
+        ("MATCH (a:Person) WITH a MATCH (b) WHERE a = b RETURN count(*)", "4")
+        ("MATCH (a:Person) MATCH (b:Person) WHERE a.city = b.city RETURN a.name + b.name AS x ORDER BY x", "'AnnAnn' | 'AnnCat' | 'BenBen' | 'CatAnn' | 'CatCat'")
+        ("MATCH (a:Person)-[:knows]->(b) WITH b, count(*) AS n MATCH (b)-[:knows]->(c) RETURN b.name, n, c.name ORDER BY b.name", "'Ben', 2, 'Dan' | 'Cat', 1, 'Ben'")
+        ("MATCH (a:Person)-[:knows]->(b) WITH a, count(*) AS n ORDER BY n DESC, a.id LIMIT 2 RETURN a.id, a.name, n", "'a', 'Ann', 2 | 'b', 'Ben', 1")
+        ("MATCH (a) WITH a, 1 AS x MATCH (a)-[:works]->(e) RETURN a.name, e.name, x ORDER BY a.name", "'Ann', 'Eve', 1 | 'Cat', 'Eve', 1")
+        ("MATCH (a:Person)-[r:knows]->(b) WITH r MATCH (x)-[r]->(y) RETURN x.name, y.name, r.since ORDER BY r.since", "'Ann', 'Cat', 2010 | 'Ann', 'Ben', 2019 | 'Cat', 'Ben', 2020 | 'Ben', 'Dan', 2021")
+        ("MATCH (a:Person)-[r:knows]->(b) WITH r MATCH (x)<-[r]-(y {id: 'a'}) RETURN x.name ORDER BY x.name", "'Ben' | 'Cat'")
+        ("MATCH (a {id: 'a'})-[r:knows*2]->(b) WITH r MATCH (x)-[r*]->(y) RETURN x.name, y.name, size(r) ORDER BY y.name", "'Ann', 'Ben', 2 | 'Ann', 'Dan', 2")
+        ("MATCH (a {id: 'a'}) WITH a WHERE a.age > 100 MATCH (b) RETURN count(*)", "0")
+        ("WITH null AS a MATCH (a)-->(b) RETURN count(*)", "0")
+        ("WITH 1 AS a MATCH (b:Person) RETURN a, count(b)", "1, 4")
+    ])? == ""
+}
+
+test "several patterns belong together, and each link comes once" {
+    assert village_says([
+        ("MATCH (a:Firm), (b:Person) RETURN a.name, b.name ORDER BY b.name", "'Eve', 'Ann' | 'Eve', 'Ben' | 'Eve', 'Cat' | 'Eve', 'Dan'")
+        ("MATCH (a)-[:knows]->(b), (b)-[:knows]->(c) RETURN a.name + b.name + c.name AS x ORDER BY x", "'AnnBenDan' | 'AnnCatBen' | 'CatBenDan'")
+        ("MATCH (a)-[:knows]->(b), (a)-[:knows]->(c) RETURN a.name + b.name + c.name AS x ORDER BY x", "'AnnBenCat' | 'AnnCatBen'")
+        ("MATCH (a)-[:knows]->(b) MATCH (a)-[:knows]->(c) RETURN count(*)", "6")
+        // A circle, and both ways round.
+        ("MATCH (a)-[:knows]-(b)-[:knows]-(c)-[:knows]-(a) RETURN a.name + b.name + c.name AS x ORDER BY x", "'AnnBenCat' | 'AnnCatBen' | 'BenAnnCat' | 'BenCatAnn' | 'CatAnnBen' | 'CatBenAnn'")
+        ("MATCH (a)-[:knows]->(b)<-[:knows]-(c)<-[:knows]-(a) RETURN a.name + b.name + c.name AS x", "'AnnBenCat'")
+        ("MATCH (a)-->(a) RETURN count(*)", "0")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}), (a)-[r]->(b) RETURN r.since", "2019")
+        ("MATCH (a {id: 'a'})-[:knows]->(x)<-[:knows]-(b {id: 'c'}) RETURN x.name", "'Ben'")
+        ("MATCH (a:Person), (b:Person) WHERE a.age > b.age RETURN a.name + b.name AS x ORDER BY x", "'AnnBen' | 'AnnCat' | 'BenCat'")
+        ("MATCH (a:Person), (b:Nobody) RETURN count(*)", "0")
+    ])? == ""
+}
+
+test "OPTIONAL MATCH keeps rows for which it finds nothing" {
+    assert village_says([
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:works]->(f) RETURN p.name, f.name ORDER BY p.name", "'Ann', 'Eve' | 'Ben', null | 'Cat', 'Eve' | 'Dan', null")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[r:knows]->(f) WHERE f.age < 30 RETURN p.name, f.name, r.since ORDER BY p.name", "'Ann', 'Cat', 2010 | 'Ben', null, null | 'Cat', null, null | 'Dan', null, null")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:knows]->(f), (p)-[:works]->(g) RETURN p.name, f.name, g.name ORDER BY p.name, f.name", "'Ann', 'Ben', 'Eve' | 'Ann', 'Cat', 'Eve' | 'Ben', null, null | 'Cat', 'Ben', 'Eve' | 'Dan', null, null")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:works]->(f) OPTIONAL MATCH (f)<-[:works]-(q) WHERE q <> p RETURN p.name, q.name ORDER BY p.name", "'Ann', 'Cat' | 'Ben', null | 'Cat', 'Ann' | 'Dan', null")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:works]->(f) MATCH (f)<-[:works]-(q) RETURN p.name, q.name ORDER BY p.name, q.name", "'Ann', 'Ann' | 'Ann', 'Cat' | 'Cat', 'Ann' | 'Cat', 'Cat'")
+        ("OPTIONAL MATCH (p:Nobody) RETURN p, count(*)", "null, 1")
+        ("OPTIONAL MATCH (p:Nobody)-[r]->(q) RETURN p.name, type(r), labels(q), id(q)", "null, null, null, null")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:knows]->(f) RETURN p.name, count(f), collect(f.name) ORDER BY p.name", "'Ann', 2, ['Ben', 'Cat'] | 'Ben', 1, ['Dan'] | 'Cat', 1, ['Ben'] | 'Dan', 0, []")
+        ("MATCH (p:Person) OPTIONAL MATCH w = (p)-[:knows*2]->(f) RETURN p.name, length(w), f.name ORDER BY p.name, f.name", "'Ann', 2, 'Ben' | 'Ann', 2, 'Dan' | 'Ben', null, null | 'Cat', 2, 'Dan' | 'Dan', null, null")
+        ("UNWIND ['a', 'x'] AS i OPTIONAL MATCH (p {id: i}) RETURN i, p.name", "'a', 'Ann' | 'x', null")
+    ])? == ""
+}
+
+test "a walk has a row for each way" {
+    assert village_says([
+        ("MATCH ({id: 'a'})-[:knows*]->(p) RETURN p.name ORDER BY p.name", "'Ben' | 'Ben' | 'Cat' | 'Dan' | 'Dan'")
+        ("MATCH ({id: 'a'})-[:knows*]->(p) RETURN DISTINCT p.name ORDER BY p.name", "'Ben' | 'Cat' | 'Dan'")
+        ("MATCH ({id: 'a'})-[:knows*0..1]->(p) RETURN p.name ORDER BY p.name", "'Ann' | 'Ben' | 'Cat'")
+        ("MATCH ({id: 'a'})-[:knows*0]->(p) RETURN p.name", "'Ann'")
+        ("MATCH ({id: 'a'})-[:knows*2..]->(p) RETURN p.name ORDER BY p.name", "'Ben' | 'Dan' | 'Dan'")
+        ("MATCH ({id: 'a'})-[:knows*2..]->(p) RETURN count(DISTINCT p)", "2")
+        ("MATCH ({id: 'a'})-[:knows*3]-(p) RETURN p.name ORDER BY p.name", "'Ann' | 'Ann' | 'Dan'")
+        ("MATCH ({id: 'a'})-[:knows*..2]-(p) RETURN DISTINCT p.name ORDER BY p.name", "'Ben' | 'Cat' | 'Dan'")
+        ("MATCH ({id: 'a'})-[:knows*..3]-(p) RETURN DISTINCT p.name ORDER BY p.name", "'Ann' | 'Ben' | 'Cat' | 'Dan'")
+        ("MATCH ({id: 'd'})-[:knows*..9]-(p) RETURN DISTINCT p.name ORDER BY p.name", "'Ann' | 'Ben' | 'Cat'")
+        ("MATCH ({id: 'a'})-[r:knows*2..3 {since: 2021}]->(p) RETURN count(*)", "0")
+        ("MATCH ({id: 'a'})-[r:knows*]->(p) WHERE all(x IN r WHERE x.since > 2015) RETURN p.name, [x IN r | x.since] ORDER BY p.name", "'Ben', [2019] | 'Dan', [2019, 2021]")
+        ("MATCH w = ({id: 'a'})-[:knows*]->({id: 'd'}) RETURN [n IN nodes(w) | n.name], length(w) ORDER BY length(w)", "['Ann', 'Ben', 'Dan'], 2 | ['Ann', 'Cat', 'Ben', 'Dan'], 3")
+        ("MATCH (x {id: 'd'}) MATCH w = ({id: 'a'})-[:knows*]->(x) RETURN [r IN relationships(w) | r.since] ORDER BY length(w)", "[2019, 2021] | [2010, 2020, 2021]")
+    ])? == ""
+}
+
+test "whole nodes, links and paths go through every step" {
+    assert village_says([
+        ("MATCH (p:Person) WITH collect(p) AS all UNWIND all AS q RETURN q.name ORDER BY q.name", "'Ann' | 'Ben' | 'Cat' | 'Dan'")
+        ("MATCH (p:Person) WITH collect(p) AS all RETURN size(all), [q IN all | q.name][0..2] AS x", "4, ['Ann', 'Ben']")
+        ("MATCH (p {id: 'a'}) RETURN p {.name, .nothing, years: p.age + 1} AS x, properties(p).city AS c, keys(p) AS k", "{name: 'Ann', nothing: null, years: 42}, 'Leeds', ['age', 'city', 'name', 'tags']")
+        ("MATCH (p {id: 'a'}) RETURN p {.id, .city} AS x, p['name'] AS n, p['id'] AS i", "{city: 'Leeds', id: 'a'}, 'Ann', 'a'")
+        ("MATCH (a)-[r:knows]->(b) WITH DISTINCT a RETURN count(a)", "3")
+        ("MATCH (a)-[r:knows]->(b) WITH [a, b] AS two RETURN [x IN two | x.name] AS names ORDER BY names", "['Ann', 'Ben'] | ['Ann', 'Cat'] | ['Ben', 'Dan'] | ['Cat', 'Ben']")
+        ("MATCH (a)-[r:knows]->(b) WITH a, collect(r) AS all RETURN a.name, reduce(s = 0, x IN all | s + x.since) AS s ORDER BY a.name", "'Ann', 4029 | 'Ben', 2021 | 'Cat', 2020")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) RETURN a = b, a <> b, a = a, a IN [b, a], [a] = [b]", "false, true, true, true, false")
+        ("MATCH (a {id: 'a'})-[r]->(b {id: 'b'}) RETURN startNode(r) = a, endNode(r).name, type(r), labels(b)", "true, 'Ben', 'knows', ['Person']")
+    ])? == ""
+}

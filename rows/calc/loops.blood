@@ -19,10 +19,10 @@ priv struct Feed { priv row: u64 = 0, priv item: u64 = 0 }
 priv struct Items { priv series: Series = Series {}, priv from: Vec<u32> = [] }
 
 /// Works out the lists of a loop. Each item is a visit, unless it becomes a row, because that is one already.
-priv fn listing_of(mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Picked, makes_rows: bool = false) -> Listing needs { Patience } fails { Error, TextError, TooWide } {
+priv fn listing_of(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Picked, makes_rows: bool = false) -> Listing needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let formula = c.formulas[e]
     let out: Listing = if formula.what is .Call { function: .Range, args } {
-        let parts = work_out_all(mut d, mut o, c, args, f, p)?
+        let parts = work_out_all(mut g, mut d, mut o, c, args, f, p)?
         let (starts, steps): (Vec<i64>, Vec<i64>) = ([], [])
         let counts: Vec<u64> = []
         for j in 0..p.n {
@@ -34,7 +34,7 @@ priv fn listing_of(mut d: Desk, mut o: Onces, c: Course, e: u64, f: Frame, p: Pi
             counts.push(count)
         }
         .Ranges { starts: move starts, steps: move steps, counts: move counts }
-    } else { .Cells(work_out(mut d, mut o, c, e, f, p)?) }
+    } else { .Cells(work_out(mut g, mut d, mut o, c, e, f, p)?) }
     if makes_rows {
         // What isn't a list has to be found now. Later, the rows before it are on their way already.
         if out is .Cells(_) { for j in 0..p.n { let _ = list_len(c, o, f, formula.at, out, j)? } }
@@ -88,11 +88,11 @@ priv fn next_items(mut d: Desk, c: Course, o: Onces, f: Frame, p: Picked, at: u6
                 let .List(items) = peek(lane_of(got, c, o, f), feed.row) else { continue }
                 for i in feed.item..feed.item + n {
                     let item = peek_cell(items[i])
-                    let size = if item is .List(_) | .Map(_) | .Drawn(_) | .Text(_) { peek_size(item) } else { 0 }
+                    let size = if item is .List(_) | .Map(_) | .Path(_) | .Text(_) { peek_size(item) } else { 0 }
                     // Long items are copied, so a few of them are enough at once.
                     if size > LIGHT && !out.from.is_empty() && bytes + size > d.most / 4 { return out }
                     bytes += size
-                    if item is .List(_) | .Map(_) | .Drawn(_) { push_cell_of(mut out.series, cell_from(item)?, size)? } else { push_peek(mut out.series, item)? }
+                    if item is .List(_) | .Map(_) | .Path(_) { push_cell_of(mut out.series, cell_from(item)?, size)? } else { push_peek(mut out.series, item)? }
                     out.from.push(feed.row.to_u32())
                     feed.item += 1
                 }
@@ -128,12 +128,12 @@ priv fn can_halve(d: Desk, items: u64) -> bool { d.is_single && items > 1 }
 priv fn can_halve_after(d: Desk, outer: OuterDesk, items: u64) -> bool { outer.is_single && items > 1 }
 
 /// `[x IN list WHERE filter | then]`
-priv fn list_made(mut d: Desk, mut o: Onces, c: Course, at: u64, i: u64, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+priv fn list_made(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, at: u64, i: u64, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let l = c.loops[i]
-    let lists = listing_of(mut d, mut o, c, l.list, f, p)?
+    let lists = listing_of(mut g, mut d, mut o, c, l.list, f, p)?
     let out = Series { kind: .Cells }
     // The lists so far, each with its size.
-    let made: Vec<Vec<Cell>> = [[] for _ in 0..p.n]
+    let made: Vec<Vec<RowCell>> = [[] for _ in 0..p.n]
     let sizes: Vec<u64> = Vec.filled(p.n, 0u64)
     let (feed, most) = (Feed {}, d.work.sizes.batch)
     while feed.row < p.n {
@@ -142,7 +142,7 @@ priv fn list_made(mut d: Desk, mut o: Onces, c: Course, at: u64, i: u64, f: Fram
         if items.from.is_empty() { continue }
         let outer = go_in(mut d, items.from.len())
         let (from, rows) = (items.from.clone(), items.from.len())
-        let got = try { items_through(mut d, mut o, c, l, move items, f, p)? } catch { e => {
+        let got = try { items_through(mut g, mut d, mut o, c, l, move items, f, p)? } catch { e => {
             let _ = go_out(mut d, move outer)
             if !can_halve(d, rows) { fail e }
             forget_onces(mut o, onces)
@@ -168,21 +168,21 @@ priv fn list_made(mut d: Desk, mut o: Onces, c: Course, at: u64, i: u64, f: Fram
 }
 
 /// Which items pass the filter, and what comes out for each of those.
-priv fn items_through(mut d: Desk, mut o: Onces, c: Course, l: RowLoop, move items: Items, f: Frame, p: Picked) -> (Vec<u32>, Series) needs { Patience } fails { Error, TextError, TooWide } {
+priv fn items_through(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, l: RowLoop, move items: Items, f: Frame, p: Picked) -> (Vec<u32>, Series) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let n = items.from.len()
     let owners = owners_of(items, p)
     let columns = [std.mem.replace(mut items.series, Series {})]
     let inner = frame_of_items(items, columns, owners, f, p)
     let kept: Vec<u32> = []
     if l.filter == NO_FORMULA { kept = [k.to_u32() for k in 0..n] } else {
-        let got = work_out(mut d, mut o, c, l.filter, inner, Picked { n })?
+        let got = work_out(mut g, mut d, mut o, c, l.filter, inner, Picked { n })?
         let states = states_of(c, c.formulas[l.filter].at, lane_of(got, c, o, inner), n)?
         for k in 0..n { if states[k] == IS_TRUE { kept.push(k.to_u32()) } }
     }
     if kept.is_empty() { return (kept, Series {}) }
     let picked = if kept.len() == n { Picked { n } } else { Picked { n: kept.len(), pick: .Some(kept) } }
     if l.then == NO_FORMULA { return (kept.clone(), if kept.len() == n { std.mem.replace(mut columns[0], Series {}) } else { gathered(columns[0], 0, kept) }) }
-    let got = work_out(mut d, mut o, c, l.then, inner, picked)?
+    let got = work_out(mut g, mut d, mut o, c, l.then, inner, picked)?
     if got is .Own(_) {
         let .Own(series) = move got else { return (kept, Series {}) }
         return (move kept, move series)
@@ -194,9 +194,9 @@ priv fn items_through(mut d: Desk, mut o: Onces, c: Course, l: RowLoop, move ite
 }
 
 /// `all`, `any`, `none` and `single`: how many items a condition is true for. Once that's clear, the other items don't matter.
-priv fn each_of(mut d: Desk, mut o: Onces, c: Course, how: Word, i: u64, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+priv fn each_of(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, how: Word, i: u64, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let l = c.loops[i]
-    let lists = listing_of(mut d, mut o, c, l.list, f, p)?
+    let lists = listing_of(mut g, mut d, mut o, c, l.list, f, p)?
     let trues: Vec<u64> = Vec.filled(p.n, 0u64)
     let falses: Vec<bool> = Vec.filled(p.n, false)
     let unknowns: Vec<bool> = Vec.filled(p.n, false)
@@ -212,7 +212,7 @@ priv fn each_of(mut d: Desk, mut o: Onces, c: Course, how: Word, i: u64, f: Fram
         let columns = [std.mem.replace(mut items.series, Series {})]
         let inner = frame_of_items(items, columns, owners, f, p)
         let states = try {
-            let got = work_out(mut d, mut o, c, l.filter, inner, Picked { n: rows })?
+            let got = work_out(mut g, mut d, mut o, c, l.filter, inner, Picked { n: rows })?
             states_of(c, c.formulas[l.filter].at, lane_of(got, c, o, inner), rows)?
         } catch { e => {
             let _ = go_out(mut d, move outer)

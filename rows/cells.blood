@@ -1,0 +1,83 @@
+/// Values inside the rows. They are like a [[Cell]], but a node, a link or a path only says which one it is.
+///
+/// So handing on a node, comparing it or putting it into a list never reads anything. Its labels and properties are read when a formula
+/// asks for them, and all of it only for an answer.
+namespace capillary
+
+/// Everything that fits into a [[Cell]].
+@derive(Eq)
+priv enum RowCell {
+    Null
+    Text(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Date(Date)
+    DateTime(DateTime)
+    List(Vec<RowCell>)
+    /// The entries are sorted by their names, and each name is there once.
+    Map(Vec<RowEntry>)
+    Node(NodeRef)
+    Link(LinkRef)
+    /// See [[path_from]].
+    Path(Vec<LinkRef>)
+    /// What a node, a link or a path is sorted by: its rank, and then the ids in it, so that the bytes are in the right order. So the
+    /// same graph gives the same order, whatever numbers it has inside.
+    Named(Vec<u8>)
+}
+
+@derive(Eq)
+priv struct RowEntry { priv name: str, priv value: RowCell }
+
+/// A path with these links, each of which leads from the node before it to the next one, in either direction. In front of them is one
+/// that isn't there, from the first node to itself.
+priv fn path_from(start: NodeRef, links: [LinkRef]) -> Vec<LinkRef> {
+    let out: Vec<LinkRef> = Vec.with_capacity(links.len + 1)
+    out.push(LinkRef { from: start, kind: KindRef { number: 0 }, to: start, number: 0 })
+    for l in links { out.push(l) }
+    out
+}
+
+/// The node at the other end of a link.
+@inline(always)
+priv fn other_end(l: LinkRef, node: NodeRef) -> NodeRef { if l.from == node { l.to } else { l.from } }
+
+/// All nodes of a path, from its start to its end.
+priv fn path_nodes(path: [LinkRef]) -> Vec<NodeRef> {
+    let out: Vec<NodeRef> = Vec.with_capacity(path.len)
+    let node = path[0].from
+    for l in path {
+        node = other_end(l, node)
+        out.push(node)
+    }
+    out
+}
+
+/// The same value for the rows. Nobody can give a text a node, a link or a path, so those become null.
+priv fn row_cell(move c: Cell) -> RowCell {
+    match move c {
+        .Null | .Node(_) | .Link(_) | .Path(_) => .Null
+        .Text(text) => .Text(move text)
+        .Int(n) => .Int(n)
+        .Float(x) => .Float(x)
+        .Bool(yes) => .Bool(yes)
+        .Date(day) => .Date(day)
+        .DateTime(moment) => .DateTime(moment)
+        .List(items) => {
+            let out: Vec<RowCell> = Vec.with_capacity(items.len())
+            for item in move items { out.push(row_cell(move item)) }
+            .List(move out)
+        }
+        .Map(entries) => {
+            let out: Vec<RowEntry> = Vec.with_capacity(entries.len())
+            for entry in move entries {
+                let Cell.Entry { name, value } = move entry
+                out.push(RowEntry { name: move name, value: row_cell(move value) })
+            }
+            .Map(move out)
+        }
+    }
+}
+
+/// The value of a property for the rows.
+priv fn row_value(move value: Value) -> RowCell { row_cell(Cell.of(move value)) }

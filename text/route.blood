@@ -23,13 +23,13 @@ priv fn unsupported_at(c: Checker, at: u64, why: str) -> TextError { wrong_at(c.
 /// Turns a `MATCH` into a route.
 priv fn route_from(mut c: Checker, paths: Kids, filter: u64) -> Route fails { TextError } {
     let path = c.tree.paths[kid(c.tree, paths, 0)]
-    refuse_special(c, path)?
+    refuse_named(c, path)?
     let route = Route {}
     for j in 0..path.parts.n {
         let part = kid(c.tree, path.parts, j)
         if j % 2 == 0 { route.stops.push(stop_from(mut c, c.tree.nodes[part], mut route.rest)?) } else { route.moves.push(move_from(mut c, c.tree.links[part], mut route.rest)?) }
     }
-    if paths.n > 1 { fail unsupported_at(c, c.tree.tokens[c.tree.paths[kid(c.tree, paths, 1)].first - 1].from, "several patterns with a comma aren't supported. Draw one line, like (a)-[:knows]->(b)<-[:knows]-(c)") }
+    if paths.n > 1 { fail unsupported_at(c, c.tree.tokens[c.tree.paths[kid(c.tree, paths, 1)].first - 1].from, "several patterns with a comma after MATCH aren't supported yet in a text that changes the graph. Draw one line, like (a)-[:knows]->(b)<-[:knows]-(c)") }
     if is_missing(c.tree, filter) { return route }
     if c.sets_apart { split_filter(mut c, mut route, filter)? } else { hang(c, mut route, cond_from(mut c, filter)?, false)? }
     route
@@ -74,6 +74,18 @@ priv fn needs_walk(c: Checker, e: u64) -> bool {
     false
 }
 
+/// Whether there's a pattern in an expression.
+priv fn has_pattern(t: Tree, e: u64) -> bool {
+    if is_missing(t, e) { return false }
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if form_of(t, part) is .Path(_) { return true }
+        add_inner(t, part, mut parts)
+    }
+    false
+}
+
 priv fn has_param(t: Tree, e: u64) -> bool {
     let parts: Vec<u64> = [e]
     while !parts.is_empty() {
@@ -84,10 +96,15 @@ priv fn has_param(t: Tree, e: u64) -> bool {
     false
 }
 
-/// Fails for a pattern with a name, or with a function around it.
+/// Fails for a pattern with a function around it.
 priv fn refuse_special(c: Checker, path: PathPart) fails { TextError } {
-    if path.name is .Some(_) { fail unsupported_at(c, path.at, "naming a whole pattern isn't supported, but each node and link in it can have a name") }
     if !(path.how is .Every) { fail unsupported_at(c, path.at, unsupported_function(if path.how is .Shortest { "shortestPath" } else { "allShortestPaths" }, false)) }
+}
+
+/// The same for one with a name, too.
+priv fn refuse_named(c: Checker, path: PathPart) fails { TextError } {
+    refuse_special(c, path)?
+    if path.name is .Some(_) { fail unsupported_at(c, path.at, "naming a whole pattern $ONLY_ASKS, but each node and link in it can have a name") }
 }
 
 priv fn stop_from(mut c: Checker, node: NodePart, mut rest: Vec<u64>) -> Stop fails { TextError } {
@@ -111,7 +128,7 @@ priv fn kid_names(t: Tree, all: Kids) -> Vec<str> { [token_name(t, kid(t, all, i
 
 /// The most links in a row that a walk goes along.
 priv fn most_hops(c: Checker, hops: Hops) -> u64 fails { TextError } {
-    let most = hops.most ?? fail unsupported_at(c, hops.at, "a walk needs an upper limit, like *1..5")
+    let most = hops.most ?? if c.any_length { std.u64.MAX } else { fail unsupported_at(c, hops.at, "a walk needs an upper limit, like *1..5") }
     if hops.least is .Some(0) { fail unsupported_at(c, hops.at, "a walk can't include the node where it starts, so begin with 1, like *1..$most") }
     if hops.least is .Some(least) && least > 1 { fail unsupported_at(c, hops.at, "a walk can't leave out what is near, so begin with 1, like *1..$most, or write each link") }
     most

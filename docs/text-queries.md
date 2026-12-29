@@ -115,7 +115,7 @@ MATCH (a)-[r:knows {since: 2019}]->(b) RETURN a.name, r.since, b.name
 |---|---|---|
 | Sara | 2019 | Ali |
 
-`*1..3` follows up to three links in a row. A walk always needs an upper limit, and gives each node once.
+`*1..3` follows one, two or three links in a row, and gives a row for each way. `*2..` goes along at least two, `*0..` begins with the node itself, and `*` has no limit at all.
 
 ```cypher
 MATCH ({id: 'sara'})-[:knows*1..3]->(p) RETURN p.name
@@ -126,6 +126,41 @@ MATCH ({id: 'sara'})-[:knows*1..3]->(p) RETURN p.name
 | Ali |
 | Mina |
 | Omar |
+
+There can be very many ways. With `DISTINCT`, as in `RETURN DISTINCT p.name` or `count(DISTINCT p)`, nobody can see how many lead to the same node. Then each node is visited once, which is much less work.
+
+Several patterns have commas between them, and a name can come again in any of them:
+
+```cypher
+MATCH (a:Person)-[:works_at]->(c), (b:Person)-[:works_at]->(c) WHERE a.name < b.name RETURN a.name, b.name, c.name
+```
+
+| a.name | b.name | c.name |
+|---|---|---|
+| Ali | Mina | Acme |
+
+`OPTIONAL MATCH` keeps a row when it finds nothing for it, with `null` for everything new. A `WHERE` after it belongs to what it looks for.
+
+```cypher
+MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
+```
+
+| p.name | c.name |
+|---|---|
+| Sara | null |
+| Ali | Acme |
+| Mina | Acme |
+| Omar | null |
+
+A whole pattern can have a name. `length` says how many links are in it, and `nodes` and `relationships` give what it goes through:
+
+```cypher
+MATCH way = ({id: 'sara'})-[:knows*]->({id: 'omar'}) RETURN length(way) AS links, [p IN nodes(way) | p.name] AS names, [r IN relationships(way) | r.since] AS years
+```
+
+| links | names | years |
+|---|---|---|
+| 2 | [Sara, Ali, Omar] | [2019, 2021] |
 
 ## Conditions
 
@@ -278,6 +313,27 @@ MATCH (a:Admin)-[r]-(b) RETURN id(a) AS admin, labels(a), type(r), id(b), id(sta
 | mina | [Person, Admin] | works_at | acme | mina | acme |
 | mina | [Person, Admin] | knows | sara | sara | mina |
 
+Nodes and links can be columns too, and so can whole patterns. In Blood they are a `Cell.Node`, a `Cell.Link` and a `Cell.Path` with everything in them, and a text only reads them for the rows that it really gives.
+
+```cypher
+MATCH (p:Person)-[r]->(c:Company) RETURN r, c
+```
+
+| r | c |
+|---|---|
+| (ali)-[:works_at]->(acme) | (acme:Company {name: Acme}) |
+| (mina)-[:works_at]->(acme) | (acme:Company {name: Acme}) |
+
+`p {.name, .city}` makes a map with some of the properties, and `p {.*}` one with all of them. So does `properties(p)`. The id is only in there when it's asked for, as in `p {.id, .*}`.
+
+```cypher
+MATCH (p:Admin) RETURN p {.name, .id, born: 2026 - p.age} AS who, keys(p) AS names
+```
+
+| who | names |
+|---|---|
+| {born: 1997, id: mina, name: Mina} | [age, city, name] |
+
 `DISTINCT` leaves out rows that are there already:
 
 ```cypher
@@ -419,7 +475,7 @@ UNWIND range(1, 10) AS x WITH x, x * x AS square WHERE square > 20 RETURN x, squ
 | 9 | 81 |
 | 8 | 64 |
 
-The first step can be a `MATCH`:
+A step can be a `MATCH`:
 
 ```cypher
 MATCH (p:Person) WITH p.city AS city, count(*) AS people, avg(p.age) AS age WHERE age > 30 RETURN city, people ORDER BY city
@@ -429,6 +485,29 @@ MATCH (p:Person) WITH p.city AS city, count(*) AS people, avg(p.age) AS age WHER
 |---|---|
 | Leeds | 2 |
 | York | 1 |
+
+A `MATCH` after other steps goes on with each of their rows. What has a name already stays the same:
+
+```cypher
+MATCH (p:Person)-[:knows]->() WITH p, count(*) AS friends ORDER BY friends DESC LIMIT 1 MATCH (p)-[:knows]->(f) RETURN p.name, friends, f.name
+```
+
+| p.name | friends | f.name |
+|---|---|---|
+| Sara | 2 | Ali |
+| Sara | 2 | Mina |
+
+It can also look for something in a list:
+
+```cypher
+// $ids = ['omar', 'nobody', 'ali']
+UNWIND $ids AS id MATCH (p:Person {id: id}) RETURN p.name
+```
+
+| p.name |
+|---|
+| Omar |
+| Ali |
 
 Everything in `WITH` needs a name, with `AS` or because it is one already. `WITH *` keeps all names. `WHERE` comes last, so it only sees the rows that `LIMIT` leaves.
 
@@ -707,13 +786,13 @@ MATCH (p:Person) WHERE p.age > 30 RETURN q.name
 What isn't supported is refused by its name, and never guessed at. When a text is wrong, it says that first, even if the text also needs something that isn't supported.
 
 ```cypher
-MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
+MATCH (p:Person) WHERE p.name =~ 'S.*' RETURN p.name
 ```
 
 ```text
-line 1, column 18: OPTIONAL MATCH isn't supported
-MATCH (p:Person) OPTIONAL MATCH (p)-[:works_at]->(c) RETURN p.name, c.name
-                 ^
+line 1, column 31: regular expressions (=~) aren't supported, but STARTS WITH, ENDS WITH and CONTAINS are
+MATCH (p:Person) WHERE p.name =~ 'S.*' RETURN p.name
+                              ^
 ```
 
 `TextError.kind` says what sort of trouble it is, for a program that does something else for each:
@@ -753,9 +832,9 @@ put (sam:Person {name: Sam})
 
 - `MERGE` needs an id for each new node, in the text or as a parameter. `CREATE` doesn't.
 - `MERGE` fails when only a part of its pattern is there. Neo4j makes all of it then, also what is there already.
-- `*1..3` gives each node that it reaches once, and not once for every way.
 - `id(n)` is a text, and not a number.
-- `MATCH` takes one line of nodes and links, and a name can be in it only once.
+- `properties(n)`, `keys(n)` and `n {.*}` don't have the id of a node in them. `n.id` and `n {.id}` give it.
+- In a text that changes the graph, `MATCH` takes one line of nodes and links, a name can be in it only once, and `*1..3` gives each node that it reaches once.
 - `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
 - In a condition with a pattern in it, or about every link of a walk, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 - `x IN p.tags` is `null` when `tags` isn't a list. Neo4j takes it as a list with one item.
@@ -765,7 +844,7 @@ put (sam:Person {name: Sam})
 - `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.
 - A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: several patterns with a comma after `MATCH`, a second `MATCH`, a `MATCH` after another step, `OPTIONAL MATCH`, [calculating](#calculating) and [steps](#steps) in a text that changes the graph, subqueries, a name for a whole pattern, `shortestPath`, walks that begin with 0 links, `RETURN` after a change, whole nodes and links as columns, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
+Not supported: [calculating](#calculating) and [steps](#steps) in a text that changes the graph, and several patterns, `OPTIONAL MATCH`, a name for a whole pattern and walks without an upper limit there. Also subqueries, patterns inside other expressions, `shortestPath`, `RETURN` after a change, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
 
 ## Limits
 

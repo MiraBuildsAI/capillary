@@ -3,67 +3,116 @@
 namespace capillary
 
 /// Something that the steps need from a node or a link. It has a column of its own, and `thing` holds that.
-priv struct FoundField { priv column: Column, priv find: u64, priv thing: u64 }
+priv struct FoundField {
+    priv column: Column
+    priv find: u64
+    priv thing: u64
+    /// It's the node or the link itself, and `column` only says of what name.
+    priv is_whole: bool = false
+}
 
-/// Whether it's a node, a link or a walk from a pattern.
-priv fn is_drawn(c: Checker, thing: u64) -> bool { c.things[thing].sort is .Node | .Link | .Walk && c.things[thing].origin is .Found }
+/// Whether a walk finds this node or link.
+priv fn is_drawn(p: Planner, thing: u64) -> bool { thing < p.walked.len() && p.walked[thing] }
 
-/// The node, link or walk from a pattern that an expression stands for.
-priv fn drawn_in(c: Checker, e: u64) -> Option<u64> { if thing_in(c.tree, e) is .Some(i) && is_drawn(c, i) { .Some(i) } else { .None } }
+/// The node or link from a walk that an expression stands for.
+priv fn drawn_in(p: Planner, c: Checker, e: u64) -> Option<u64> { if thing_in(c.tree, e) is .Some(i) && is_drawn(p, i) { .Some(i) } else { .None } }
 
-priv fn is_drawn_node(c: Checker, e: u64) -> bool { if drawn_in(c, e) is .Some(i) { c.things[i].sort is .Node } else { false } }
+priv fn is_drawn_link(p: Planner, c: Checker, e: u64) -> bool { if drawn_in(p, c, e) is .Some(i) { c.things[i].sort is .Link } else { false } }
+
+priv fn is_drawn_node(p: Planner, c: Checker, e: u64) -> bool { if drawn_in(p, c, e) is .Some(i) { c.things[i].sort is .Node } else { false } }
 
 /// Whether it's something from a pattern, or the node at an end of a link.
-priv fn is_found(c: Checker, e: u64) -> bool { drawn_in(c, e) is .Some(_) || form_of(c.tree, e) is .Call { function: .StartNode | .EndNode, .. } }
+priv fn is_found(p: Planner, c: Checker, e: u64) -> bool { drawn_in(p, c, e) is .Some(_) || form_of(c.tree, e) is .Call { function: .StartNode | .EndNode, args, .. } && is_drawn_link(p, c, kid(c.tree, args, 0)) }
 
-/// Gets a walk ready for the `MATCH` at the beginning of each part, before anybody asks what it has to read.
+/// Finds out how each `MATCH` can be answered: by a walk through the graph, when it comes first and a [[Query]] can say all of it, and
+/// else by steps that begin with the rows before it.
 priv fn plan_routes(mut p: Planner, mut c: Checker) fails { TextError } {
     let is_first = true
     for i in 0..c.tree.whole.n {
+        p.hunts.push(.None)
         let clause = clause_at(c, i)
-        if is_first && clause.what is .Match { optional: false, paths, filter } {
-            let route = route_from(mut c, paths, filter)?
-            if p.field_of.is_empty() { p.field_of = Vec.filled(c.tree.exprs.len(), NO_FORMULA) }
-            while p.field_of.len() < c.tree.exprs.len() { p.field_of.push(NO_FORMULA) }
-            p.routes.push(route)
+        if clause.what is .Match { optional, paths, filter } {
+            for j in 0..paths.n { note_path(mut p, c, kid(c.tree, paths, j)) }
+            let path = c.tree.paths[kid(c.tree, paths, 0)]
+            let route: Option<Route> = if is_first && !optional && paths.n == 1 && (try need_no_ways(c, i, path, filter)).is_ok() { try { .Some(route_from(mut c, paths, filter)?) } catch {
+                // Only a walk knows patterns as conditions yet.
+                TextError { kind: .Unsupported, .. } if !has_pattern(c.tree, filter) => .None
+                e => fail e
+            } } else { .None }
+            if move route is .Some(route) {
+                for stop in route.stops { note_walked(mut p, stop.thing) }
+                for step in route.moves { note_walked(mut p, step.thing) }
+                p.routes.push(move route)
+            } else { p.hunts[i] = .Some(hunt_for(mut c, paths, filter)?) }
         }
         is_first = clause.what is .Union { .. }
     }
+    p.field_of = Vec.filled(c.tree.exprs.len(), NO_FORMULA)
+}
+
+priv fn note_walked(mut p: Planner, thing: u64) {
+    if p.walked.len() <= thing { p.walked.append_copy(Vec.filled(thing + 1 - p.walked.len(), false)) }
+    p.walked.items.set(thing, true)
+}
+
+/// Remembers what the name of a pattern stands for.
+priv fn note_path(mut p: Planner, c: Checker, path: u64) { if c.tree.paths[path].name is .Some(_) { p.paths.push((c.tree.paths[path].thing, path)) } }
+
+priv fn path_of_thing(p: Planner, thing: u64) -> Option<u64> {
+    for (other, path) in p.paths { if other == thing { return .Some(path) } }
+    .None
 }
 
 /// Notes that an expression is something of a node or a link, if it is. The walk reads it then, and nothing inside it is looked at.
 priv fn note_field(mut p: Planner, mut c: Checker, e: u64, time: u64) -> bool fails { TextError } {
     let column: Column = match form_of(c.tree, e) {
-        .Prop { of, .. } if is_found(c, of) => plain_column(mut c, e, p.end)?
-        .Call { function: .Id | .Labels | .Type | .Number, args, .. } if is_found(c, kid(c.tree, args, 0)) => plain_column(mut c, e, p.end)?
+        .Prop { of, .. } if is_found(p, c, of) => walk_column(mut c, e, p.end)? ?? return false
+        .Call { function: .Id, args, .. } if is_drawn_link(p, c, kid(c.tree, args, 0)) => fail no_id(c, args)
+        .Call { function: .Id | .Labels | .Type | .Number, args, .. } if is_found(p, c, kid(c.tree, args, 0)) => walk_column(mut c, e, p.end)? ?? return false
         .Labelled { of, .. } => {
-            let thing = drawn_in(c, of) ?? return false
-            if !(c.things[thing].sort is .Node) { fail unsupported_at(c, expr_at(c.tree, e), "a link has no labels, so ${kind_goes_first()}") }
+            let thing = drawn_in(p, c, of) ?? return false
+            if !(c.things[thing].sort is .Node) { return false }
             column_of(mut c, p.end, thing, .Labels)
         }
         // Two nodes are the same when their ids are.
-        .Compare(parts) => {
-            for i in 0..parts.n { if !is_drawn_node(c, c.tree.chained[kid(c.tree, parts, i)].expr) { return false } }
+        .Compare(parts) if !p.is_grouped => {
+            for i in 0..parts.n { if !is_drawn_node(p, c, c.tree.chained[kid(c.tree, parts, i)].expr) { return false } }
             for i in 0..parts.n { need_id_of(mut p, mut c, c.tree.chained[kid(c.tree, parts, i)].expr, time) }
             return true
         }
-        .Call { function: .Count, args, distinct: true } => {
-            if !is_drawn_node(c, kid(c.tree, args, 0)) { return false }
+        .Call { function: .Count, args, distinct: true } if !p.is_grouped => {
+            if !is_drawn_node(p, c, kid(c.tree, args, 0)) { return false }
             need_id_of(mut p, mut c, kid(c.tree, args, 0), time)
             return true
         }
         _ => return false
     }
+    if p.is_grouped && !p.grouped_by.any({ key => field_in(p, key) is .Some(thing) && p.fields.any({ field => field.thing == thing && field.column == column }) }) { return false }
     add_field(mut p, e, move column, time)
     true
 }
 
-priv fn need_id_of(mut p: Planner, mut c: Checker, e: u64, time: u64) { if drawn_in(c, e) is .Some(thing) { add_field(mut p, e, column_of(mut c, p.end, thing, .Id), time) } }
+/// The column of a walk for this, or `.None` when only the steps can get it, like `endNode(r).name`.
+priv fn walk_column(mut c: Checker, e: u64, end: u64) -> Option<Column> fails { TextError } {
+    try { .Some(plain_column(mut c, e, end)?) } catch {
+        TextError { kind: .Unsupported, .. } => .None
+        other => fail other
+    }
+}
+
+/// Gives a node or a link a column of its own.
+priv fn need_whole(mut p: Planner, mut c: Checker, thing: u64, time: u64) {
+    p.last.items.set(thing, time)
+    if p.fields.any({ field => field.is_whole && field.thing == thing }) { return }
+    p.fields.push(FoundField { column: column_of(mut c, p.end, thing, if c.things[thing].sort is .Link { .Kind } else { .Id }), find: p.route_at, thing, is_whole: true })
+}
+
+priv fn need_id_of(mut p: Planner, mut c: Checker, e: u64, time: u64) { if drawn_in(p, c, e) is .Some(thing) { add_field(mut p, e, column_of(mut c, p.end, thing, .Id), time) } }
 
 /// Gives what an expression needs a column of its own, unless it has one already.
 priv fn add_field(mut p: Planner, e: u64, move column: Column, time: u64) {
     let find = p.route_at
-    let thing = if p.fields.find_index({ field => field.find == find && field.column == column }) is .Some(at) { p.fields[at].thing } else {
+    let thing = if p.fields.find_index({ field => field.find == find && field.column == column && !field.is_whole }) is .Some(at) { p.fields[at].thing } else {
         let thing = p.spots.len()
         p.spots.push(ThingSpot {})
         p.last.push(0)
@@ -84,12 +133,14 @@ priv fn plan_find(mut p: Planner, c: Checker, time: u64) fails { TextError } {
     let rest = std.mem.take(mut route.rest)
     add_step(mut p, .Find(find), false)
     let returned = Returned {}
+    let whole: Vec<u64> = []
     for i in 0..p.fields.len() {
         if p.fields[i].find != find { continue }
+        if p.fields[i].is_whole { whole.push(returned.columns.len()) }
         returned.columns.push(p.fields[i].column.clone())
         hold_thing(mut p, p.fields[i].thing, new_column(mut p), time)
     }
-    p.course.finds.push(CourseFind { query: AsQuery { slots: c.tree.params.clone(), things: c.things.clone(), route, returned: move returned, is_exact: !c.sets_params_apart, ready: .None } })
+    p.course.finds.push(CourseFind { whole: move whole, query: AsQuery { slots: c.tree.params.clone(), things: c.things.clone(), route, returned: move returned, is_exact: !c.sets_params_apart, ready: .None } })
     drop_old(mut p, time)
     if rest.is_empty() { return }
     let parts: Vec<u64> = []
@@ -117,11 +168,24 @@ priv fn groups_on_way(mut p: Planner, c: Checker, keys: [u64], calls: [u64]) -> 
     let find = open_find(p) ?? return false
     if keys.len + calls.len > MAX_PARTS { return false }
     let columns: Vec<Column> = []
-    for e in keys { columns.push(plain_field(p, c, e) ?? return false) }
+    let whole: Vec<u64> = []
+    for e in keys {
+        if drawn_in(p, c, e) is .Some(thing) && c.things[thing].sort is .Node && whole_column(p, thing) is .Some(column) {
+            whole.push(columns.len())
+            columns.push(move column)
+        } else { columns.push(plain_field(p, c, e) ?? return false) }
+    }
     for call in calls { columns.push(summed_field(p, c, call) ?? return false) }
     p.course.finds[find].query.returned.columns = move columns
+    p.course.finds[find].whole = move whole
     p.course.finds[find].is_whole = true
     true
+}
+
+/// The column of a walk for a whole node.
+priv fn whole_column(p: Planner, thing: u64) -> Option<Column> {
+    let at = p.fields.find_index({ field => field.is_whole && field.thing == thing })?
+    .Some(p.fields[at].column.clone())
 }
 
 /// The same as [[field_column]], but not for a condition like `p:Person`, which only needs the labels.
@@ -129,7 +193,7 @@ priv fn plain_field(p: Planner, c: Checker, e: u64) -> Option<Column> { if form_
 
 /// The column of a walk for a function that adds up rows.
 priv fn summed_field(p: Planner, c: Checker, call: u64) -> Option<Column> {
-    if counts_drawn(c, call) { return .Some(Column.count()) }
+    if counts_drawn(p, c, call) { return .Some(Column.count()) }
     let .Call { function, args, distinct } = form_of(c.tree, call) else { return .None }
     let tally = tally_named(function)?
     let column = plain_field(p, c, kid(c.tree, args, 0))?
@@ -140,10 +204,10 @@ priv fn summed_field(p: Planner, c: Checker, call: u64) -> Option<Column> {
 }
 
 /// Whether a function only counts rows, as in `count(*)` and `count(p)`. Whatever a pattern draws is never null.
-priv fn counts_drawn(c: Checker, call: u64) -> bool {
+priv fn counts_drawn(p: Planner, c: Checker, call: u64) -> bool {
     match form_of(c.tree, call) {
         .CountAll => true
-        .Call { function: .Count, args, distinct: false } => drawn_in(c, kid(c.tree, args, 0)) is .Some(_)
+        .Call { function: .Count, args, distinct: false } => drawn_in(p, c, kid(c.tree, args, 0)) is .Some(_)
         _ => false
     }
 }
@@ -174,6 +238,8 @@ priv fn fixed_term(c: Checker, e: u64) -> Option<Term> fails { TextError } { if 
 priv fn is_once_on_way(mut p: Planner, all: [u64]) -> bool {
     let find = open_find(p) ?? return false
     if all.len != p.held.len() || all.len == 0 { return false }
+    // It only knows how to tell nodes apart.
+    if p.course.finds[find].whole.any({ i => p.course.finds[find].query.returned.columns[i].field is .Kind }) { return false }
     p.course.finds[find].query.returned.distinct = true
     p.course.finds[find].is_whole = true
     true
@@ -195,15 +261,4 @@ priv fn note_stops(mut c: Course) {
             }
         }
     }
-}
-
-/// The error for a whole node or link where a value has to be.
-@cold
-priv fn whole_thing(c: Checker, e: u64, thing: u64) -> TextError {
-    let name = in_text(c.things[thing].name)
-    unsupported_at(c, expr_at(c.tree, e), match c.things[thing].sort {
-        .Node => "a whole node can't be used here yet, so write what you need of it, like id($name), labels($name) or $name.name"
-        .Link => "a whole link can't be used here yet, so write what you need of it, like type($name) or $name.since"
-        _ => walk_text(c.things[thing].name)
-    })
 }

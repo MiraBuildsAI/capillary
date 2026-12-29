@@ -2,22 +2,22 @@
 namespace capillary
 
 /// Works out several formulas for the same rows.
-priv fn work_out_all(mut d: Desk, mut o: Onces, c: Course, all: Kids, f: Frame, p: Picked) -> Vec<Worked> needs { Patience } fails { Error, TextError, TooWide } {
+priv fn work_out_all(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, all: Kids, f: Frame, p: Picked) -> Vec<Worked> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let out: Vec<Worked> = Vec.with_capacity(all.n)
-    for i in 0..all.n { out.push(work_out(mut d, mut o, c, c.kids[all.from + i], f, p)?) }
+    for i in 0..all.n { out.push(work_out(mut g, mut d, mut o, c, c.kids[all.from + i], f, p)?) }
     out
 }
 
 /// Fails when a new list or map is too deep. Its parts were all right on their own, so it's one level at most, and nobody can ever get a
 /// value that needs more of the stack than there is.
-priv fn check_nested(c: Course, at: u64, made: Cell) fails { TextError } { if nests_over(made, MAX_CELL_DEPTH) { fail wrong_at(c.text, at, too_nested_text(), .TooBig) } }
+priv fn check_nested(c: Course, at: u64, made: RowCell) fails { TextError } { if nests_over(made, MAX_CELL_DEPTH) { fail wrong_at(c.text, at, too_nested_text(), .TooBig) } }
 
 @cold
 priv fn too_nested_text() -> str { "lists and maps can't be nested more than $MAX_CELL_DEPTH deep" }
 
 /// `[a, b, c]`
-priv fn lists_from(mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
-    let parts = work_out_all(mut d, mut o, c, all, f, p)?
+priv fn lists_from(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let parts = work_out_all(mut g, mut d, mut o, c, all, f, p)?
     let is_plain = !parts.any({ part => lane_of(part, c, o, f).of.kind is .Cells })
     let out = Series { kind: .Cells }
     for j in 0..p.n {
@@ -27,9 +27,9 @@ priv fn lists_from(mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: 
             size += cell_bytes(l, j)
         }
         take_bytes(mut d, f, p, j, 0, size)?
-        let items: Vec<Cell> = Vec.with_capacity(all.n)
+        let items: Vec<RowCell> = Vec.with_capacity(all.n)
         for part in parts { items.push(cell_from(peek(lane_of(part, c, o, f), j))?) }
-        let list = Cell.List(move items)
+        let list = RowCell.List(move items)
         if !is_plain { check_nested(c, at, list)? }
         append_cell(mut out, move list, size)
     }
@@ -51,13 +51,13 @@ priv fn cell_bytes(l: Lane, j: u64) -> u64 {
 }
 
 /// `{a: 1, b: 2}`. The names are sorted already.
-priv fn maps_from(mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+priv fn maps_from(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let n = all.n / 2
     let parts: Vec<Worked> = Vec.with_capacity(n)
     let names = map_room(n)
     for i in 0..n {
         names += text_room(c.words[c.kids[all.from + 2 * i]].len())
-        parts.push(work_out(mut d, mut o, c, c.kids[all.from + 2 * i + 1], f, p)?)
+        parts.push(work_out(mut g, mut d, mut o, c, c.kids[all.from + 2 * i + 1], f, p)?)
     }
     let is_plain = !parts.any({ part => lane_of(part, c, o, f).of.kind is .Cells })
     let out = Series { kind: .Cells }
@@ -65,9 +65,9 @@ priv fn maps_from(mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: F
         let size = names
         for part in parts { size += cell_bytes(lane_of(part, c, o, f), j) }
         take_bytes(mut d, f, p, j, 0, size)?
-        let entries: Vec<Cell.Entry> = Vec.with_capacity(n)
-        for i in 0..n { entries.push(Cell.Entry { name: c.words[c.kids[all.from + 2 * i]].clone(), value: cell_from(peek(lane_of(parts[i], c, o, f), j))? }) }
-        let map = Cell.Map(move entries)
+        let entries: Vec<RowEntry> = Vec.with_capacity(n)
+        for i in 0..n { entries.push(RowEntry { name: c.words[c.kids[all.from + 2 * i]].clone(), value: cell_from(peek(lane_of(parts[i], c, o, f), j))? }) }
+        let map = RowCell.Map(move entries)
         if !is_plain { check_nested(c, at, map)? }
         append_cell(mut out, move map, size)
     }
@@ -75,15 +75,25 @@ priv fn maps_from(mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: F
 }
 
 /// `of {.name, other: 1, .*}`
-priv fn maps_of(mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64, all: Kids, keeps: bool, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
-    let from = work_out(mut d, mut o, c, of, f, p)?
-    let made = maps_from(mut d, mut o, c, formula.at, all, f, p)?
+priv fn maps_of(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64, all: Kids, keeps: bool, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let from = work_out(mut g, mut d, mut o, c, of, f, p)?
+    let made = maps_from(mut g, mut d, mut o, c, formula.at, all, f, p)?
     let maps = lane_of(from, c, o, f)
+    let values = if keeps { values_of_things(mut g, mut d, .Map, maps, f, p)? } else { ThingValues {} }
+    let (node, link): (u64, u64) = (0, 0)
     let out = Series { kind: .Cells }
     for j in 0..p.n {
         let old = match peek(maps, j) {
             .Null => { push_null(mut out); continue }
             .Map(old) => old
+            .Node(_) => {
+                node += 1
+                if keeps && peek(Lane { of: values.nodes }, node - 1) is .Map(old) { old } else { [] }
+            }
+            .Link(_) => {
+                link += 1
+                if keeps && peek(Lane { of: values.links }, link - 1) is .Map(old) { old } else { [] }
+            }
             other => fail wrong_at(c.text, formula.at, "only a node, a link or a map has properties, and this is ${peek_text(other)}")
         }
         let .Map(new) = made.cells[j] else { continue }
@@ -93,7 +103,7 @@ priv fn maps_of(mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64,
         }
         // What the text says itself wins. Both are sorted.
         take_bytes(mut d, f, p, j, 0, entries_size(old) + entries_size(new))?
-        let entries: Vec<Cell.Entry> = Vec.with_capacity(old.len + new.len())
+        let entries: Vec<RowEntry> = Vec.with_capacity(old.len + new.len())
         let (a, b): (u64, u64) = (0, 0)
         while a < old.len || b < new.len() {
             let order: Ordering = if a == old.len { .Greater } else if b == new.len() { .Less } else { old[a].name.cmp(new[b].name) }
@@ -108,17 +118,23 @@ priv fn maps_of(mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64,
 }
 
 /// The value with this name, or null when there's none.
-priv fn entry_in(entries: [Cell.Entry], name: [u8]) -> Peek from { entries } {
+priv fn entry_in(entries: [RowEntry], name: [u8]) -> Peek from { entries } {
     let i = entries.partition_point({ entry => std.bytes.cmp(entry.name, name) is .Less })
     if i < entries.len && std.bytes.eq(entries[i].name, name) { peek_cell(entries[i].value) } else { .Null }
 }
 
-/// `of.name`, for maps, days and moments.
-priv fn named_parts(mut d: Desk, c: Course, formula: Formula, name: str, l: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+/// `of.name`, for nodes, links, maps, days and moments. The id of a node is like a property of it.
+priv fn named_parts(mut g: Graph, mut d: Desk, c: Course, formula: Formula, name: str, l: Lane, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    if name == "id" && has_nodes(l, p.n) { check_dot_id(mut g, c.text, .Some(formula.at))? }
+    let values = values_of_things(mut g, mut d, .Prop(name.clone()), l, f, p)?
+    if values.nodes.len == p.n { return std.mem.take(mut values.nodes) }
+    if values.links.len == p.n { return std.mem.take(mut values.links) }
     let out = Series {}
     for j in 0..p.n {
         match peek(l, j) {
             .Null => push_null(mut out)
+            .Node(_) => push_thing_value(mut out, mut values, true)?
+            .Link(_) => push_thing_value(mut out, mut values, false)?
             .Map(entries) => push_copy(mut d, mut out, entry_in(entries, name), f, p, j)?
             .Date(day) => push_time_part(mut out, c, formula.at, name, day, .None)?
             .DateTime(moment) => push_time_part(mut out, c, formula.at, name, day_of(moment), .Some(moment))?
@@ -132,7 +148,7 @@ priv fn named_parts(mut d: Desk, c: Course, formula: Formula, name: str, l: Lane
 @inline
 priv fn push_copy(mut d: Desk, mut out: Series, part: Peek, f: Frame, p: Picked, j: u64) needs { Patience } fails { Error, TooWide } {
     match part {
-        .List(_) | .Map(_) | .Drawn(_) => {
+        .List(_) | .Map(_) | .Path(_) | .Named(_) => {
             let size = peek_size(part)
             take_bytes(mut d, f, p, j, 0, size)?
             push_cell_of(mut out, cell_from(part)?, size)?
@@ -145,7 +161,8 @@ priv fn push_copy(mut d: Desk, mut out: Series, part: Peek, f: Frame, p: Picked,
 }
 
 /// `of[key]`
-priv fn items_of(mut d: Desk, c: Course, formula: Formula, key_at: u64, l: Lane, keys: Lane, f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
+priv fn items_of(mut g: Graph, mut d: Desk, c: Course, formula: Formula, key_at: u64, l: Lane, keys: Lane, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    if has_things(l, p.n) { return props_of_things(mut g, mut d, c, formula, key_at, l, keys, f, p)? }
     let out = Series {}
     for j in 0..p.n {
         match (peek(l, j), peek(keys, j)) {
@@ -164,15 +181,40 @@ priv fn items_of(mut d: Desk, c: Course, formula: Formula, key_at: u64, l: Lane,
     out
 }
 
+/// `of[key]` when some of these are nodes or links: a property whose name can be another one in each row.
+priv fn props_of_things(mut g: Graph, mut d: Desk, c: Course, formula: Formula, key_at: u64, l: Lane, keys: Lane, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let out = Series {}
+    let j: u64 = 0
+    while j < p.n {
+        let is_thing = peek(l, j) is .Node(_) | .Link(_)
+        // The rows that ask for the same name go together.
+        let end = j + 1
+        if is_thing && peek(keys, j) is .Text(name) { while end < p.n && peek(l, end) is .Node(_) | .Link(_) && peek(keys, end) is .Text(next) && std.bytes.eq(name, next) { end += 1 } }
+        let pick: Vec<u32> = [row_in(p, k).to_u32() for k in j..end]
+        let some = Picked { n: end - j, pick: .Some(pick) }
+        let of = Lane { of: l.of, from: spot_in(l, j), step: l.step }
+        let part = if !is_thing { items_of(mut g, mut d, c, formula, key_at, of, Lane { of: keys.of, from: spot_in(keys, j), step: keys.step }, f, some)? } else {
+            match peek(keys, j) {
+                .Null => null_series(1)
+                .Text(name) => named_parts(mut g, mut d, c, formula, whole_text(name), of, f, some)?
+                other => fail wrong_at(c.text, key_at, "the name of a property has to be a text, and this is ${peek_text(other)}")
+            }
+        }
+        append_part(mut out, part, 0, part.len)?
+        j = end
+    }
+    out
+}
+
 /// What it is, for an error about whole numbers.
 @cold
 priv fn number_text(p: Peek) -> str { if p is .Float(_) { "a decimal number" } else { peek_text(p) } }
 
 /// `of[from..to]`
-priv fn stretches_of(mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64, ends: [u64; 2], f: Frame, p: Picked) -> Series needs { Patience } fails { Error, TextError, TooWide } {
-    let got = work_out(mut d, mut o, c, of, f, p)?
-    let first = if ends[0] == NO_FORMULA { Worked.Own(Series { kind: .Int, len: 1, numbers: [0] }) } else { work_out(mut d, mut o, c, ends[0], f, p)? }
-    let last = if ends[1] == NO_FORMULA { Worked.Own(Series { kind: .Int, len: 1, numbers: [std.i64.MAX.to_u64()] }) } else { work_out(mut d, mut o, c, ends[1], f, p)? }
+priv fn stretches_of(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, formula: Formula, of: u64, ends: [u64; 2], f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let got = work_out(mut g, mut d, mut o, c, of, f, p)?
+    let first = if ends[0] == NO_FORMULA { Worked.Own(Series { kind: .Int, len: 1, numbers: [0] }) } else { work_out(mut g, mut d, mut o, c, ends[0], f, p)? }
+    let last = if ends[1] == NO_FORMULA { Worked.Own(Series { kind: .Int, len: 1, numbers: [std.i64.MAX.to_u64()] }) } else { work_out(mut g, mut d, mut o, c, ends[1], f, p)? }
     let lists = lane_of(got, c, o, f)
     let (froms, tos) = (lane_of(first, c, o, f), lane_of(last, c, o, f))
     if ends[0] == NO_FORMULA { froms.step = 0 }

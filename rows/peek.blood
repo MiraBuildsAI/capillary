@@ -19,10 +19,13 @@ priv enum Peek {
     Date(Date)
     DateTime(DateTime)
     Text([u8])
-    List([Cell])
-    Map([Cell.Entry])
-    /// A node, a link or a path.
-    Drawn(view Cell)
+    List([RowCell])
+    Map([RowEntry])
+    Node(NodeRef)
+    Link(LinkRef)
+    /// The first of these is no link. See [[path_from]].
+    Path([LinkRef])
+    Named([u8])
 }
 
 @inline
@@ -37,12 +40,14 @@ priv fn peek(l: Lane, i: u64) -> Peek from { l } {
         .Bool => .Bool(l.of.numbers[at] == 1)
         .Day => .Date(day_from(l.of.numbers[at]))
         .Moment => .DateTime(DateTime { micros: l.of.numbers[at].to_i64() })
+        .Node => .Node(NodeRef { number: l.of.numbers[at].to_u32() })
+        .Link => .Link(l.of.links[at])
         .Nulls | .Cells => .Null
     }
 }
 
 @inline
-priv fn peek_cell(c: Cell) -> Peek from { c } {
+priv fn peek_cell(c: RowCell) -> Peek from { c } {
     match c {
         .Null => .Null
         .Text(text) => .Text(text)
@@ -53,12 +58,15 @@ priv fn peek_cell(c: Cell) -> Peek from { c } {
         .DateTime(moment) => .DateTime(moment)
         .List(items) => .List(items)
         .Map(entries) => .Map(entries)
-        .Node(_) | .Link(_) | .Path(_) => .Drawn(c)
+        .Node(node) => .Node(node)
+        .Link(link) => .Link(link)
+        .Path(path) => .Path(path)
+        .Named(key) => .Named(key)
     }
 }
 
 /// A copy of the value.
-priv fn cell_from(p: Peek) -> Cell fails { Error } {
+priv fn cell_from(p: Peek) -> RowCell fails { Error } {
     match p {
         .Null => .Null
         .Bool(yes) => .Bool(yes)
@@ -69,7 +77,10 @@ priv fn cell_from(p: Peek) -> Cell fails { Error } {
         .Text(text) => .Text(text_of(text)?)
         .List(items) => .List(items.to_vec())
         .Map(entries) => .Map(entries.to_vec())
-        .Drawn(cell) => cell.to_owned()
+        .Node(node) => .Node(node)
+        .Link(l) => .Link(l)
+        .Path(path) => .Path(path.to_vec())
+        .Named(key) => .Named(key.to_vec())
     }
 }
 
@@ -83,6 +94,8 @@ priv fn push_peek(mut s: Series, p: Peek) fails { Error } {
         .Date(day) => push_bits(mut s, .Day, day_bits(day))
         .DateTime(moment) => push_bits(mut s, .Moment, moment.micros.to_u64())
         .Text(text) => push_text_bytes(mut s, text)?
+        .Node(node) => push_node_ref(mut s, node)
+        .Link(l) => push_link_ref(mut s, l)
         _ => {
             let cell = cell_from(p)?
             let size = cell_size(cell)
@@ -97,7 +110,8 @@ priv fn peek_size(p: Peek) -> u64 {
         .Text(text) => text_room(text.len)
         .List(items) => items_size(items)
         .Map(entries) => entries_size(entries)
-        .Drawn(cell) => cell_size(cell)
+        .Path(path) => PIECE_ROOM + LINK_ROOM * path.len
+        .Named(key) => PIECE_ROOM + key.len
         _ => 0
     }
 }
@@ -114,6 +128,8 @@ priv fn peek_text(p: Peek) -> str {
         .DateTime(_) => "a moment"
         .List(_) => "a list"
         .Map(_) => "a map"
-        .Drawn(cell) => sort_text(cell)
+        .Node(_) => "a node"
+        .Link(_) => "a link"
+        .Path(_) | .Named(_) => "a path"
     }
 }

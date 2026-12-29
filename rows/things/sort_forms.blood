@@ -1,0 +1,80 @@
+/// What rows are sorted by when there are nodes, links and paths among the values: the ids in them. So the same graph always gives the same
+/// order, whatever numbers it has inside.
+namespace capillary
+
+/// The same values, with a [[RowCell.Named]] in the place of each node, link and path. When there are `only_nodes` in all batches, their
+/// ids as they are will do.
+priv fn sort_forms(mut g: Graph, mut d: Desk, l: Lane, only_nodes: bool, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    if only_nodes {
+        let values = values_of_things(mut g, mut d, .Id, l, f, p)?
+        if values.nodes.len == p.n { return std.mem.take(mut values.nodes) }
+        let out = Series {}
+        for j in 0..p.n { if peek(l, j) is .Node(_) { push_thing_value(mut out, mut values, true)? } else { push_null(mut out) } }
+        return out
+    }
+    let (nodes, links): (Vec<NodeRef>, Vec<LinkRef>) = ([], [])
+    for j in 0..p.n {
+        let before = nodes.len() + links.len()
+        note_things(peek(l, j), mut nodes, mut links)
+        take_visits(mut d, f.rows, row_in(p, j), nodes.len() + links.len() - before)?
+    }
+    for link in links {
+        nodes.push(link.from)
+        nodes.push(link.to)
+    }
+    busy(mut d.work, 64 * nodes.len())?
+    let names = IdBook { nodes: each_once(nodes).0 }
+    let _ = read_nodes(mut g, names.nodes, only_id(), std.u64.MAX, is_most(g, names.nodes.len()), mut names.ids)?
+    let out = Series {}
+    for j in 0..p.n {
+        let form = sort_form(g, names, peek(l, j))?
+        let size = cell_size(form)
+        take_bytes(mut d, f, p, j, 0, size)?
+        push_cell_of(mut out, move form, size)?
+    }
+    out
+}
+
+/// The ids of some nodes, which are in order.
+priv struct IdBook { priv nodes: Vec<NodeRef>, priv ids: Records = Records {} }
+
+priv fn id_in_book(b: IdBook, node: NodeRef) -> [u8] from { b } fails { Error } { node_id(record(b.ids, b.nodes.view_of().partition_point({ other => other.number < node.number })))? }
+
+/// Lists and maps can't be nested so deep that this runs out of stack.
+priv fn sort_form(g: Graph, b: IdBook, p: Peek) -> RowCell fails { Error } {
+    let key = std.bytes.Bytes.new()
+    match p {
+        .Node(node) => {
+            key.push_byte(NODE_RANK.to_u8())
+            push_sorted_text(mut key, id_in_book(b, node)?)
+        }
+        .Link(l) => {
+            key.push_byte(LINK_RANK.to_u8())
+            push_link_form(mut key, g, b, l)?
+        }
+        .Path(path) => {
+            key.push_byte(PATH_RANK.to_u8())
+            push_sorted_text(mut key, id_in_book(b, path[0].from)?)
+            for l in path[1..] { push_link_form(mut key, g, b, l)? }
+        }
+        .List(items) => {
+            let out: Vec<RowCell> = Vec.with_capacity(items.len)
+            for item in items { out.push(sort_form(g, b, peek_cell(item))?) }
+            return .List(move out)
+        }
+        .Map(entries) => {
+            let out: Vec<RowEntry> = Vec.with_capacity(entries.len)
+            for entry in entries { out.push(RowEntry { name: entry.name.clone(), value: sort_form(g, b, peek_cell(entry.value))? }) }
+            return .Map(move out)
+        }
+        _ => return cell_from(p)?
+    }
+    .Named(std.bytes.Bytes.into_vec(move key))
+}
+
+priv fn push_link_form(mut key: std.bytes.Bytes, g: Graph, b: IdBook, l: LinkRef) fails { Error } {
+    push_sorted_text(mut key, id_in_book(b, l.from)?)
+    push_sorted_text(mut key, id_in_book(b, l.to)?)
+    push_sorted_text(mut key, kind_name(g, l.kind)?)
+    key.push_u64_be(l.number)
+}

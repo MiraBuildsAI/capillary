@@ -1,0 +1,183 @@
+/// Decides in which order a `MATCH` finds its nodes and links, now that there's a graph.
+///
+/// It begins with what is known already or with the node that the fewest others have to be looked at for, and goes on along the links that
+/// lead to the fewest places. Whatever no link leads to comes last. Each condition is checked as soon as everything in it is there.
+namespace capillary
+
+/// The same course with real steps in the place of each `MATCH`.
+priv fn ready_course(mut g: Graph, c: Course, params: [Param]) -> Course needs { std.sys.Fs, Patience } fails { Error } {
+    let out = c.clone()
+    out.steps = []
+    let (first, last): (Vec<u64>, Vec<u64>) = ([], [])
+    for step in c.steps {
+        first.push(out.steps.len())
+        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], params)? } else { out.steps.push(RowStep { what: step.what }) }
+        last.push(out.steps.len() - 1)
+        out.steps[out.steps.len() - 1].drops = step.drops
+    }
+    for i in 0..c.steps.len() {
+        for j in first[i]..last[i] {
+            out.steps[j].next = j + 1
+            out.steps[j + 1].before = kids_of(mut out, [j])
+        }
+        out.steps[last[i]].next = if c.steps[i].next == NO_FORMULA { NO_FORMULA } else { first[c.steps[i].next] }
+        out.steps[first[i]].before = kids_of(mut out, [last[c.kids[c.steps[i].before.from + k]] for k in 0..c.steps[i].before.n])
+    }
+    out
+}
+
+priv fn kids_of(mut c: Course, all: [u64]) -> Kids {
+    let from = c.kids.len()
+    for i in all { c.kids.push(i) }
+    Kids { from, n: all.len }
+}
+
+/// What is found so far, while the steps are chosen.
+priv struct MatchState {
+    priv nodes: Vec<bool>
+    priv links: Vec<bool>
+    /// The filters for each node, and about how many nodes those lead to.
+    priv filters: Vec<Vec<Filter>> = []
+    priv counts: Vec<u64> = []
+    /// Which tests are still to be checked.
+    priv tests: Vec<bool>
+}
+
+/// The next thing to do, and about how many rows it makes out of one.
+@derive(Copy)
+priv enum NextFind { Link(u64), Node { node: u64, key: Option<u64> } }
+
+priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, params: [Param]) needs { std.sys.Fs, Patience } fails { Error } {
+    if m.adds > 0 { c.steps.push(RowStep { what: .Blank(m.adds) }) }
+    let s = MatchState { nodes: [node.is_known for node in m.nodes], links: Vec.filled(m.links.len(), false), tests: Vec.filled(m.tests.len(), true) }
+    for node in m.nodes {
+        let filters = if node.is_known { [] } else { filters_for_index(c, node.conds, params) }
+        s.counts.push(if node.is_known { 1 } else { count_for_index(mut g, filters)? })
+        s.filters.push(move filters)
+    }
+    if m.optional {
+        c.steps.push(RowStep { what: .Open(c.regions) })
+        c.regions += 1
+    }
+    add_tests(mut c, m, mut s, false)
+    loop {
+        Patience.check()?
+        let next = next_find(g, m, s) ?? break
+        match next {
+            .Link(i) => add_link_step(mut g, mut c, m, mut s, i)
+            .Node { node, key } => {
+                let seek = RowSeek { column: m.nodes[node].column, width: m.width + m.adds, is_first: m.is_first && !s.nodes.contains(true), by: if key is .Some(k) { .Key { name: m.nodes[node].keys[k].name.clone(), formula: m.nodes[node].keys[k].formula } } else { .Same(std.mem.take(mut s.filters[node])) } }
+                s.nodes.items.set(node, true)
+                if key is .None { for t in 0..m.tests.len() { if s.tests[t] && !m.tests[t].can_fail && !m.tests[t].needs_row && m.tests[t].needs.all({ need => need == 2 * node }) {
+                    s.tests.items.set(t, false)
+                    seek.tests.push(m.tests[t].formula)
+                } } }
+                c.seeks.push(move seek)
+                c.steps.push(RowStep { what: .Seek(c.seeks.len() - 1) })
+            }
+        }
+        add_tests(mut c, m, mut s, false)
+    }
+    add_tests(mut c, m, mut s, true)
+    if m.optional { c.steps.push(RowStep { what: .Shut(c.regions - 1) }) }
+    // A pattern of things that are all known may have nothing to do at all.
+    if c.steps.is_empty() { c.steps.push(RowStep { what: .Start }) }
+}
+
+/// Adds a step for the conditions that can be checked now.
+priv fn add_tests(mut c: Course, m: RowMatch, mut s: MatchState, all: bool) {
+    let parts: Vec<u64> = []
+    for t in 0..m.tests.len() {
+        if !s.tests[t] || !all && (m.tests[t].can_fail || !m.tests[t].needs.all({ need => is_found_now(s, need) })) { continue }
+        s.tests.items.set(t, false)
+        parts.push(m.tests[t].formula)
+    }
+    if parts.is_empty() { return }
+    c.steps.push(RowStep { what: .Keep(joined_tests(mut c, parts)) })
+}
+
+priv fn is_found_now(s: MatchState, need: u64) -> bool { if need % 2 == 0 { s.nodes[need / 2] } else { s.links[need / 2] } }
+
+/// One formula for several conditions.
+priv fn joined_tests(mut c: Course, parts: [u64]) -> u64 {
+    if parts.len == 1 { return parts[0] }
+    let all = kids_of(mut c, parts)
+    c.formulas.push(Formula { what: .And(all), at: c.formulas[parts[0]].at, once: false })
+    c.formulas.len() - 1
+}
+
+/// Chooses what to look for next, or gives `.None` when everything is there.
+priv fn next_find(g: Graph, m: RowMatch, s: MatchState) -> Option<NextFind> {
+    let best: Option<NextFind> = .None
+    let least = std.f64.INFINITY
+    for i in 0..m.links.len() {
+        if s.links[i] { continue }
+        let l: view MatchLink = m.links[i]
+        let (from, to) = (s.nodes[l.from], s.nodes[l.to])
+        if !from && !to && !l.is_known || !l.each_needs.all({ need => is_found_now(s, need) }) { continue }
+        let rows = if l.is_known { 0.0 } else if from && to { if l.hops is .None { 0.1 } else { 1.0e9 } } else { rows_of_link(g, m, s, l, from) }
+        if rows < least {
+            least = rows
+            best = .Some(.Link(i))
+        }
+    }
+    // A key can lead to fewer nodes than a link does.
+    for i in 0..m.nodes.len() {
+        if s.nodes[i] { continue }
+        for k in 0..m.nodes[i].keys.len() {
+            let key: view MatchKey = m.nodes[i].keys[k]
+            if !key.needs.all({ need => is_found_now(s, need) }) { continue }
+            let rows = if key.name is .None { 1.0 } else { std.num.max(s.counts[i].to_f64() / 100.0, 2.0) }
+            // Links are cheaper to follow than nodes are to look for.
+            if rows * 16.0 < least {
+                least = rows * 16.0
+                best = .Some(.Node { node: i, key: .Some(k) })
+            }
+        }
+    }
+    if best is .Some(_) { return best }
+    let node: Option<u64> = .None
+    for i in 0..m.nodes.len() { if !s.nodes[i] && (if node is .Some(other) { s.counts[i] < s.counts[other] } else { true }) { node = .Some(i) } }
+    .Some(.Node { node: node?, key: .None })
+}
+
+/// About how many places a link leads to from one node.
+priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: bool) -> f64 {
+    let links: u64 = 0
+    if l.kinds.is_empty() {
+        for kind in g.kinds.by_name.values_view() { links += kind.links }
+    }
+    for name in l.kinds {
+        if g.kinds.by_name.get_view_str(name) is .Some(kind) { links += kind.links }
+    }
+    let nodes = std.num.max(g.nodes.count, 1).to_f64()
+    let each = links.to_f64() * (if l.way is .Both { 2.0 } else { 1.0 }) / nodes
+    let end = s.counts[if from { l.to } else { l.from }].to_f64() / nodes
+    if l.hops is .Some(hops) {
+        let ways = 4.0
+        for _ in 0..std.num.min(hops.most, 8) { ways *= std.num.max(each, 1.0) }
+        return ways
+    }
+    // What the other end has to be leaves out some of them, but each has to be looked at.
+    each * (0.1 + 0.9 * end)
+}
+
+priv fn add_link_step(mut g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i: u64) {
+    let l: view MatchLink = m.links[i]
+    let others: Vec<u64> = [m.links[j].column for j in l.others if s.links[j]]
+    s.links.items.set(i, true)
+    let (from, to) = (s.nodes[l.from], s.nodes[l.to])
+    s.nodes.items.set(l.from, true)
+    s.nodes.items.set(l.to, true)
+    if l.is_known {
+        c.traces.push(RowTrace { link: l.column, from: m.nodes[l.from].column, to: m.nodes[l.to].column, knows_from: from, knows_to: to, kinds: kinds_named(g, l.kinds), way: l.way, hops: l.hops, others, at: l.at })
+        c.steps.push(RowStep { what: .Trace(c.traces.len() - 1) })
+        return
+    }
+    // From the other end, it goes against the direction.
+    let turns = !from
+    let way: Way = if !turns { l.way } else if l.way is .Out { .Back } else if l.way is .Back { .Out } else { .Both }
+    let h = RowHop { from: m.nodes[if turns { l.to } else { l.from }].column, to: m.nodes[if turns { l.from } else { l.to }].column, link: l.column, kinds: kinds_named(g, l.kinds), way, others, closes: from && to, hops: l.hops, each: l.each, how: l.how, turned: turns, at: l.at }
+    c.hops.push(move h)
+    c.steps.push(RowStep { what: if l.hops is .Some(_) { .Wander(c.hops.len() - 1) } else { .Hop(c.hops.len() - 1) } })
+}

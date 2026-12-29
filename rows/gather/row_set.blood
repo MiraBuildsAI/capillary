@@ -40,7 +40,9 @@ priv const DAY_MARK: u64 = 0x5EED_0000_0000_0008
 priv const MOMENT_MARK: u64 = 0x5EED_0000_0000_0010
 priv const LIST_MARK: u64 = 0x5EED_0000_0000_0020
 priv const MAP_MARK: u64 = 0x5EED_0000_0000_0040
-priv const DRAWN_MARK: u64 = 0x5EED_0000_0000_0080
+priv const NODE_MARK: u64 = 0x5EED_0000_0000_0080
+priv const LINK_MARK: u64 = 0x5EED_0000_0000_0100
+priv const PATH_MARK: u64 = 0x5EED_0000_0000_0200
 
 /// The same bits for all numbers that are equal.
 @inline(always)
@@ -48,6 +50,9 @@ priv fn float_mark(x: f64) -> u64 {
     if x >= -TWO_63 && x < TWO_63 && x.trunc() == x { return x.to_i64().to_u64() }
     if x.is_nan() { FLOAT_MARK } else { x.to_bits() ^ FLOAT_MARK }
 }
+
+@inline
+priv fn link_mark(s: Salt, before: u64, l: LinkRef) -> u64 { hash_on(s, hash_on(s, hash_on(s, before, l.from.number.to_u64() << 32 | l.to.number.to_u64()), l.kind.number.to_u64()), l.number) }
 
 priv fn peek_mark(s: Salt, p: Peek) -> u64 {
     match p {
@@ -68,11 +73,14 @@ priv fn peek_mark(s: Salt, p: Peek) -> u64 {
             for entry in entries { out = hash_on(s, hash_on(s, out, s.texts.hash13(entry.name)), peek_mark(s, peek_cell(entry.value))) }
             out
         }
-        .Drawn(cell) => match cell {
-            .Node(node) => s.texts.hash13(node.view().id) ^ DRAWN_MARK
-            .Link(link) => s.texts.hash13(link.view().from) ^ DRAWN_MARK
-            _ => DRAWN_MARK
+        .Node(node) => node.number.to_u64() ^ NODE_MARK
+        .Link(l) => link_mark(s, LINK_MARK, l)
+        .Path(path) => {
+            let out = PATH_MARK
+            for l in path { out = link_mark(s, out, l) }
+            out
         }
+        .Named(key) => s.texts.hash13(key)
     }
 }
 
@@ -81,9 +89,10 @@ priv fn hash_more(s: Salt, of: Series, from: u64, mut hashes: Vec<u64>) {
     let n = hashes.len()
     let out = hashes.items.slice_mut(0, n)
     match of.kind {
-        .Int if of.nulls.is_empty() => {
+        .Int | .Node if of.nulls.is_empty() => {
             let numbers = of.numbers.view_of()[from..from + n]
-            for i in 0..n { out[i] = hash_on(s, out[i], numbers[i]) }
+            let mark: u64 = if of.kind is .Node { NODE_MARK } else { 0 }
+            for i in 0..n { out[i] = hash_on(s, out[i], numbers[i] ^ mark) }
         }
         .Text => for i in 0..n { out[i] = hash_on(s, out[i], if bit_at(of.nulls, from + i) { NULL_BITS } else { s.texts.hash13(text_at(of, from + i)) }) }
         _ => {
@@ -96,7 +105,7 @@ priv fn hash_more(s: Salt, of: Series, from: u64, mut hashes: Vec<u64>) {
 /// Whether two values are the same for a group.
 @inline
 priv fn is_same_at(a: Series, i: u64, b: Series, j: u64) -> bool {
-    if a.kind is .Int && b.kind is .Int { return a.numbers[i] == b.numbers[j] && bit_at(a.nulls, i) == bit_at(b.nulls, j) || bit_at(a.nulls, i) && bit_at(b.nulls, j) }
+    if a.kind == b.kind && a.kind is .Int | .Node { return a.numbers[i] == b.numbers[j] && bit_at(a.nulls, i) == bit_at(b.nulls, j) || bit_at(a.nulls, i) && bit_at(b.nulls, j) }
     if a.kind is .Text && b.kind is .Text {
         let (x, y) = (bit_at(a.nulls, i), bit_at(b.nulls, j))
         return x && y || !x && !y && std.bytes.eq(text_at(a, i), text_at(b, j))

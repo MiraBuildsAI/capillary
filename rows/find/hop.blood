@@ -1,0 +1,90 @@
+/// Follows links from the nodes in a column, for many rows at once.
+namespace capillary
+
+/// The most links that are read together for several nodes.
+priv const MANY_LINKS: u64 = 262_144
+
+/// The nodes in a column, each there once, and which of them each row has. A row without a node has [[NO_PLACE]].
+priv struct ColumnNodes { priv once: Vec<NodeRef>, priv places: Vec<u32> }
+
+priv const NO_PLACE: u32 = std.u32.MAX
+
+/// The nodes that the rows of a frame have in this column. Anything else but null is an error.
+priv fn nodes_in_column(c: Course, f: Frame, column: u64, at: u64) -> ColumnNodes fails { TextError } {
+    let l = Lane { of: f.columns[column], from: f.from }
+    let (nodes, rows): (Vec<NodeRef>, Vec<u32>) = ([], [])
+    for j in 0..f.rows {
+        match peek(l, j) {
+            .Node(node) => {
+                nodes.push(node)
+                rows.push(j.to_u32())
+            }
+            .Null => {}
+            other => fail wrong_at(c.text, at, "this has to be a node, and it's ${peek_text(other)}")
+        }
+    }
+    let (once, places) = each_once(nodes)
+    if nodes.len() == f.rows { return ColumnNodes { once: move once, places: move places } }
+    let all = Vec.filled(f.rows, NO_PLACE)
+    for k in 0..rows.len() { all.items.set(rows[k].to_u64(), places[k]) }
+    ColumnNodes { once: move once, places: move all }
+}
+
+/// Finds all links of the node in each row. Each of them is a visit.
+priv fn follow_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let nodes = nodes_in_column(c, f, h.from, h.at)?
+    let whole = h.link != NO_FORMULA || !h.others.is_empty()
+    let .Some(links) = links_from(mut g, mut d, h.kinds, h.way, nodes.once, whole, std.num.min(MANY_LINKS, d.most / 8))? else { fail TooWide {} }
+    let spans: Vec<Span> = Vec.with_capacity(f.rows)
+    for j in 0..f.rows {
+        if nodes.places[j] == NO_PLACE {
+            spans.push(Span {})
+            continue
+        }
+        let i = nodes.places[j].to_u64()
+        let span = Span { from: links.first[i], to: links.first[i + 1] }
+        take_found(mut d, f, j, span.to - span.from, (span.to - span.from) * (if whole { 4 + LINK_ROOM } else { 4 }))?
+        spans.push(span)
+    }
+    let NodeLinks { others, links, .. } = move links
+    RowFinds { spans: move spans, nodes: move others, links: move links, node_column: h.to, link_column: h.link, others: h.others.clone() }
+}
+
+/// Finds the links between two nodes that each row has already.
+priv fn close_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let nodes = nodes_in_column(c, f, h.from, h.at)?
+    let ends = nodes_in_column(c, f, h.to, h.at)?
+    let whole = h.link != NO_FORMULA || !h.others.is_empty()
+    let .Some(links) = links_from(mut g, mut d, h.kinds, h.way, nodes.once, whole, std.num.min(MANY_LINKS, d.most / 8))? else { fail TooWide {} }
+    let out = RowFinds { link_column: h.link, others: h.others.clone() }
+    for j in 0..f.rows {
+        let from = if whole { out.links.len() } else { out.spans.len() }
+        if nodes.places[j] == NO_PLACE || ends.places[j] == NO_PLACE {
+            out.spans.push(Span {})
+            continue
+        }
+        let i = nodes.places[j].to_u64()
+        let to = ends.once[ends.places[j].to_u64()]
+        let n: u64 = 0
+        for k in links.first[i]..links.first[i + 1] {
+            if links.others[k] != to { continue }
+            if whole { out.links.push(links.links[k]) }
+            n += 1
+        }
+        take_found(mut d, f, j, links.first[i + 1] - links.first[i], if whole { n * LINK_ROOM } else { 0 })?
+        out.spans.push(if whole { Span { from, to: out.links.len() } } else { Span { from: 0, to: n } })
+    }
+    out
+}
+
+/// Counts what a row has found: links that it looked at, and what it keeps of them until its own rows are gone.
+priv fn take_found(mut d: Desk, f: Frame, row: u64, visits: u64, bytes: u64) fails { Error, TooWide } {
+    take_visits(mut d, f.rows, row, visits)?
+    if bytes <= LIGHT { return }
+    need_tolls(mut d.tolls, f.rows)
+    let t = d.tolls[row]
+    t.now = t.now.saturating_add(bytes)
+    t.high = std.num.max(t.high, t.now)
+    d.tolls.items.set(row, t)
+    check_toll(mut d, t, 0)?
+}

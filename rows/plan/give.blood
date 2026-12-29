@@ -6,6 +6,7 @@ priv fn plan_give(mut p: Planner, c: Checker, give: Give, is_return: bool, time:
     let columns: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.columns, j)] for j in 0..give.columns.n]
     let stars: Vec<u64> = [kid(c.tree, give.stars, j) for j in 0..give.stars.n]
     let is_sorted = sorts_on_way(mut p, c, give, columns)?
+    plan_star_paths(mut p, c, stars, give.star ?? 0)?
     // Where each column is: what `*` stands for first.
     let places: Vec<u64> = []
     if columns.any({ column => column.has_sum }) { places = plan_groups(mut p, c, give, stars, columns, time)? } else {
@@ -44,10 +45,29 @@ priv fn plan_give(mut p: Planner, c: Checker, give: Give, is_return: bool, time:
     []
 }
 
+/// Gives each path that `*` stands for a column of its own.
+priv fn plan_star_paths(mut p: Planner, c: Checker, stars: Vec<u64>, at: u64) fails { TextError } {
+    let (things, made): (Vec<u64>, Vec<u64>) = ([], [])
+    for thing in stars {
+        if p.spots[thing].at != NO_FORMULA { continue }
+        if path_of_thing(p, thing) is .Some(path) {
+            things.push(thing)
+            made.push(path_formula(mut p, c, path, at)?)
+        }
+    }
+    if made.is_empty() { return }
+    add_step(mut p, .Columns(add_list_of(mut p, made)))
+    for thing in things {
+        let column = new_column(mut p)
+        p.spots.items.set(thing, ThingSpot { at: column })
+        p.held[column].push(thing)
+    }
+}
+
 /// Where something that `*` stands for is now.
 priv fn star_place(p: Planner, c: Checker, thing: u64, give: Give) -> u64 fails { TextError } {
     let spot = p.spots[thing]
-    if spot.at == NO_FORMULA { fail unsupported_at(c, give.star ?? 0, "* stands for ${quoted(c.things[thing].name)} here, and a whole ${if c.things[thing].sort is .Node { "node" } else { "link" }} can't be a column yet") }
+    if spot.at == NO_FORMULA { fail unsupported_at(c, give.star ?? 0, "* stands for ${quoted(c.things[thing].name)} here, and that can't be a column yet") }
     spot.at
 }
 
@@ -62,9 +82,25 @@ priv fn plan_order(mut p: Planner, c: Checker, give: Give, time: u64) fails { Te
         keys.push(p.spots[own[j]].at)
         keys.push(if all[j].down { 1 } else { 0 })
     }
-    add_step(mut p, .Sort(add_list_of(mut p, keys)))
+    add_step(mut p, .Sort(add_list_of(mut p, keys_to_sort_by(mut p, c, all, keys))))
     for thing in own { release(mut p, thing) }
     drop_old(mut p, time + 1)
+}
+
+/// The same keys, with a column more for each that can be a node, a link or a path. See [[sort_forms]].
+priv fn keys_to_sort_by(mut p: Planner, c: Checker, all: [ColumnPart], keys: Vec<u64>) -> Vec<u64> {
+    let out = keys.clone()
+    let new: Vec<u64> = []
+    for j in 0..all.len {
+        let is_node = is_only_node(c, all[j].expr)
+        if !is_node && !may_have_thing(c, all[j].expr) { continue }
+        let at = expr_at(c.tree, all[j].expr)
+        let value = add_formula(mut p, .Slot { up: 0, at: keys[2 * j] }, at, level_bit(0))
+        new.push(add_formula(mut p, .SortForm { of: value, only_nodes: is_node }, at, level_bit(0)))
+        out.items.set(2 * j, new_column(mut p))
+    }
+    if !new.is_empty() { add_step(mut p, .Columns(add_list_of(mut p, new))) }
+    out
 }
 
 /// Puts the rows into groups. The columns that add up nothing say which rows belong together.
@@ -75,7 +111,7 @@ priv fn plan_groups(mut p: Planner, c: Checker, give: Give, stars: [u64], column
     for j in 0..give.order.n { find_sums(c, c.tree.columns[kid(c.tree, give.order, j)].expr, mut calls) }
     let asked: Vec<u64> = [column.expr for column in columns if !column.has_sum]
     let of: Vec<u64> = []
-    for call in calls { if form_of(c.tree, call) is .Call { args, .. } && !counts_drawn(c, call) { for i in 0..args.n { of.push(kid(c.tree, args, i)) } } }
+    for call in calls { if form_of(c.tree, call) is .Call { args, .. } && !counts_drawn(p, c, call) { for i in 0..args.n { of.push(kid(c.tree, args, i)) } } }
     let n = asked.len()
     if stars.len > 0 || !groups_on_way(mut p, c, asked, calls) { plan_group_step(mut p, c, give, stars, asked, of, calls)? }
     start_over(mut p, stars.len + n + calls.len())
@@ -119,6 +155,8 @@ priv fn plan_group_step(mut p: Planner, c: Checker, give: Give, stars: [u64], as
     let all: Vec<u64> = asked.to_vec()
     all.append_copy(of)
     let made = plan_columns(mut p, c, all)?
+    // What `min` and `max` go by.
+    let forms = forms_of_best(mut p, c, calls, made.view_of()[asked.len..])
     let keys: Vec<u64> = []
     for thing in stars { keys.push(star_place(p, c, thing, give)?) }
     for i in 0..asked.len { keys.push(made[i]) }
@@ -126,7 +164,7 @@ priv fn plan_group_step(mut p: Planner, c: Checker, give: Give, stars: [u64], as
     let from = p.course.sums.len()
     for call in calls {
         let sum = RowSum { function: .Count, of: NO_FORMULA, at: expr_at(c.tree, call), of_at: 0 }
-        if form_of(c.tree, call) is .Call { function, args, distinct } && !counts_drawn(c, call) {
+        if form_of(c.tree, call) is .Call { function, args, distinct } && !counts_drawn(p, c, call) {
             sum.function = function
             sum.distinct = distinct
             sum.of = made[next]
@@ -135,11 +173,58 @@ priv fn plan_group_step(mut p: Planner, c: Checker, give: Give, stars: [u64], as
                 sum.share = made[next + 1]
                 sum.share_at = expr_at(c.tree, kid(c.tree, args, 1))
             }
+            if function is .Min | .Max { sum.share = forms[next - asked.len] }
             next += args.n
         }
         p.course.sums.push(sum)
     }
     add_step(mut p, .Group { keys: add_list_of(mut p, keys), sums: Kids { from, n: calls.len } })
+}
+
+/// For each value that is added up, the column with what `min` or `max` sort it by, when that isn't just the value.
+priv fn forms_of_best(mut p: Planner, c: Checker, calls: [u64], made: [u64]) -> Vec<u64> {
+    let out = Vec.filled(made.len, NO_FORMULA)
+    let new: Vec<u64> = []
+    let next: u64 = 0
+    for call in calls {
+        let .Call { function, args, .. } = form_of(c.tree, call) else { continue }
+        if counts_drawn(p, c, call) { continue }
+        let of = kid(c.tree, args, 0)
+        let is_node = is_only_node(c, of)
+        if function is .Min | .Max && (is_node || may_have_thing(c, of)) {
+            let value = add_formula(mut p, .Slot { up: 0, at: made[next] }, expr_at(c.tree, of), level_bit(0))
+            new.push(add_formula(mut p, .SortForm { of: value, only_nodes: is_node }, expr_at(c.tree, of), level_bit(0)))
+            out.items.set(next, new_column(mut p))
+        }
+        next += args.n
+    }
+    if !new.is_empty() { add_step(mut p, .Columns(add_list_of(mut p, new))) }
+    out
+}
+
+/// Whether an expression is a node or null, and nothing else.
+priv fn is_only_node(c: Checker, e: u64) -> bool { if thing_in(c.tree, e) is .Some(i) { c.things[i].sorts.can & (ANYTHING ^ IS_NULL) == IS_NODE } else { false } }
+
+/// Whether there can be a node, a link or a path in the value of an expression.
+priv fn may_have_thing(c: Checker, e: u64) -> bool {
+    match form_of(c.tree, e) {
+        .Thing(i) => has_things_inside(c.things[i].sorts)
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Text(_) | .Param(_) | .Or(_) | .And(_) | .Xor(_) | .Not(_) | .Truth(_) | .Compare(_) | .Minus(_) | .Plus(_) | .In { .. } | .Match { .. } | .IsNull(_) | .CountAll | .Labelled { .. } | .Each(_, _) | .Ask { .. } | .CallOther { .. } => false
+        .Prop { of, .. } => if thing_in(c.tree, of) is .Some(i) { c.things[i].sorts.can & IS_MAP != 0 } else { true }
+        .Math(parts) => {
+            for i in 0..parts.n { if may_have_thing(c, c.tree.chained[kid(c.tree, parts, i)].expr) { return true } }
+            false
+        }
+        .Call { function: .Head | .Last | .Tail | .Reverse | .Coalesce | .Max | .Min | .Collect | .StartNode | .EndNode | .Nodes | .Relationships, .. } => true
+        .Call { .. } => false
+        _ => true
+    }
+}
+
+priv fn has_things_inside(sorts: Sorts) -> bool {
+    let some = IS_NODE | IS_LINK | IS_PATH | IS_MAP
+    // A property is none of these, and neither is what is in it.
+    sorts.can != IS_STORED && (sorts.can & some != 0 || sorts.can & IS_LIST != 0 && sorts.holds & (some | IS_LIST) != 0)
 }
 
 /// Lets go of what was the same in each group or added up for it.

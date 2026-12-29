@@ -1,0 +1,125 @@
+/// The functions of Cypher about nodes, links and paths.
+namespace capillary
+
+/// The values of nodes and links in a lane, in the order of the rows that have one.
+priv struct ThingValues { priv nodes: Series = Series {}, priv links: Series = Series {}, priv node: u64 = 0, priv link: u64 = 0 }
+
+/// Reads the same part of all nodes and links in a lane.
+priv fn values_of_things(mut g: Graph, mut d: Desk, part: ThingPart, l: Lane, f: Frame, p: Picked) -> ThingValues needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let things = things_in(l, p.n)
+    let out = ThingValues {}
+    if !things.nodes.is_empty() { out.nodes = parts_of_nodes(mut g, mut d, part, things.nodes, things.node_rows, f, p)? }
+    if !things.links.is_empty() && !(part is .Labels | .Id) { out.links = parts_of_links(mut g, mut d, part, things.links, things.link_rows, f, p)? }
+    out
+}
+
+/// Adds the value of the next node or link. `is_node` says which of both it is.
+priv fn push_thing_value(mut out: Series, mut values: ThingValues, is_node: bool) fails { Error } {
+    if is_node {
+        push_at(mut out, values.nodes, values.node)?
+        values.node += 1
+    } else {
+        push_at(mut out, values.links, values.link)?
+        values.link += 1
+    }
+}
+
+/// `keys(x)` and `properties(x)`, also for a map.
+priv fn call_on_props(mut g: Graph, mut d: Desk, call: Call, l: Lane, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let values = values_of_things(mut g, mut d, if call.function is .Keys { .Names } else { .Map }, l, f, p)?
+    if values.nodes.len == p.n { return std.mem.take(mut values.nodes) }
+    if values.links.len == p.n { return std.mem.take(mut values.links) }
+    let out = Series {}
+    for j in 0..p.n {
+        match peek(l, j) {
+            .Null => push_null(mut out)
+            .Node(_) => push_thing_value(mut out, mut values, true)?
+            .Link(_) => push_thing_value(mut out, mut values, false)?
+            .Map(entries) => if call.function is .Properties { push_copy(mut d, mut out, .Map(entries), f, p, j)? } else {
+                let names: Vec<RowCell> = [.Text(entry.name.clone()) for entry in entries]
+                let size = items_size(names)
+                take_bytes(mut d, f, p, j, 0, size)?
+                append_list(mut out, move names, size)
+            }
+            other => fail cannot_take(call, 0, "a node, a link or a map", other)
+        }
+    }
+    out
+}
+
+/// The functions that only take a node, a link or a path.
+priv fn call_on_things(mut g: Graph, mut d: Desk, call: Call, l: Lane, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let part: Option<ThingPart> = match call.function {
+        .Id | .ElementId => .Some(.Id)
+        .Labels => .Some(.Labels)
+        _ => .None
+    }
+    let values = if part is .Some(part) { values_of_things(mut g, mut d, part, l, f, p)? } else { ThingValues {} }
+    if values.nodes.len == p.n { return std.mem.take(mut values.nodes) }
+    let out = Series {}
+    for j in 0..p.n {
+        match (call.function, peek(l, j)) {
+            (_, .Null) => push_null(mut out)
+            (.Id | .ElementId | .Labels, .Node(_)) => push_thing_value(mut out, mut values, true)?
+            (.Id | .ElementId, .Link(_)) => fail wrong_at(call.c.text, call.at, no_link_id(), .Unsupported)
+            (.Type, .Link(link)) => push_text_bytes(mut out, kind_name(g, link.kind)?)?
+            (.Number, .Link(link)) => {
+                if link.number > MAX_NUMBER { fail damaged("link") }
+                push_int(mut out, link.number.to_i64())
+            }
+            (.StartNode, .Link(link)) => push_node_ref(mut out, link.from)
+            (.EndNode, .Link(link)) => push_node_ref(mut out, link.to)
+            (.Length, .Path(path)) => push_int(mut out, path.len.to_i64() - 1)
+            (.Nodes, .Path(path)) => {
+                let size = list_room(path.len)
+                take_bytes(mut d, f, p, j, 0, size)?
+                append_list(mut out, [.Node(node) for node in path_nodes(path)], size)
+            }
+            (.Relationships, .Path(path)) => {
+                let size = list_room(path.len - 1)
+                take_bytes(mut d, f, p, j, 0, size)?
+                append_list(mut out, [.Link(link) for link in path[1..]], size)
+            }
+            (_, other) => fail cannot_take(call, 0, match call.function {
+                .Id | .ElementId => "a node"
+                .Labels => "a node"
+                .Nodes | .Relationships | .Length => "a path"
+                _ => "a link"
+            }, other)
+        }
+    }
+    out
+}
+
+/// Why a link has no id.
+priv fn no_link_id() -> str { "a link has no id of its own. Its two ends, its kind and its number say which one it is, as in id(startNode(r)), type(r) and number(r)" }
+
+/// Puts the parts of a path together: the node where it starts, and then each link or list of links. With a null in it, it's null.
+priv fn paths_from(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, at: u64, all: Kids, f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let parts = work_out_all(mut g, mut d, mut o, c, all, f, p)?
+    let out = Series { kind: .Cells }
+    let links: Vec<LinkRef> = []
+    for j in 0..p.n {
+        links.clear()
+        let .Node(start) = peek(lane_of(parts[0], c, o, f), j) else {
+            push_null(mut out)
+            continue
+        }
+        let is_whole = true
+        for part in parts.view_of()[1..] {
+            match peek(lane_of(part, c, o, f), j) {
+                .Link(l) => links.push(l)
+                .List(items) => for item in items { if item is .Link(l) { links.push(l) } }
+                _ => is_whole = false
+            }
+        }
+        if !is_whole {
+            push_null(mut out)
+            continue
+        }
+        let size = PIECE_ROOM + LINK_ROOM * (links.len() + 1)
+        take_bytes(mut d, f, p, j, 0, size)?
+        append_cell(mut out, .Path(path_from(start, links)), size)
+    }
+    out
+}

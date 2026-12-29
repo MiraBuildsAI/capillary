@@ -6,7 +6,8 @@ namespace capillary
 priv struct RowSum {
     priv function: Word
     priv of: u64
-    /// The second column of `percentileCont` and `percentileDisc`.
+    /// The second column of `percentileCont` and `percentileDisc`. For `min` and `max` it's what the values are sorted by, when that isn't
+    /// just the values.
     priv share: u64 = NO_FORMULA
     priv distinct: bool = false
     /// Where it is in the text, and where its value and the share are.
@@ -23,8 +24,9 @@ priv struct SumState {
     priv totals: Vec<Total> = []
     /// The sum of what isn't finite, like infinity.
     priv odd: Vec<f64> = []
-    /// The smallest or the largest value, and how many bytes it takes.
-    priv best: Vec<Cell> = []
+    /// The smallest or the largest value, and with nodes among them, what says so.
+    priv best: Vec<RowCell> = []
+    priv best_forms: Vec<RowCell> = []
     /// The mean so far and the sum of the squares of what is away from it, for `stDev`.
     priv means: Vec<f64> = []
     priv squares: Vec<f64> = []
@@ -62,7 +64,10 @@ priv fn add_sum_group(mut s: SumState, sum: RowSum) {
             s.totals.push(Total {})
             s.odd.push(0.0)
         }
-        .Min | .Max => s.best.push(.Null)
+        .Min | .Max => {
+            s.best.push(.Null)
+            if sum.share != NO_FORMULA { s.best_forms.push(.Null) }
+        }
         .StDev | .StDevP => {
             s.counts.push(0)
             s.means.push(0.0)
@@ -80,7 +85,7 @@ priv fn is_easy(sum: RowSum, columns: [Series]) -> bool {
     match sum.function {
         .Count => true
         .Sum | .Avg | .StDev | .StDevP => kind is .Int | .Float | .Nulls
-        .Min | .Max => !(kind is .Cells)
+        .Min | .Max => !(kind is .Cells) && sum.share == NO_FORMULA
         .Collect => !(kind is .Cells)
         _ => false
     }
@@ -110,7 +115,7 @@ priv fn add_to_sums(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, column
         let new = new_in_groups(mut d, mut s, of, groups, from, to)?
         if new.is_empty() { return }
         if new.len() < to - from {
-            let once = RowSum { of: 0, share: 1, distinct: false, ..sum }
+            let once = RowSum { of: 0, share: if sum.share == NO_FORMULA { NO_FORMULA } else { 1 }, distinct: false, ..sum }
             let some = [gathered(of, from, new), if sum.share == NO_FORMULA { Series {} } else { gathered(columns[sum.share], from, new) }]
             return add_to_sums(mut d, mut s, c, once, some, [groups[i.to_u64()] for i in new], 0, new.len())?
         }
@@ -118,6 +123,7 @@ priv fn add_to_sums(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, column
     match sum.function {
         .Count => for i in from..to { if !is_null_at(of, i) { s.counts.items.set(groups[i - from].to_u64(), s.counts[groups[i - from].to_u64()] + 1) } }
         .Sum | .Avg => add_to_totals(mut d, mut s, c, sum, of, groups, from, to)?
+        .Min | .Max if sum.share != NO_FORMULA => keep_best_named(mut d, mut s, sum.function is .Max, of, columns[sum.share], groups, from, to)?
         .Min | .Max => keep_best_of(mut d, mut s, sum.function is .Max, of, groups, from, to)?
         .StDev | .StDevP => for i in from..to {
             if is_null_at(of, i) { continue }
@@ -220,6 +226,25 @@ priv fn keep_best_of(mut d: Desk, mut s: SumState, largest: bool, of: Series, gr
     }
 }
 
+/// The same when other values say which one is the best.
+priv fn keep_best_named(mut d: Desk, mut s: SumState, largest: bool, of: Series, forms: Series, groups: [u32], from: u64, to: u64) needs { Patience } fails { Error } {
+    for i in from..to {
+        let form = peek(Lane { of: forms }, i)
+        if form is .Null { continue }
+        let g = groups[i - from].to_u64()
+        if !(s.best_forms[g] is .Null) {
+            let order = order_peeks(form, peek_cell(s.best_forms[g]))
+            if if largest { order != .Greater } else { order != .Less } { continue }
+        }
+        let size = cell_bytes(Lane { of }, i) + cell_bytes(Lane { of: forms }, i)
+        busy(mut d.work, size)?
+        hold(mut d.work, size)?
+        free(mut d.work, cell_size(s.best[g]) + cell_size(s.best_forms[g]))
+        s.best[g] = cell_from(peek(Lane { of }, i))?
+        s.best_forms[g] = cell_from(form)?
+    }
+}
+
 /// Keeps every value that isn't null, for `collect` and the two functions about percentiles.
 priv fn collect_rows(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, columns: [Series], groups: [u32], from: u64, to: u64) needs { Patience } fails { Error, TextError } {
     let of: view Series = columns[sum.of]
@@ -298,14 +323,14 @@ priv fn lists_of(mut d: Desk, move s: SumState, n: u64) -> Series needs { Patien
     let cells = std.mem.take(mut s.items.cells)
     let out = Series { kind: .Cells }
     if n == 1 {
-        let list = Cell.List(move cells)
+        let list = RowCell.List(move cells)
         let size = cell_size(list)
         append_cell(mut out, move list, size)
         return out
     }
     let counts: Vec<u64> = Vec.filled(n, 0u64)
     for g in s.from { counts.items.set(g.to_u64(), counts[g.to_u64()] + 1) }
-    let lists: Vec<Vec<Cell>> = [Vec.with_capacity(count) for count in counts]
+    let lists: Vec<Vec<RowCell>> = [Vec.with_capacity(count) for count in counts]
     let i: u64 = 0
     for cell in move cells {
         lists[s.from[i].to_u64()].push(move cell)
@@ -313,7 +338,7 @@ priv fn lists_of(mut d: Desk, move s: SumState, n: u64) -> Series needs { Patien
         busy(mut d.work, 0)?
     }
     for list in move lists {
-        let made = Cell.List(move list)
+        let made = RowCell.List(move list)
         let size = cell_size(made)
         append_cell(mut out, move made, size)
     }

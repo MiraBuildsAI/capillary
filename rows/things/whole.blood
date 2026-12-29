@@ -1,0 +1,190 @@
+/// Whole nodes, links and paths for an answer. Up to here, rows only say which ones they are.
+namespace capillary
+
+/// The nodes and links that some rows of an answer need, each there once.
+priv struct WholeThings {
+    priv nodes: Vec<NodeRef> = []
+    priv links: Vec<LinkRef> = []
+    /// Their records, in the same order. That of a link is its properties.
+    priv of_nodes: Records = Records {}
+    priv of_links: Records = Records {}
+}
+
+/// Adds the nodes and links in a value, also those inside of it. Lists and maps can't be nested so deep that this runs out of stack.
+priv fn note_things(p: Peek, mut nodes: Vec<NodeRef>, mut links: Vec<LinkRef>) {
+    match p {
+        .Node(node) => nodes.push(node)
+        .Link(l) => links.push(l)
+        .Path(path) => {
+            nodes.push(path[0].from)
+            for l in path[1..] { links.push(l) }
+        }
+        .List(items) => for item in items { note_things(peek_cell(item), mut nodes, mut links) }
+        .Map(entries) => for entry in entries { note_things(peek_cell(entry.value), mut nodes, mut links) }
+        _ => {}
+    }
+}
+
+/// Whether there can be a node, a link or a path in a series of lists, maps and paths. Looking at a few of them is enough to say yes.
+priv fn may_have_things(s: Series) -> bool {
+    if s.kind is .Node | .Link { return true }
+    s.cells.any({ cell => cell is .List(_) | .Map(_) | .Node(_) | .Link(_) | .Path(_) })
+}
+
+/// Whether a value is a node, a link or a path, or has one inside.
+priv fn has_nested_things(l: Lane, n: u64) -> bool {
+    if l.of.kind is .Node | .Link { return true }
+    if l.of.kind is .Cells { for j in 0..n { if is_or_has_thing(l.of.cells[cell_place(l.of, spot_in(l, j))]) { return true } } }
+    false
+}
+
+priv fn is_or_has_thing(c: RowCell) -> bool {
+    match c {
+        .Node(_) | .Link(_) | .Path(_) => true
+        .List(items) => items.any({ item => is_or_has_thing(item) })
+        .Map(entries) => entries.any({ entry => is_or_has_thing(entry.value) })
+        _ => false
+    }
+}
+
+/// Reads all of these nodes and links, together with the ids at the ends of the links. It gives `.None` when that is more than `most` bytes.
+priv fn read_whole(mut g: Graph, mut work: Work, move nodes: Vec<NodeRef>, move links: Vec<LinkRef>, most: u64) -> Option<WholeThings> needs { std.sys.Fs, Patience } fails { Error } {
+    for l in links {
+        nodes.push(l.from)
+        nodes.push(l.to)
+    }
+    let out = WholeThings { nodes: each_once(nodes).0, links: each_link_once(links).0 }
+    let whole = whole_node()
+    let done: u64 = 0
+    while done < out.nodes.len() {
+        done += read_nodes(mut g, out.nodes.view_of()[done..], whole, most, is_most(g, out.nodes.len()), mut out.of_nodes)?
+        busy(mut work, out.of_nodes.bytes.len())?
+        if out.of_nodes.bytes.len() >= most && done < out.nodes.len() { return .None }
+    }
+    let scan = ListScan {}
+    let props = std.bytes.Bytes.new()
+    for l in out.links {
+        if !read_link(mut g, mut scan, l, mut props)? { fail damaged("link") }
+        add_record(mut out.of_links, props.view_of())
+        busy(mut work, props.len())?
+        if out.of_nodes.bytes.len() + out.of_links.bytes.len() >= most && out.of_links.ends.len() < out.links.len() { return .None }
+    }
+    .Some(move out)
+}
+
+@inline
+priv fn record_of(w: WholeThings, node: NodeRef) -> [u8] from { w } { record(w.of_nodes, w.nodes.view_of().partition_point({ other => other.number < node.number })) }
+
+@inline
+priv fn record_of_link(w: WholeThings, l: LinkRef) -> [u8] from { w } { record(w.of_links, w.links.view_of().partition_point({ other => order_stored(other, l) == .Less })) }
+
+/// How many nodes and links are read for a value, and how many bytes those have in the store.
+@derive(Copy)
+priv struct WholeCost { priv visits: u64 = 0, priv stored: u64 = 0 }
+
+/// How much memory a value takes in an answer, and what it takes to read it.
+priv fn whole_size(w: WholeThings, p: Peek, mut cost: WholeCost) -> u64 fails { Error } {
+    match p {
+        .Node(node) => {
+            THING_ROOM + stored_room(record_of(w, node), mut cost)?
+        }
+        .Link(l) => {
+            THING_ROOM + whole_link_room(w, l, mut cost)?
+        }
+        .Path(path) => {
+            let size = 3 * PIECE_ROOM + THING_ROOM + stored_room(record_of(w, path[0].from), mut cost)?
+            let node = path[0].from
+            for l in path[1..] {
+                node = other_end(l, node)
+                size += 2 * THING_ROOM + stored_room(record_of(w, node), mut cost)? + whole_link_room(w, l, mut cost)?
+            }
+            size
+        }
+        .List(items) => {
+            let size = PIECE_ROOM
+            for item in items { size += ITEM_ROOM + whole_size(w, peek_cell(item), mut cost)? }
+            if items.len == 0 { 0 } else { size }
+        }
+        .Map(entries) => {
+            let size = PIECE_ROOM
+            for entry in entries { size += ENTRY_ROOM + text_room(entry.name.len()) + whole_size(w, peek_cell(entry.value), mut cost)? }
+            size
+        }
+        _ => peek_size(p)
+    }
+}
+
+/// A node or a link, without its texts.
+priv const THING_ROOM: u64 = 144
+
+/// How much the record of a node takes as a whole one: its texts, and a place for each label and property.
+priv fn stored_room(record: [u8], mut cost: WholeCost) -> u64 fails { Error } {
+    cost.visits += 1
+    cost.stored += record.len
+    let labels = node_labels(record)?
+    let (at, n): (u64, u64) = (0, 0)
+    while at < labels.len {
+        let _ = read_sized(labels, mut at)?
+        n += 1
+    }
+    record.len + 24 * n + whole_props_room(node_props(record)?)?
+}
+
+priv fn whole_link_room(w: WholeThings, l: LinkRef, mut cost: WholeCost) -> u64 fails { Error } {
+    let props = record_of_link(w, l)
+    cost.visits += 1
+    cost.stored += props.len
+    node_id(record_of(w, l.from))?.len + node_id(record_of(w, l.to))?.len + props.len + whole_props_room(props)?
+}
+
+priv fn whole_props_room(props: [u8]) -> u64 fails { Error } {
+    let (at, n): (u64, u64) = (0, 0)
+    while at < props.len {
+        let _ = read_sized(props, mut at)?
+        if props[at] == LIST {
+            let inside = at + 1
+            n += read_count(props, mut inside)?.saturating_mul(ITEM_ROOM)
+        }
+        step_over(props, mut at)?
+        n += PROP_ROOM
+    }
+    n
+}
+
+/// The value for an answer.
+priv fn whole_cell(g: Graph, w: WholeThings, p: Peek) -> Cell fails { Error } {
+    match p {
+        .Null => .Null
+        .Bool(yes) => .Bool(yes)
+        .Int(n) => .Int(n)
+        .Float(x) => .Float(x)
+        .Date(day) => .Date(day)
+        .DateTime(moment) => .DateTime(moment)
+        .Text(text) => .Text(whole_text(text))
+        .List(items) => {
+            let out: Vec<Cell> = Vec.with_capacity(items.len)
+            for item in items { out.push(whole_cell(g, w, peek_cell(item))?) }
+            .List(move out)
+        }
+        .Map(entries) => {
+            let out: Vec<Cell.Entry> = Vec.with_capacity(entries.len)
+            for entry in entries { out.push(Cell.Entry { name: entry.name.clone(), value: whole_cell(g, w, peek_cell(entry.value))? }) }
+            .Map(move out)
+        }
+        .Node(node) => .Node(Box.new(to_node(record_of(w, node))?))
+        .Link(l) => .Link(Box.new(link_for_answer(g, w, l)?))
+        .Path(path) => {
+            let nodes: Vec<Node> = Vec.with_capacity(path.len)
+            let links: Vec<Link> = Vec.with_capacity(path.len - 1)
+            for node in path_nodes(path) { nodes.push(to_node(record_of(w, node))?) }
+            for l in path[1..] { links.push(link_for_answer(g, w, l)?) }
+            .Path(Box.new(Path { nodes: move nodes, links: move links }))
+        }
+        // Nobody sees what rows are sorted by.
+        .Named(_) => .Null
+    }
+}
+
+priv fn link_for_answer(g: Graph, w: WholeThings, l: LinkRef) -> Link fails { Error } {
+    Link { from: text_of(node_id(record_of(w, l.from))?)?, kind: kind_name(g, l.kind)?, to: text_of(node_id(record_of(w, l.to))?)?, props: link_props(record_of_link(w, l))?, number: l.number }
+}

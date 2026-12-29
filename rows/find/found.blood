@@ -1,0 +1,119 @@
+/// What a step has found for some rows, and how that becomes rows again.
+namespace capillary
+
+/// Nodes and links, for each of the rows that a step was asked about.
+priv struct RowFinds {
+    /// Where the ones for each row are.
+    priv spans: Vec<Span> = []
+    /// Only what somebody needs is there.
+    priv nodes: Vec<NodeRef> = []
+    priv links: Vec<LinkRef> = []
+    /// The nodes at the other ends, when both are new.
+    priv seconds: Vec<NodeRef> = []
+    /// The links of whole walks, one after the other, and where each of them ends.
+    priv walks: Vec<LinkRef> = []
+    priv ends: Vec<u64> = []
+    /// The columns for all this, or [[NO_FORMULA]].
+    priv node_column: u64 = NO_FORMULA
+    priv second_column: u64 = NO_FORMULA
+    priv link_column: u64 = NO_FORMULA
+    /// The columns of links that nothing in here may have.
+    priv others: Vec<u64> = []
+}
+
+/// The links of walk `i`.
+@inline
+priv fn walk_at(f: RowFinds, i: u64) -> [LinkRef] from { f } { f.walks.view_of()[(if i == 0 { 0 } else { f.ends[i - 1] })..f.ends[i]] }
+
+/// Whether a row has this link already.
+priv fn has_link_already(columns: [Series], others: [u64], row: u64, l: LinkRef) -> bool {
+    for at in others {
+        match peek(Lane { of: columns[at] }, row) {
+            .Link(other) => if other == l { return true }
+            .List(items) => for item in items { if item is .Link(other) && other == l { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a row can have what was found at place `k`.
+priv fn is_new_for(f: RowFinds, columns: [Series], row: u64, k: u64) -> bool {
+    if f.others.is_empty() { return true }
+    if !f.ends.is_empty() { return !walk_at(f, k).any({ l => has_link_already(columns, f.others, row, l) }) }
+    f.links.is_empty() || !has_link_already(columns, f.others, row, f.links[k])
+}
+
+/// The next rows from what a step has found, or `.None` when there are no more in here.
+priv fn next_of_found(mut d: Desk, mut s: Station, c: Course, step: RowStep, waiting: u64) -> Option<Sheet> needs { Patience } fails { Error } {
+    let .Some(f) = s.found else { return .None }
+    ready_desk(mut d, Sheet {}, 0, 1, waiting)
+    let width: u64 = 8 + LINK_ROOM
+    for column in s.sheet.columns { width += shared_bytes(column) / std.num.max(s.sheet.rows, 1) + 1 }
+    let most = std.num.clamp(d.most / width, 1, std.num.max(d.work.sizes.batch, 1))
+    let (rows, picks): (Vec<u32>, Vec<u64>) = ([], [])
+    let bytes: u64 = 0
+    while s.feed.row < s.taken && rows.len() < most && bytes < d.most {
+        let span = f.spans[s.feed.row]
+        let k = span.from + s.feed.item
+        if k >= span.to {
+            s.feed = Feed { row: s.feed.row + 1 }
+            continue
+        }
+        s.feed.item += 1
+        if !is_new_for(f, s.sheet.columns, s.done + s.feed.row, k) {
+            busy(mut d.work, 0)?
+            continue
+        }
+        rows.push(s.feed.row.to_u32())
+        picks.push(k)
+        if !f.ends.is_empty() { bytes += LINK_ROOM * (walk_at(f, k).len + 4) }
+    }
+    busy(mut d.work, 16 * rows.len() + bytes)?
+    let columns: Vec<Series> = []
+    for i in column_order(c, step, s.sheet.columns.len()) {
+        columns.push(if i == f.node_column { found_nodes(f.nodes, picks) } else if i == f.second_column { found_nodes(f.seconds, picks) } else if i == f.link_column { found_links(f, picks) } else { gathered(s.sheet.columns[i], s.done, rows) })
+    }
+    let tolls = tolls_of_items(mut s, rows)
+    let n = rows.len()
+    if s.feed.row >= s.taken { if s.wander is .None { end_items(mut s) } else { s.found = .None } }
+    if n == 0 { .None } else { .Some(Sheet { rows: n, columns: move columns, tolls: move tolls }) }
+}
+
+priv fn found_nodes(nodes: [NodeRef], picks: [u64]) -> Series { Series { kind: .Node, len: picks.len, numbers: [nodes[k].number.to_u64() for k in picks] } }
+
+priv fn found_links(f: RowFinds, picks: [u64]) -> Series {
+    if f.ends.is_empty() { return Series { kind: .Link, len: picks.len, links: [f.links[k] for k in picks] } }
+    let out = Series { kind: .Cells }
+    for k in picks {
+        let links: Vec<RowCell> = [.Link(l) for l in walk_at(f, k)]
+        let size = list_room(links.len())
+        append_cell(mut out, .List(move links), size)
+    }
+    out
+}
+
+/// What the rows took that some items are from. The first item of a row has that of all rows up to it that weren't counted yet.
+priv fn tolls_of_items(mut s: Station, from: [u32]) -> Vec<Toll> {
+    let tolls: Vec<Toll> = []
+    if s.sheet.tolls.is_empty() { return tolls }
+    for row in from {
+        while s.owes <= row.to_u64() {
+            s.owed = after_toll(s.owed, s.sheet.tolls[s.done + s.owes])
+            s.owes += 1
+        }
+        tolls.push(s.owed)
+        s.owed = Toll {}
+    }
+    tolls
+}
+
+/// All items of the rows that a step is at are gone.
+priv fn end_items(mut s: Station) {
+    if !s.sheet.tolls.is_empty() { for i in s.owes..s.taken { s.owed = after_toll(s.owed, s.sheet.tolls[s.done + i]) } }
+    s.done += s.taken
+    s.taken = 0
+    s.lists = .None
+    s.found = .None
+    s.feed = Feed {}
+}

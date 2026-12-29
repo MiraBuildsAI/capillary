@@ -33,7 +33,16 @@ priv struct Planner {
     /// What the steps need from nodes and links. For each expression that is one of these, `field_of` has its thing.
     priv fields: Vec<FoundField> = []
     priv field_of: Vec<u64> = []
+    /// Rows were put into groups since the walk, by these expressions. Then nothing but those is left of what it found.
+    priv is_grouped: bool = false
+    priv grouped_by: Vec<u64> = []
     priv is_bare: bool = false
+    /// Which things those walks find.
+    priv walked: Vec<bool> = []
+    /// For each clause, what to look for when it's a `MATCH` that no walk can answer alone.
+    priv hunts: Vec<Option<Hunt>> = []
+    /// The names of whole patterns: what each stands for, and which pattern it is.
+    priv paths: Vec<(u64, u64)> = []
 }
 
 /// `at` is [[NO_FORMULA]] when the thing is in no column.
@@ -54,7 +63,7 @@ priv fn add_formula(mut p: Planner, what: Calc, at: u64, needs: u64) -> u64 {
     p.course.formulas.len() - 1
 }
 
-priv fn add_known_cell(mut p: Planner, move cell: Cell, at: u64) -> u64 fails { TextError } {
+priv fn add_known_cell(mut p: Planner, move cell: RowCell, at: u64) -> u64 fails { TextError } {
     let one = Series {}
     // It's a text that was read already, so it has whole characters.
     try { push_cell_of(mut one, move cell, 0)? } catch { _ => fail wrong_at(p.course.text, at, "this isn't whole characters") }
@@ -106,8 +115,8 @@ priv fn formula_from(mut p: Planner, c: Checker, e: u64) -> u64 fails { TextErro
         .Text(token) => add_known_cell(mut p, .Text(text_in(c.tree.text, c.tree.tokens[token])?), at)?
         .Param(i) => add_formula(mut p, .Param(i), at, 0)
         .Thing(i) => {
-            if is_drawn(c, i) { fail whole_thing(c, e, i) }
             let spot = p.spots[i]
+            if spot.at == NO_FORMULA && path_of_thing(p, i) is .Some(path) { return path_formula(mut p, c, path, at)? }
             if spot.at == NO_FORMULA { fail unsupported_here(c, e) }
             add_formula(mut p, .Slot { up: p.level - spot.level, at: spot.at }, at, level_bit(spot.level))
         }
@@ -187,7 +196,7 @@ priv fn formula_from(mut p: Planner, c: Checker, e: u64) -> u64 fails { TextErro
             add_formula(mut p, .Match { op, whole: parts[0], part: parts[1] }, at, needs_of(p, parts))
         }
         // What a pattern draws is always there.
-        .IsNull(of) if drawn_in(c, of) is .Some(_) => add_known_cell(mut p, .Bool(false), at)?
+        .IsNull(of) if drawn_in(p, c, of) is .Some(_) => add_known_cell(mut p, .Bool(false), at)?
         .IsNull(of) => {
             let from = formula_from(mut p, c, of)?
             add_formula(mut p, .IsNull(from), at, p.needs[from])

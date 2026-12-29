@@ -28,6 +28,12 @@ priv struct Station {
     priv lists: Option<Listing> = .None
     priv taken: u64 = 0
     priv feed: Feed = Feed {}
+    // Only for steps that find something in the graph.
+    /// What was found for the rows that it's at, and the ways of a single row that are still to come.
+    priv found: Option<RowFinds> = .None
+    priv wander: Option<Wander> = .None
+    /// The nodes that are the same for each row.
+    priv seek: Option<SeekScan> = .None
     /// What rows took that never became one of the next step.
     priv owed: Toll = Toll {}
     /// For how many of the rows with lists that is so.
@@ -59,6 +65,9 @@ priv enum StepWork {
     /// Which rows stay.
     Kept(Vec<u32>)
     Lists(Listing)
+    Finds(RowFinds)
+    /// The first ways of a single row. The others are still to come.
+    Ways { found: RowFinds, wander: Wander }
 }
 
 priv struct Runner {
@@ -66,6 +75,8 @@ priv struct Runner {
     priv onces: Onces
     priv stations: Vec<Station>
     priv table: Vec<Vec<Cell>> = []
+    /// The rows of each `OPTIONAL MATCH`.
+    priv regions: Vec<OpenRows> = []
     /// How many bytes are in front of all steps.
     priv waiting: u64 = 0
     /// The step whose turn it is.
@@ -78,9 +89,15 @@ priv const LEAST_ROOM: u64 = 16_384
 priv const MOST_IN_SHEETS: u64 = 67_108_864
 
 /// Runs a course and gives back its table. `asked` has the question for each of its walks.
-priv fn run_course(mut g: Graph, c: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
+priv fn run_course(mut g: Graph, text: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    if text.matches.is_empty() { return run_ready(mut g, text, params, move asked, moment, options)? }
+    // Whoever runs out of time here hasn't found anything.
+    run_ready(mut g, ready_course(mut g, text, params)?, params, move asked, moment, options)?
+}
+
+priv fn run_ready(mut g: Graph, c: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
     let r = runner_for(mut g, c, params, moment, options)?
-    let wants = drive(mut r, c)?
+    let wants = drive(mut g, mut r, c)?
     if wants is .None { return move r.table }
     let flow = Flow { runner: move r, course: c.clone(), wants }
     while flow.wants is .Some(step) { flow = walk_for(mut g, move flow, step, asked)? }
@@ -88,7 +105,7 @@ priv fn run_course(mut g: Graph, c: Course, params: [Param], move asked: Vec<Que
 }
 
 /// Everything ready for the first step.
-priv fn runner_for(mut g: Graph, c: Course, params: [Param], moment: DateTime, options: Options) -> Runner needs { Patience } fails { Error, TextError } {
+priv fn runner_for(mut g: Graph, c: Course, params: [Param], moment: DateTime, options: Options) -> Runner needs { std.sys.Fs, Patience } fails { Error, TextError } {
     let work = work_for(g, options)
     let dice = dice_for(mut g)
     let size = std.num.max(work.sizes.batch, 1)
@@ -97,20 +114,27 @@ priv fn runner_for(mut g: Graph, c: Course, params: [Param], moment: DateTime, o
         onces: Onces { params: params_for(c, params)?, at: Vec.filled(c.formulas.len(), 0u64) }
         stations: [Station { size } for _ in c.steps]
         at: c.steps.len() - 1
+        regions: [OpenRows {} for _ in 0..c.regions]
     }
-    open_stations(mut r, c)?
+    open_stations(mut g, mut r, c)?
     r
 }
 
 /// Lets the steps work until one of them needs rows that a walk has to find, and returns which step that walk is. When everything is
 /// done, it's `.None`.
-priv fn drive(mut r: Runner, c: Course) -> Option<u64> needs { Patience } fails { Error, TextError } {
+priv fn drive(mut g: Graph, mut r: Runner, c: Course) -> Option<u64> needs { std.sys.Fs, Patience } fails { Error, TextError } {
     let last = c.steps.len() - 1
     loop {
         Patience.check()?
         let at = r.at
         if c.steps[at].what is .Find(_) && !r.stations[at].is_over { return .Some(at) }
-        let next = try { next_sheet(mut r, c, at)? } catch {
+        if c.steps[at].what is .Open(i) && r.regions[i].is_open {
+            // Everything that it gave went through, so it's clear now which rows found nothing.
+            let shut = c.steps.find_index({ step => step.what is .Shut(j) && j == i }) ?? at
+            if last_left_out(mut r, c, i, shut) is .Some(sheet) { pass_on(mut g, mut r, c, shut, move sheet)? }
+            continue
+        }
+        let next = try { next_sheet(mut g, mut r, c, at)? } catch {
             // One row alone needs more than there is.
             TooWide {} => fail Error.TooManyBytes { max: r.desk.work.max_bytes }
             e => fail e
@@ -127,7 +151,7 @@ priv fn drive(mut r: Runner, c: Course) -> Option<u64> needs { Patience } fails 
             if c.steps[at].what is .Group { .. } | .Sort(_) { next = next_gathered(mut r.desk, mut r.stations[at], c, c.steps[at], r.waiting)? }
         }
         if move next is .Some(sheet) {
-            pass_on(mut r, c, at, move sheet)?
+            pass_on(mut g, mut r, c, at, move sheet)?
             continue
         }
         r.stations[at].is_over = true
@@ -137,8 +161,8 @@ priv fn drive(mut r: Runner, c: Course) -> Option<u64> needs { Patience } fails 
 }
 
 /// Puts the rows of a step in front of the next one, or into the table after the last one.
-priv fn pass_on(mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { Patience } fails { Error } {
-    if at == c.steps.len() - 1 { return fill_table(mut r, c, sheet)? }
+priv fn pass_on(mut g: Graph, mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { std.sys.Fs, Patience } fails { Error } {
+    if at == c.steps.len() - 1 { return fill_table(mut g, mut r, c, sheet)? }
     sheet.bytes = sheet.columns.fold(0u64) { n, column => n + series_bytes(column) }
     r.waiting += sheet.bytes
     r.at = c.steps[at].next
@@ -147,7 +171,7 @@ priv fn pass_on(mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { Pa
 }
 
 /// Gets every step ready.
-priv fn open_stations(mut r: Runner, c: Course) needs { Patience } fails { Error, TextError } {
+priv fn open_stations(mut g: Graph, mut r: Runner, c: Course) needs { std.sys.Fs, Patience } fails { Error, TextError } {
     for i in 0..c.steps.len() {
         match c.steps[i].what {
             .Start => r.stations[i].sheet.rows = 1
@@ -156,8 +180,8 @@ priv fn open_stations(mut r: Runner, c: Course) needs { Patience } fails { Error
                 if keys.n == 0 { open_group(mut r.desk, mut r.stations[i], c, sums)? }
             }
             .Cut { skip, limit } => {
-                if skip != NO_FORMULA { r.stations[i].skip = row_count(mut r, c, skip, "SKIP")? }
-                if limit != NO_FORMULA { r.stations[i].left = row_count(mut r, c, limit, "LIMIT")? }
+                if skip != NO_FORMULA { r.stations[i].skip = row_count(mut g, mut r, c, skip, "SKIP")? }
+                if limit != NO_FORMULA { r.stations[i].left = row_count(mut g, mut r, c, limit, "LIMIT")? }
                 // Whoever sorts right before this only needs to find so many.
                 if i > 0 && c.steps[i - 1].what is .Sort(_) { r.stations[i - 1].most = r.stations[i].skip.saturating_add(r.stations[i].left) }
             }
@@ -167,10 +191,10 @@ priv fn open_stations(mut r: Runner, c: Course) needs { Patience } fails { Error
 }
 
 /// The number after `SKIP` or `LIMIT`.
-priv fn row_count(mut r: Runner, c: Course, formula: u64, what: str) -> u64 needs { Patience } fails { Error, TextError } {
+priv fn row_count(mut g: Graph, mut r: Runner, c: Course, formula: u64, what: str) -> u64 needs { std.sys.Fs, Patience } fails { Error, TextError } {
     ready_desk(mut r.desk, Sheet {}, 0, 1, 0)
     let f = Frame { columns: [], from: 0, rows: 1 }
-    let got = try { work_out(mut r.desk, mut r.onces, c, formula, f, Picked { n: 1 })? } catch {
+    let got = try { work_out(mut g, mut r.desk, mut r.onces, c, formula, f, Picked { n: 1 })? } catch {
         TooWide {} => fail Error.TooManyBytes { max: r.desk.work.max_bytes }
         e => fail e
     }
@@ -193,6 +217,10 @@ priv fn end_before(mut r: Runner, c: Course, at: u64) {
         r.stations[i].sums = []
         r.stations[i].store = []
         r.stations[i].order = []
+        r.stations[i].found = .None
+        r.stations[i].wander = .None
+        r.stations[i].seek = .None
+        if c.steps[i].what is .Open(k) { close_region(mut r, k) }
     }
 }
 
@@ -251,7 +279,7 @@ priv fn new_rows(mut r: Runner, which: [u64], at: u64) -> Vec<u32> needs { Patie
 }
 
 /// The next rows that a step gives, or `.None` when it needs more first.
-priv fn next_sheet(mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { Patience } fails { Error, TextError, TooWide } {
+priv fn next_sheet(mut g: Graph, mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     if c.steps[at].what is .Cut { .. } && r.stations[at].left == 0 {
         // The last row that anybody needs is there, so nothing after it counts anymore.
         r.stations[at].done = 0
@@ -262,6 +290,14 @@ priv fn next_sheet(mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { P
     loop {
         if r.stations[at].lists is .Some(_) {
             if next_rows(mut r.desk, mut r.stations[at], r.onces, c, at, r.waiting)? is .Some(sheet) { return .Some(move sheet) }
+            continue
+        }
+        if r.stations[at].found is .Some(_) {
+            if next_of_found(mut r.desk, mut r.stations[at], c, c.steps[at], r.waiting)? is .Some(sheet) { return .Some(move sheet) }
+            continue
+        }
+        if r.stations[at].wander is .Some(_) {
+            go_on_wandering(mut g, mut r, c, at)?
             continue
         }
         if r.stations[at].done >= r.stations[at].sheet.rows {
@@ -279,6 +315,23 @@ priv fn next_sheet(mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { P
                 return .None
             }
             .Join => return .Some(take_sheet(mut r, at))
+            .Blank(n) => {
+                let sheet = take_sheet(mut r, at)
+                for _ in 0..n { sheet.columns.push(null_series(sheet.rows)) }
+                return .Some(move sheet)
+            }
+            .Open(i) => {
+                let sheet = take_sheet(mut r, at)
+                return .Some(open_rows(mut r, i, move sheet))
+            }
+            .Shut(i) => {
+                let sheet = take_sheet(mut r, at)
+                return .Some(with_left_out(mut r, c, i, at, move sheet)?)
+            }
+            .Seek(i) if c.seeks[i].by is .Same(_) => {
+                if seek_same(mut g, mut r, c, at, c.seeks[i])? is .Some(sheet) { return .Some(move sheet) }
+                continue
+            }
             .Pick(all) => {
                 let sheet = take_sheet(mut r, at)
                 let columns: Vec<Series> = []
@@ -298,14 +351,14 @@ priv fn next_sheet(mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { P
             }
             _ => {}
         }
-        let work = try_rows(mut r, c, at)?
+        let work = try_rows(mut g, mut r, c, at)?
         if give_rows(r.desk.tolls, mut r.stations[at], c, c.steps[at], move work.0, work.1) is .Some(sheet) { return .Some(move sheet) }
     }
 }
 
 /// Works out a step for the next rows in front of it, and says for how many of them. When that fails for several, it tries again with
 /// half as many, because the ones before the row that fails go first.
-priv fn try_rows(mut r: Runner, c: Course, at: u64) -> (StepWork, u64) needs { Patience } fails { Error, TextError, TooWide } {
+priv fn try_rows(mut g: Graph, mut r: Runner, c: Course, at: u64) -> (StepWork, u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     loop {
         let s: view Station = r.stations[at]
         let from = s.done
@@ -313,7 +366,7 @@ priv fn try_rows(mut r: Runner, c: Course, at: u64) -> (StepWork, u64) needs { P
         let onces = r.onces.all.len()
         ready_desk(mut r.desk, s.sheet, from, n, r.waiting)
         let f = Frame { columns: s.sheet.columns, from, rows: n }
-        let work = try { step_work(mut r.desk, mut r.onces, c, c.steps[at].what, f)? } catch { e => {
+        let work = try { step_work(mut g, mut r.desk, mut r.onces, c, c.steps[at].what, f)? } catch { e => {
             Patience.check()?
             if n == 1 {
                 // This row is the next one, so its error counts, unless it's over a limit already.
@@ -357,23 +410,27 @@ priv fn ready_desk(mut d: Desk, s: Sheet, from: u64, n: u64, waiting: u64) {
     }
 }
 
-priv fn step_work(mut d: Desk, mut o: Onces, c: Course, what: RowWork, f: Frame) -> StepWork needs { Patience } fails { Error, TextError, TooWide } {
+priv fn step_work(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, what: RowWork, f: Frame) -> StepWork needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let p = Picked { n: f.rows }
     match what {
         .Start => .Columns([])
         .Columns(all) => {
             let out: Vec<Series> = []
-            for i in 0..all.n { out.push(as_series(work_out(mut d, mut o, c, c.kids[all.from + i], f, p)?, c, o, f, p.n)?) }
+            for i in 0..all.n { out.push(as_series(work_out(mut g, mut d, mut o, c, c.kids[all.from + i], f, p)?, c, o, f, p.n)?) }
             .Columns(move out)
         }
         .Keep(filter) => {
-            let got = work_out(mut d, mut o, c, filter, f, p)?
+            let got = work_out(mut g, mut d, mut o, c, filter, f, p)?
             let states = states_of(c, c.formulas[filter].at, lane_of(got, c, o, f), p.n)?
             .Kept([j.to_u32() for j in 0..p.n if states[j] == IS_TRUE])
         }
-        .Unwind(list) => .Lists(listing_of(mut d, mut o, c, list, f, p, true)?)
+        .Unwind(list) => .Lists(listing_of(mut g, mut d, mut o, c, list, f, p, true)?)
+        .Seek(i) => if c.seeks[i].by is .Key { name, formula } { .Finds(seek_keys(mut g, mut d, mut o, c, c.seeks[i], name, formula, f)?) } else { .Kept([]) }
+        .Hop(i) => .Finds(if c.hops[i].closes { close_rows(mut g, mut d, c, c.hops[i], f)? } else { follow_rows(mut g, mut d, c, c.hops[i], f)? })
+        .Wander(i) => ways_from_rows(mut g, mut d, mut o, c, c.hops[i], f)?
+        .Trace(i) => .Finds(traced(c.traces[i], trace_rows(g, mut d, c, c.traces[i], f)?, f.rows))
         // These work out nothing.
-        .Find(_) | .Group { .. } | .Distinct(_) | .Sort(_) | .Cut { .. } | .Pick(_) | .Join => .Kept([])
+        .Match(_) | .Blank(_) | .Open(_) | .Shut(_) | .Find(_) | .Group { .. } | .Distinct(_) | .Sort(_) | .Cut { .. } | .Pick(_) | .Join => .Kept([])
     }
 }
 
@@ -395,14 +452,19 @@ priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move wo
     match move work {
         .Lists(lists) => {
             s.lists = .Some(move lists)
-            s.taken = n
-            s.feed = Feed {}
-            s.owes = 0
-            for i in 0..tolls.len() {
-                need_tolls(mut s.sheet.tolls, s.sheet.rows)
-                s.sheet.tolls.items.set(from + i, tolls[i])
-            }
-            return .None
+            begin_items(mut s, tolls, n)
+            .None
+        }
+        .Finds(found) => {
+            s.found = .Some(move found)
+            begin_items(mut s, tolls, n)
+            .None
+        }
+        .Ways { found, wander } => {
+            s.found = .Some(move found)
+            s.wander = .Some(move wander)
+            begin_items(mut s, tolls, n)
+            .None
         }
         .Columns(new) => {
             s.done += n
@@ -443,6 +505,17 @@ priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move wo
     }
 }
 
+/// Gets ready to go through the items of the next `n` rows.
+priv fn begin_items(mut s: Station, tolls: [Toll], n: u64) {
+    s.taken = n
+    s.feed = Feed {}
+    s.owes = 0
+    for i in 0..tolls.len {
+        need_tolls(mut s.sheet.tolls, s.sheet.rows)
+        s.sheet.tolls.items.set(s.done + i, tolls[i])
+    }
+}
+
 /// Which of `n` columns are left after a step, in their new order.
 priv fn column_order(c: Course, step: RowStep, n: u64) -> Vec<u64> {
     let out = [i for i in 0..n]
@@ -463,42 +536,56 @@ priv fn next_rows(mut d: Desk, mut s: Station, o: Onces, c: Course, at: u64, wai
     let most = std.num.clamp(d.most / width, 1, std.num.max(d.work.sizes.batch, 1))
     let items = next_items(mut d, c, o, f, Picked { n: s.taken }, c.formulas[list].at, lists, mut s.feed, [], most)?
     let n = items.from.len()
-    let tolls: Vec<Toll> = []
-    if !s.sheet.tolls.is_empty() {
-        for row in items.from {
-            while s.owes <= row.to_u64() {
-                s.owed = after_toll(s.owed, s.sheet.tolls[s.done + s.owes])
-                s.owes += 1
-            }
-            tolls.push(s.owed)
-            s.owed = Toll {}
-        }
-    }
+    let tolls = tolls_of_items(mut s, items.from)
     let columns: Vec<Series> = []
     for i in order { columns.push(if i == s.sheet.columns.len() { std.mem.replace(mut items.series, Series {}) } else { gathered(s.sheet.columns[i], s.done, items.from) }) }
-    if s.feed.row >= s.taken {
-        if !s.sheet.tolls.is_empty() { for i in s.owes..s.taken { s.owed = after_toll(s.owed, s.sheet.tolls[s.done + i]) } }
-        s.done += s.taken
-        s.lists = .None
-    }
+    if s.feed.row >= s.taken { end_items(mut s) }
     if n == 0 { .None } else { .Some(Sheet { rows: n, columns: move columns, tolls: move tolls }) }
 }
 
 /// Adds the last rows to the table.
-priv fn fill_table(mut r: Runner, c: Course, s: Sheet) needs { Patience } fails { Error } {
-    let room = TABLE_ROW + list_room(c.shown.len())
+priv fn fill_table(mut g: Graph, mut r: Runner, c: Course, s: Sheet) needs { std.sys.Fs, Patience } fails { Error } {
     r.table.reserve(s.rows)
-    for i in 0..s.rows {
-        if r.desk.counts || !s.tolls.is_empty() { settle_toll(mut r.desk, after_toll(toll_at(s, i), Toll { visits: if r.desk.counts { VISIT } else { 0 } }))? }
-        let bytes = room
-        for at in c.shown { bytes += cell_bytes(Lane { of: s.columns[at] }, i) }
-        hold(mut r.desk.work, bytes)?
-        let row: Vec<Cell> = Vec.with_capacity(c.shown.len())
-        for at in c.shown { row.push(cell_from(peek(Lane { of: s.columns[at] }, i))?) }
-        r.table.push(move row)
-        busy(mut r.desk.work, bytes)?
+    let has_whole = c.shown.any({ at => s.columns[at].kind is .Node | .Link | .Cells && may_have_things(s.columns[at]) })
+    let from: u64 = 0
+    let n = s.rows
+    while from < s.rows {
+        let to = std.num.min(from.saturating_add(n), s.rows)
+        let whole = WholeThings {}
+        if has_whole {
+            let (nodes, links): (Vec<NodeRef>, Vec<LinkRef>) = ([], [])
+            for at in c.shown { for i in from..to { note_things(peek(Lane { of: s.columns[at] }, i), mut nodes, mut links) } }
+            busy(mut r.desk.work, 64 * (nodes.len() + links.len()))?
+            match read_whole(mut g, mut r.desk.work, move nodes, move links, if to - from == 1 { r.desk.work.bytes_left.saturating_add(1) } else { read_ahead(r.desk.work) })? {
+                .Some(read) => whole = move read
+                .None => {
+                    if to - from == 1 { fail Error.TooManyBytes { max: r.desk.work.max_bytes } }
+                    n = (to - from) / 2
+                    continue
+                }
+            }
+        }
+        for i in from..to { add_table_row(g, mut r, c, s, i, whole)? }
+        from = to
     }
     settle_toll(mut r.desk, s.tail)?
+}
+
+priv fn add_table_row(g: Graph, mut r: Runner, c: Course, s: Sheet, i: u64, whole: WholeThings) needs { Patience } fails { Error } {
+    let bytes = TABLE_ROW + list_room(c.shown.len())
+    let cost = WholeCost {}
+    for at in c.shown {
+        let l = Lane { of: s.columns[at] }
+        bytes += if whole.nodes.is_empty() { cell_bytes(l, i) } else { whole_size(whole, peek(l, i), mut cost)? }
+    }
+    if r.desk.counts || !s.tolls.is_empty() { settle_toll(mut r.desk, after_toll(toll_at(s, i), Toll { visits: if r.desk.counts { VISIT * (1 + cost.visits) } else { 0 } }))? }
+    // What was read for it is there at the same time.
+    hold(mut r.desk.work, bytes + cost.stored)?
+    let row: Vec<Cell> = Vec.with_capacity(c.shown.len())
+    for at in c.shown { row.push(whole_cell(g, whole, peek(Lane { of: s.columns[at] }, i))?) }
+    r.table.push(move row)
+    free(mut r.desk.work, cost.stored)
+    busy(mut r.desk.work, bytes)?
 }
 
 /// The place of a row in the table, which gets twice as large when it's full.
@@ -519,21 +606,21 @@ priv fn params_for(c: Course, params: [Param]) -> Vec<Series> fails { Error, Tex
     out
 }
 
-/// Sorts the names in every map of a parameter, and refuses what can't be a value.
-priv fn tidy_cell(move cell: Cell, text: str, slot: Slot, deep: u64 = 1) -> Cell fails { TextError } {
+/// The same value for the rows, with the names in every map sorted. It refuses what can't be a value.
+priv fn tidy_cell(move cell: Cell, text: str, slot: Slot, deep: u64 = 1) -> RowCell fails { TextError } {
     match move cell {
         .List(items) => {
             if deep > MAX_CELL_DEPTH { fail wrong_at(text, slot.at, too_nested(slot), .TooBig) }
-            let out: Vec<Cell> = Vec.with_capacity(items.len())
+            let out: Vec<RowCell> = Vec.with_capacity(items.len())
             for item in move items { out.push(tidy_cell(move item, text, slot, deep + 1)?) }
             .List(move out)
         }
         .Map(entries) => {
             if deep > MAX_CELL_DEPTH { fail wrong_at(text, slot.at, too_nested(slot), .TooBig) }
-            let out: Vec<Cell.Entry> = Vec.with_capacity(entries.len())
+            let out: Vec<RowEntry> = Vec.with_capacity(entries.len())
             for entry in move entries {
                 let Cell.Entry { name, value } = move entry
-                out.push(Cell.Entry { name: move name, value: tidy_cell(move value, text, slot, deep + 1)? })
+                out.push(RowEntry { name: move name, value: tidy_cell(move value, text, slot, deep + 1)? })
             }
             out.sort_by { a, b => a.name.cmp(b.name) }
             for i in 1..out.len() { if out[i - 1].name == out[i].name { fail wrong_at(text, slot.at, "the parameter ${quoted(slot.name)} has a map with two values for ${quoted(out[i].name)}") } }
@@ -547,7 +634,9 @@ priv fn tidy_cell(move cell: Cell, text: str, slot: Slot, deep: u64 = 1) -> Cell
             if !is_in_years(moment) { fail wrong_at(text, slot.at, "${moment.to_str()} isn't in the years from 0 to 9999") }
             .DateTime(moment)
         }
-        other => other
+        .Node(_) => fail wrong_at(text, slot.at, "the parameter ${quoted(slot.name)} has a node. Pass its id instead, and find it with it, like in MATCH (n {id: $${slot.name}})")
+        .Link(_) | .Path(_) => fail wrong_at(text, slot.at, "the parameter ${quoted(slot.name)} has a link or a path. Pass the ids of its nodes instead")
+        other => row_cell(move other)
     }
 }
 
