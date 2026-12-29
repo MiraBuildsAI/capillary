@@ -46,7 +46,10 @@ priv struct Tie { priv from: str, priv kind: str, priv to: str, priv number: u64
 priv struct Bindings { priv nodes: Map<str, str>, priv links: Map<str, Tie> }
 
 /// The model while a text changes it, with the nodes and links that it deleted.
-priv struct Slate { priv m: Model, priv gone: Vec<str>, priv cut: Vec<Link>, priv made_up: u64 = 0 }
+///
+/// It's `unsure` when it doesn't know what comes next: a name from before could mean a node that was deleted or a new one with the same id, or
+/// several links fit and their order matters.
+priv struct Slate { priv m: Model, priv gone: Vec<str>, priv cut: Vec<Link>, priv made_up: u64 = 0, priv unsure: bool = false }
 
 priv fn draw_few_props(mut t: std.Tape, p: Palette) -> Vec<Prop> {
     let out: Vec<Prop> = []
@@ -237,18 +240,17 @@ priv fn cut_links(mut s: Slate, goes: |Link| -> bool) {
 }
 
 /// Makes everything in a chain that has an id or is a link.
-priv fn make_chain(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, chain: Chain, is_merge: bool) -> bool {
+priv fn make_chain(mut s: Slate, mut b: Bindings, chain: Chain) -> bool {
     for dot in chain.dots {
         let id = known_id(b, dot.name)
         if dot.id.is_empty() {
             if !s.m.nodes.contains(id) { return false }
         } else {
-            if s.m.nodes.contains(id) || s.gone.contains(id) { return false }
+            if s.m.nodes.contains(id) { return false }
+            s.unsure = s.unsure || s.gone.contains(id)
             s.m.nodes.insert(id.clone(), Node { id: id.clone(), labels: dot.labels.clone(), props: dot.props.clone() })
         }
     }
-    // `MERGE` never makes something for the second time that is in the graph already.
-    if is_merge { for i in 0..chain.bonds.len() { if fitting(steps, s, drawn_link(b, chain, i)) is .Some(_) { return false } } }
     for i in 0..chain.bonds.len() {
         let l = drawn_link(b, chain, i)
         for other in s.m.links {
@@ -262,16 +264,8 @@ priv fn make_chain(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, chain: Ch
     true
 }
 
-/// The link with the lowest number that has the same ends, the same kind, and all of these properties.
-priv fn fitting(steps: [Vec<Value>], s: Slate, want: Link) -> Option<Link> {
-    let best: Option<Link> = .None
-    for l in s.m.links {
-        if !same_ends(l, want) || !has_all(steps, l.props, want.props) { continue }
-        if best is .Some(other) && other.number < l.number { continue }
-        best = .Some(l.clone())
-    }
-    best
-}
+/// All links that have the same ends, the same kind, and all of these properties.
+priv fn all_like(steps: [Vec<Value>], s: Slate, want: Link) -> Vec<Link> { [l.clone() for l in s.m.links if same_ends(l, want) && has_all(steps, l.props, want.props)] }
 
 priv fn has_all(steps: [Vec<Value>], have: [Prop], want: [Prop]) -> bool {
     for prop in want {
@@ -281,18 +275,26 @@ priv fn has_all(steps: [Vec<Value>], have: [Prop], want: [Prop]) -> bool {
     true
 }
 
-/// Whether all of a chain is there. If so, it notes which links those are.
-priv fn is_chain_there(steps: [Vec<Value>], s: Slate, mut b: Bindings, chain: Chain) -> bool {
+/// Every way in which all of a chain is there. No way has the same link twice.
+priv fn ways_of_chain(steps: [Vec<Value>], s: Slate, b: Bindings, chain: Chain) -> Vec<Bindings> {
     for dot in chain.dots {
-        let .Some(n) = s.m.nodes.lookup(known_id(b, dot.name)) else { return false }
-        for label in dot.labels { if !n.labels.contains(label) { return false } }
-        if !has_all(steps, n.props, dot.props) { return false }
+        let .Some(n) = s.m.nodes.lookup(known_id(b, dot.name)) else { return [] }
+        for label in dot.labels { if !n.labels.contains(label) { return [] } }
+        if !has_all(steps, n.props, dot.props) { return [] }
     }
+    let out: Vec<Bindings> = [b.clone()]
     for i in 0..chain.bonds.len() {
-        let .Some(l) = fitting(steps, s, drawn_link(b, chain, i)) else { return false }
-        b.links.insert(chain.bonds[i].name.clone(), tie_to(s, l))
+        let longer: Vec<Bindings> = []
+        for way in out { for l in all_like(steps, s, drawn_link(b, chain, i)) {
+            let tie = tie_to(s, l)
+            if chain.bonds.view_of()[..i].any({ bond => way.links.lookup(bond.name) == .Some(tie.clone()) }) { continue }
+            let more = way.clone()
+            more.links.insert(chain.bonds[i].name.clone(), tie.clone())
+            longer.push(move more)
+        } }
+        out = longer
     }
-    true
+    out
 }
 
 priv fn set_prop(mut props: Vec<Prop>, name: str, value: Option<Value>) {
@@ -337,19 +339,26 @@ priv fn do_tweak(mut s: Slate, b: Bindings, tweak: Tweak) -> bool {
     true
 }
 
-priv fn do_deed(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, deed: Deed) -> bool {
+/// Does this for a row, and returns the rows that it becomes.
+priv fn do_deed(steps: [Vec<Value>], mut s: Slate, move b: Bindings, deed: Deed) -> Option<Vec<Bindings>> {
     match deed {
         .Create(chains) => for chain in chains {
             bind(mut s, mut b, chain)
-            if !make_chain(steps, mut s, mut b, chain, false) { return false }
+            if !make_chain(mut s, mut b, chain) { return .None }
         }
         .Merge { chain, made, found } => {
             bind(mut s, mut b, chain)
-            let is_there = is_chain_there(steps, s, mut b, chain)
-            if !is_there && !make_chain(steps, mut s, mut b, chain, true) { return false }
-            for tweak in (if is_there { found } else { made }) { if !do_tweak(mut s, b, tweak) { return false } }
+            let ways = ways_of_chain(steps, s, b, chain)
+            let is_there = !ways.is_empty()
+            if !is_there {
+                if !make_chain(mut s, mut b, chain) { return .None }
+                ways.push(b.clone())
+            }
+            s.unsure = s.unsure || ways.len() > 1
+            for way in ways { for tweak in (if is_there { found } else { made }) { if !do_tweak(mut s, way, tweak) { return .None } } }
+            return .Some(move ways)
         }
-        .Set { tweaks, .. } => for tweak in tweaks { if !do_tweak(mut s, b, tweak) { return false } }
+        .Set { tweaks, .. } => for tweak in tweaks { if !do_tweak(mut s, b, tweak) { return .None } }
         .Delete { names, detach } => for name in names {
             if b.links.lookup(name) is .Some(tie) {
                 if place_in_model(s, tie) is .Some(at) {
@@ -364,19 +373,21 @@ priv fn do_deed(steps: [Vec<Value>], mut s: Slate, mut b: Bindings, deed: Deed) 
             cut_links(mut s, { l => l.from == id || l.to == id })
         }
     }
-    true
+    .Some([move b])
 }
 
 /// The model after the whole text, or `.None` when it has to fail.
-priv fn do_all(steps: [Vec<Value>], m: Model, rows: [Bindings], deeds: [Deed]) -> Option<Model> {
+priv fn do_all(steps: [Vec<Value>], m: Model, rows: [Bindings], deeds: [Deed], mut unsure: bool) -> Option<Model> {
     let s = Slate { m: m.clone(), gone: [], cut: [] }
     let all: Vec<Bindings> = rows.to_vec()
     for deed in deeds {
-        for i in 0..all.len() {
-            let b = all[i].clone()
-            if !do_deed(steps, mut s, mut b, deed) { return .None }
-            all[i] = b
+        let next: Vec<Bindings> = []
+        for b in all {
+            let became = do_deed(steps, mut s, b.clone(), deed)
+            unsure = unsure || s.unsure
+            next.append_move(became?)
         }
+        all = next
     }
     // A node can't be deleted while a link still needs it.
     for l in s.m.links { if !s.m.nodes.contains(l.from) || !s.m.nodes.contains(l.to) { return .None } }
@@ -400,8 +411,10 @@ priv fn named_route(mut t: std.Tape, p: Palette, mut cast: Cast) -> Query {
                 nodes += 1
                 let named = f.clone()
                 if t.pick(3) > 0 { named.keep = .All([]) }
-                named.name = if f.hops is .Some(_) { .None } else { .Some("r$links") }
-                if named.name is .Some(name) { cast.links.push(name.clone()) }
+                // For walks of several links, each way is a row of its own, and this model only knows where they lead to.
+                named.hops = .None
+                named.name = .Some("r$links")
+                cast.links.push("r$links")
                 links += 1
                 q.steps.push(.Follow(named))
             }
@@ -469,8 +482,14 @@ priv fn draw_writing(mut t: std.Tape, p: Palette, o: Oracle, mut pen: Pen) -> (s
         text.push(deed_text(mut t, mut pen, deed))
         deeds.push(move deed)
     }
-    if !needs_order(deeds) { return (text, Wanted { outcomes: [do_all(o.steps, o.m, rows, deeds)], is_all: true }) }
-    (text, Wanted { outcomes: [do_all(o.steps, o.m, order, deeds) for order in orders_of(rows)], is_all: rows.len() < 5 })
+    let unsure = false
+    if !needs_order(deeds) {
+        let outcome = do_all(o.steps, o.m, rows, deeds, mut unsure)
+        return (text, Wanted { outcomes: [move outcome], is_all: !unsure })
+    }
+    let outcomes: Vec<Option<Model>> = []
+    for order in orders_of(rows) { outcomes.push(do_all(o.steps, o.m, order, deeds, mut unsure)) }
+    (text, Wanted { outcomes, is_all: rows.len() < 5 && !unsure })
 }
 
 priv fn links_of(trail: Trail) -> Map<str, Tie> {
@@ -548,6 +567,26 @@ priv fn without_new_ids(m: Model, before: Model) -> Model {
 
 priv fn props_said(l: Link) -> str { let c = calm_link(l); "${c.kind} ${c.number} ${std.text.show(c.props)}" }
 
+/// The changes, or why the text was refused. With `by_steps`, it only asks what would change, and never lets a list do it.
+priv fn tried(mut g: Graph, text: str, params: Vec<Param>, by_steps: bool) -> (Option<Vec<Change>>, str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    try { (.Some(if by_steps { read_change(text, .Steps)?.to_changes(mut g, params)? } else { g.write(text, params)?.changes }), "") } catch {
+        TextError { why, .. } => (.None, why.clone())
+        e => fail e
+    }
+}
+
+/// What is wrong with these changes, if anything is.
+priv fn misjudged_change(m: Model, wanted: Wanted, changes: Option<Vec<Change>>, why: str) -> Option<str> {
+    let .Some(list) = changes else { return if wanted.is_all && !wanted.outcomes.any({ outcome => outcome is .None }) { .Some("refused: $why") } else { .None } }
+    let copy = m.clone()
+    if !edit_model(mut copy, list) { return .Some("changes that don't work: ${std.text.show(list)}") }
+    let first = calm_or_not(wanted.outcomes[0], m)
+    let got = calm(without_new_ids(copy, m))
+    if wanted.is_all && !wanted.outcomes.any({ outcome => calm_or_not(outcome, m) == got }) { return .Some("got: ${more_in(got, first)}\nnot: ${more_in(first, got)}") }
+    if list.is_empty() != (calm(m) == calm(copy)) { return .Some("${list.len()} changes") }
+    .None
+}
+
 priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let p = draw_palette(mut t)
     let g = open_sized("/g", if t.pick(4) > 0 { tiny_sizes(mut t) } else { Sizes {} })?
@@ -562,21 +601,15 @@ priv fn random_writes(mut t: std.Tape, mut counts: [u64; 3]) -> Option<str> need
         let pen = Pen {}
         let (text, wanted) = draw_writing(mut t, p, o, mut pen)
         let said = "$text\n${std.text.show(pen.params)}\n${std.text.show(o.m)}"
-        let first = calm_or_not(wanted.outcomes[0], o.m)
-        let changes: Option<Vec<Change>> = try { .Some(g.write(text, pen.params)?) } catch {
-            TextError { why, .. } => {
-                if wanted.is_all && !wanted.outcomes.any({ outcome => outcome is .None }) { return .Some("refused: $why\n$said") }
-                .None
-            }
-            e => fail e
-        }
+        // The steps have to say the same as the list of changes, also when that does it alone. This only asks what would change.
+        let (by_steps, why_not) = tried(mut g, text, pen.params, true)?
+        if misjudged_change(o.m, wanted, by_steps, why_not) is .Some(wrong) { return .Some("with steps, $wrong\n$said") }
+        if picture_of(mut g)? != picture(o.m) { return .Some("asking changed the graph\n$said") }
+        let (changes, why) = tried(mut g, text, pen.params, false)?
+        if misjudged_change(o.m, wanted, changes, why) is .Some(wrong) { return .Some("$wrong\n$said") }
+        if wanted.is_all && by_steps.is_some() != changes.is_some() && wanted.outcomes.len() == 1 { return .Some("only one of the two does it: $why$why_not\n$said") }
         if changes is .Some(list) {
-            let copy = o.m.clone()
-            if !edit_model(mut copy, list) { return .Some("changes that don't work: ${std.text.show(list)}\n$said") }
-            let got = calm(without_new_ids(copy, o.m))
-            if wanted.is_all && !wanted.outcomes.any({ outcome => calm_or_not(outcome, o.m) == got }) { return .Some("got: ${more_in(got, first)}\nnot: ${more_in(first, got)}\n$said") }
-            if list.is_empty() != (calm(o.m) == calm(copy)) { return .Some("${list.len()} changes\n$said") }
-            o.m = copy
+            if !edit_model(mut o.m, list) { return .Some("edit") }
             counts[if list.is_empty() { 1 } else { 0 }] += 1
         } else { counts[2] += 1 }
         if picture_of(mut g)? != picture(o.m) { return .Some("another graph\n$said") }

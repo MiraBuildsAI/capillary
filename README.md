@@ -21,7 +21,7 @@ g.ask(capillary.Query.at("sara").out("knows").linked("works_at", "acme"))?   // 
 g.path("sara", "knows", "ali", 6)?
 ```
 
-Or ask and change it with text, in a small part of Cypher:
+Or ask and change it with text, in Cypher, the language of Neo4j:
 
 ```blood
 g.read("MATCH ({id: $$id})-[:knows]->(p)-[:works_at]->({id: 'acme'}) RETURN p.id, labels(p)", [.new("id", .Text("sara"))])?
@@ -221,7 +221,8 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - A question can be given a limit on how much it may look at, on memory, or on time. It then fails with an error that says which limit it was. Without one, sorting or grouping a big graph keeps the whole answer in memory.
 - Questions and changes can be written as text. Values are passed next to it, so what a user types can't change a question. What isn't supported is refused with an error that points at the place.
 - A text can calculate and work in several steps. It can look for several patterns at once, keep what has no match, follow any number of links in a row, find the shortest ways between things, and ask `EXISTS` and `COUNT` about a pattern.
-- `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question will run.
+- A text that changes the graph can do all of that too, and end with a `RETURN`. Each step sees what the ones before it changed, and in the end all of it is there or nothing. With `UNWIND`, one text makes, finds or changes many thousands of things from a list.
+- `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question or a change will run.
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`. It's on the disk when the call returns, so nothing is lost when the program never gets to close the graph.
 - `Graph.transaction` does the same for changes with questions in between. A crash in the middle leaves nothing of it.

@@ -7,7 +7,7 @@ namespace capillary
 priv enum Road {
     /// A [[Query]] when that says the same, and else steps, with a walk that does as much as it can.
     Best
-    /// The same, but a [[Query]] also when steps are faster.
+    /// The same, but a [[Query]] or a list of changes also when steps are faster.
     AsQuery
     Steps
     /// Steps, with a walk that doesn't check anything with a parameter in it. That's for values that a [[Query]] can't have.
@@ -16,7 +16,7 @@ priv enum Road {
     Bare
 }
 
-/// Reads a question. Nothing in it can change a graph.
+/// Reads a question. Nothing in it can change a graph, except after `EXPLAIN`, because then nothing runs.
 priv fn read_question(text: str, road: Road = .Best) -> ReadText fails { TextError } {
     let c = checked(text, false)?
     c.is_exact = true
@@ -24,9 +24,9 @@ priv fn read_question(text: str, road: Road = .Best) -> ReadText fails { TextErr
     let whole = c.tree.whole
     for i in 0..whole.n {
         let clause = clause_at(c, i)
-        if is_change(clause.what) { fail wrong_at(c.tree.text, clause.at, "${shown_at(c.tree, clause.at)} changes the graph, and this can only read it. `Graph.write` can change it", .OtherCall) }
+        if is_change(clause.what) && !c.tree.explains { fail wrong_at(c.tree.text, clause.at, "${shown_at(c.tree, clause.at)} changes the graph, and this can only read it. `Graph.write` can change it", .OtherCall) }
     }
-    if road is .Best | .AsQuery && clause_at(c, 0).what is .Match { .. } {
+    if road is .Best | .AsQuery && clause_at(c, 0).what is .Match { .. } && !any_change(c) {
         try { return query_from(mut c, road)? } catch {
             // The steps start again with what was read.
             TextError { kind: .Unsupported, .. } => c.each = .None
@@ -75,30 +75,70 @@ priv fn refuse_big(c: Checker) fails { TextError } {
     if c.too_many is .Some(at) { fail wrong_at(c.tree.text, at, "a text can't have more than $MAX_THINGS nodes and links", .TooBig) }
 }
 
-/// Reads a text that changes a graph.
-priv fn read_change(text: str) -> WriteText fails { TextError } {
+/// Reads a text that changes a graph. A list of changes does it when that says the same, and else steps.
+priv fn read_change(text: str, road: Road = .Best) -> WriteText fails { TextError } {
     let c = checked(text, true)?
-    if c.tree.explains { fail wrong_at(c.tree.text, c.tree.tokens[0].from, "EXPLAIN only works for a question, with `Graph.read`", .OtherCall) }
-    let n = c.tree.whole.n
-    let last = clause_at(c, n - 1)
-    let changes: u64 = 0
-    for i in 0..n { if is_change(clause_at(c, i).what) { changes += 1 } }
-    if changes == 0 { fail wrong_at(c.tree.text, last.at, "this only reads the graph, so ask it with `Graph.read`", .OtherCall) }
+    c.is_exact = true
+    c.any_length = true
+    if !any_change(c) { fail wrong_at(c.tree.text, clause_at(c, c.tree.whole.n - 1).at, "this only reads the graph, so ask it with `Graph.read`", .OtherCall) }
+    if road is .Best | .AsQuery && !c.tree.explains {
+        try { return as_list_from(mut c, road)? } catch {
+            // The steps start again with what was read.
+            TextError { kind: .Unsupported, .. } => c.each = .None
+            other => fail other
+        }
+        for thing in mut c.things {
+            thing.used = false
+            if thing.origin is .Node(_) | .Fresh | .Link { .. } { thing.origin = .Found }
+        }
+    }
+    c.sets_apart = true
+    c.sets_params_apart = road is .ParamsApart
+    let course = course_from(mut c)?
+    WriteText { text: std.mem.take(mut c.tree.text), names: if clause_at(c, c.tree.whole.n - 1).what is .Return(_) { std.mem.take(mut c.names) } else { [] }, explains: c.tree.explains, dot_id: c.dot_id, road, how: .Rows(move course) }
+}
+
+priv fn any_change(c: Checker) -> bool {
+    for i in 0..c.tree.whole.n { if is_change(clause_at(c, i).what) { return true } }
+    false
+}
+
+/// The list of changes that says the same as a `MATCH` with changes after it, all with fixed values. Fails when there's none, and then somebody
+/// else can still use `c`.
+priv fn as_list_from(mut c: Checker, road: Road) -> WriteText fails { TextError } {
     let route: Option<Route> = .None
     let tasks: Vec<Task> = []
-    for i in 0..n {
+    for i in 0..c.tree.whole.n {
         let clause = clause_at(c, i)
         if i == 0 && clause.what is .Match { optional: false, paths, filter } {
+            let path = c.tree.paths[kid(c.tree, paths, 0)]
+            for j in 0..path.parts.n / 2 { if c.tree.links[kid(c.tree, path.parts, 2 * j + 1)].hops is .Some(_) { fail unsupported_clause(c, clause) } }
             route = .Some(route_from(mut c, paths, filter)?)
-            // Only what comes with `MATCH` can stand for the id of a node there.
             continue
         }
-        if clause.what is .Match { optional: false, .. } && !tasks.is_empty() { fail unsupported_at(c, clause.at, match_first()) }
-        if clause.what is .Return(_) && !tasks.is_empty() { fail unsupported_at(c, clause.at, "a text that changes the graph can't have a RETURN. `Graph.write` gives back every change it made") }
+        if clause.what is .Merge { path, settings } && !merges_one(c, i, path, settings) { fail unsupported_clause(c, clause) }
         tasks.push(task_from(mut c, clause.what)? ?? fail unsupported_clause(c, clause))
     }
     refuse_big(c)?
-    WriteText { text: std.mem.take(mut c.tree.text), slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, tasks, dot_id: c.dot_id }
+    let list = AsList { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, tasks }
+    WriteText { text: std.mem.take(mut c.tree.text), names: [], explains: false, dot_id: c.dot_id, road, how: .List(move list) }
+}
+
+/// Whether a `MERGE` is about a single node with an id, or about one link between two nodes that are known, where it makes no difference how many
+/// there are.
+priv fn merges_one(c: Checker, i: u64, path: u64, settings: Kids) -> bool {
+    let parts = c.tree.paths[path].parts
+    if parts.n == 1 { return has_entry(c.tree, c.tree.nodes[kid(c.tree, parts, 0)].props, "id") }
+    if parts.n > 3 || c.tree.nodes[kid(c.tree, parts, 0)].is_new || c.tree.nodes[kid(c.tree, parts, 2)].is_new { return false }
+    let link = c.tree.links[kid(c.tree, parts, 1)]
+    if link.way is .Both || settings.n > 0 { return false }
+    for e in c.tree.exprs { if e.form is .Thing(thing) && thing == link.thing { return false } }
+    // How many rows there are only matters to these.
+    for j in i + 1..c.tree.whole.n {
+        let later = clause_at(c, j).what
+        if later is .Create(_) || later is .Merge { settings: more, .. } && more.n > 0 { return false }
+    }
+    true
 }
 
 /// The question with these values for its parameters.

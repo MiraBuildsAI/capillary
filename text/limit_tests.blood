@@ -146,7 +146,7 @@ test "the limits hold for every way to use a text" {
                         1 => g.read("$text RETURN p.name", params, limits)?.rows.len()
                         2 => g.read_within(alone, long, [], limits)?.rows.len()
                         3 => g.read_within("$text RETURN p.name", long, params, limits)?.rows.len()
-                        _ => g.write("$text SET p.x = 1", params, limits)?.len()
+                        _ => g.write("$text SET p.x = 1", params, limits)?.changes.len()
                     }
                     "way $way ran"
                 } catch {
@@ -184,23 +184,23 @@ test "a change counts its work" {
         let g = town()?
         defer g.close_quiet()
         let long = again("x", 6400)
-        // Six nodes, and each time one for the node, one for the property and one for every 64 bytes.
+        // Six nodes, and each time one for finding it, one for its row, one for the node, one for the property and one for every 64 bytes.
         let text = "MATCH (p) SET p.bio = $$long"
         let params: Vec<Param> = [.new("long", .Text(long))]
-        let stopped = try { g.write(text, params, Options { max_visits: 6 * 102 - 1 })?.len() } catch { 
+        let stopped = try { g.write(text, params, Options { max_visits: 6 * 104 - 1 })?.changes.len() } catch { 
             Error.TooManyVisits { .. } => 100
             _ => ?
         }
         assert stopped == 100 && g.read("MATCH (p) WHERE p.bio IS NOT NULL RETURN count(*)")?.rows == [[.Int(0)]]
-        assert g.write(text, params, Options { max_visits: 6 * 102 })?.len() == 6
+        assert g.write(text, params, Options { max_visits: 6 * 104 })?.changes.len() == 6
 
         // Changing a node with many properties takes more.
         g.write("CREATE (:Big {id: 'big', ${std.text.join(["p$i: 1" for i in 0..640], ", ")}})")?
-        let small = try { g.write("MATCH (p {id: 'big'}) SET p.p1 = 2", [], Options { max_visits: 20 })?.len() } catch {
+        let small = try { g.write("MATCH (p {id: 'big'}) SET p.p1 = 2", [], Options { max_visits: 20 })?.changes.len() } catch {
             Error.TooManyVisits { .. } => 100
             _ => ?
         }
-        assert small == 100 && g.write("MATCH (p {id: 'big'}) SET p.p1 = 2", [], Options { max_visits: 22 })?.len() == 1
+        assert small == 100 && g.write("MATCH (p {id: 'big'}) SET p.p1 = 2", [], Options { max_visits: 22 })?.changes.len() == 1
     }
 }
 
@@ -231,13 +231,13 @@ test "deleting a node counts the links that go with it" {
             changes.push(if i % 2 == 0 { link("fan$i", "likes", "acme", []) } else { link("acme", "thanks", "fan$i", []) })
         }
         g.apply_all(changes)?
-        // The company, the two people who work there, and the 500 others.
-        assert work_of(mut g, "MATCH (c {id: 'acme'}) DETACH DELETE c")? == 503
-        assert work_of(mut g, "MATCH (c {id: 'acme'}) DETACH DELETE c, c")? == 504
+        // Finding the company, its row, the company, the two people who work there, and the 500 others.
+        assert work_of(mut g, "MATCH (c {id: 'acme'}) DETACH DELETE c")? == 505
+        assert work_of(mut g, "MATCH (c {id: 'acme'}) DETACH DELETE c, c")? == 506
         // Omar has a link from Ali and one to Globex.
         assert work_of(mut g, "MATCH (p {id: 'omar'}) DETACH DELETE p")? == 3
         assert work_of(mut g, "CREATE (a:Person {id: 'new'}) DETACH DELETE a")? == 3
-        assert g.write("MATCH (c {id: 'acme'}) DETACH DELETE c", [], Options { max_visits: 503 })? == [.Remove { id: "acme" }]
+        assert g.write("MATCH (c {id: 'acme'}) DETACH DELETE c", [], Options { max_visits: 505 })?.changes == [.Remove { id: "acme" }]
     }
 }
 
@@ -275,30 +275,31 @@ test "a change counts the memory that it needs" {
             ("MATCH (s {id: 'sara'}) SET s.x = 1", 200_000)
             ("MATCH (s {id: 'sara'}) DETACH DELETE s", 200_000)
             ("MATCH (:Person)-[r:knows]->({id: 'ali'}) SET r.x = 1", 400_000)
-            // A new value is there before the old one goes.
-            ("MATCH (s {id: 'sara'}) SET s.bio = $$long", 300_000)
-            ("MATCH (s {id: 'sara'}) SET s.bio = $$long SET s.bio = $$long SET s.bio = $$long", 300_000)
-            ("MATCH (s {id: 'sara'}) SET s.a = $$long, s.b = $$long", 400_000)
-            ("MATCH (s {id: 'sara'}) SET s.a = $$long SET s.a = null SET s.b = $$long", 300_000)
-            ("MATCH (s {id: 'sara'}) SET s = {b: $$long}", 200_000)
-            ("MATCH (s {id: 'sara'}) DETACH DELETE s CREATE (:Fan {id: 'new', bio: $$long})", 200_000)
+            // How the node was and how it will be, and for what is different also the change.
+            ("MATCH (s {id: 'sara'}) SET s.bio = $$long", 201_000)
+            ("MATCH (s {id: 'sara'}) SET s.bio = $$long SET s.bio = $$long SET s.bio = $$long", 201_000)
+            ("MATCH (s {id: 'sara'}) SET s.a = $$long, s.b = $$long", 700_000)
+            ("MATCH (s {id: 'sara'}) SET s.a = $$long SET s.a = null SET s.b = $$long", 500_000)
+            ("MATCH (s {id: 'sara'}) SET s = {b: $$long}", 400_000)
+            // The old node, the new one and the change.
+            ("MATCH (s {id: 'sara'}) DETACH DELETE s CREATE (:Fan {id: 'new', bio: $$long})", 301_000)
             ("CREATE (:Fan {id: 'new', bio: $$long})", 100_000)
             ("MERGE (:Fan {id: 'new', bio: $$long})", 100_000)
-            ("MATCH (a {id: 'ali'})-[:knows]->(b) CREATE (a)-[:likes {why: $$long}]->(b)", 102_000)
+            ("MATCH (a {id: 'ali'})-[:knows]->(b) CREATE (a)-[:likes {why: $$long}]->(b)", 200_000)
             // Many small ones. When nothing changes in the end, there are no changes to hold.
-            ("MATCH (f:Fan) SET f.n = 2", 503_000)
-            ("MATCH (f:Fan) SET f:Friend", 522_000)
-            ("MATCH (f:Fan) SET f.n = 1", 423_000)
-            ("MATCH (f:Fan) DETACH DELETE f", 431_000)
-            ("MATCH (:Fan)-[r:likes]->() DELETE r", 831_000)
-            ("MATCH (a:Fan)-[:likes]->(b) CREATE (b)-[:thanks]->(a)", 892_000)
+            ("MATCH (f:Fan) SET f.n = 2", 266_000)
+            ("MATCH (f:Fan) SET f:Friend", 285_000)
+            ("MATCH (f:Fan) SET f.n = 1", 128_000)
+            ("MATCH (f:Fan) DETACH DELETE f", 211_000)
+            ("MATCH (:Fan)-[r:likes]->() DELETE r", 208_000)
+            ("MATCH (a:Fan)-[:likes]->(b) CREATE (b)-[:thanks]->(a)", 209_000)
         ]
         let wrong: Vec<str> = []
         for (text, want) in cases {
             let n = bytes_for(mut g, text, params)?
             if !is_about(n, want) { wrong.push("$n for $text") }
         }
-        assert wrong == []
+        assert std.text.join(wrong, "\n") == ""
     }
 }
 
@@ -311,16 +312,15 @@ test "looking for what MERGE wants and changing it counts" {
             ("MERGE (:Person {id: 'sara'})", 2)
             ("MERGE (:Person {id: 'sara', age: 41})", 3)
             ("MERGE (:Person {id: 'sara', age: 41, city: 'Leeds', name: 'Sara'})", 5)
-            // Two rows, each with both nodes, the link and its property.
-            ("MATCH (s {id: 'sara'})-[:knows]->() MERGE (s)-[:knows {since: 2019}]->({id: 'ali'})", 8)
+            // Two rows, and for each of them the node that is known, its two links, and the id and the property at their ends.
+            ("MATCH (s {id: 'sara'})-[:knows]->() MERGE (s)-[:knows {since: 2019}]->({id: 'ali'})", 22)
             // The link or the node each time, and what changes.
             ("MATCH ({id: 'sara'})-[r:knows]->({id: 'ali'}) SET r.a = 1, r.b = 1, r.c = 1, r.d = 1, r.e = 1, r.f = 1", 12)
             ("MATCH (s {id: 'sara'}) SET s.a = 1, s.b = 1, s.c = 1, s:New", 8)
         ]
         for (text, want) in texts {
             let n = work_of(mut g, text)?
-            if n != want { let _ = dbg((text.clone(), n)) }
-            assert n == want
+            assert "$n for $text" == "$want for $text"
         }
     }
 }
@@ -356,7 +356,7 @@ test "what gets too big says where" {
             ("MATCH (s {id: 'sara'}) SET s.a = $$half, s.b = $$half", 41)
         ]
         for (text, column) in texts {
-            let said: str = try { "changed ${g.write(text, [.new("half", .Text(half.clone()))])?.len()}" } catch {
+            let said: str = try { "changed ${g.write(text, [.new("half", .Text(half.clone()))])?.changes.len()}" } catch {
                 TextError { why, line, column: at, .. } => "$line:$at $why"
                 e => std.text.show(e)
             }

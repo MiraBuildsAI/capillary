@@ -16,7 +16,7 @@ priv fn office() -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fa
                (ali)-[:knows {since: 2021}]->(omar),
                (ali)-[:works_at]->(acme),
                (mina)-[:works_at]->(acme)
-    """)?
+    """)?.changes
     g
 }
 
@@ -29,7 +29,7 @@ priv fn first_cells(t: Table) -> Vec<str> { [cell_text(row[0]) for row in t.rows
 /// What a text is refused with.
 priv fn complaint(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> str needs { std.sys.Fs, std.sys.Clock } {
     try {
-        let _ = if CHANGES.any({ word => text.contains(word) }) { g.write(text, params, options)?.len() } else { g.read(text, params, options)?.rows.len() }
+        let _ = if CHANGES.any({ word => text.contains(word) }) { g.write(text, params, options)?.changes.len() } else { g.read(text, params, options)?.rows.len() }
         "nothing"
     } catch {
         TextError { kind, why, line, column, shown } => TextError { kind, why, line, column, shown }.to_str()
@@ -56,9 +56,12 @@ test "the examples of the pages work" {
         let table = g.read_within("MATCH (a)--(b)--(c) RETURN count(*)", std.time.millis(200), [], limits)?
         assert table == g.read("MATCH (a)--(b)--(c) RETURN count(*)")?
 
-        let made = g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) CREATE (p)-[:got]->(:Letter {about: 'tea'})")?
+        let made = g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) CREATE (p)-[:got]->(:Letter {about: 'tea'})")?.changes
         let letters = [node.id.clone() for change in made if change is .Put(node)]
         assert letters.len() == 2 && letters[0].len() == 20 && letters[0] < letters[1]
+
+        let done = g.write("MATCH (p {id: $$id}) SET p.visits = coalesce(p.visits, 0) + 1 RETURN p.visits", [.new("id", .Text("sara"))])?
+        assert done.changes.len() == 1 && done.answer.rows == [[.Int(1)]]
 
         g.write("MERGE (p:Person {id: 'mina'}) SET p.age = 30")?
         assert first_cells(g.read("MATCH (p {id: 'mina'}) RETURN p.age")?) == ["30"]
@@ -72,7 +75,7 @@ test "the examples of the pages work" {
 /// What sort of trouble a text is in, or `.None` when it's fine.
 priv fn trouble_of(mut g: Graph, text: str, writes: bool, params: Vec<Param> = []) -> Option<TextError.Kind> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     try {
-        let _ = if writes { g.write(text, params)?.len() } else { g.read(text, params)?.rows.len() }
+        let _ = if writes { g.write(text, params)?.changes.len() } else { g.read(text, params)?.rows.len() }
         .None
     } catch {
         TextError { kind, .. } => .Some(kind)
@@ -122,9 +125,9 @@ test "a text that was read once can be used with other values" {
         assert first == [.Put(Node { id: "omar", labels: ["Person"], props: [prop("name", .Text("Omar")), prop("city", .Text("Hull"))] })]
         // Asking what would change doesn't change it.
         assert g.node("omar")? == .Some(Node { id: "omar", labels: ["Person"], props: [prop("name", .Text("Omar"))] })
-        assert move_to.run(mut g, [.new("id", .Text("omar")), .new("city", .Text("Hull"))])? == first
-        assert move_to.run(mut g, [.new("id", .Text("omar")), .new("city", .Text("Hull"))])? == []
-        assert move_to.run(mut g, [.new("id", .Text("nobody")), .new("city", .Text("Hull"))])? == []
+        assert move_to.run(mut g, [.new("id", .Text("omar")), .new("city", .Text("Hull"))])?.changes == first
+        assert move_to.run(mut g, [.new("id", .Text("omar")), .new("city", .Text("Hull"))])?.changes == []
+        assert move_to.run(mut g, [.new("id", .Text("nobody")), .new("city", .Text("Hull"))])?.changes == []
         assert first_cells(g.read("MATCH (p {city: 'Hull'}) RETURN p.id")?) == ["omar"]
     }
 }
@@ -216,7 +219,7 @@ test "a question with n.id is refused while a node has a property called id" {
         assert complaint(mut g, "MATCH (p)-[:works_at]->(c) WHERE p.id = 'ali' RETURN c.name") == refused.trim()
         // These can only mean one thing.
         assert first_cells(g.read("MATCH (p)-[:works_at]->(c) WHERE id(p) = 'ali' RETURN c.name")?) == ["Acme"]
-        assert g.write("MERGE (:Person {id: 'ali'})")? == [] && g.write("CREATE (:Robot {id: 'other'})")?.len() == 1
+        assert g.write("MERGE (:Person {id: 'ali'})")?.changes == [] && g.write("CREATE (:Robot {id: 'other'})")?.changes.len() == 1
         // A link has no id, so there it's a property like any other.
         g.write("MATCH (p)-[r:works_at]->() WHERE id(p) = 'ali' SET r.id = 7")?
         assert first_cells(g.read("MATCH ()-[r]->() WHERE r.id = 7 RETURN r.id")?) == ["7"]
@@ -239,11 +242,11 @@ test "a text never takes away a property called id from a node without saying so
         for text in ["MATCH (`my p`:Robot) SET `my p` = {}", "MERGE (`my p`:Robot {id: 'robot'}) ON MATCH SET `my p` = {age: 2}"] { assert complaint(mut g, text).contains("Write SET `my p` += {...}, and it stays") }
         assert picture_of(mut g)? == before
         // With += it stays, and nodes without one don't mind.
-        assert changes_text(g.write("MATCH (p:Robot) SET p += {name: null, age: 2}")?) == "put (robot:Robot {id: 7, age: 2})\n"
-        assert changes_text(g.write("MATCH (p:Company) SET p = {age: 2}")?) == "put (acme:Company {age: 2})\n"
+        assert changes_text(g.write("MATCH (p:Robot) SET p += {name: null, age: 2}")?.changes) == "put (robot:Robot {id: 7, age: 2})\n"
+        assert changes_text(g.write("MATCH (p:Company) SET p = {age: 2}")?.changes) == "put (acme:Company {age: 2})\n"
         // A link has no id of its own, so there it's a property like any other.
-        assert changes_text(g.write("MATCH ({name: 'Sara'})-[r:knows]->({name: 'Ali'}) SET r = {id: 7, x: 1}")?) == "connect (sara)-[:knows {id: 7, x: 1}]->(ali)\n"
-        assert changes_text(g.write("MATCH ()-[r]->() WHERE r.id = 7 SET r = {x: 1}")?) == "connect (sara)-[:knows {x: 1}]->(ali)\n"
+        assert changes_text(g.write("MATCH ({name: 'Sara'})-[r:knows]->({name: 'Ali'}) SET r = {id: 7, x: 1}")?.changes) == "connect (sara)-[:knows {id: 7, x: 1}]->(ali)\n"
+        assert changes_text(g.write("MATCH ()-[r]->() WHERE r.id = 7 SET r = {x: 1}")?.changes) == "connect (sara)-[:knows {x: 1}]->(ali)\n"
         assert complaint(mut g, "MATCH ()-[r]->() RETURN id(r)").contains("a link has no id")
     }
 }
@@ -256,7 +259,7 @@ test "a text changes everything or nothing" {
         for text in [
             "CREATE (:Person {id: 'new'}) CREATE (:Person {id: 'sara'})"
             "MATCH (p:Person) SET p.age = 1 DELETE p"
-            "MATCH (a {id: 'sara'})-[:knows]->(b) SET b.seen = true MERGE (b)-[:likes]->(a)-[:knows]->(b)"
+            "MATCH (a {id: 'sara'})-[:knows]->(b) SET b.seen = true MERGE (b)-[:likes]->(:Robot {id: 'sara'})"
             "MATCH (p:Person) CREATE (:Copy {id: 'copy'})"
         ] {
             assert complaint(mut g, text) != "nothing"
@@ -272,7 +275,7 @@ test "a text finds things first, and then changes them" {
         let g = office()?
         defer g.close_quiet()
         // Following its own new links would never end.
-        assert g.write("MATCH (a)-[:knows]->(b) MERGE (b)-[:knows]->(a)")?.len() == 3
+        assert g.write("MATCH (a)-[:knows]->(b) MERGE (b)-[:knows]->(a)")?.changes.len() == 3
         assert first_cells(g.read("MATCH ({id: 'sara'})<-[:knows]-(p) RETURN p.id")?) == ["ali", "mina"]
         // The second change sees what the first one did.
         g.write("MATCH (p {id: 'sara'}) SET p.city = 'Hull' SET p.city = 'Bath', p.age = null MERGE (q:Person {id: 'zoe'}) MERGE (p)-[:knows]->(q) SET q.age = 1 REMOVE q.age")?

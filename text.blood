@@ -1,4 +1,4 @@
-/// Questions and changes written as text, in a small part of Cypher.
+/// Questions and changes written as text, in Cypher.
 ///
 /// `Graph.read` answers a question, and `Graph.write` makes changes. `docs/text-queries.md` describes
 /// everything that a text can say.
@@ -191,16 +191,46 @@ pub fn Graph.read_within(mut g: Graph, text: str, time: std.time.Duration, param
     into_table(move r, move rows)
 }
 
+/// What a text did that changes the graph.
+@derive(Eq, Show, std.Json)
+pub struct Written {
+    /// Every node and link that isn't as before, once, the way it is now. A copy of the graph from before that gets this list with
+    /// `Graph.apply_all` is the same again.
+    pub changes: Vec<Change>
+    /// What the `RETURN` at the end gives. Without one, it has no columns and no rows.
+    pub answer: Table
+}
+
 /// A change that was read from a text and can be made many times, each time with other parameters.
 pub struct WriteText {
     priv text: str
+    /// What the columns of the answer are called.
+    priv names: Vec<str>
+    priv explains: bool
+    /// The first place that asks for `id` as if it were a property.
+    priv dot_id: Option<u64>
+    priv road: Road = .Best
+    priv how: WriteText.How
+}
+
+/// Who makes the changes of a text.
+priv enum WriteText.How {
+    /// Its [[Task]]s say the same, so nothing has to be written before the end.
+    List(AsList)
+    /// Steps that work with rows.
+    Rows(Course)
+}
+
+/// So many visits at most while a list of changes is made for what a `MATCH` finds.
+priv const FEW_VISITS: u64 = 32
+
+/// What becomes a list of changes once the parameters are known.
+priv struct AsList {
     priv slots: Vec<Slot>
     priv things: Vec<Thing>
     /// What comes after `MATCH`, if there is one.
     priv route: Option<Route>
     priv tasks: Vec<Task>
-    /// The first place after `MATCH` that asks for `id` as if it were a property.
-    priv dot_id: Option<u64>
 }
 
 /// Reads a change.
@@ -209,32 +239,74 @@ pub fn WriteText.parse(text: str) -> WriteText fails { TextError } { read_change
 /// What the text would change in the graph as it is now, without changing it. The list is ready for
 /// `Graph.apply_all`.
 pub fn WriteText.to_changes(w: WriteText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Vec<Change> needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
-    changes_for(mut g, w, params, options)?
+    write_patiently(w, mut g, params, options, false)?.changes
 }
 
-/// Makes the changes, all of them or none, and returns them. Errors mean the same as with `Graph.apply`.
-pub fn WriteText.run(w: WriteText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Vec<Change> needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
-    let changes = changes_for(mut g, w, params, options)?
-    g.apply_all(changes)?
-    changes
+/// Makes the changes, all of them or none. Errors mean the same as with `Graph.write`.
+pub fn WriteText.run(w: WriteText, mut g: Graph, params: Vec<Param> = [], options: Options = Options {}) -> Written needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    write_patiently(w, mut g, params, options, true)?
 }
 
-/// Changes the graph as a text says, and returns every change that it made. The list is empty when
+/// Like [[WriteText.run]], but fails with `OutOfTime` when it takes longer than this. Then nothing changed.
+pub fn WriteText.run_within(w: WriteText, mut g: Graph, time: std.time.Duration, params: Vec<Param> = [], options: Options = Options {}) -> Written needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    write_until(w, mut g, std.sys.Clock.now(), time, params, options)?
+}
+
+priv fn make_changes(w: WriteText, mut g: Graph, params: [Param], options: Options, keeps: bool) -> Written needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
+    need_store(mut g)?
+    check_dot_id(mut g, w.text, w.dot_id)?
+    match w.how {
+        .List(list) => {
+            // For a few things this is the shortest way, and for more the steps are.
+            let few = options
+            if list.route is .Some(_) && w.road is .Best { few.max_visits = std.num.min(few.max_visits, FEW_VISITS) }
+            let changes = try { changes_for(mut g, w.text, list, params, few)? } catch {
+                // It may also be about something that only the steps can do.
+                TextError { kind: .Unsupported, .. } => return make_changes(read_change(w.text, .Steps)?, mut g, params, options, keeps)?
+                Error.TooManyVisits { .. } if few.max_visits < options.max_visits => return make_changes(read_change(w.text, .Steps)?, mut g, params, options, keeps)?
+                e => fail e
+            }
+            if keeps { g.apply_all(changes)? }
+            Written { changes, answer: Table { columns: [], rows: [] } }
+        }
+        .Rows(course) => {
+            let asked: Vec<Query> = []
+            for find in course.finds {
+                asked.push(try { question_of(w.text, find.query, params)? } catch {
+                    TextError { kind: .Unsupported, .. } if !(w.road is .ParamsApart) => return make_changes(read_change(w.text, .ParamsApart)?, mut g, params, options, keeps)?
+                    e => fail e
+                })
+            }
+            if w.explains { return Written { changes: [], answer: Table { columns: ["plan"], rows: lines_as_rows(course_lines(mut g, ready_course(mut g, course, course, params)?, asked, options)?) } } }
+            let done = change_with(mut g, course, params, move asked, moment_now(), options, keeps)?
+            Written { changes: std.mem.take(mut done.changes), answer: Table { columns: w.names.clone(), rows: std.mem.take(mut done.rows) } }
+        }
+    }
+}
+
+/// Changes the graph as a text says. It returns every change that it made, and what `RETURN` at the end gives. The list is empty when
 /// nothing had to change, for example because `MATCH` found nothing.
 ///
 /// ```blood
 /// g.write("MERGE (:Person {id: 'mina', name: $$name})", [.new("name", .Text("Mina"))])?
 /// g.write("MATCH (a {id: 'sara'})-[r:knows]->(b) WHERE b.age < 18 DELETE r")?
+/// g.write("UNWIND $$people AS row CREATE (p:Person {id: row.id}) SET p += row RETURN count(p) AS n", params)?.answer
 /// ```
 ///
-/// All changes are made together or not at all. The text first reads everything it needs, so it never
-/// comes across its own changes while it looks. Errors mean the same as with `Graph.apply`, and a [[TextError]] that nothing
-/// changed.
+/// All changes are made together or not at all. Each clause sees what the ones before it changed, but nothing of its own while it still looks
+/// for rows. Errors mean the same as with `Graph.apply`, and a [[TextError]] that nothing changed.
 ///
-/// `max_visits` in `options` counts what `MATCH` looks at. Then it starts again, and counts each node,
-/// link, label and property to change, with one more for every 64 bytes of a value. When a node is
-/// deleted, that includes each of its links. `max_bytes` also counts first for `MATCH`, and then for the
-/// nodes and links as they were and as they will be.
-pub fn Graph.write(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> Vec<Change> needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+/// `max_visits` in `options` counts everything that the text looks at, and each node, link, label and property that it changes, with one more
+/// for every 64 bytes of a value. When a node is deleted, that includes each of its links. `max_bytes` also counts the rows that wait for a
+/// change, and the nodes and links as they were and as they will be.
+///
+/// With `EXPLAIN` in front, nothing changes, and the answer says in a few lines what would be done.
+pub fn Graph.write(mut g: Graph, text: str, params: Vec<Param> = [], options: Options = Options {}) -> Written needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
     WriteText.parse(text)?.run(mut g, params, options)?
+}
+
+/// Like [[Graph.write]], but fails with `OutOfTime` when it takes longer than this. Then nothing changed.
+pub fn Graph.write_within(mut g: Graph, text: str, time: std.time.Duration, params: Vec<Param> = [], options: Options = Options {}) -> Written needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    let start = std.sys.Clock.now()
+    write_until(WriteText.parse(text)?, mut g, start, time, params, options)?
 }

@@ -10,7 +10,7 @@ priv fn whose(mut g: Graph, condition: str, params: Vec<Param> = []) -> str need
 priv fn speaking_office() -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
     let g = office()?
     errdefer g.close_quiet()
-    let _ = g.write("MERGE (s {id: 'sara'}) MERGE (a {id: 'ali'}) MERGE (m {id: 'mina'}) SET s.speaks = ['en', 'fa'], a.speaks = ['en'], m.speaks = []")?
+    let _ = g.write("MERGE (s {id: 'sara'}) MERGE (a {id: 'ali'}) MERGE (m {id: 'mina'}) SET s.speaks = ['en', 'fa'], a.speaks = ['en'], m.speaks = []")?.changes
     g
 }
 
@@ -42,13 +42,12 @@ test "what is unknown is not true, and neither is the opposite" {
         for condition in ["p.age = $$x", "NOT p.age = $$x", "p.age IN $$x", "NOT p.age IN [$$x]", "$$x IN p.speaks", "p.id = $$x", "NOT p.name CONTAINS $$x", "$$x IS NOT NULL"] { assert whose(mut g, condition, [.null("x")])? == "" }
         assert whose(mut g, "$$x IS NULL AND NOT $$x IN p.speaks", [.null("x")])? == "mina"
         // Nothing is in an empty list, so this is only unknown for a node with labels.
-        let _ = g.write("CREATE ({id: 'nobody'})")?
+        let _ = g.write("CREATE ({id: 'nobody'})")?.changes
         for condition in ["NOT null IN labels(p)", "NOT $$x IN labels(p)", "NOT ($$x IN labels(p) OR p.age IS NOT NULL)", "NOT ($$x IN labels(p) AND p.id = 'nobody') AND p.id < 'o' AND p.id > 'n'"] {
             assert "$condition: ${std.text.join(first_cells(g.read("MATCH (p) WHERE $condition RETURN p.id", [.null("x")])?), " ")}" == "$condition: nobody"
         }
         assert g.read("MATCH (p) WHERE NOT $$x IN labels(p) RETURN count(*)", [.new("x", .Text("Person"))])?.rows == [[Cell.Int(2)]]
-        let said = try { "${g.write("MATCH (p) WHERE NOT $$x IN labels(p) SET p.age = 1", [.null("x")])?.len()}" } catch { TextError { why, .. } => why.clone(), e => fail e }
-        assert said == no_label()
+        assert g.write("MATCH (p) WHERE NOT $$x IN labels(p) SET p.age = 1", [.null("x")])?.changes.len() == 1
     }
 }
 
@@ -61,7 +60,7 @@ test "a value that can't be a label or an id belongs to nobody" {
             for (value, condition) in [("Person$end", "$$x IN labels(p)"), ("sara$end", "p.id = $$x"), ("acme$end", "(p)-[:works_at]->({id: $$x})")] {
                 let params: Vec<Param> = [.new("x", .Text(value.clone()))]
                 assert whose(mut g, condition, params)? == "" && whose(mut g, "NOT $condition", params)? == everyone
-                assert g.write("MATCH (p) WHERE $condition DETACH DELETE p", params)? == []
+                assert g.write("MATCH (p) WHERE $condition DETACH DELETE p", params)?.changes == []
             }
         }
         assert whose(mut g, "'' IN labels(p) OR p.age = 41")? == "sara" && whose(mut g, "NOT '' IN labels(p)")? == everyone
@@ -167,20 +166,19 @@ test "one link of a kind after another" {
             ("MATCH (a {id: 'ali'})-[:knows]->(b) MERGE (a)-[r:knows {since: 1}]->(b) SET r.x = 1", "connect (ali)-[:knows number 1 {since: 1, x: 1}]->(omar)\n")
             ("MATCH (a {id: 'ali'})-[:knows]->(b) MERGE (a)-[:knows {since: 1}]->(b) MERGE (a)-[:knows {since: 1}]->(b)", "connect (ali)-[:knows number 1 {since: 1}]->(omar)\n")
         ] {
-            let got = changes_text(WriteText.parse(text)?.to_changes(mut g)?)
-            if got != said { dbg("$text\n$got") }
-            assert got == said
+            let got = try { changes_text(WriteText.parse(text)?.to_changes(mut g)?) } catch { TextError { why, .. } => why.clone(), other => fail other }
+            assert "$text\n$got" == "$text\n$said"
         }
         // What was deleted stays deleted, even when a new one took its place.
         assert complaint(mut g, "MATCH (a {id: 'ali'})-[r:knows]->(b) DELETE r CREATE (a)-[:knows]->(b) SET r.x = 1").contains("\"r\" is deleted before this")
         for _ in 0..3 { g.write("MATCH (a {id: 'ali'}) MERGE (b {id: 'omar'}) CREATE (a)-[:called {at: 1}]->(b)")? }
         assert table_text(g.read("MATCH (a {id: 'ali'})-[r:called]->(b) RETURN number(r), b.id ORDER BY number(r) DESC")?) == "| number(r) | b.id |\n|---|---|\n| 2 | omar |\n| 1 | omar |\n| 0 | omar |\n"
-        assert g.write("MATCH (a {id: 'ali'})-[r:called]->(b) DELETE r CREATE (a)-[:called {at: 2}]->(b)")?.len() == 3
+        assert g.write("MATCH (a {id: 'ali'})-[r:called]->(b) DELETE r CREATE (a)-[:called {at: 2}]->(b)")?.changes.len() == 3
         assert table_text(g.read("MATCH (a {id: 'ali'})-[r:called]->(b) RETURN count(*), sum(r.at), max(number(r))")?) == "| count(*) | sum(r.at) | max(number(r)) |\n|---|---|---|\n| 3 | 6 | 2 |\n"
         // The highest number is the last one.
         g.apply(.Connect(Link { from: "ali", kind: "last", to: "omar", number: MAX_NUMBER }))?
         assert complaint(mut g, "MATCH (a {id: 'ali'})-[:last]->(b) CREATE (a)-[:last]->(b)").contains("a \"last\" link from \"ali\" to \"omar\" has the highest number there is, so there can't be one after it")
-        assert g.write("MATCH (a {id: 'ali'})-[r:last]->(b) DELETE r CREATE (a)-[:last]->(b)")?.len() == 2
+        assert g.write("MATCH (a {id: 'ali'})-[r:last]->(b) DELETE r CREATE (a)-[:last]->(b) CREATE (b)-[:last]->(a) WITH a MATCH (a)-[r:last]-() RETURN number(r)")?.answer.rows == [[Cell.Int(0)], [Cell.Int(0)]]
     }
 }
 
@@ -227,7 +225,7 @@ test "setting almost the same value is a change" {
             g.write("MATCH (a {id: 'ali'})-[r:knows]->(b) SET a.x = $was, r.x = $was")?
             for (value, many) in [(was.clone(), 0u64), (now.clone(), 2u64), (now.clone(), 0u64)] {
                 let shown = value.replace("'", "")
-                assert g.write("MATCH (a {id: 'ali'})-[r:knows]->(b) SET a.x = $value, r.x = $value")?.len() == many
+                assert g.write("MATCH (a {id: 'ali'})-[r:knows]->(b) SET a.x = $value, r.x = $value")?.changes.len() == many
                 assert table_text(g.read("MATCH (a {id: 'ali'})-[r:knows]->(b) RETURN a.x, r.x")?).contains("| $shown | $shown |")
             }
         }

@@ -6,7 +6,7 @@ namespace capillary
 priv fn unsupported(word: str) -> Option<str> {
     let name = std.text.ascii_upper_str(word)
     let instead = match name {
-        "FOREACH" => ", so run the text once for each value"
+        "FOREACH" => ", so write UNWIND $$list AS x before the change"
         "CALL" | "YIELD" => ", because there are no procedures or subqueries"
         "LOAD" => ", but `Graph.load_nodes` and `Graph.load_links` read CSV files"
         "PROFILE" => ", but EXPLAIN is"
@@ -27,88 +27,31 @@ priv fn unsupported(word: str) -> Option<str> {
     .Some("$name isn't supported$instead")
 }
 
-/// What a text that changes the graph can't have, and one that asks can.
-priv const ONLY_ASKS: str = "isn't supported yet in a text that changes the graph"
+/// What a [[Query]] or a list of changes says when it can't stand for a text. The steps are asked next, so nobody sees it.
+priv const ONLY_STEPS: str = "only steps can do this"
 
-/// The error for a clause that is right, but that nobody can run yet.
 @cold
-priv fn unsupported_clause(c: Checker, clause: Clause) -> TextError {
-    unsupported_at(c, clause.at, match clause.what {
-        .Match { optional: true, .. } => "OPTIONAL MATCH $ONLY_ASKS"
-        .Match { .. } => if clause.at == clause_at(c, 0).at { "MATCH can only come first yet" } else { "a text that changes the graph can have only one MATCH yet. Draw everything as one line, like (a)-[:knows]->(b)-[:knows]->(c)" }
-        .With(_) => "WITH $ONLY_ASKS"
-        .Union { .. } => "UNION $ONLY_ASKS"
-        .Unwind { .. } => "UNWIND $ONLY_ASKS, so run it once for each value"
-        .Return(_) => "RETURN without MATCH isn't supported"
-        _ => "this isn't supported here"
-    })
-}
+priv fn unsupported_clause(c: Checker, clause: Clause) -> TextError { unsupported_at(c, clause.at, ONLY_STEPS) }
 
-/// The error for an expression that is right, but that nobody can work out here. `is_value` says that the same value is needed for
-/// every row.
+/// The error for an expression that is right, but that nobody can work out here.
 @cold
-priv fn unsupported_form(c: Checker, e: u64, is_value: bool) -> TextError {
+priv fn unsupported_form(c: Checker, e: u64) -> TextError {
     let at = expr_at(c.tree, e)
-    let form = form_of(c.tree, e)
-    let (place, why): (u64, str) = match form {
-        .Math(parts) => (first_sign(c.tree, e), no_math(c.tree, c.tree.chained[kid(c.tree, parts, 0)].expr))
-        .Minus(inner) | .Plus(inner) => (at, no_math(c.tree, inner))
-        .Prop { of, name } if form_of(c.tree, of) is .Prop { .. } => (c.tree.tokens[name - 1].from, "a property has nothing inside it to ask for")
+    let (place, why): (u64, str) = match form_of(c.tree, e) {
         .Thing(i) if c.things[i].sort is .Walk => (at, walk_text(c.things[i].name))
-        .Thing(_) | .Prop { .. } => (at, "a value has to be written out or be a parameter, and can't come from ${shown_at(c.tree, at)}")
         .Map(_) | .MapOf { .. } => (at, "a map can't be a value")
-        .Xor(all) => (word_before(c.tree, kid(c.tree, all, 1), .Xor), "XOR $ONLY_ASKS")
-        .Case(_) => (at, "CASE $ONLY_ASKS")
         .Call { function, args, .. } if function is .Date | .Datetime && args.n == 0 => (at, "the function ${quoted(token_at(c.tree, at))} needs a value here, like ${if function is .Date { "date('2019-05-01')" } else { "datetime('2026-12-24T18:30:00Z')" }}")
-        .Call { function: .Exists, args, .. } if form_of(c.tree, kid(c.tree, args, 0)) is .Path(_) => (at, no_exists())
         .Call { function: .Date, args, .. } if !c.sets_apart => (arg_place(c, args), "expected a day between quotes, like date('2019-05-01'), not ${shown_at(c.tree, arg_place(c, args))}")
         .Call { function: .Datetime, args, .. } if !c.sets_apart => (arg_place(c, args), "expected a moment between quotes, like datetime('2026-12-24T18:30:00Z'), not ${shown_at(c.tree, arg_place(c, args))}")
-        .Call { .. } | .Each(_, _) | .Reduce(_) => (at, unsupported_function(token_at(c.tree, at), !c.sets_apart))
-        .CallOther { name, args } => (at, unsupported_function(c.tree.text[at..c.tree.tokens[name + 2].to], false))
-        .Path(i) => (at, if c.tree.paths[i].how is .Every { "a pattern as a value $ONLY_ASKS" } else { no_shortest(c.tree.paths[i].how) })
-        .ListOf(_) => (at, "making a list from another one $ONLY_ASKS")
-        .PathsOf(_) => (at, "a list of everything that a pattern finds $ONLY_ASKS")
-        .Ask { how: .Exists, .. } => (at, no_exists())
-        .Ask { .. } => (at, "COUNT { } $ONLY_ASKS")
-        .Item { .. } | .Stretch { .. } => (at, "taking something out of a list or a map $ONLY_ASKS")
-        _ => (at, "a condition can only come after WHERE here")
+        .Call { .. } | .Each(_, _) | .Reduce(_) => (at, unsupported_function(token_at(c.tree, at)))
+        .CallOther { name, args } => (at, unsupported_function(c.tree.text[at..c.tree.tokens[name + 2].to]))
+        _ => (at, ONLY_STEPS)
     }
     unsupported_at(c, place, why)
 }
 
-priv fn no_exists() -> str { "EXISTS { } $ONLY_ASKS, but (p)-[:kind]->({id: 'x'}) asks whether a node has that link" }
-
 /// Where the first value between the brackets of a function is.
 priv fn arg_place(c: Checker, args: Kids) -> u64 { expr_at(c.tree, kid(c.tree, args, 0)) }
-
-/// What to say about a sum that begins with this. If it's a value, somebody can calculate it before.
-priv fn no_math(t: Tree, first: u64) -> str { if is_fixed(t, first) { "calculating $ONLY_ASKS, so pass the result as a parameter" } else { "calculating $ONLY_ASKS" } }
-
-priv fn is_fixed(t: Tree, e: u64) -> bool {
-    match form_of(t, e) {
-        .Null | .Bool(_) | .Int(_) | .Float(_) | .Text(_) | .Param(_) | .List(_) => true
-        .Math(parts) => is_fixed(t, t.chained[kid(t, parts, 0)].expr)
-        .Minus(inner) | .Plus(inner) => is_fixed(t, inner)
-        _ => false
-    }
-}
-
-/// Where the first sign of a sum is, also when it begins with another one.
-priv fn first_sign(t: Tree, e: u64) -> u64 {
-    let .Math(parts) = form_of(t, e) else { return expr_at(t, e) }
-    let first = t.chained[kid(t, parts, 0)].expr
-    if form_of(t, first) is .Math(_) && expr_at(t, first) == expr_at(t, e) { first_sign(t, first) } else { t.chained[kid(t, parts, 1)].at }
-}
-
-/// Where the last word like this is before an expression.
-priv fn word_before(t: Tree, e: u64, word: Word) -> u64 {
-    let out = expr_at(t, e)
-    for token in t.tokens {
-        if token.from >= expr_at(t, e) { break }
-        if token.word == word { out = token.from }
-    }
-    out
-}
 
 /// The text of the token at this place.
 priv fn token_at(t: Tree, at: u64) -> str {
@@ -119,19 +62,9 @@ priv fn token_at(t: Tree, at: u64) -> str {
 /// `p.name` as the text has it.
 priv fn prop_text(t: Tree, e: u64) -> str { if form_of(t, e) is .Prop { name, .. } { t.text[expr_at(t, e)..t.tokens[name].to].clone() } else { "" } }
 
-/// Whether a text that asks can use this function for the values of its rows.
-priv fn is_worked_out(word: str) -> bool {
-    let function = word_at(word, 0, word.len())
-    if function is .Any | .None | .Single | .Reduce { return true }
-    if function is .Exists | .Localdatetime | .Time | .Localtime | .Duration { return false }
-    let .Some(signature) = signature_of(function) else { return false }
-    signature.takes & (IS_NODE | IS_LINK | IS_PATH) == 0 || signature.takes & IS_NULL != 0
-}
-
 /// Why a function can't be used.
 @cold
-priv fn unsupported_function(word: str, writes: bool) -> str {
-    if writes && is_worked_out(word) { return "the function ${quoted(word)} $ONLY_ASKS" }
+priv fn unsupported_function(word: str) -> str {
     let instead = match std.text.ascii_lower_str(word) {
         "exists" => ". Write IS NOT NULL to ask whether a property is there"
         "elementid" => ", because the id of a node is id(n)"

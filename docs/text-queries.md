@@ -1,6 +1,6 @@
 # Questions and changes as text
 
-capillary understands a part of Cypher, the language of Neo4j. What a `Query` or a list of `Change` can say becomes one, the same as you can write in Blood, so both give the same answers at the same speed. Whatever else a text wants, like [calculating](#calculating) or [several steps](#steps), is done by steps that work on many rows at once. They go on with what that `Query` finds.
+capillary understands most of Cypher, the language of Neo4j. What a `Query` or a list of `Change` can say becomes one, the same as you can write in Blood, so both give the same answers at the same speed. Whatever else a text wants, like [calculating](#calculating) or [several steps](#steps), is done by steps that work on many rows at once. They go on with what that `Query` finds.
 
 ```blood
 let old = g.read("MATCH (p:Person) WHERE p.age > $$min RETURN p.name, p.age ORDER BY p.age", [.new("min", .Int(30))])?
@@ -14,7 +14,7 @@ In Blood, `$$` in a text stands for one `$`.
 
 `read` and `write` need `std.sys.Fs` and `std.sys.Clock`. A text can ask for the time, and [new ids](#ids) have it in them.
 
-`read` only reads. It refuses a text that changes something, before it runs. `write` makes the changes, all of them or none, and gives back a list of what it changed.
+`read` only reads. It refuses a text that changes something, before it runs. `write` makes the changes, all of them or none. It gives back a list of what it changed, and what a `RETURN` at the end gives.
 
 Every example on this page is run by a test. They all start with this graph:
 
@@ -639,7 +639,7 @@ Parameters can stand for values and for the numbers after `SKIP` and `LIMIT`. Th
 
 ## Changing
 
-Under each change is what `write` gives back, in short.
+Under each change is what `write` gives back in `changes`, in short. A text with a `RETURN` has a table under it instead, which is its `answer`.
 
 `CREATE` makes nodes and links. You can choose the id of a node, when nobody else has it. Several patterns can follow each other, with commas between them.
 
@@ -657,12 +657,12 @@ connect (paul)-[:knows]->(nora)
 A node without an id gets a new one, like `0V9qQrPZ3kXw81LmTyBd`. After a `MATCH`, each row makes a node of its own:
 
 ```blood
-let made = g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) CREATE (p)-[:got]->(:Letter {about: 'tea'})")?
+let made = g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) CREATE (p)-[:got]->(:Letter {about: 'tea'})")?.changes
 let letters = [node.id.clone() for change in made if change is .Put(node)]
 assert letters.len() == 2 && letters[0].len() == 20 && letters[0] < letters[1]
 ```
 
-`MERGE` finds its whole pattern, or else makes everything in it that is new to the text. When it finds it, nothing changes:
+`MERGE` finds its whole pattern, or else makes everything in it that the text doesn't know yet. When it finds it, nothing changes:
 
 ```cypher
 MERGE (:Person {id: 'sara', name: 'Sara'})
@@ -680,6 +680,8 @@ MERGE (p:Person {id: 'nora'}) ON CREATE SET p.visits = 1 ON MATCH SET p.seen = t
 put (nora:Person {visits: 1})
 ```
 
+It does that for one row after the other, so a second row finds what the first one made. When the pattern is there several times, each of them gives a row. Only `null` can't be in there, because nothing is the same as `null`.
+
 After a `MATCH`, a change runs for every row that was found:
 
 ```cypher
@@ -691,10 +693,10 @@ put (ali:Person:Employee {name: Ali, age: 35, city: Hull, speaks: [en]})
 put (mina:Person:Admin:Employee {name: Mina, age: 29, city: Hull})
 ```
 
-To link nodes that are there already, find the first one, and `MERGE` the others by their id:
+To link nodes that are there already, find them first:
 
 ```cypher
-MATCH (a {id: 'omar'}) MERGE (b:Company {id: 'acme'}) MERGE (a)-[:works_at]->(b)
+MATCH (a {id: 'omar'}), (b {id: 'acme'}) MERGE (a)-[:works_at]->(b)
 ```
 
 ```text
@@ -712,7 +714,7 @@ connect (sara)-[:called {on: 2024-05-01}]->(ali)
 connect (sara)-[:called number 1 {on: 2024-05-03}]->(ali)
 ```
 
-`MERGE` makes a link only when none of this kind has these properties. When several do, it takes the one with the lowest number.
+`MERGE` makes a link only when none of this kind has these properties:
 
 ```cypher
 MATCH (a {id: 'sara'})-[:knows]->(b {id: 'ali'}) MERGE (a)-[r:knows {since: 2019}]->(b) SET r.close = true
@@ -734,6 +736,18 @@ MATCH (a {id: 'sara'})-[r:knows]->(b {id: 'ali'}) SET r.since = 2020, a = {name:
 put (sara:Person {name: Sara})
 put (ali:Person {name: Ali, age: 36, speaks: [en]})
 connect (sara)-[:knows {since: 2020}]->(ali)
+```
+
+After `=` and `+=` there can also be a map from anywhere, like a parameter, or another node.
+
+`SET` does one thing after the other, for one row after the other. So the second thing here sees what the first one did:
+
+```cypher
+MATCH (a {id: 'sara'}) SET a.age = a.age + 1, a.note = a.name + ' is ' + a.age
+```
+
+```text
+put (sara:Person {name: Sara, age: 42, city: Leeds, born: 1984-03-09, speaks: [en, fa], note: Sara is 42})
 ```
 
 `REMOVE` takes away properties and labels:
@@ -776,13 +790,77 @@ MATCH (p {id: 'omar'}) DETACH DELETE p
 remove (omar)
 ```
 
-A text first reads everything that `MATCH` finds, and changes the graph at the end. So `MATCH` never comes across something that the same text made or changed. If anything fails, nothing changes. `MATCH` that finds nothing is not a failure, and then nothing changes either.
+A node may have links until the text ends. So `DELETE` can take the node first and its links after it.
 
-`WriteText.to_changes` gives the list without changing anything.
+What a text deletes is gone for every clause after that. `id(n)` and `type(r)` still work, but asking for a property or a label of it is an error.
+
+If anything fails, nothing changes. `MATCH` that finds nothing is not a failure, and then nothing changes either.
+
+### Changes in several steps
+
+A text that changes the graph can do everything that a question can: several patterns, walks of any length, [calculating](#calculating) and [steps](#steps). With `RETURN` at the end, it also answers:
+
+```cypher
+MATCH (p:Person) WHERE p.age > 30 SET p.age = p.age + 1 RETURN p.name, p.age ORDER BY p.age
+```
+
+| p.name | p.age |
+|---|---|
+| Ali | 36 |
+| Sara | 42 |
+
+In Blood, both are there:
+
+```blood
+let done = g.write("MATCH (p {id: $$id}) SET p.visits = coalesce(p.visits, 0) + 1 RETURN p.visits", [.new("id", .Text("sara"))])?
+assert done.changes.len() == 1 && done.answer.rows == [[.Int(1)]]
+```
+
+Each clause sees what the ones before it changed. It never comes across what it changes itself, because all of its rows are there before it begins. So this makes one new person for each one that was there, and then counts all of them:
+
+```cypher
+MATCH (p:Person) CREATE (:Person {name: p.name}) WITH count(*) AS made MATCH (q:Person) RETURN made, count(q) AS people
+```
+
+| made | people |
+|---|---|
+| 4 | 8 |
+
+A question inside a change, like `EXISTS { }` or `COUNT { }`, sees the graph as it was before that clause, for all of its rows.
+
+`changes` has each node and each link that isn't as before once, the way it is at the end. What a text makes and deletes again isn't in it. A copy of the graph from before that gets this list with `Graph.apply_all` is the same again. `WriteText.to_changes` gives the list without changing anything.
+
+### Many at once
+
+Many changes are much faster in one text than in one text for each. `UNWIND` gives a row for each item of a parameter:
+
+```cypher
+// $people = [{id: 'nora', name: 'Nora', age: 33}, {id: 'ali', age: 36}]
+UNWIND $people AS row MERGE (p:Person {id: row.id}) SET p += row
+```
+
+```text
+put (nora:Person {age: 33, name: Nora})
+put (ali:Person {name: Ali, age: 36, city: York, speaks: [en]})
+```
+
+And links between nodes that are there already:
+
+```cypher
+// $links = [{a: 'mina', b: 'omar'}, {a: 'omar', b: 'sara'}]
+UNWIND $links AS row MATCH (a {id: row.a}), (b {id: row.b}) MERGE (a)-[:knows]->(b)
+```
+
+```text
+connect (mina)-[:knows]->(omar)
+connect (omar)-[:knows]->(sara)
+```
+
+These find nodes by their id, and look up many of them at a time. A `MERGE` with a longer pattern, or without an id, asks the graph for one row after the other. For a whole file, `Graph.load_nodes` and `Graph.load_links` are the fastest.
 
 ## How a question runs
 
-`EXPLAIN` in front of a question says how it would run, without asking it. The answer has one column, and a row for each step.
+`EXPLAIN` in front of a question or a change says how it would run, without running it. The answer has one column, and a row for each step.
 
 ```cypher
 EXPLAIN MATCH (p:Person)-[:works_at]->(c {id: 'acme'}) WHERE p.age > 20 RETURN p.name
@@ -922,14 +1000,13 @@ put (sam:Person {name: Sam})
 
 ## What is different from Neo4j
 
-- `MERGE` needs an id for each new node, in the text or as a parameter. `CREATE` doesn't.
-- `MERGE` fails when only a part of its pattern is there. Neo4j makes all of it then, also what is there already.
+- An id belongs to one node. So `CREATE (:Person {id: 'sara'})` fails when somebody has it already, and so does a `MERGE` that finds this node but not everything else in its pattern.
 - `id(n)` is a text, and not a number.
 - `shortestPath` and `allShortestPaths` find nothing from a node to itself, where Neo4j gives an error or nothing, depending on its settings. With `*0..`, both find the way without links.
 - A condition about a shortest way can only ask about each of its nodes or links, with `all`, `none` or `NOT any`. Any other one can come after `WITH`, where it leaves out ways that were found. Neo4j looks for another way then, which can take very long.
 - `properties(n)`, `keys(n)` and `n {.*}` don't have the id of a node in them. `n.id` and `n {.id}` give it.
-- In a text that changes the graph, `MATCH` takes one line of nodes and links, a name can be in it only once, and `*1..3` gives each node that it reaches once. A condition with a pattern in it or about every link of a walk can only be joined to others with `AND` there, or with `OR` when all of them are about the same node.
-- `REMOVE` and `SET` of a node that the same text deletes is refused, and so is making a node again that the text just deleted.
+- A question inside a change sees the graph as it was before that clause. In Neo4j, it can depend on the rows before.
+- A node that a text deleted and then returns has only its id, and a link has no properties.
 - In a condition with a pattern in it, or about every link of a walk, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 - `x IN p.tags` is `null` when `tags` isn't a list. Neo4j takes it as a list with one item.
 - An error is better here than a wrong answer: `toInteger(1e300)` fails, where Neo4j gives the largest whole number. So does `sum` when whole numbers don't fit in 64 bits, where Neo4j goes on with a decimal number. A sum of decimal numbers that is too large for one fails in a question that a `Query` can say, and is infinite after other steps.
@@ -938,7 +1015,7 @@ put (sam:Person {name: Sam})
 - `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.
 - A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: [calculating](#calculating) and [steps](#steps) in a text that changes the graph, and several patterns, `OPTIONAL MATCH`, `EXISTS { }`, `COUNT { }`, a name for a whole pattern, `shortestPath` and walks without an upper limit there. Also `CALL { }`, `COLLECT { }`, `SHORTEST 1`, `RETURN` after a change, `CREATE CONSTRAINT`, `CREATE INDEX`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
+Not supported: `FOREACH`, `CALL { }`, `COLLECT { }`, `LOAD CSV`, `SHORTEST 1`, `CREATE CONSTRAINT`, `CREATE INDEX`, labels and kinds that are worked out, like `SET n:$(label)`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
 
 ## Limits
 
@@ -956,10 +1033,11 @@ let table = g.read_within("MATCH (a)--(b)--(c) RETURN count(*)", std.time.millis
 
 It then fails with `TooManyVisits`, `TooManyBytes` or `OutOfTime`, and gives no answer. The first two don't depend on the computer: the same question on the same graph always reaches them at the same point.
 
-`write` takes `max_visits` and `max_bytes` too, but it has no limit on time.
+`write_within` does the same for a change, and nothing changed when it fails. `max_visits` also counts each node, link, label and property that is written, and `max_bytes` the rows that wait for a change.
 
 What these limits don't cover:
 
 - The time is checked now and then, so a question can take a little longer than that.
+- A text that asks for something after it changed the graph works like [`Graph.transaction`](../README.md): what changed stays in memory until the end, up to `OpenOptions.memory`. Beyond that, it fails with `TooBig`.
 - `max_bytes` counts what an answer or a change needs while it's worked out. The text and its values come on top. So does writing a change to the disk, which can take five times as much memory as the change itself.
 - Each limit is for one question. Nothing limits how many of them someone asks.

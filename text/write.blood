@@ -21,11 +21,13 @@ priv struct Scribe {
 priv struct Turn { priv row: u64, priv way: u64 }
 
 /// Everything that this text would change, without changing it.
-priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Options) -> Vec<Change> needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
-    need_store(mut g)?
-    check_dot_id(mut g, w.text, w.dot_id)?
-    let given = given_for(w.text, w.slots, params)?
-    let scribe = Scribe { text: w.text.clone(), things: w.things.clone(), ids: ["" for _ in w.things], cells: [0 for _ in w.things], rows: [[]], millis: if w.things.any({ thing => thing.origin is .Fresh }) { std.num.max(moment_now().micros, 0).to_u64() / 1000 } else { 0 } }
+priv fn changes_for(mut g: Graph, text: str, w: AsList, params: [Param], options: Options) -> Vec<Change> needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
+    let given = given_for(text, w.slots, params)?
+    given.is_exact = true
+    let scribe = Scribe { text: text.clone(), things: w.things.clone(), ids: ["" for _ in w.things], cells: [0 for _ in w.things], rows: [[]], millis: if w.things.any({ thing => thing.origin is .Fresh }) { std.num.max(moment_now().micros, 0).to_u64() / 1000 } else { 0 } }
+    if w.route is .Some(route) { scribe.rows = answer_rows(mut g, found_question(mut given, route, w.things, mut scribe.cells)?, options)? }
+    // A value that can't be used is only wrong for a row that needs it.
+    if scribe.rows.all({ row => ways_to(row) == 0 }) { return [] }
     let acts = acts_for(mut given, w.tasks, w.things)?
     for act in acts {
         match act {
@@ -34,12 +36,11 @@ priv fn changes_for(mut g: Graph, w: WriteText, params: [Param], options: Option
             _ => {}
         }
     }
-    if w.route is .Some(route) { scribe.rows = g.rows(found_question(mut given, route, w.things, mut scribe.cells)?, options)? }
     let d = new_draft(g, options)
     for row in scribe.rows { hold(mut d.work, row.fold(ITEM_ROOM) { n, cell => n + CELL_ROOM + (if cell is .Some(value) { value_room(value) } else { 0 }) })? }
     for act in acts { for i in 0..scribe.rows.len() { apply_to_row(mut g, mut d, scribe, act, i)? } }
-    check_doomed(mut g, d, w.text)?
-    changes_in(move d, w.text)?
+    check_doomed(mut g, d, text)?
+    changes_in(move d, text)?
 }
 
 priv fn note_ids(mut ids: Vec<str>, line: Made) { for node in line.nodes { if node.is_new { ids[node.thing] = node.node.id.clone() } } }
@@ -149,7 +150,8 @@ priv fn new_link(d: Draft, s: Scribe, turn: Turn, part: MadeLink) -> Link {
 /// Makes everything that is new in a line. Fails when one of its nodes is there already.
 priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, turn: Turn, is_merge: bool) needs { std.sys.Fs } fails { Error, TextError } {
     count_work(mut d.work, line.work)?
-    for part in line.nodes {
+    for place in 0..line.nodes.len() {
+        let part: view MadeNode = line.nodes[place]
         if part.is_new && part.is_fresh {
             create_fresh(mut g, mut d, s, part, turn)?
             continue
@@ -157,13 +159,15 @@ priv fn create_line(mut g: Graph, mut d: Draft, s: Scribe, line: Made, turn: Tur
         let id = node_here(d, s, turn, part.thing)
         let i = draft_node(mut g, mut d, id)?
         if !part.is_new {
-            if d.nodes[i].now is .None { fail wrong_at(s.text, part.at, deleted(s, part.thing)) }
+            // The trouble is the link that wants it.
+            if d.nodes[i].now is .None { fail wrong_at(s.text, if line.links.is_empty() { part.at } else { line.links[place.saturating_sub(1)].at }, deleted(s, part.thing)) }
             continue
         }
         if d.nodes[i].now is .Some(_) {
-            fail wrong_at(s.text, part.at, if is_merge { "there's already a node with the id ${quoted(id)}, but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first" } else if d.nodes[i].was is .Some(_) { "there's already a node with the id ${quoted(id)}. MERGE finds it when it has these labels and properties, and SET changes it" } else { "this makes the node ${quoted(id)} a second time. CREATE runs once for each row that MATCH finds" })
+            fail wrong_at(s.text, part.at, if is_merge { not_all_of(quoted(id)) } else if d.nodes[i].was is .Some(_) { "there's already a node with the id ${quoted(id)}. MERGE finds it when it has these labels and properties, and SET changes it" } else { "this makes the node ${quoted(id)} a second time. CREATE runs once for each row that MATCH finds" })
         }
-        if d.nodes[i].gone { fail wrong_at(s.text, part.at, "the node ${quoted(id)} is deleted in the same text, so make the new one in a text of its own") }
+        // What is deleted comes again, and only the steps know what that means.
+        if d.nodes[i].gone { fail wrong_at(s.text, part.at, ONLY_STEPS, .Unsupported) }
         hold(mut d.work, node_room(part.node))?
         d.nodes[i].now = .Some(part.node.clone())
         d.nodes[i].at = part.at
