@@ -15,7 +15,7 @@ priv fn weigh_ends(g: Graph, mut plan: Plan) {
     if plan.early { return }
     let last = plan.stages.len() - 1
     let is_counted = plan.output.shape is .Groups | .Flow && plan.output.parts.all({ p => p.source > 0 || is_row_count(p) })
-    if last > 0 && is_counted && is_anything(plan.stages[last]) && is_plain(plan.stages[last - 1].hop) {
+    if last > 0 && is_counted && is_anything(plan.stages[last]) && is_plain(plan.stages[last - 1].hop) && may_count_last(g, plan) {
         let _ = plan.stages.pop() catch { NotFound {} => return }
         last -= 1
         plan.after = std.mem.take(mut plan.stages[last].hop)
@@ -26,12 +26,36 @@ priv fn weigh_ends(g: Graph, mut plan: Plan) {
         plan.output.ties.truncate(width + 1)
         plan.stages[last].names = 0
     }
-    if last > 0 && is_anything(plan.stages[0]) && is_plain(plan.stages[0].hop) {
+    if last > 0 && is_anything(plan.stages[0]) && is_plain(plan.stages[0].hop) && may_count_first(g, plan) {
         if std.mem.take(mut plan.stages[0].hop) is .Some(hop) { plan.ahead = .Some(Hop { way: turned(hop.way), ..hop }) }
         let rest = std.mem.take(mut plan.stages)
         for i in 1..=last { plan.stages.push(std.mem.replace(mut rest[i], Stage {})) }
         plan.entry = entry_for(g, plan.stages[0].tests)
     }
+}
+
+/// Whether the links to the last stage may only be counted, because nothing has to know which ones those are.
+priv fn may_count_last(g: Graph, plan: Plan) -> bool {
+    let n = plan.stages.len() - 1
+    let .Some(end) = plan.stages[n - 1].hop else { return false }
+    let next: Option<Hop> = if n > 1 && plan.stages[n - 2].hop is .Some(h) { .Some(turned_hop(h)) } else { .None }
+    may_count_end(g, end, next, hops_between(plan, 0, n.saturating_sub(2)))
+}
+
+/// The same for the links from the first stage.
+priv fn may_count_first(g: Graph, plan: Plan) -> bool {
+    let n = plan.stages.len() - 1
+    let .Some(end) = plan.stages[0].hop else { return false }
+    if n == 1 { return if plan.after is .Some(after) { meet_at(g, turned(end.way), end.kinds, after) is .Never || g.sizes.in_blocks } else { true } }
+    let others = hops_between(plan, 2, n)
+    if plan.after is .Some(after) { others.push(after.clone()) }
+    may_count_end(g, turned_hop(end), plan.stages[1].hop.clone(), others)
+}
+
+priv fn hops_between(plan: Plan, from: u64, to: u64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    for i in from..to { if plan.stages[i].hop is .Some(h) { out.push(h.clone()) } }
+    out
 }
 
 /// Whether any node will do at a stage, and nobody needs to know which one it was.

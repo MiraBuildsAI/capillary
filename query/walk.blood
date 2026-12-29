@@ -38,6 +38,8 @@ priv struct Walk {
     /// Nodes from which one search goes several hops. Only when it doesn't matter which one found what. No stage
     /// adds to it before the search for the one before it has begun.
     priv pool: Vec<NodeRef> = []
+    /// What each hop noted for the next one.
+    priv came: Vec<Came> = []
     priv answer: Answer = Answer {}
     priv work: Work
 }
@@ -75,12 +77,14 @@ priv fn walk_on(mut g: Graph, q: Query, shape: Shape, stops: bool, is_table: boo
     know_names(mut g, mut plan)?
     if g.sizes.weighs { weigh_ends(g, mut plan) }
     plan = choose_end(mut g, move plan, mut w.work)?
+    keep_apart(mut g, mut plan)?
     if plan.output.end <= plan.output.skip || add_from_index(mut g, mut plan, mut w.work, mut w.answer.groups)? { return finish(mut g, plan, mut w)? }
     note_parts(mut plan, g.sizes)
     for _ in plan.stages {
         w.waiting.push(Waiting { width: width_at(plan, w.waiting.len()), sums: sums_at(plan, w.waiting.len()) })
         w.room.push(if plan.early { g.sizes.first_batch } else { std.u64.MAX })
     }
+    note_apart(plan, mut w)
     let is_done = in_order(mut g, mut plan)? is .Some(s) && start_in_order(mut g, plan, mut w, s)?
     if !is_done && start(mut g, mut plan, mut w)? {
         for i in 1..plan.stages.len() { if !drain(mut g, plan, mut w, i)? { break } }
@@ -237,6 +241,7 @@ priv fn drain(mut g: Graph, plan: Plan, mut w: Walk, i: u64) -> bool needs { std
     }
     clear_waiting(mut places)
     w.waiting[i] = move places
+    forget_came(mut w, i - 1)
     search(mut g, plan, mut w, i)?
 }
 
@@ -347,9 +352,9 @@ priv fn only_counts(plan: Plan, i: u64, batch: Batch) -> bool { i == plan.stages
 /// Adds how many links there are at these nodes, once for every way to each.
 priv fn count_batch(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let .Some(hop) = plan.after else { return true }
-    let links = weigh(mut g, mut w.work, hop, batch.nodes, batch.is_sweep)?
+    let links: Vec<u64> = []
     let rows: u64 = 0
-    for j in 0..links.len() { rows = add_ways(rows, times_ways(batch.ways[j], links[j])) }
+    for n in rows_after(mut g, plan, mut w, hop, batch, [j for j in 0..batch.nodes.len()], mut links)? { rows = add_ways(rows, n) }
     if rows > 0 { add_rows(mut w.work, mut w.answer.groups, plan.output, rows)? }
     true
 }
@@ -357,13 +362,13 @@ priv fn count_batch(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch) -> bool
 /// Leaves out the places that have none of these links, and multiplies the ways to each of the others by how
 /// many it has.
 priv fn keep_linked(mut g: Graph, plan: Plan, mut w: Walk, hop: Hop, mut batch: Batch, passed: [u64]) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
-    let nodes: Vec<NodeRef> = [batch.nodes[j] for j in passed]
-    let links = weigh(mut g, mut w.work, hop, nodes, batch.is_sweep)?
+    let links: Vec<u64> = []
+    let rows = rows_after(mut g, plan, mut w, hop, batch, passed, mut links)?
     let out = Vec.with_capacity<u64>(passed.len)
     for p in 0..passed.len {
-        if links[p] == 0 { continue }
+        if rows[p] == 0 { continue }
         let j = passed[p]
-        batch.ways.items.set(j, times_ways(batch.ways[j], links[p]))
+        batch.ways.items.set(j, rows[p])
         for t in 0..batch.sums { repeat_total(mut batch.totals[j * batch.sums + t], plan.output.parts[plan.carried[t].part].tally is .Some(.Sum | .Average), links[p]) }
         out.push(j)
     }

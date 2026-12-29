@@ -95,6 +95,16 @@ MATCH ({id: 'ali'})-[:knows|works_at]-(x) RETURN x.name
 | Omar |
 | Sara |
 
+A question goes along each link only once. So nobody is their own friend of a friend:
+
+```cypher
+MATCH (a {id: 'ali'})-[:knows]-(b)-[:knows]-(c) RETURN b.name, c.name
+```
+
+| b.name | c.name |
+|---|---|
+| Sara | Mina |
+
 A link can have a name and properties too:
 
 ```cypher
@@ -743,7 +753,6 @@ put (sam:Person {name: Sam})
 
 - `MERGE` needs an id for each new node, in the text or as a parameter. `CREATE` doesn't.
 - `MERGE` fails when only a part of its pattern is there. Neo4j makes all of it then, also what is there already.
-- A question can go over the same link twice. In `(a)-[:knows]-(b)-[:knows]-(c)`, `c` can be `a` again.
 - `*1..3` gives each node that it reaches once, and not once for every way.
 - `id(n)` is a text, and not a number.
 - `MATCH` takes one line of nodes and links, and a name can be in it only once.

@@ -1,0 +1,76 @@
+/// Questions whose ways could take the same link twice.
+namespace capillary
+
+/// The graph that a text makes, with the parts of a question handled together or one after the other.
+priv fn small_graph(dir: str, text: str, in_blocks: bool) -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = open_sized(dir, Sizes { in_blocks })?
+    errdefer g.close_quiet()
+    g.write(text)?
+    g
+}
+
+test "no way goes along the same link twice" {
+    let graphs: Vec<(str, Vec<(str, str)>)> = [
+        // Two links from a node to itself, and one of another kind.
+        ("CREATE (x {id: 'x'}), (x)-[:k]->(x), (x)-[:k]->(x), (x)-[:other]->(x)", [
+            ("MATCH (a)-[:k]->(b)-[:k]->(c) RETURN count(*)", "2")
+            ("MATCH (a)-[:k]->(b)-[:k]->(c) RETURN id(a)", "'x' | 'x'")
+            ("MATCH (a)-[r:k]->(b)-[s:k]->(c) RETURN number(r), number(s), id(b) ORDER BY number(r)", "0, 1, 'x' | 1, 0, 'x'")
+            ("MATCH (a)-[:k]-(b)-[:k]-(c) RETURN id(a), id(b), id(c)", "'x', 'x', 'x' | 'x', 'x', 'x'")
+            ("MATCH (a)-->(b)-[:k]->(c) RETURN id(a), count(*)", "'x', 4")
+            ("MATCH (a)-[:k]->(b)-->(c) RETURN id(c), count(*)", "'x', 4")
+            ("MATCH (a)-->(b)-->(c)-->(d) RETURN count(*)", "6")
+            ("MATCH (a)-->(b)-->(c)-->(d)-->(e) RETURN count(*)", "0")
+            ("MATCH (a)-[:k]->(b)-[:other]->(c)-[:k]->(d) RETURN id(a), count(*)", "'x', 2")
+        ])
+        // Two links side by side, and one back.
+        ("CREATE (x {id: 'x', n: 1}), (y {id: 'y', n: 10}), (x)-[:k]->(y), (x)-[:k]->(y), (y)-[:k]->(x)", [
+            ("MATCH (a)-->(b)-->(c) RETURN id(a), count(*) ORDER BY id(a)", "'x', 2 | 'y', 2")
+            ("MATCH (a)--(b)--(c) RETURN count(*)", "12")
+            ("MATCH (a)--(b)--(c) RETURN id(a), id(c), count(*) ORDER BY id(a)", "'x', 'x', 6 | 'y', 'y', 6")
+            ("MATCH (a)--(b)--(c) RETURN sum(a.n), sum(b.n), sum(c.n)", "66, 66, 66")
+            ("MATCH (a)-->(b)<--(c) RETURN id(a), id(b), id(c)", "'x', 'y', 'x' | 'x', 'y', 'x'")
+            ("MATCH (a)-->(b)-->(c)-->(d) RETURN id(a), id(d)", "'x', 'y' | 'x', 'y'")
+            ("MATCH (a)--(b)--(c)--(d) RETURN count(*)", "12")
+            ("MATCH (a {id: 'x'})--(b)--(c {id: 'y'}) RETURN count(*)", "0")
+            ("MATCH (a {id: 'x'})--(b)--(c)--(d {id: 'y'}) RETURN count(*)", "6")
+        ])
+        // A triangle.
+        ("CREATE (x {id: 'x'}), (y {id: 'y'}), (z {id: 'z'}), (x)-[:k]->(y), (y)-[:k]->(z), (z)-[:k]->(x)", [
+            ("MATCH (a)-->(b)-->(c)-->(d) RETURN id(a), id(d) ORDER BY id(a)", "'x', 'x' | 'y', 'y' | 'z', 'z'")
+            ("MATCH (a)-->(b)-->(c)-->(d)-->(e) RETURN count(*)", "0")
+            ("MATCH (a)--(b)--(c)--(d) RETURN count(*)", "6")
+            ("MATCH (a)--(b)--(c)--(d)--(e) RETURN count(*)", "0")
+            ("MATCH (a)--(b)--(c) WHERE a.id = 'x' RETURN id(b), id(c) ORDER BY id(b)", "'y', 'z' | 'z', 'y'")
+            ("MATCH (a)-[r]-(b)-[s]->(c) RETURN count(*)", "3")
+        ])
+    ]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        for i in 0..graphs.len() {
+            for in_blocks in [true, false] {
+                let g = small_graph("/$i$in_blocks", graphs[i].0, in_blocks)?
+                defer g.close_quiet()
+                assert other_answers(mut g, graphs[i].1) == ""
+            }
+        }
+    }
+}
+
+test "a new link from a node to itself is never overlooked" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, Threads(4) } {
+        let g = small_graph("/g", "CREATE (x {id: 'x'}), (y {id: 'y'}), (x)-[:k]->(y)", true)?
+        defer g.close_quiet()
+        let two = "MATCH ()-[:k]->()-[:k]->() RETURN count(*)"
+        assert said(mut g, two) == "0"
+        assert g.kinds.loops.values_view().to_vec() == [false]
+        g.apply(.Connect(Link { from: "y", kind: "k", to: "y" }))?
+        assert said(mut g, two) == "1"
+        g.apply(.Disconnect { from: "y", kind: "k", to: "y", number: 0 })?
+        assert said(mut g, two) == "0"
+        g.kinds.loops = Map.new()
+        assert said(mut g, two) == "0"
+        put_file("/links", "from,kind,to\nx,k,x\n")?
+        g.load_links("/links")?
+        assert said(mut g, two) == "1"
+    }
+}

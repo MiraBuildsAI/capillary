@@ -1,0 +1,93 @@
+/// Links from a node to itself. Most graphs have none, and then many questions need no care for links that come twice.
+namespace capillary
+
+/// Whether nobody has to look for such a link of these kinds, because it's known that there is none.
+priv fn has_no_loops(g: Graph, kinds: [Option<KindRef>]) -> bool {
+    let all: Vec<KindRef> = []
+    add_kinds(g, kinds, mut all)
+    all.all({ kind => g.kinds.loops.lookup(kind.number) == .Some(false) })
+}
+
+/// Finds out which kinds have such links, for a question that goes through most of the graph anyway.
+priv fn learn_loops(mut g: Graph, plan: Plan) needs { std.sys.Fs, Patience } fails { Error } {
+    let kinds: Vec<KindRef> = []
+    for i in 0..plan.stages.len() {
+        let (.Some(a), .Some(b)) = (hop_into(plan, i), hop_from(plan, i)) else { continue }
+        if a.hops is .None && b.hops is .None && meet_at(g, a.way, a.kinds, b) is .Loops { add_kinds(g, shared_kinds(a.kinds, b.kinds), mut kinds) }
+    }
+    for kind in kinds { let _ = has_loops(mut g, kind)? }
+}
+
+/// The hop that leads to the node at stage `i`, seen from there, and the one that goes on.
+priv fn hop_into(plan: Plan, i: u64) -> Option<Hop> { if i == 0 { plan.ahead.clone() } else if plan.stages[i - 1].hop is .Some(h) { .Some(turned_hop(h)) } else { .None } }
+
+priv fn hop_from(plan: Plan, i: u64) -> Option<Hop> { if i + 1 == plan.stages.len() { plan.after.clone() } else { plan.stages[i].hop.clone() } }
+
+/// Whether there are links of a kind from a node to itself. The first time, this goes through all links of that kind.
+priv fn has_loops(mut g: Graph, kind: KindRef) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if g.kinds.loops.lookup(kind.number) is .Some(known) { return known }
+    let is_found = false
+    let next: u64 = 0
+    let others: Vec<NodeRef> = []
+    while next != std.u64.MAX && !is_found {
+        let hits: Vec<Hit> = []
+        let _ = next_numbers(g, mut next, g.sizes.entries, mut hits)
+        let nodes: Vec<NodeRef> = [hit.node for hit in hits]
+        let lists = scan_lists(g, [.Some(kind)], false, true)
+        while !is_found {
+            Patience.check()?
+            let .Some(f) = next_list(mut g, mut lists, nodes)? else { break }
+            others.clear()
+            add_others(g, lists, f, mut others)?
+            let (from, to) = links_to_node(others, 0, others.len(), f.node)
+            is_found = from < to
+        }
+    }
+    g.kinds.loops.insert(kind.number, is_found)
+    is_found
+}
+
+/// Where the links to a node are among those from `from` up to `to`, which are in the order of the nodes they lead to.
+@inline
+@overflow(wrap)
+priv fn links_to_node(others: [NodeRef], from: u64, to: u64, node: NodeRef) -> (u64, u64) {
+    let (low, high) = (from, to)
+    while low < high {
+        let middle = (low + high) / 2
+        if others[middle].number < node.number { low = middle + 1 } else { high = middle }
+    }
+    high = low
+    while high < to && others[high] == node { high += 1 }
+    (low, high)
+}
+
+/// How many links of these kinds each node has that lead to itself.
+priv fn count_loops(mut g: Graph, mut work: Work, kinds: [Option<KindRef>], nodes: [NodeRef], sweep: bool) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let out = Vec.filled(nodes.len, 0u64)
+    let all: Vec<KindRef> = []
+    add_kinds(g, kinds, mut all)
+    let scan = ListScan { sweep }
+    let numbers: Vec<u64> = []
+    for kind in all {
+        if if sweep { !has_loops(mut g, kind)? } else { g.kinds.loops.lookup(kind.number) == .Some(false) } { continue }
+        for i in 0..nodes.len {
+            numbers.clear()
+            numbers_between(mut g, mut scan, nodes[i], kind, nodes[i], mut numbers)?
+            out.items.set(i, out[i] + numbers.len())
+            busy(mut work, LIST_BYTES)?
+        }
+    }
+    out
+}
+
+/// Whether a question begins at most of the nodes that there are.
+priv fn starts_everywhere(mut g: Graph, plan: Plan) -> bool needs { std.sys.Fs } fails { Error } {
+    if plan.early || plan.entry.named_by is .Some(_) { return false }
+    for t in plan.stages[0].tests {
+        match t {
+            .Labelled { label, .. } => if !is_most(g, count_labelled(mut g, label)?) { return false }
+            _ => return false
+        }
+    }
+    true
+}

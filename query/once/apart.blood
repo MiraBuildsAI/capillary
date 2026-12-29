@@ -1,0 +1,274 @@
+/// No way through a question goes along the same link twice, so a friend of a friend is never the one who asked.
+///
+/// Two hops can only take the same link when both follow its kind. Mostly nobody has to remember links for that:
+///
+/// - Of the ways to a node, those that came along a link are as many as led to its other end. So when a hop goes back over that link, there
+///   are so many ways less. See [[Less.Ways]].
+/// - Along `->` and then `->` again, only a link from a node to itself comes twice, and those are noted apart. See [[Less.Loops]].
+/// - Where links are only counted, each way has already taken one of them, or none. See [[Less.Each]].
+///
+/// Otherwise the walk leaves a mark for the first link, and the second one can't be the same.
+namespace capillary
+
+/// How a hop leaves out links that were taken before.
+priv struct Apart {
+    /// The marks of links that it can't take, by their place.
+    priv marks: Vec<u64> = []
+    priv less: Less = .Nothing
+    /// The links that the hop before could take, seen from where this one starts.
+    priv before: Option<LinksBefore> = .None
+    /// What it notes for the next hop.
+    priv notes: NotesHop = .Nothing
+    /// Which kinds those are about, for [[NotesHop.LoopsByPlace]].
+    priv noted: Vec<Option<KindRef>> = []
+    /// Only a link from a node to itself gets a mark here, and all others get [[NO_LINK_HERE]].
+    priv only_loops: bool = false
+}
+
+priv struct LinksBefore { priv kinds: Vec<Option<KindRef>>, priv way: Way }
+
+/// How many of the ways to a place took the next link before.
+@derive(Copy, Eq)
+priv enum Less {
+    Nothing
+    /// The links before were only counted. So if this is one of those, it's one way.
+    One
+    /// As many as lead to the node where this link goes.
+    Ways
+    /// Only a link from a node to itself can come twice, and how many ways took it is noted.
+    Loops
+    /// For links that are only counted: each way took one of them.
+    Each
+    /// The same when those before were only counted, too. `Plan.shared` says which links are among both.
+    Shared
+}
+
+@derive(Copy, Eq)
+priv enum NotesHop {
+    Nothing
+    /// How many ways lead to each node where it starts, or to each place with its marks.
+    Ways
+    WaysByPlace
+    /// How many ways go along each link from a node to itself, or how many of those end at each place.
+    Loops
+    LoopsByPlace
+}
+
+/// In the place of a link that nobody has to remember.
+priv const NO_LINK_HERE: Mark = .Node(NodeRef { number: 0 })
+
+/// Whether two hops can take the same link: never, only when it leads from a node to itself, or always.
+@derive(Copy, Eq)
+priv enum Meet { Never, Loops, Always }
+
+/// The kinds that are in both lists.
+priv fn shared_kinds(a: [Option<KindRef>], b: [Option<KindRef>]) -> Vec<Option<KindRef>> {
+    if a.any({ kind => kind is .None }) { return b.to_vec() }
+    if b.any({ kind => kind is .None }) { return a.to_vec() }
+    [kind for kind in a if b.any({ other => other == kind })]
+}
+
+/// How a hop meets the one right before it. `before` is seen from the node between the two.
+priv fn meet_at(g: Graph, before: Way, a: [Option<KindRef>], h: Hop) -> Meet {
+    let kinds = shared_kinds(a, h.kinds)
+    if kinds.is_empty() { return .Never }
+    if shared_way(before, h.way) is .Some(_) { return .Always }
+    if has_no_loops(g, kinds) { .Never } else { .Loops }
+}
+
+/// The ways in which both go.
+priv fn shared_way(a: Way, b: Way) -> Option<Way> { if a is .Both { .Some(b) } else if b is .Both || a == b { .Some(a) } else { .None } }
+
+/// Whether all links that the hop before can take are among those of this one.
+priv fn takes_all(before: Way, kinds: [Option<KindRef>], h: Hop) -> bool { (h.way is .Both || h.way == before) && (h.kinds.contains(.None) || kinds.all({ kind => h.kinds.contains(kind) })) }
+
+/// Whether the links at one end of a question may only be counted, so that nobody has to follow them. `next` is the hop beside them, seen
+/// from the node between the two, and `others` are all others.
+priv fn may_count_end(g: Graph, end: Hop, next: Option<Hop>, others: Vec<Hop>) -> bool {
+    if others.any({ h => h.hops is .None && !shared_kinds(h.kinds, end.kinds).is_empty() }) { return false }
+    let .Some(h) = next else { return true }
+    if h.hops is .Some(_) { return true }
+    match meet_at(g, h.way, h.kinds, end) {
+        .Never => true
+        .Loops => g.sizes.in_blocks
+        .Always => g.sizes.in_blocks && takes_all(h.way, h.kinds, end)
+    }
+}
+
+/// The same hop, seen from its other end.
+priv fn turned_hop(h: Hop) -> Hop { Hop { way: turned(h.way), ..h.clone() } }
+
+/// Decides how each hop leaves out the links that came before it. This comes when it's clear from which end the walk goes.
+priv fn keep_apart(mut g: Graph, mut plan: Plan) needs { std.sys.Fs, Patience } fails { Error } {
+    let last = plan.stages.len() - 1
+    if last == 0 && (plan.ahead is .None || plan.after is .None) || !can_meet(plan) { return }
+    if starts_everywhere(mut g, plan)? { learn_loops(mut g, plan)? }
+    if last == 0 {
+        count_shared(g, mut plan)
+        return
+    }
+    let is_quick = !plan.early && g.sizes.in_blocks
+    // The hops that have to leave a mark, and whether only links from a node to itself need one.
+    let marked: Vec<Option<bool>> = Vec.filled(last, .None)
+    loop {
+        let more = false
+        for i in 0..last { more = keep_hop_apart(g, mut plan, i, is_quick, mut marked) || more }
+        if !more { break }
+    }
+    if plan.after is .Some(_) { count_apart(g, mut plan) }
+    add_link_marks(mut plan, marked)
+    if plan.stages.any({ stage => stage.hop is .Some(h) && h.apart.less != .Nothing }) || plan.after is .Some(h) && h.apart.less != .Nothing { plan.counts = true }
+}
+
+/// Whether two of the hops follow the same kind.
+priv fn can_meet(plan: Plan) -> bool {
+    let all: Vec<Hop> = []
+    for stage in plan.stages { if stage.hop is .Some(h) && h.hops is .None { all.push(h.clone()) } }
+    if plan.ahead is .Some(h) { all.push(h.clone()) }
+    if plan.after is .Some(h) { all.push(h.clone()) }
+    for i in 0..all.len() { for j in 0..i { if !shared_kinds(all[i].kinds, all[j].kinds).is_empty() { return true } } }
+    false
+}
+
+/// How hop `i` meets each one before it that follows one link. The ones that are only counted aren't among them.
+priv fn meets_of(g: Graph, plan: Plan, i: u64) -> Vec<(u64, Meet)> {
+    let out: Vec<(u64, Meet)> = []
+    let .Some(h) = plan.stages[i].hop else { return out }
+    if h.hops is .Some(_) { return out }
+    for j in 0..i {
+        let .Some(other) = plan.stages[j].hop else { continue }
+        if other.hops is .Some(_) { continue }
+        // Between two hops that aren't neighbours there can be a circle, so any link can come twice.
+        let meet: Meet = if !may_circle(plan, other, j, h, i) { .Never } else if j + 1 == i { meet_at(g, turned(other.way), other.kinds, h) } else if shared_kinds(other.kinds, h.kinds).is_empty() { .Never } else { .Always }
+        if meet != .Never { out.push((j, meet)) }
+    }
+    out
+}
+
+/// Whether a way can come back to the same two nodes with hop `j` and `i`, as far as their ids say.
+priv fn may_circle(plan: Plan, a: Hop, j: u64, b: Hop, i: u64) -> bool {
+    let along = shared_way(a.way, b.way) is .Some(_) && may_be_one(plan.stages[j], plan.stages[i]) && may_be_one(plan.stages[j + 1], plan.stages[i + 1])
+    along || shared_way(turned(a.way), b.way) is .Some(_) && may_be_one(plan.stages[j], plan.stages[i + 1]) && may_be_one(plan.stages[j + 1], plan.stages[i])
+}
+
+/// Whether two stages can be at the same node.
+priv fn may_be_one(a: Stage, b: Stage) -> bool {
+    for s in a.tests {
+        let .Id { id, .. } = s else { continue }
+        if b.tests.any({ t => t is .Id { id: other, .. } && other != id }) { return false }
+    }
+    true
+}
+
+/// Decides it for one hop. Returns whether another hop has to leave a mark for this, which changes what the others can do.
+priv fn keep_hop_apart(g: Graph, mut plan: Plan, i: u64, is_quick: bool, mut marked: Vec<Option<bool>>) -> bool {
+    let .Some(h) = plan.stages[i].hop else { return false }
+    let apart = Apart { notes: h.apart.notes, noted: h.apart.noted.clone(), only_loops: h.apart.only_loops }
+    let more = false
+    if i == 0 && plan.ahead is .Some(before) && meet_at(g, before.way, before.kinds, h) != .Never {
+        apart.less = .One
+        apart.before = .Some(LinksBefore { kinds: before.kinds.clone(), way: before.way })
+    }
+    let notes: NotesHop = .Nothing
+    for (j, meet) in meets_of(g, plan, i) {
+        let .Some(before) = plan.stages[j].hop else { continue }
+        let only_loops = meet is .Loops
+        if j + 1 == i && is_quick && !before.named && marked[j] is .None && (only_loops || before.keep is .None) {
+            apart.less = if only_loops { .Loops } else { .Ways }
+            notes = if only_loops { .Loops } else if marks_before(plan, marked, j) == 0 && !shows_node(plan.stages[j]) { .Ways } else { .WaysByPlace }
+            if !only_loops { apart.before = .Some(LinksBefore { kinds: before.kinds.clone(), way: turned(before.way) }) }
+            continue
+        }
+        apart.marks.push(j)
+        if before.named || marked[j] is .Some(already) && (!already || only_loops) { continue }
+        marked[j] = .Some(only_loops)
+        more = true
+    }
+    if i > 0 { note_on_hop(mut plan, i - 1, notes) }
+    if std.mem.take(mut plan.stages[i].hop) is .Some(hop) { plan.stages[i].hop = .Some(Hop { apart: move apart, ..hop }) }
+    more
+}
+
+/// Lets a hop note something for the next one.
+priv fn note_on_hop(mut plan: Plan, i: u64, notes: NotesHop, noted: Vec<Option<KindRef>> = []) {
+    let hop = std.mem.take(mut plan.stages[i].hop) ?? return
+    hop.apart.notes = notes
+    hop.apart.noted = noted.clone()
+    plan.stages[i].hop = .Some(move hop)
+}
+
+/// How many marks there are in front of stage `i`, with those that will be there. One for a single node is always the same.
+priv fn marks_before(plan: Plan, marked: [Option<bool>], i: u64) -> u64 {
+    let n = width_at(plan, i)
+    for stage in plan.stages[..i] { if stage.names > 0 && is_one_node(stage) { n -= stage.names } }
+    for mark in marked[..i] { if mark is .Some(_) { n += 1 } }
+    n
+}
+
+priv fn is_one_node(stage: Stage) -> bool { stage.tests.any({ t => t is .Id { .. } }) }
+
+/// Whether a stage leaves a mark for its node, and that's not always the same.
+priv fn shows_node(stage: Stage) -> bool { stage.names > 0 && !is_one_node(stage) }
+
+/// The same for links after the last stage, which are only counted.
+priv fn count_apart(g: Graph, mut plan: Plan) {
+    let i = plan.stages.len() - 1
+    let (.Some(before), .Some(after)) = (plan.stages[i - 1].hop.clone(), std.mem.take(mut plan.after)) else { return }
+    if before.hops is .None {
+        match meet_at(g, turned(before.way), before.kinds, after) {
+            .Never => {}
+            .Always => after.apart.less = .Each
+            .Loops => {
+                after.apart.less = .Loops
+                note_on_hop(mut plan, i - 1, .LoopsByPlace, shared_kinds(before.kinds, after.kinds))
+            }
+        }
+    }
+    plan.after = .Some(move after)
+}
+
+/// The same when the links before are only counted, too.
+priv fn count_shared(g: Graph, mut plan: Plan) {
+    let (.Some(before), .Some(after)) = (plan.ahead.clone(), std.mem.take(mut plan.after)) else { return }
+    let meet = meet_at(g, before.way, before.kinds, after)
+    if meet != .Never {
+        after.apart.less = .Shared
+        plan.shared = .Some(Hop { kinds: shared_kinds(before.kinds, after.kinds), way: shared_way(before.way, after.way) ?? .Out, keep: .None, named: false, hops: .None, apart: Apart { only_loops: meet is .Loops } })
+        plan.counts = true
+    }
+    plan.after = .Some(move after)
+}
+
+/// Lets hops leave marks for their links, and gives all marks after those their new place.
+priv fn add_link_marks(mut plan: Plan, marked: [Option<bool>]) {
+    let last = plan.stages.len() - 1
+    // The new place of each mark, counted from 1 like a source, and the place of the mark of each hop.
+    let places: Vec<u64> = [0]
+    let of_hop: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..last {
+        for _ in 0..plan.stages[i].names {
+            n += 1
+            places.push(n)
+        }
+        let is_named = plan.stages[i].hop is .Some(h) && h.named
+        if is_named || marked[i] is .Some(_) { n += 1 }
+        if is_named { places.push(n) }
+        of_hop.push(n)
+    }
+    for i in 0..last {
+        let hop = std.mem.take(mut plan.stages[i].hop) ?? continue
+        for mark in mut hop.apart.marks { mark = of_hop[mark] - 1 }
+        if marked[i] is .Some(only_loops) {
+            hop.named = true
+            hop.apart.only_loops = only_loops
+        }
+        plan.stages[i].hop = .Some(move hop)
+    }
+    for part in mut plan.output.parts { part.source = places[part.source] }
+    for source in mut plan.output.ties { source = places[source] }
+    note_sources(mut plan.output)
+}
+
+/// Whether it reads the numbers of the links that it follows.
+priv fn needs_numbers(h: Hop) -> bool { h.named || !h.apart.marks.is_empty() || h.apart.less is .Loops || h.apart.notes is .Loops }

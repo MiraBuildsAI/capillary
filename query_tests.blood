@@ -95,12 +95,12 @@ test "there is a row for each way to a node, but each id only once" {
     }
 }
 
-test "a way may use the same link again" {
+test "no way uses the same link again" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = town()?
         defer g.close_quiet()
-        // Neo4j would leave out Sara, because both steps follow the same link.
-        assert g.rows(Query.at("sara").both("knows").both("knows"))? == [[.Some(.Text("omar"))], [.Some(.Text("sara"))], [.Some(.Text("sara"))]]
+        // Sara knows Ali, and a friend of his can't be Sara again.
+        assert g.rows(Query.at("sara").both("knows").both("knows"))? == [[.Some(.Text("omar"))]]
     }
 }
 
@@ -113,10 +113,10 @@ test "of 1 and 1.0 in one group, the whole number is shown" {
     }
 }
 
-/// Goes this many links along "k".
+/// Goes this many links, each of another kind.
 priv fn many_steps(n: u64) -> Query {
     let q = Query.at("a")
-    for _ in 0..n { q = (move q).out("k") }
+    for i in 0..n { q = (move q).out("k$i") }
     q
 }
 
@@ -124,7 +124,9 @@ test "a question with very many answers is stopped before it fills the memory" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test } {
         let g = Graph.open("/g")?
         defer g.close_quiet()
-        g.apply_all([person("a", []), person("b", []), link("a", "k", "a", []), link("a", "k", "b", []), link("b", "k", "a", []), link("b", "k", "b", [])])?
+        let changes: Vec<Change> = [person("a", []), person("b", [])]
+        for i in 0..100 { for from in ["a", "b"] { for to in ["a", "b"] { changes.push(link(from, "k$i", to, [])) } } }
+        g.apply_all(changes)?
         // Each step doubles the number of ways.
         assert g.rows(many_steps(10))?.len() == 1024
         assert (try g.rows(many_steps(10), Options { max_visits: 1000 })).err() == .Some(.TooManyVisits { max: 1000 })

@@ -1,0 +1,200 @@
+/// What a hop notes for the one after it, and how many ways are left for each link then. [[Apart]] says when that's needed.
+namespace capillary
+
+priv struct Came {
+    /// How many ways lead to each node where the hop starts, and for each node 1 more than its place in there. One way leads to every
+    /// node that isn't in the table when it `is_even`.
+    priv table: NodeTable = NodeTable {}
+    priv ways: Vec<u64> = []
+    priv is_even: bool = false
+    /// The same for each place, when it matters which marks it has. Or the ways along each link from a node to itself: a place at that node,
+    /// with the marks that the hop left and maybe the link.
+    priv places: Waiting = Waiting {}
+    priv is_by_place: bool = false
+    /// Which mark after the hop is the node where it started.
+    priv node_mark: Option<u64> = .None
+    /// How much memory was counted for all of this.
+    priv held: u64 = 0
+}
+
+/// Links in a block that all have as many ways left.
+@derive(Copy)
+priv struct WaysRun { priv from: u64, priv to: u64, priv ways: u64 }
+
+/// Makes room for what the hops of a walk note.
+priv fn note_apart(plan: Plan, mut w: Walk) {
+    for i in 0..plan.stages.len() {
+        let came = Came {}
+        if plan.stages[i].hop is .Some(h) {
+            came.is_even = i == 0 && h.apart.notes is .Ways && plan.stages[0].tests.is_empty() && plan.ahead is .None
+            came.places.width = if h.apart.notes is .Loops { width_at(plan, i + 1) + 1 } else if h.apart.notes is .WaysByPlace { width_at(plan, i) } else { width_at(plan, i + 1) }
+            came.is_by_place = h.apart.notes is .WaysByPlace
+            if plan.stages[i].names > 0 { came.node_mark = .Some(width_at(plan, i)) }
+        }
+        w.came.push(move came)
+    }
+}
+
+/// Notes how many ways lead to each place that a hop starts from. When it's only by node, no two places are at the same one.
+priv fn note_ways(g: Graph, mut w: Walk, i: u64, batch: Batch, passed: [u64]) needs { Patience } fails { Error } {
+    if w.came[i].is_even { return }
+    if w.came[i].is_by_place {
+        let before = w.came[i].places.held
+        for j in passed { let _ = await_marked(mut w.came[i].places, mut w.work, batch.marks.view_of()[j * batch.width..(j + 1) * batch.width], .None, batch.nodes[j], batch.ways[j], false)? }
+        w.came[i].held += w.came[i].places.held - before
+        return
+    }
+    let more: u64 = passed.len * 8
+    if w.came[i].table.parts.is_empty() {
+        w.came[i].table = table_for(g.next_node)
+        more += (w.came[i].table.parts.len() + w.came[i].table.values.len()) * 4
+    }
+    for j in passed {
+        w.came[i].ways.push(batch.ways[j])
+        let place = w.came[i].ways.len().to_u32()
+        more += set_value_of(mut w.came[i].table, batch.nodes[j], place)
+    }
+    hold(mut w.work, more)?
+    w.came[i].held += more
+}
+
+/// How many ways led to a node where the hop started, among those that left these marks after it.
+@inline
+priv fn ways_from(c: Came, node: NodeRef, marks: [Mark]) -> u64 {
+    if c.is_even { return 1 }
+    if c.is_by_place { return ways_to_place(c.places, node, marks[..c.places.width], .None) }
+    let place = value_of_node(c.table.parts, c.table.values, node)
+    if place == 0 { 0 } else { c.ways[place.to_u64() - 1] }
+}
+
+/// Forgets what hop `i` noted.
+priv fn forget_came(mut w: Walk, i: u64) {
+    if w.came[i].held == 0 { return }
+    free(mut w.work, w.came[i].held)
+    let (width, is_by_place, node_mark) = (w.came[i].places.width, w.came[i].is_by_place, w.came[i].node_mark)
+    w.came[i] = Came { places: Waiting { width }, is_by_place, node_mark }
+}
+
+/// How many ways lead to a place in a list of them, or 0 when it isn't there.
+priv fn ways_to_place(q: Waiting, node: NodeRef, marks: [Mark], link: Option<Mark>) -> u64 {
+    if q.len == 0 { return 0 }
+    if q.slots.is_empty() {
+        for at in 0..q.nodes.len() { if is_place(q, at, node, marks, link) { return q.ways[at] } }
+        return 0
+    }
+    let mixed = mix_marks(0, marks)
+    if link is .Some(l) { mixed = mix_marks(mixed, [l]) }
+    let hash = place_hash(if q.width == 0 { 0 } else { mixed }, node)
+    let i = (hash >> q.shift).to_u64()
+    while q.slots[i] != 0 {
+        let at = (q.slots[i] & 0xffff_ffff) - 1
+        if q.slots[i] >> 32 == hash.to_u64() && is_place(q, at, node, marks, link) { return q.ways[at] }
+        i = (i + 1) & (q.slots.len() - 1)
+    }
+    0
+}
+
+priv fn is_place(q: Waiting, at: u64, node: NodeRef, marks: [Mark], link: Option<Mark>) -> bool {
+    let own = marks_of(q, at)
+    q.nodes[at] == node && own[..marks.len] == marks && (if link is .Some(l) { own[marks.len] == l } else { true })
+}
+
+/// Cuts a part of a block into runs, so that each has as many ways as are left for its links. A link that every way took already is in none of
+/// them. `marks` are those that the place came with.
+priv fn runs_of(mut runs: Vec<WaysRun>, w: Walk, i: u64, hop: Hop, block: Block, part: BlockPart, nodes: [NodeRef], back: bool, marks: [Mark], ways: u64) {
+    runs.clear()
+    let node = nodes[part.at]
+    let others = block.others.view_of()
+    let (from, to) = if hop.apart.less is .Nothing { (part.to, part.to) } else { links_to_node(others, part.from, part.to, node) }
+    match hop.apart.less {
+        .One | .Ways => {
+            let is_kind = hop.apart.before is .Some(before) && (before.kinds.contains(.None) || before.kinds.contains(.Some(part.kind)))
+            let is_way = hop.apart.before is .Some(before) && before.way != (if back { Way.Out } else { Way.Back })
+            let (low, high) = if !is_kind { (part.to, part.to) } else if is_way { (part.from, part.to) } else { (from, to) }
+            let is_one = hop.apart.less is .One || w.came[i - 1].is_even
+            // The marks can already say from which node they came.
+            if hop.apart.less is .Ways && w.came[i - 1].node_mark is .Some(at) && marks[at] is .Node(from_node) {
+                let (first, end) = links_to_node(others, low, high, from_node)
+                low = first
+                high = end
+            }
+            add_ways_run(mut runs, part.from, low, ways)
+            // The hop before may have left out some of those itself, because of a link that is among the marks. Then it's cut below.
+            if is_one { add_ways_run(mut runs, low, high, ways - 1) } else { for k in low..high { add_ways_run(mut runs, k, k + 1, ways.saturating_sub(ways_from(w.came[i - 1], others[k], marks))) } }
+            add_ways_run(mut runs, high, part.to, ways)
+        }
+        .Loops => {
+            add_ways_run(mut runs, part.from, from, ways)
+            for k in from..to { add_ways_run(mut runs, k, k + 1, ways - ways_to_place(w.came[i - 1].places, node, marks, .Some(.Link(block_link(block, part, nodes, back, k))))) }
+            add_ways_run(mut runs, to, part.to, ways)
+        }
+        _ => add_ways_run(mut runs, part.from, part.to, ways)
+    }
+    for at in hop.apart.marks {
+        let .Link(l) = marks[at] else { continue }
+        if l.kind != part.kind || (if back { l.to } else { l.from }) != node { continue }
+        let (low, high) = links_to_node(others, part.from, part.to, if back { l.from } else { l.to })
+        for k in low..high { if block.numbers[k] == l.number { cut_run(mut runs, k) } }
+    }
+}
+
+@inline
+priv fn add_ways_run(mut runs: Vec<WaysRun>, from: u64, to: u64, ways: u64) {
+    if from >= to || ways == 0 { return }
+    if runs.len() > 0 {
+        let last = runs[runs.len() - 1]
+        if last.to == from && last.ways == ways {
+            runs.items.set(runs.len() - 1, WaysRun { to, ..last })
+            return
+        }
+    }
+    runs.push(WaysRun { from, to, ways })
+}
+
+/// Leaves out one link.
+priv fn cut_run(mut runs: Vec<WaysRun>, k: u64) {
+    let at = runs.find_index({ run => run.from <= k && k < run.to }) ?? return
+    let run = runs[at]
+    runs.items.set(at, WaysRun { to: k, ..run })
+    if k + 1 < run.to { runs.insert(at + 1, WaysRun { from: k + 1, ..run }) ?? {} }
+}
+
+/// Notes the ways along links from a node to itself, when the next hop needs to know.
+priv fn note_loops(mut w: Walk, i: u64, hop: Hop, block: Block, part: BlockPart, nodes: [NodeRef], back: bool, marks: [Mark], runs: [WaysRun]) needs { Patience } fails { Error } {
+    if !(hop.apart.notes is .Loops | .LoopsByPlace) || hop.apart.notes is .LoopsByPlace && !hop.apart.noted.contains(.None) && !hop.apart.noted.contains(.Some(part.kind)) { return }
+    let node = nodes[part.at]
+    let (from, to) = links_to_node(block.others, part.from, part.to, node)
+    for k in from..to {
+        let at_run = runs.find_index({ run => run.from <= k && k < run.to }) ?? continue
+        let run = runs[at_run]
+        let all = marks.to_vec()
+        if hop.named { all.push(.Link(block_link(block, part, nodes, back, k))) }
+        let before = w.came[i].places.held
+        let _ = await_marked(mut w.came[i].places, mut w.work, all, if hop.apart.notes is .Loops { .Some(.Link(block_link(block, part, nodes, back, k))) } else { .None }, node, run.ways, false)?
+        w.came[i].held += w.came[i].places.held - before
+    }
+}
+
+/// Whether a link is one of those that the way took before.
+priv fn is_taken(h: Hop, marks: [Mark], l: LinkRef) -> bool { h.apart.marks.any({ at => marks[at] == Mark.Link(l) }) }
+
+/// How many rows the links after a walk stand for that are only counted, for each of these places of its last stage.
+priv fn rows_after(mut g: Graph, plan: Plan, mut w: Walk, hop: Hop, batch: Batch, places: [u64], mut links: Vec<u64>) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let nodes: Vec<NodeRef> = [batch.nodes[j] for j in places]
+    links = weigh(mut g, mut w.work, hop, nodes, batch.is_sweep)?
+    let last = plan.stages.len() - 1
+    if hop.apart.less is .Each { for n in mut links { n -= std.num.min(n, 1) } }
+    let rows: Vec<u64> = [times_ways(batch.ways[places[p]], links[p]) for p in 0..places.len]
+    match hop.apart.less {
+        .Loops => {
+            let came: view Came = w.came[last - 1]
+            if came.places.len > 0 { for p in 0..places.len { rows[p] = rows[p].saturating_sub(ways_to_place(came.places, nodes[p], batch.marks.view_of()[places[p] * batch.width..(places[p] + 1) * batch.width], .None)) } }
+        }
+        .Shared => if plan.shared is .Some(shared) {
+            let twice: Vec<u64> = if shared.apart.only_loops { count_loops(mut g, mut w.work, shared.kinds, nodes, batch.is_sweep)? } else if shared.way == hop.way && shared.kinds == hop.kinds { links.clone() } else { weigh(mut g, mut w.work, shared, nodes, batch.is_sweep)? }
+            for p in 0..places.len { rows[p] = rows[p].saturating_sub(twice[p]) }
+        }
+        _ => {}
+    }
+    rows
+}

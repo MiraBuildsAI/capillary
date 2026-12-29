@@ -243,7 +243,6 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 ## What it doesn't do yet
 
 - Understand all of Cypher. [docs/text-queries.md](docs/text-queries.md) lists what is missing.
-- Leave out ways that use the same link twice. Neo4j does, LadybugDB doesn't, and neither do we.
 - Questions with more than 100 steps, or more than 1,000 conditions and columns.
 - Compare two things with each other in a `Query`, like "friends who are older than Sara". A text can.
 - Go on from a thing that an earlier step named, so a question is always one line of steps.

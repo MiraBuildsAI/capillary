@@ -5,6 +5,7 @@ namespace capillary
 priv fn leave_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, passed: [u64]) needs { std.sys.Fs, Patience } fails { Error } {
     if i + 2 == plan.stages.len() && plan.shortcut is .Some(s) && s.at_links { return bundle_links(mut g, plan, s, mut w, i, hop, batch, passed)? }
     if w.waiting[i + 1].sums > 0 { return carry_along(mut g, plan, mut w, i, hop, batch, passed)? }
+    if hop.apart.notes is .Ways | .WaysByPlace { note_ways(g, mut w, i, batch, passed)? }
     let near = near_places(plan, batch, passed)
     let block = Block {}
     for back in [false, true] {
@@ -21,7 +22,9 @@ priv fn leave_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
 /// Lets the ends of all links in a block wait for the next stage, once for each place that they were followed from.
 priv fn await_block(g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, near: Near, block: Block, back: bool) needs { Patience } fails { Error } {
     let is_new = leads_to_new(plan, i, hop)
+    let is_apart = hop.apart.less != .Nothing || !hop.apart.marks.is_empty() || hop.apart.notes is .Loops | .LoopsByPlace
     let marks: Vec<Mark> = []
+    let runs: Vec<WaysRun> = []
     let again: u64 = 0
     for part in block.parts {
         if part.from == part.to { continue }
@@ -29,9 +32,19 @@ priv fn await_block(g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: 
         for p in near.first[part.at]..near.first[part.at + 1] {
             let ways = near.ways[p]
             marks_after(plan, i, batch, near.places[p], mut marks)
-            if hop.named {
-                for k in part.from..part.to { let _ = await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(.Link(block_link(block, part, near.nodes, back, k))), block.others[k], ways, is_new)? }
-            } else { await_all(mut w.waiting[i + 1], mut w.work, marks, others, ways, is_new, g.next_node)? }
+            if is_apart {
+                runs_of(mut runs, w, i, hop, block, part, near.nodes, back, marks[..batch.width], ways)
+                note_loops(mut w, i, hop, block, part, near.nodes, back, marks, runs)?
+            }
+            if !is_apart && !hop.named { await_all(mut w.waiting[i + 1], mut w.work, marks, others, ways, is_new, g.next_node)? } else if !hop.named {
+                for run in runs { await_all(mut w.waiting[i + 1], mut w.work, marks, block.others.view_of()[run.from..run.to], run.ways, is_new, g.next_node)? }
+            } else {
+                if !is_apart {
+                    runs.clear()
+                    runs.push(WaysRun { from: part.from, to: part.to, ways })
+                }
+                for run in runs { for k in run.from..run.to { let _ = await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(if hop.apart.only_loops && block.others[k] != near.nodes[part.at] { NO_LINK_HERE } else { .Link(block_link(block, part, near.nodes, back, k)) }), block.others[k], run.ways, is_new)? } }
+            }
         }
         again += others.len * (near.first[part.at + 1] - near.first[part.at] - 1)
     }
@@ -39,8 +52,10 @@ priv fn await_block(g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: 
     if again > 0 { spend(mut w.work, again)? }
 }
 
-/// Every place comes once, so what a name or one single list leads to is different for each of them.
+/// Every place comes once, so what a name or one single list leads to is different for each of them. Only two links to the same node lead to
+/// the same place, and that's one too many when the ways along such links are noted.
 priv fn leads_to_new(plan: Plan, i: u64, hop: Hop) -> bool {
+    if hop.apart.notes != .Nothing || hop.apart.only_loops { return false }
     hop.named || plan.stages[i].names > 0 && !(hop.way is .Both) && hop.kinds.len() == 1 && hop.kinds[0] is .Some(_)
 }
 
@@ -80,8 +95,12 @@ priv fn leave(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Ba
         let fan = fan_at(hop.kinds, hop.way, at)
         while next_fan(mut g, mut w.work, hop, mut fan, if plan.early { w.room[i + 1] } else { std.u64.MAX }, mut links)? is .Some(_) {
             hold_most(mut w.work, mut held, props_read(links))?
-            if hop.named {
-                for k in 0..links.others.len() { let _ = await_marked(mut w.waiting[i + 1], mut w.work, marks, .Some(.Link(link_ref(fan.ranges[fan.was], links, k))), links.others[k], ways, is_new)? }
+            if needs_numbers(hop) {
+                for k in 0..links.others.len() {
+                    let l = link_ref(fan.ranges[fan.was], links, k)
+                    if is_taken(hop, marks, l) { continue }
+                    let _ = await_marked(mut w.waiting[i + 1], mut w.work, marks, if !hop.named { .None } else if hop.apart.only_loops && l.from != l.to { .Some(NO_LINK_HERE) } else { .Some(.Link(l)) }, links.others[k], ways, is_new)?
+                }
             } else { await_all(mut w.waiting[i + 1], mut w.work, marks, links.others, ways, is_new, g.next_node)? }
             if w.waiting[i + 1].len >= w.room[i + 1] && !drain(mut g, plan, mut w, i + 1)? { return false }
         }
@@ -194,7 +213,7 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
     if fan.at == fan.ranges.len() { return .None }
     fan.was = fan.at
     let filtered = hop.keep is .Some(_)
-    let n = next_links(mut g, mut fan.ranges[fan.at], allowed(work, std.num.min(want, work.sizes.links)), hop.named, filtered, mut links)?
+    let n = next_links(mut g, mut fan.ranges[fan.at], allowed(work, std.num.min(want, work.sizes.links)), needs_numbers(hop), filtered, mut links)?
     spend(mut work, n)?
     // Both ways, a link from a node to itself was already there going forwards.
     let skip_self = hop.way is .Both && is_back(fan.ranges[fan.at])
@@ -209,7 +228,7 @@ priv fn next_fan(mut g: Graph, mut work: Work, hop: Hop, mut fan: Fan, want: u64
             if look(g, mut work, t, links.others[k], s)? != .Some(true) { continue }
         }
         links.others.items.swap(kept, k)
-        if hop.named {
+        if needs_numbers(hop) {
             links.kinds.items.swap(kept, k)
             links.numbers.items.swap(kept, k)
         }
