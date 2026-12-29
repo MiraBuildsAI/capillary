@@ -1,0 +1,572 @@
+/// Random texts that change small random graphs, with circles, links from a node to itself and links side by side. The graph and the answer have to
+/// be the same as in the simple version, however large the batches are, whoever makes the changes, and also inside a transaction of the caller.
+namespace capillary
+
+/// Of which sort each name is, and which of them can be used now.
+///
+/// `gone` is a node that the text deletes at the start, so that its id may well come again. A `simple` text mostly has nothing that a list of
+/// changes can't say.
+priv struct PlainPen { priv sorts: Vec<PlainSort> = [], priv seen: Vec<u64> = [], priv gone: Option<u64> = .None, priv simple: bool = false }
+
+@derive(Copy, Eq)
+priv enum PlainSort { Node, Link, Number }
+
+priv fn fresh_name(mut pen: PlainPen, sort: PlainSort) -> u64 {
+    pen.sorts.push(sort)
+    pen.seen.push(pen.sorts.len() - 1)
+    pen.sorts.len() - 1
+}
+
+priv fn name_of(mut t: std.Tape, pen: PlainPen, sorts: [PlainSort]) -> Option<u64> {
+    let some: Vec<u64> = [x for x in pen.seen if sorts.any({ sort => sort == pen.sorts[x] })]
+    if some.is_empty() { .None } else { .Some(some[t.pick(some.len())]) }
+}
+
+priv fn draw_plain_graph(mut t: std.Tape) -> PlainGraph {
+    let g = PlainGraph {}
+    let n = 1 + t.pick(5)
+    for i in 0..n { g.nodes.push(PlainNode { id: "v$i", labels: [label.clone() for label in ["A", "B"] if t.bool()], props: draw_plain_props(mut t) }) }
+    for _ in 0..2 + t.pick(7) { g.links.push(PlainLink { from: t.pick(n), kind: choose(mut t, ["k", "k", "m"]), to: t.pick(n), props: draw_plain_props(mut t) }) }
+    g
+}
+
+priv fn draw_plain_props(mut t: std.Tape) -> PlainProps { PlainProps { n: draw_small(mut t), m: if t.pick(3) == 0 { .Some(t.pick(3).to_i64()) } else { .None } } }
+
+priv fn draw_small(mut t: std.Tape) -> Option<i64> { if t.pick(4) == 0 { .None } else { .Some(t.pick(3).to_i64()) } }
+
+priv fn draw_sum(mut t: std.Tape, pen: PlainPen, asks: bool) -> PlainSum {
+    let what = if pen.simple { 7 } else { t.pick(8) }
+    if what < 3 && name_of(mut t, pen, [.Number]) is .Some(x) { return PlainSum { of: .Name(x), plus: t.pick(2).to_i64() } }
+    if what < 6 && name_of(mut t, pen, [.Node, .Link]) is .Some(x) { return PlainSum { of: .Prop(x, t.pick(4) == 0), plus: t.pick(2).to_i64() } }
+    if what == 6 && asks && name_of(mut t, pen, [.Node]) is .Some(x) { return PlainSum { of: .Degree(x), plus: t.pick(2).to_i64() } }
+    PlainSum { of: .Known(if t.pick(12) == 0 { .None } else { .Some(t.pick(4).to_i64()) }) }
+}
+
+/// Draws a pattern. The names that it makes can be used after the clause, so they go to `new`. `makes` says that everything in it has to be there
+/// in the end, and `merges` that there's only one try.
+priv fn draw_plain_path(mut t: std.Tape, mut pen: PlainPen, before: PlainPen, mut new: Vec<u64>, makes: bool, merges: bool) -> PlainPath {
+    let out = PlainPath { stops: [], steps: [] }
+    let steps = choose(mut t, if makes { [0u64, 0, 1, 1, 1, 2] } else { [0u64, 1, 1, 1, 1, 2] })
+    for i in 0..=steps {
+        if i > 0 {
+            let step = PlainStep { way: choose(mut t, [Way.Out, .Out, .Back, if makes && !merges { .Back } else { .Both }]) }
+            if makes || t.bool() { step.kind = .Some(choose(mut t, ["k", "k", "k", "m", "m", "z"])) }
+            step.is_walk = !makes && !before.simple && t.pick(6) == 0
+            if !step.is_walk {
+                if !makes && t.pick(8) == 0 && name_of(mut t, before, [.Link]) is .Some(x) && !out.steps.any({ other => other.name == .Some(x) }) {
+                    step.name = .Some(x)
+                    step.is_new = false
+                } else if t.bool() {
+                    let x = fresh_name(mut pen, .Link)
+                    new.push(x)
+                    step.name = .Some(x)
+                }
+                if t.pick(if makes { 2 } else { 12 }) == 0 { step.n = .Some(draw_sum(mut t, before, makes && !merges)) }
+            }
+            out.steps.push(step)
+        }
+        // A single node that is there already is nothing to make.
+        if (steps > 0 || !makes) && t.pick(3) > 0 && name_of(mut t, before, [.Node]) is .Some(x) {
+            out.stops.push(PlainStop { name: .Some(x), is_new: false })
+            continue
+        }
+        let stop = PlainStop {}
+        if makes || t.pick(4) > 0 {
+            let x = fresh_name(mut pen, .Node)
+            new.push(x)
+            stop.name = .Some(x)
+        }
+        if t.pick(if makes { 3 } else { 9 }) == 0 || makes && before.gone is .Some(_) && t.bool() || merges && before.simple { stop.id = .Some(draw_plain_id(mut t, before, makes)) }
+        if t.pick(if makes { 3 } else { 6 }) == 0 { stop.label = .Some(choose(mut t, ["A", "B", "C"])) }
+        if t.pick(if makes { 2 } else { 12 }) == 0 { stop.n = .Some(draw_sum(mut t, before, makes && !merges)) }
+        out.stops.push(stop)
+    }
+    out
+}
+
+priv fn draw_plain_id(mut t: std.Tape, before: PlainPen, makes: bool) -> PlainId {
+    if t.bool() && name_of(mut t, before, [.Number]) is .Some(x) { return .From(PlainSum { of: .Name(x), plus: t.pick(2).to_i64() }) }
+    if makes && before.gone is .Some(i) && t.pick(3) > 0 { return .Fixed("v$i") }
+    .Fixed(if makes && t.pick(3) > 0 { "u${t.pick(4)}" } else { "v${t.pick(5)}" })
+}
+
+priv fn draw_items(mut t: std.Tape, pen: PlainPen, asks: bool) -> Vec<PlainItem> {
+    let out: Vec<PlainItem> = []
+    for _ in 0..1 + t.pick(3) {
+        let Option.Some(of) = name_of(mut t, pen, [.Node, .Node, .Link]) else { break }
+        let is_node = pen.sorts[of] == .Node
+        out.push(match t.pick(8) {
+            0 | 1 if is_node => .Label { of, label: choose(mut t, ["A", "B", "C"]), is_on: true }
+            2 => .Remove { of, is_m: t.bool() }
+            3 => .Props { of, n: draw_sum(mut t, pen, asks), keeps: t.bool() }
+            4 => .Copy { of, from: name_of(mut t, pen, [.Node, .Link]) ?? of, keeps: t.bool() }
+            _ => .Prop { of, is_m: t.pick(3) == 0, to: draw_sum(mut t, pen, asks) }
+        })
+    }
+    out
+}
+
+/// For `REMOVE`.
+priv fn draw_removes(mut t: std.Tape, pen: PlainPen) -> Vec<PlainItem> {
+    let out: Vec<PlainItem> = []
+    for _ in 0..1 + t.pick(2) {
+        if t.bool() && name_of(mut t, pen, [.Node]) is .Some(of) { out.push(.Label { of, label: choose(mut t, ["A", "B"]), is_on: false }) } else if name_of(mut t, pen, [.Node, .Link]) is .Some(of) { out.push(.Remove { of, is_m: t.bool() }) }
+    }
+    out
+}
+
+priv fn draw_plain_tests(mut t: std.Tape, pen: PlainPen) -> Vec<PlainTest> {
+    let out: Vec<PlainTest> = []
+    for _ in 0..choose(mut t, [0u64, 0, 0, 1, 2]) {
+        let Option.Some(x) = name_of(mut t, pen, [.Node]) else { break }
+        out.push(match t.pick(7) {
+            6 => .Equal(x, name_of(mut t, pen, [.Node]) ?? x)
+            0 | 1 => .Less(x, draw_sum(mut t, pen, false))
+            2 | 3 => .Same(x, draw_sum(mut t, pen, false))
+            4 => .Labelled { of: x, label: choose(mut t, ["A", "B"]), is_not: t.bool() }
+            _ => .Linked { of: x, is_not: t.bool() }
+        })
+    }
+    out
+}
+
+priv fn draw_clauses(mut t: std.Tape, mut pen: PlainPen) -> Vec<PlainClause> {
+    let out: Vec<PlainClause> = []
+    let changes: u64 = 0
+    let n = 2 + t.pick(5)
+    if t.pick(5) == 0 {
+        let i = t.pick(5)
+        let name = fresh_name(mut pen, .Node)
+        out.push(.Find { paths: [PlainPath { stops: [PlainStop { name: .Some(name), id: .Some(.Fixed("v$i")) }], steps: [] }], tests: [], optional: false })
+        out.push(.Delete { names: [name], detach: true })
+        pen.gone = .Some(i)
+        // Whoever uses a deleted node is mostly refused.
+        if t.pick(4) > 0 { pen.seen.clear() }
+        changes = 1
+    }
+    for _ in 0..12 {
+        if out.len() >= n && changes > 0 || pen.sorts.len() + 8 > PLAIN_NAMES { break }
+        let before = PlainPen { sorts: pen.sorts.clone(), seen: pen.seen.clone(), gone: pen.gone, simple: pen.simple }
+        let new: Vec<u64> = []
+        let what = t.pick(12)
+        // Most texts begin with something to change.
+        if out.is_empty() && what > 5 && what != 9 { what = 0 }
+        if pen.simple && !out.is_empty() && (what < 4 || what == 11) { what = 6 + t.pick(5) }
+        match what {
+            0 | 1 | 2 => {
+                let paths = [draw_plain_path(mut t, mut pen, before, mut new, false, false) for _ in 0..1 + t.pick(4) / 3]
+                out.push(.Find { paths, tests: draw_plain_tests(mut t, pen), optional: !pen.simple && t.pick(3) == 0 })
+            }
+            3 => out.push(.Unwind { n: t.pick(3).to_i64(), name: fresh_name(mut pen, .Number) })
+            4 | 5 => {
+                changes += 1
+                out.push(.Create([draw_plain_path(mut t, mut pen, before, mut new, true, false) for _ in 0..1 + t.pick(4) / 3]))
+            }
+            6 | 7 => {
+                changes += 1
+                let path = draw_plain_path(mut t, mut pen, before, mut new, true, true)
+                out.push(.Merge { path, made: if t.bool() { draw_items(mut t, pen, false) } else { [] }, found: if t.bool() { draw_items(mut t, pen, false) } else { [] } })
+            }
+            8 | 9 => {
+                let removes = t.pick(5) == 0
+                let items = if removes { draw_removes(mut t, pen) } else { draw_items(mut t, pen, true) }
+                if items.is_empty() { continue }
+                changes += 1
+                out.push(if removes { .Remove(items) } else { .Set(items) })
+            }
+            10 => {
+                let names: Vec<u64> = []
+                for _ in 0..1 + t.pick(2) { if name_of(mut t, pen, [.Node, .Link]) is .Some(x) { names.push(x) } }
+                if names.is_empty() { continue }
+                changes += 1
+                out.push(.Delete { names, detach: t.bool() })
+            }
+            _ => {
+                let names: Vec<u64> = [x for x in pen.seen if t.pick(3) > 0]
+                let adds: Option<(Option<PlainSum>, u64)> = .None
+                if t.bool() {
+                    let sum: Option<PlainSum> = if t.bool() { .Some(draw_sum(mut t, before, false)) } else { .None }
+                    adds = .Some((sum, fresh_name(mut pen, .Number)))
+                }
+                if names.is_empty() && adds is .None { continue }
+                pen.seen = names.clone()
+                if adds is .Some((_, x)) { pen.seen.push(x) }
+                out.push(.Keep { names, once: adds is .None && t.bool(), adds })
+            }
+        }
+    }
+    if changes == 0 { [] } else { out }
+}
+
+// Writing it down.
+
+priv fn sum_said(s: PlainSum) -> str {
+    let of = match s.of {
+        .Known(n) => if n is .Some(some) { "$some" } else { "null" }
+        .Name(x) => "x$x"
+        .Prop(x, is_m) => "x$x.${if is_m { "m" } else { "n" }}"
+        .Degree(x) => "COUNT { (x$x)--() }"
+    }
+    if s.plus == 0 { of } else { "$of + ${s.plus}" }
+}
+
+priv fn stop_said(d: PlainStop) -> str {
+    let props: Vec<str> = []
+    if d.id is .Some(id) { props.push(match id { .Fixed(text) => "id: '$text'", .From(sum) => "id: 'u' + toString(${sum_said(sum)})" }) }
+    if d.n is .Some(n) { props.push("n: ${sum_said(n)}") }
+    "(${if d.name is .Some(x) { "x$x" } else { "" }}${if d.label is .Some(label) { ":$label" } else { "" }}${if props.is_empty() { "" } else { " {${std.text.join(props, ", ")}}" }})"
+}
+
+priv fn drawn_path_said(p: PlainPath) -> str {
+    let out = stop_said(p.stops[0])
+    for i in 0..p.steps.len() {
+        let d: view PlainStep = p.steps[i]
+        let inside = "${if d.name is .Some(x) { "x$x" } else { "" }}${if d.kind is .Some(kind) { ":$kind" } else { "" }}${if d.is_walk { "*1..2" } else { "" }}${if d.n is .Some(n) { " {n: ${sum_said(n)}}" } else { "" }}"
+        out.push("${if d.way is .Back { "<" } else { "" }}-[$inside]-${if d.way is .Out { ">" } else { "" }}${stop_said(p.stops[i + 1])}")
+    }
+    out
+}
+
+priv fn items_said(items: Vec<PlainItem>) -> str {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(match item {
+            .Prop { of, is_m, to } => "x$of.${if is_m { "m" } else { "n" }} = ${sum_said(to)}"
+            .Props { of, n, keeps } => "x$of ${if keeps { "+=" } else { "=" }} {n: ${sum_said(n)}}"
+            .Copy { of, from, keeps } => "x$of ${if keeps { "+=" } else { "=" }} x$from"
+            .Label { of, label, .. } => "x$of:$label"
+            // `SET` can take a property away too.
+            .Remove { of, is_m } => "x$of.${if is_m { "m" } else { "n" }} = null"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn plain_test_said(one: PlainTest) -> str {
+    match one {
+        .Less(x, sum) => "x$x.n < ${sum_said(sum)}"
+        .Same(x, sum) => "x$x.n = ${sum_said(sum)}"
+        .Equal(x, y) => "x$x = x$y"
+        .Labelled { of, label, is_not } => "${if is_not { "NOT " } else { "" }}x$of:$label"
+        .Linked { of, is_not } => "${if is_not { "NOT " } else { "" }}EXISTS { (x$of)--() }"
+    }
+}
+
+priv fn clause_said(clause: PlainClause) -> str {
+    match clause {
+        .Find { paths, tests, optional } => "${if optional { "OPTIONAL " } else { "" }}MATCH ${std.text.join([drawn_path_said(p) for p in paths], ", ")}${if tests.is_empty() { "" } else { " WHERE ${std.text.join([plain_test_said(one) for one in tests], " AND ")}" }}"
+        .Unwind { n, name } => "UNWIND range(0, $n) AS x$name"
+        .Keep { names, once, adds } => {
+            let columns: Vec<str> = ["x$x" for x in names]
+            if adds is .Some((sum, x)) { columns.push(if sum is .Some(sum) { "sum(${sum_said(sum)}) AS x$x" } else { "count(*) AS x$x" }) }
+            "WITH ${if once { "DISTINCT " } else { "" }}${std.text.join(columns, ", ")}"
+        }
+        .Create(paths) => "CREATE ${std.text.join([drawn_path_said(p) for p in paths], ", ")}"
+        .Merge { path, made, found } => "MERGE ${drawn_path_said(path)}${on_said("CREATE", made)}${on_said("MATCH", found)}"
+        .Set(items) => "SET ${items_said(items)}"
+        .Remove(items) => "REMOVE ${items_said(items).replace(" = null", "")}"
+        .Delete { names, detach } => "${if detach { "DETACH " } else { "" }}DELETE ${std.text.join(["x$x" for x in names], ", ")}"
+    }
+}
+
+priv fn on_said(when: str, items: Vec<PlainItem>) -> str { if items.is_empty() { "" } else { " ON $when SET ${items_said(items)}" } }
+
+// Comparing.
+
+/// Everything in a graph as text, whatever order it was made in. A node whose id nobody chose is called by what is around it.
+priv fn plain_said(g: PlainGraph) -> str {
+    let names: Vec<str> = []
+    for node in g.nodes { names.push("${id_said(node.id)}:${std.text.join(sorted(node.labels), ":")} ${std.text.show(node.props.n)} ${std.text.show(node.props.m)}") }
+    let marks: Vec<u64> = [hash_said(name) for name in names]
+    for _ in 0..3 {
+        let next: Vec<u64> = []
+        for i in 0..g.nodes.len() {
+            let around: Vec<str> = []
+            for l in g.links {
+                if l.is_gone { continue }
+                if l.from == i { around.push("> ${l.kind} ${marks[l.to]} ${std.text.show(l.props.n)} ${std.text.show(l.props.m)}") }
+                if l.to == i { around.push("< ${l.kind} ${marks[l.from]} ${std.text.show(l.props.n)} ${std.text.show(l.props.m)}") }
+            }
+            next.push(hash_said("${marks[i]} ${std.text.join(sorted(around), ",")}"))
+        }
+        marks = move next
+    }
+    let lines: Vec<str> = []
+    for i in 0..g.nodes.len() { if !g.nodes[i].is_gone { lines.push("${names[i]} #${marks[i] % 1000}") } }
+    for l in g.links { if !l.is_gone { lines.push("${id_said(g.nodes[l.from].id)}#${marks[l.from] % 1000} ${l.kind} ${id_said(g.nodes[l.to].id)}#${marks[l.to] % 1000} ${std.text.show(l.props.n)} ${std.text.show(l.props.m)}") } }
+    std.text.join(sorted(lines), "\n")
+}
+
+priv fn id_said(id: str) -> str { if id.starts_with("v") || id.starts_with("u") { id.clone() } else { "new" } }
+
+priv fn sorted(all: Vec<str>) -> Vec<str> {
+    let out = all.clone()
+    out.sort()
+    out
+}
+
+priv fn hash_said(s: str) -> u64 {
+    let out: u64 = 14_695_981_039_346_656_037
+    for i in 0..s.len() { out = (out ^ s.byte(i).to_u64()).wrapping_mul(1_099_511_628_211) }
+    out ^ out >> 29
+}
+
+/// Everything that is in a graph now.
+priv fn model_of(mut g: Graph) -> Model needs { std.sys.Fs } fails { Error } {
+    let m = Model { nodes: Map.new(), links: [], rules: [] }
+    each_node(mut g) { n => m.nodes.insert(n.id.clone(), n.clone()); .Ok(()) }?
+    each_link(mut g) { l => m.links.push(l.clone()); .Ok(()) }?
+    m
+}
+
+priv fn plain_of(m: Model) -> PlainGraph {
+    let out = PlainGraph {}
+    for node in m.nodes.values_view() { out.nodes.push(PlainNode { id: node.id.clone(), labels: node.labels.clone(), props: plain_props_of(node.props) }) }
+    for l in m.links { out.links.push(PlainLink { from: out.nodes.find_index({ node => node.id == l.from }) ?? 0, kind: l.kind.clone(), to: out.nodes.find_index({ node => node.id == l.to }) ?? 0, props: plain_props_of(l.props) }) }
+    out
+}
+
+priv fn plain_props_of(props: Vec<Prop>) -> PlainProps {
+    let out = PlainProps {}
+    for prop in props { if prop.value is .Int(n) { if prop.name == "n" { out.n = .Some(n) } else { out.m = .Some(n) } } }
+    out
+}
+
+/// The changes that lead from one graph to the other, each as text.
+priv fn changes_between(a: Model, b: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in a.nodes.values_view() { if !b.nodes.contains(node.id) { out.push(std.text.show(Change.Remove { id: node.id.clone() })) } }
+    for node in b.nodes.values_view() { if a.nodes.lookup(node.id) != Option.Some(node.clone()) { out.push(std.text.show(Change.Put(node.clone()))) } }
+    for l in a.links { if !b.links.any({ other => is_same_link(l, other) }) && b.nodes.contains(l.from) && b.nodes.contains(l.to) { out.push(std.text.show(Change.Disconnect { from: l.from.clone(), kind: l.kind.clone(), to: l.to.clone(), number: l.number })) } }
+    for l in b.links { if !a.links.contains(l) { out.push(std.text.show(Change.Connect(l.clone()))) } }
+    out.sort()
+    out
+}
+
+/// What `RETURN` asks about a name.
+priv fn asked_said(pen: PlainPen, x: u64, only_id: bool) -> str {
+    match pen.sorts[x] {
+        .Number => "x$x"
+        .Node => if only_id { "id(x$x)" } else { "id(x$x), x$x.n, x$x:A" }
+        .Link => if only_id { "type(x$x)" } else { "type(x$x), x$x.m" }
+    }
+}
+
+priv fn told_plain(r: PlainRun, row: Vec<PlainValue>, pen: PlainPen, x: u64, only_id: bool) -> str fails { Refused } {
+    let shown: Option<i64> = .None
+    match row[x] {
+        .Number(n) => return "$n"
+        .Nothing => return match pen.sorts[x] { .Number => "null", .Node => if only_id { "null" } else { "null null null" }, .Link => if only_id { "null" } else { "null null" } }
+        .Node(i) => {
+            if only_id { return id_said(r.g.nodes[i].id) }
+            shown = (plain_props(r.g, row[x])? ?? PlainProps {}).n
+            "${id_said(r.g.nodes[i].id)} ${told_number(shown)} ${r.g.nodes[i].labels.contains("A")}"
+        }
+        .Link(i) => {
+            if only_id { return r.g.links[i].kind.clone() }
+            shown = (plain_props(r.g, row[x])? ?? PlainProps {}).m
+            "${r.g.links[i].kind} ${told_number(shown)}"
+        }
+    }
+}
+
+priv fn told_number(n: Option<i64>) -> str { if n is .Some(some) { "$some" } else { "null" } }
+
+priv fn told_cell(cell: Cell) -> str { match cell { .Text(s) => if s.len() == 20 { "new" } else { s.clone() }, .Null => "null", .Int(n) => "$n", .Bool(yes) => "$yes", other => std.text.show(other) } }
+
+/// How a text ended: the graph and the rows, or that it was refused.
+priv fn plain_end(g: PlainGraph, clauses: Vec<PlainClause>, pen: PlainPen, asked: Option<bool>, seed: u64) -> str {
+    try {
+        let r = all_plain(g, clauses, seed)?
+        let rows: Vec<str> = []
+        if asked is .Some(only_id) { for row in r.rows {
+            let cells: Vec<str> = []
+            for x in pen.seen { cells.push(told_plain(r, row, pen, x, only_id)?) }
+            rows.push(std.text.join(cells, " "))
+        } }
+        "${plain_said(r.g)}\nrows ${std.text.join(sorted(rows), " | ")}"
+    } catch { Refused {} => "refused", Unsure { is_much } => if is_much { "too much" } else { "unsure" } }
+}
+
+/// Whether a text can end like this when its rows come in another order.
+priv fn is_other_order(g: PlainGraph, clauses: Vec<PlainClause>, pen: PlainPen, asked: Option<bool>, end: str) -> bool {
+    for seed in 1000u64..1200 { if plain_end(g, clauses, pen, asked, seed) == end { return true } }
+    false
+}
+
+/// The same for a real graph. Without `keeps`, nothing changes.
+priv fn real_end(mut g: Graph, w: WriteText, options: Options, keeps: bool) -> (str, Vec<Change>) needs { std.sys.Fs, std.sys.Clock } {
+    let done = try { write_patiently(w, mut g, [], options, keeps)? } catch {
+        // An id that nobody chose is another one in each graph.
+        TextError { why, line, column, .. } => return ("refused $line:$column ${std.text.join([if part.len() == 20 { "new" } else { part.clone() } for part in why.split("\"")], "\"")}", [])
+        e => return ("refused ${std.text.show(e)}", [])
+    }
+    (std.text.join(sorted([std.text.join([told_cell(cell) for cell in row], " ") for row in done.answer.rows]), " | "), move done.changes)
+}
+
+@derive(Copy)
+priv struct PlainCount { priv texts: u64 = 0, priv changed: u64 = 0, priv refused: u64 = 0, priv unsure: u64 = 0, priv changes: u64 = 0, priv rows: u64 = 0, priv stopped: u64 = 0, priv listed: u64 = 0 }
+
+priv fn random_change_texts(mut t: std.Tape, mut count: PlainCount) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let plain = draw_plain_graph(mut t)
+    let sizes = if t.pick(3) == 0 { tiny_sizes(mut t) } else { Sizes { batch: 1 + t.pick(5), first_batch: 1 + t.pick(3), entries: 1 + t.pick(4), few_links: choose(mut t, [0u64, 1, 16]) } }
+    let (tiny, large) = (sizes.clone(), sizes.clone())
+    tiny.batch = 1
+    large.batch = 1024
+    large.bytes = 1_000_000
+    let start: Vec<Change> = [.Put(Node { id: node.id.clone(), labels: node.labels.clone(), props: real_props(node.props) }) for node in plain.nodes]
+    let numbers: Map<str, u64> = Map.new()
+    for l in plain.links {
+        let key = "${l.from} ${l.kind} ${l.to}"
+        let number = numbers.lookup(key) ?? 0
+        numbers.insert(key, number + 1)
+        start.push(.Connect(Link { from: "v${l.from}", kind: l.kind.clone(), to: "v${l.to}", props: real_props(l.props), number }))
+    }
+    let indexes = if t.pick(3) == 0 { IndexOptions { without: ["n"] } } else { IndexOptions {} }
+    let g = graph_with("/a", sizes, start, indexes)?
+    defer g.close_quiet()
+    let h = graph_with("/b", tiny, start, indexes)?
+    defer h.close_quiet()
+    let k = graph_with("/c", large, start, indexes)?
+    defer k.close_quiet()
+    // This one only gets the list of changes.
+    let copy = graph_with("/d", large, start, indexes)?
+    defer copy.close_quiet()
+    let is_apart = false
+    // The list of changes can give a new kind of link another number than the steps do, and that's another order too.
+    let is_other = false
+    for _ in 0..4 {
+        let pen = PlainPen { simple: t.pick(3) == 0 }
+        let clauses = draw_clauses(mut t, mut pen)
+        if clauses.is_empty() { continue }
+        // Only a change or a RETURN can be the end.
+        let needs_rows = clauses[clauses.len() - 1] is .Find { .. } | .Unwind { .. } | .Keep { .. }
+        if needs_rows && pen.seen.is_empty() { continue }
+        let asked: Option<bool> = if needs_rows || !pen.simple && t.bool() && !pen.seen.is_empty() { .Some(t.pick(3) == 0) } else { .None }
+        let text = std.text.join([clause_said(clause) for clause in clauses], " ")
+        // A walk that comes first gives its rows in an order that depends on the batches, and so does its memory. After a row it doesn't.
+        let is_steady = t.pick(3) > 0
+        let bare = text.clone()
+        if is_steady { text = "WITH 0 AS o $text" }
+        if asked is .Some(only_id) { text.push(" RETURN ${std.text.join([asked_said(pen, x, only_id) for x in pen.seen], ", ")}") }
+        let want = plain_end(plain, clauses, pen, asked, 0)
+        for seed in [1u64, 12, 345, 6789] { if plain_end(plain, clauses, pen, asked, seed) != want { want = "unsure" } }
+        // The real one takes long for these too, with a batch of one row.
+        if want == "too much" { continue }
+        count.texts += 1
+        let shown = "$text\n on ${plain_said(plain)}\n"
+        // Ids that nobody chose may be others in each graph.
+        let before = [model_of(mut g)?, model_of(mut h)?, model_of(mut k)?]
+        // With a small limit, all of them do the same, and here nothing stays.
+        let options = draw_find_options(mut t)
+        let some = [without_a_trace(mut g, text, options)?, without_a_trace(mut h, text, options)?, without_a_trace(mut k, text, options)?]
+        if some[0].contains("TooMany") { count.stopped += 1 }
+        if is_steady && (some[0] != some[1] || some[0] != some[2]) || some.any({ one => one.contains("a trace") }) { return .Some("$shown  with ${std.text.show(options)}\n  ends with ${some[0]}\n  or        ${some[1]}\n  or        ${some[2]}\n${std.text.show(sizes.batch)}") }
+        let by_list = read_change(if pen.simple { bare } else { text }, if t.bool() { .Best } else { .AsQuery })?
+        if by_list.how is .List(_) { count.listed += 1 }
+        is_other = is_other || pen.simple || by_list.how is .List(_)
+        let (said, changes) = real_end(mut g, by_list, Options {}, true)
+        let end = whole_end(mut g, before[0], said, changes)?
+        let (said, listed) = real_end(mut h, read_change(text, .Steps)?, Options {}, true)
+        let other = whole_end(mut h, before[1], said, listed)?
+        let is_inside = t.pick(3) == 0
+        is_apart = is_apart || is_inside
+        let (said, listed) = if is_inside { inside_of_more(mut k, text, t.bool())? } else { real_end(mut k, read_change(text, .Steps)?, Options {}, true) }
+        let third = whole_end(mut k, before[2], said, listed)?
+        // Something else that was in the graph can bring the rows into another order.
+        let ends = [end.clone(), other.clone(), third.clone()]
+        let is_open = want == "unsure" || ends.any({ one => one != want }) && ends.all({ one => one == want || is_other_order(plain, clauses, pen, asked, one) })
+        if end != other && (is_steady && !is_other || !is_open) || end != third && (is_steady && !is_other && !is_apart || !is_open) { return .Some("$shown  ends as $end\n  or      $other\n  or      $third\n${std.text.show(sizes.batch)}") }
+        // And rows in another order make nodes in another order.
+        is_other = is_other || !is_steady
+        is_apart = is_apart || !is_steady
+        count.changes += changes.len()
+        if !changes.is_empty() { count.changed += 1 }
+        copy.apply_all(changes)?
+        if picture_of(mut copy)? != picture_of(mut g)? { return .Some("$shown  gave ${std.text.join([std.text.show(change) for change in changes], "\n")}\n  which leads to\n${picture_of(mut copy)?}\n  and not\n${picture_of(mut g)?}") }
+        if is_open {
+            count.unsure += 1
+            return .None
+        }
+        if want == "refused" { count.refused += 1 } else if asked is .Some(_) { count.rows += 1 }
+        if end != want { return .Some("$shown  ends as $end\n  and not $want") }
+        plain = plain_of(model_of(mut g)?)
+    }
+    .None
+}
+
+priv fn graph_with(dir: str, sizes: Sizes, start: Vec<Change>, indexes: IndexOptions) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let g = open_sized(dir, sizes)?
+    errdefer g.close_quiet()
+    g.apply_all(start)?
+    g.set_indexes(indexes)?
+    g
+}
+
+/// What a text would do.
+priv fn without_a_trace(mut g: Graph, text: str, options: Options) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    let before = picture_of(mut g)?
+    let (said, changes) = real_end(mut g, read_change(text, .Steps)?, options, false)
+    if picture_of(mut g)? != before { return "left a trace" }
+    "$said and ${changes.len()} changes"
+}
+
+/// How the graph and the rows are at the end, or what is wrong with that or with the list of changes.
+priv fn whole_end(mut g: Graph, before: Model, said: str, changes: Vec<Change>) -> str needs { std.sys.Fs } fails { Error } {
+    let after = model_of(mut g)?
+    let (listed, wanted) = (sorted([std.text.show(change) for change in changes]), changes_between(before, after))
+    if listed != wanted { return "a list with ${std.text.join(listed, "\n")}\n  and not   ${std.text.join(wanted, "\n")}" }
+    let wrong = faults_in(mut g)?
+    if !wrong.is_empty() { return wrong }
+    if said.starts_with("refused") { "refused" } else { "${plain_said(plain_of(after))}\nrows $said" }
+}
+
+priv fn real_props(p: PlainProps) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    if p.n is .Some(n) { out.push(prop("n", .Int(n))) }
+    if p.m is .Some(m) { out.push(prop("m", .Int(m))) }
+    out
+}
+
+/// Runs a text in a transaction with something else before it. If it `stops`, all of that is taken back, and then the text runs again.
+priv fn inside_of_more(mut g: Graph, text: str, stops: bool) -> (str, Vec<Change>) needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    let w = read_change(text, .Steps)?
+    let before = picture_of(mut g)?
+    let out: (str, Vec<Change>) = ("", [])
+    let is_whole = try {
+        g.transaction() { mut inside =>
+            inside.write("CREATE (a:Other {id: 'v other'})-[:other]->(a)")?
+            inside.write("MATCH (a:Other) DETACH DELETE a")?
+            out = real_end(mut inside, w, Options {}, true)
+            if stops { fail Refused {} }
+        }?
+        true
+    } catch { Refused {} => false, e => fail e }
+    if is_whole { return out }
+    if picture_of(mut g)? != before { return ("a transaction left something", []) }
+    real_end(mut g, w, Options {}, true)
+}
+
+test "random texts change a graph like the simple version" {
+    let count = PlainCount {}
+    let proof = verify.check(name: "random_change_texts", seed: 20261230, trials: 60, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let wrong = random_change_texts(mut t, mut count)?
+                if wrong is .Some(text) { dbg(text.clone()) }
+                wrong is .None
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    assert count.texts > 150 && count.changed > 40 && count.changes > 300 && count.refused > 20 && count.unsure * 20 < count.texts && count.rows > 60 && count.stopped > 60 && count.listed > 25
+}
