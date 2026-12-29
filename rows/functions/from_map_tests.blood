@@ -1,0 +1,67 @@
+/// Days and moments out of maps, compared with the parts that a day has.
+namespace capillary
+
+test "the parts of any day or moment put it together again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        // From the first whole week of the year 0 to the end of 9999, and every day around the end of a few years.
+        for (days, count) in [("range(-719526, 2932896, 977)", 3739u64), ("range(-719526, -718000)", 1527), ("range(10900, 12100)", 1201), ("range(2931500, 2932896)", 1397)] {
+            let said = try { table_text(g.read("""
+                UNWIND $days AS n WITH datetime({epochSeconds: n * 86400 + (n % 86399 + 86399) % 86399, nanosecond: 123456000}) AS t, n
+                WITH t, date(t) AS d, n
+                WITH t, d, date({year: d.weekYear, week: d.week, dayOfWeek: d.dayOfWeek}) AS byWeek, date({year: d.year, quarter: d.quarter, dayOfQuarter: d.dayOfQuarter}) AS byQuarter,
+                    date({year: d.year, ordinalDay: d.ordinalDay}) AS byNumber, date({year: d.year, month: d.month, day: d.day}) AS byMonth,
+                    datetime({year: t.year, month: t.month, day: t.day, hour: t.hour, minute: t.minute, second: t.second, microsecond: 123456}) AS whole,
+                    datetime({date: d, time: t}) AS joined, datetime({epochMillis: t.epochMillis, nanosecond: 456000}) AS counted
+                RETURN count(*) AS days, count(CASE WHEN byWeek = d AND byQuarter = d AND byNumber = d AND byMonth = d AND whole = t AND joined = t AND counted = t THEN 1 END) AS same
+                """)?) } catch { TextError { why, .. } => why.clone(), e => fail e }
+            assert said == "| days | same |\n|---|---|\n| $count | $count |\n"
+        }
+    }
+}
+
+test "what a map doesn't say is the first one, or as before" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        let wrong: Vec<str> = []
+        for (value, wanted) in [
+            ("date({year: 2026})", "2026-01-01")
+            ("date({Year: 2026, MONTH: 5})", "2026-05-01")
+            ("date({year: 2026, week: 1})", "2025-12-29")
+            ("date({year: 2026, week: 53, dayOfWeek: 7})", "2027-01-03")
+            ("date({year: 2026, quarter: 3})", "2026-07-01")
+            ("date({date: date('2024-02-29'), year: 2026})", "2026-02-28")
+            ("date({date: date('2026-01-31'), month: 2})", "2026-02-28")
+            ("date({date: date('2026-05-01'), dayOfWeek: 1})", "2026-04-27")
+            ("date({date: datetime('2026-05-01T23:00:00Z')})", "2026-05-01")
+            ("datetime({year: 2026})", "2026-01-01T00:00:00Z")
+            ("datetime({year: 2026, hour: 1, timezone: '+02:00'})", "2025-12-31T23:00:00Z")
+            ("datetime({year: 2026, month: 5, day: 1, hour: 18, minute: 30, second: 5, millisecond: 7, microsecond: 8})", "2026-05-01T18:30:05.007008Z")
+            ("datetime({datetime: datetime('2026-05-01T18:30:00Z'), day: 2, minute: 0})", "2026-05-02T18:00:00Z")
+            ("datetime({date: date('2026-05-01'), hour: 7})", "2026-05-01T07:00:00Z")
+            ("datetime({epochSeconds: -1})", "1969-12-31T23:59:59Z")
+            // Neither of them says anything when something in it is unknown.
+            ("date(null)", "null"), ("datetime(null)", "null")
+            ("date({})", "line 1, column 13: a day needs a year, like {year: 2026, month: 5, day: 1}")
+            ("date({month: 5})", "line 1, column 13: a day needs a year, like {year: 2026, month: 5, day: 1}")
+            ("date({year: 2026, day: 5})", "line 1, column 13: day needs month too")
+            ("date({year: 2026, month: 2, day: 29})", "line 1, column 13: day has to be from 1 to 28 here, and this is 29")
+            ("date({year: 2025, week: 53})", "line 1, column 13: week has to be from 1 to 52 here, and this is 53")
+            ("date({year: 2026, month: 1, week: 1})", "line 1, column 13: month and week can't both say which day it is")
+            ("date({year: 2026, hour: 1})", "line 1, column 13: a day has nothing called \"hour\". It has parts like year, month and day")
+            ("date({year: 10000})", "line 1, column 13: year has to be from 0 to 9999 here, and this is 10000")
+            ("date({year: 2026.0})", "line 1, column 13: year has to be a whole number, and this is a decimal number")
+            ("datetime({year: 2026, minute: 5})", "line 1, column 17: minute needs hour too")
+            ("datetime({year: 2026, timezone: 'Europe/London'})", "line 1, column 8: a time zone with a name isn't supported, and \"Europe/London\" isn't an offset like '+01:00'")
+            ("datetime({year: 2026, nanosecond: 1})", "line 1, column 17: nanosecond needs hour too")
+            ("datetime({epochSeconds: 0, nanosecond: 1})", "line 1, column 8: moments that are more exact than a microsecond aren't supported, so leave out the last three digits of nanosecond")
+            ("datetime({year: 0, timezone: '+01:00'})", "line 1, column 17: a moment has to be in the years from 0 to 9999")
+        ] {
+            let got = try { cell_text(g.read("RETURN $value")?.rows[0][0]) } catch { TextError { why, line, column, .. } => "line $line, column $column: $why", e => fail e }
+            if got != wanted { wrong.push("$value: $got") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

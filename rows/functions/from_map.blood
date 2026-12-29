@@ -1,0 +1,182 @@
+/// Days and moments out of their parts, like `date({year: 2026, month: 5, day: 1})`.
+///
+/// What isn't said is the first one: `date({year: 2026})` is the first of January. After `date` or `datetime`, a map can have a day or a moment to
+/// begin with, and then only what the other parts say is different.
+namespace capillary
+
+/// Everything that says which day it is, in groups that can't be mixed. The first of each group is the larger part.
+priv const DAY_GROUPS: [(str, str); 4] = [("month", "day"), ("week", "dayofweek"), ("quarter", "dayofquarter"), ("ordinalday", "")]
+priv const TIME_PARTS: [str; 6] = ["hour", "minute", "second", "millisecond", "microsecond", "nanosecond"]
+
+priv fn day_from_map(call: Call, entries: [RowEntry]) -> Date fails { TextError } {
+    for entry in entries { if !(is_day_part(std.text.ascii_lower_str(entry.name)) || is_part_name(entry.name, "date")) { fail no_such_part(call, entry.name, "a day") } }
+    day_of_parts(call, entries, if part_named(entries, "date") is .Some(value) { .Some(day_given(call, "date", value)?) } else { .None })?
+}
+
+priv fn moment_from_map(call: Call, entries: [RowEntry]) -> DateTime fails { TextError } {
+    for entry in entries {
+        let name = std.text.ascii_lower_str(entry.name)
+        if !(is_day_part(name) || TIME_PARTS.any({ part => part == name }) || ["date", "time", "datetime", "timezone", "epochseconds", "epochmillis"].any({ part => part == name })) { fail no_such_part(call, entry.name, "a moment") }
+    }
+    let offset = if part_named(entries, "timezone") is .Some(zone) { offset_of(call, zone)? } else { 0 }
+    for (name, micros) in [("epochseconds", 1_000_000i64), ("epochmillis", 1000)] {
+        let .Some(n) = whole_part(call, entries, name)? else { continue }
+        for entry in entries { if !is_part_name(entry.name, name) && !is_part_name(entry.name, "nanosecond") && !is_part_name(entry.name, "timezone") { fail bad_time(call, "${quoted(entry.name)} can't be together with the time since 1970") } }
+        let more = nanos_as_micros(call, part_between(call, entries, "nanosecond", 0, if micros == 1000 { 999_999 } else { 999_999_999 })? ?? 0)?
+        return moment_in_years(call, std.i64.checked_mul(n, micros) ?? std.i64.MAX, more)?
+    }
+    // The time of day that it begins with, seen from the place where it is.
+    let given: Option<i64> = if part_named(entries, "datetime") is .Some(value) { .Some(moment_given(call, "datetime", value)?.micros + offset) } else { .None }
+    let base: Option<Date> = if given is .Some(micros) { .Some(day_of(moment_in_years(call, micros, 0)?)) } else if part_named(entries, "date") is .Some(value) { .Some(day_given(call, "date", value)?) } else { .None }
+    if given is .Some(_) && (part_named(entries, "date") is .Some(_) || part_named(entries, "time") is .Some(_)) { fail bad_time(call, "\"datetime\" has a day and a time of day already") }
+    let rest: Option<i64> = if part_named(entries, "time") is .Some(value) { .Some(moment_given(call, "time", value)?.micros.rem_floor(DAY_MICROS)) } else if given is .Some(micros) { .Some(micros.rem_floor(DAY_MICROS)) } else { .None }
+    let day = day_of_parts(call, entries, base)?
+    moment_in_years(call, days_since(day) * DAY_MICROS - offset, time_of_parts(call, entries, rest)?)?
+}
+
+/// The microseconds since midnight. `base` is where it begins, if there's one.
+priv fn time_of_parts(call: Call, entries: [RowEntry], base: Option<i64>) -> i64 fails { TextError } {
+    let out: i64 = 0
+    let before: Option<str> = .None
+    for (name, most, micros) in [("hour", 23i64, 3_600_000_000i64), ("minute", 59, 60_000_000), ("second", 59, 1_000_000)] {
+        let n = part_between(call, entries, name, 0, most)?
+        if n is .Some(_) && base is .None && before is .Some(larger) { fail bad_time(call, "$name needs $larger too") }
+        if n is .None && before is .None { before = .Some(name.clone()) }
+        out += (n ?? if base is .Some(b) { b / micros % (most + 1) } else { 0 }) * micros
+    }
+    let has_part = false
+    let (milli, micro) = (part_between(call, entries, "millisecond", 0, 999)?, part_between(call, entries, "microsecond", 0, if part_named(entries, "millisecond") is .Some(_) { 999 } else { 999_999 })?)
+    let nano = part_between(call, entries, "nanosecond", 0, if micro is .Some(_) { 999 } else if milli is .Some(_) { 999_999 } else { 999_999_999 })?
+    for (name, n) in [("millisecond", milli), ("microsecond", micro), ("nanosecond", nano)] {
+        if n is .None { continue }
+        has_part = true
+        if base is .None && before is .Some(larger) { fail bad_time(call, "$name needs $larger too") }
+    }
+    if !has_part { return out + (if base is .Some(b) { b % 1_000_000 } else { 0 }) }
+    out + (milli ?? 0) * 1000 + (micro ?? 0) + nanos_as_micros(call, nano ?? 0)?
+}
+
+/// The day that the parts say. `base` is the one to begin with, if there's one.
+priv fn day_of_parts(call: Call, entries: [RowEntry], base: Option<Date>) -> Date fails { TextError } {
+    let group: Option<u64> = .None
+    for i in 0..DAY_GROUPS.len {
+        let (large, small) = DAY_GROUPS[i]
+        if part_named(entries, large) is .None && (small.is_empty() || part_named(entries, small) is .None) { continue }
+        if group is .Some(other) { fail bad_time(call, "${DAY_GROUPS[other].0} and $large can't both say which day it is") }
+        if base is .None && part_named(entries, large) is .None { fail bad_time(call, "$small needs $large too") }
+        group = .Some(i)
+    }
+    let kind = group ?? 0
+    let year = part_between(call, entries, "year", 0, 9999)?
+    let has_year = year is .Some(_)
+    let was: Date = base ?? Date { year: 1970, month: 1, day: 1 }
+    if base is .None && !has_year { fail bad_time(call, "a day needs a year, like {year: 2026, month: 5, day: 1}") }
+    let year_now = year ?? if kind == 1 { part_of_day("weekyear", was) } else { was.year.to_i64() }
+    // What isn't said is as before, or else the first one.
+    let (large, small) = DAY_GROUPS[kind]
+    let had = (if base is .Some(_) { part_of_day(large, was) } else { 1 }, if base is .Some(_) && !small.is_empty() { part_of_day(small, was) } else { 1 })
+    let first = days_since(Date { year: year_now.to_u16(), month: 1, day: 1 })
+    let length = if std.time.days_in_month(year_now.to_i32(), std.time.Month(2)) == 29 { 366i64 } else { 365 }
+    match kind {
+        0 => {
+            let month = part_between(call, entries, "month", 1, 12)? ?? had.0
+            let most = std.time.days_in_month(year_now.to_i32(), std.time.Month(month.to_u8())).to_i64()
+            // The last day of a longer month stays the last day.
+            let day = part_between(call, entries, "day", 1, most)? ?? std.num.min(had.1, most)
+            Date { year: year_now.to_u16(), month: month.to_u8(), day: day.to_u8() }
+        }
+        1 => {
+            // The first week is the one with the fourth of January, and it begins on a Monday.
+            let monday = first + 3 - (first + 6).rem_floor(7)
+            let next = first + length
+            let weeks = (next + 3 - (next + 6).rem_floor(7) - monday) / 7
+            let week = part_between(call, entries, "week", 1, weeks)? ?? std.num.min(had.0, weeks)
+            day_in_years(call, monday + 7 * (week - 1) + (part_between(call, entries, "dayofweek", 1, 7)? ?? had.1) - 1)?
+        }
+        2 => {
+            let quarter = part_between(call, entries, "quarter", 1, 4)? ?? had.0
+            let start = days_since(Date { year: year_now.to_u16(), month: (3 * quarter - 2).to_u8(), day: 1 })
+            let most = (if quarter == 4 { first + length } else { days_since(Date { year: year_now.to_u16(), month: (3 * quarter + 1).to_u8(), day: 1 }) }) - start
+            day_in_years(call, start + (part_between(call, entries, "dayofquarter", 1, most)? ?? std.num.min(had.1, most)) - 1)?
+        }
+        _ => day_in_years(call, first + (part_between(call, entries, "ordinalday", 1, length)? ?? had.0) - 1)?
+    }
+}
+
+priv fn is_day_part(name: str) -> bool { name == "year" || DAY_GROUPS.any({ group => group.0 == name || group.1 == name }) }
+
+priv fn is_part_name(name: str, part: str) -> bool { std.text.eq_ignore_ascii_case(name, part) }
+
+/// The value with this name, whatever case it's written in.
+priv fn part_named(entries: [RowEntry], part: str) -> Option<Peek> from { entries } {
+    for i in 0..entries.len { if !part.is_empty() && is_part_name(entries[i].name, part) { return .Some(peek_cell(entries[i].value)) } }
+    .None
+}
+
+priv fn whole_part(call: Call, entries: [RowEntry], part: str) -> Option<i64> fails { TextError } {
+    match part_named(entries, part) {
+        .None => .None
+        .Some(.Int(n)) => .Some(n)
+        .Some(.Float(_)) => fail bad_time(call, "$part has to be a whole number, and this is a decimal number")
+        .Some(other) => fail bad_time(call, "$part has to be a whole number, and this is ${peek_text(other)}")
+    }
+}
+
+priv fn part_between(call: Call, entries: [RowEntry], part: str, least: i64, most: i64) -> Option<i64> fails { TextError } {
+    let n = whole_part(call, entries, part)?
+    if n is .Some(value) && (value < least || value > most) { fail bad_time(call, "$part has to be from $least to $most here, and this is $value") }
+    n
+}
+
+priv fn part_of_day(part: str, day: Date) -> i64 {
+    let days = days_since(day)
+    day_part(part, day, days, (days + 3).rem_floor(7) + 1, (day.month.to_i64() - 1) / 3) ?? 1
+}
+
+priv fn day_given(call: Call, part: str, value: Peek) -> Date fails { TextError } {
+    match value {
+        .Date(day) => day
+        .DateTime(moment) => day_of(moment)
+        other => fail bad_time(call, "$part has to be a day here, and this is ${peek_text(other)}")
+    }
+}
+
+priv fn moment_given(call: Call, part: str, value: Peek) -> DateTime fails { TextError } {
+    match value {
+        .DateTime(moment) => moment
+        .Date(day) if part == "datetime" => DateTime { micros: days_since(day) * DAY_MICROS }
+        other => fail bad_time(call, "$part has to be a moment here, and this is ${peek_text(other)}")
+    }
+}
+
+/// How many microseconds the time at a place is ahead of UTC, for an offset like `+01:00`.
+priv fn offset_of(call: Call, zone: Peek) -> i64 fails { TextError } {
+    let .Text(bytes) = zone else { fail bad_time(call, "timezone has to be a text like '+01:00', and this is ${peek_text(zone)}") }
+    let text = whole_text(bytes)
+    if text == "Z" || text == "z" { return 0 }
+    let digits = text.replace(":", "").replace("+", "").replace("-", "")
+    let is_offset = (text.starts_with("+") || text.starts_with("-")) && (digits.len() == 2 || digits.len() == 4) && is_all_digits(digits)
+    if !is_offset { fail wrong_at(call.c.text, call.at, "a time zone with a name isn't supported, and ${quoted(text)} isn't an offset like '+01:00'", .Unsupported) }
+    let n = (try std.num.parse_i64(digits)).ok() ?? 0
+    let minutes = if digits.len() == 2 { 60 * n } else { 60 * (n / 100) + n % 100 }
+    if minutes > 18 * 60 || digits.len() == 4 && n % 100 > 59 { fail bad_time(call, "${quoted(text)} isn't an offset like '+01:00'") }
+    (if text.starts_with("-") { -minutes } else { minutes }) * 60_000_000
+}
+
+priv fn is_all_digits(text: [u8]) -> bool { text.all({ b => std.text.is_ascii_digit(b) }) }
+
+priv fn nanos_as_micros(call: Call, nanos: i64) -> i64 fails { TextError } {
+    if nanos % 1000 != 0 { fail wrong_at(call.c.text, call.at, "moments that are more exact than a microsecond aren't supported, so leave out the last three digits of nanosecond", .Unsupported) }
+    nanos / 1000
+}
+
+priv fn moment_in_years(call: Call, micros: i64, more: i64) -> DateTime fails { TextError } {
+    let moment = DateTime { micros: std.i64.saturating_add(micros, more) }
+    if !is_in_years(moment) { fail bad_time(call, "a moment has to be in the years from 0 to 9999") }
+    moment
+}
+
+priv fn day_in_years(call: Call, days: i64) -> Date fails { TextError } { day_of(moment_in_years(call, std.i64.saturating_mul(days, DAY_MICROS), 0)?) }
+
+@cold
+priv fn no_such_part(call: Call, name: str, what: str) -> TextError { bad_time(call, "$what has nothing called ${quoted(name)}. It has parts like year, month and day${if what == "a moment" { ", hour, minute and second" } else { "" }}") }

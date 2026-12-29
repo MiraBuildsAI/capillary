@@ -522,6 +522,18 @@ When something can't be calculated, like `1 / 0` or `toUpper(3)`, the whole text
 | Other types | `toInteger`, `toFloat`, `toString`, `toBoolean`, `date`, `datetime` |
 | New each time | `rand`, `randomUUID` |
 
+`date` and `datetime` also put a day or a moment together:
+
+```cypher
+RETURN date({year: 2026, month: 5, day: 1}) AS day, date({year: 2026, week: 1}) AS monday, datetime({year: 2026, month: 5, day: 1, hour: 18, timezone: '+02:00'}) AS moment
+```
+
+| day | monday | moment |
+|---|---|---|
+| 2026-05-01 | 2025-12-29 | 2026-05-01T16:00:00Z |
+
+A day has a `year`, and then `month` and `day`, `week` and `dayOfWeek`, `quarter` and `dayOfQuarter`, or `ordinalDay`. What isn't there is the first one. With `date: d`, it begins with another day and changes only these. A moment also takes `hour`, `minute`, `second`, `millisecond`, `microsecond` and `timezone`, or `epochSeconds` or `epochMillis` alone.
+
 `date()`, `datetime()` and `timestamp()` without a value give the moment when the text began, the same in all of its rows. `d.year` is a part of a day or a moment. There's `year`, `quarter`, `month`, `week`, `weekYear`, `day`, `dayOfWeek`, `dayOfQuarter` and `ordinalDay`, and a moment also has `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epochSeconds` and `epochMillis`.
 
 ## Steps
