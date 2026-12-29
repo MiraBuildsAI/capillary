@@ -80,7 +80,14 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
             .Node { node, key } => {
                 let seek = RowSeek { column: m.nodes[node].column, width: m.width + m.adds, is_first: m.is_first && !s.nodes.contains(true), by: if key is .Some(k) { .Key { name: m.nodes[node].keys[k].name.clone(), formula: m.nodes[node].keys[k].formula } } else { .Same(std.mem.take(mut s.filters[node])) } }
                 s.nodes.items.set(node, true)
-                if key is .None { seek.tests = tests_of_node(m, mut s, node) }
+                let before = s.tests.clone()
+                seek.tests = tests_of_node(m, mut s, node)
+                if key is .Some(k) && !m.tests[m.nodes[node].keys[k].asked].can_fail { s.tests.items.set(m.nodes[node].keys[k].asked, false) }
+                if is_only_counted(m, s, .Some(node), []) { seek.ways = m.ways } else if key is .Some(_) {
+                    // Then each row has to be checked again, because an index doesn't know everything.
+                    seek.tests = []
+                    s.tests = move before
+                }
                 c.seeks.push(move seek)
                 c.steps.push(RowStep { what: .Seek(c.seeks.len() - 1) })
             }
@@ -210,11 +217,13 @@ priv fn is_single(l: MatchLink) -> bool { !l.is_known && l.hops is .None && l.ho
 
 priv fn add_meet_step(g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i: u64, j: u64) {
     let (one, two) = (row_hop(g, m, s, i), row_hop(g, m, s, j))
+    let new = if s.nodes[m.links[i].from] { m.links[i].to } else { m.links[i].from }
     for link in [i, j] {
         s.links.items.set(link, true)
         s.nodes.items.set(m.links[link].from, true)
         s.nodes.items.set(m.links[link].to, true)
     }
+    if is_only_counted(m, s, .Some(new), [i, j]) { one.ways = m.ways }
     if is_done_with(m, s, i) { one.link = NO_FORMULA }
     if is_done_with(m, s, j) { two.link = NO_FORMULA }
     c.hops.push(move one)
@@ -233,11 +242,25 @@ priv fn row_hop(g: Graph, m: RowMatch, s: MatchState, i: u64) -> RowHop {
 /// The columns of the links found so far that this can't be.
 priv fn others_now(m: RowMatch, s: MatchState, i: u64) -> Vec<u64> { [m.links[j].column for j in m.links[i].others if s.links[j]] }
 
-/// Whether nobody needs to know which link that was: also none of those that come later.
-priv fn is_done_with(m: RowMatch, s: MatchState, i: u64) -> bool {
-    if !m.links[i].is_mark { return false }
-    for j in 0..m.links.len() { if !s.links[j] && m.links[j].others.contains(i) { return false } }
+/// Whether nobody needs what a step finds, only how much that is. `node` is the new one, if there's one.
+priv fn is_only_counted(m: RowMatch, s: MatchState, node: Option<u64>, links: [u64]) -> bool {
+    if m.ways == NO_FORMULA { return false }
+    if node is .Some(n) {
+        if !m.nodes[n].is_lost { return false }
+        for j in 0..m.links.len() { if !s.links[j] && (m.links[j].from == n || m.links[j].to == n) { return false } }
+    }
+    for i in links { if !m.links[i].is_lost || comes_again(m, s, i) { return false } }
+    for t in 0..m.tests.len() { if s.tests[t] && m.tests[t].needs.any({ need => if need % 2 == 0 { node == .Some(need / 2) } else { links.any({ i => i == need / 2 }) } }) { return false } }
     true
+}
+
+/// Whether nobody needs to know which link that was: also none of those that come later.
+priv fn is_done_with(m: RowMatch, s: MatchState, i: u64) -> bool { m.links[i].is_mark && !comes_again(m, s, i) }
+
+/// Whether a link that is still to be found can't be this one.
+priv fn comes_again(m: RowMatch, s: MatchState, i: u64) -> bool {
+    for j in 0..m.links.len() { if !s.links[j] && m.links[j].others.contains(i) { return true } }
+    false
 }
 
 priv fn add_link_step(g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i: u64) {
@@ -252,7 +275,13 @@ priv fn add_link_step(g: Graph, mut c: Course, m: RowMatch, mut s: MatchState, i
         c.steps.push(RowStep { what: .Trace(c.traces.len() - 1) })
         return
     }
-    if is_single(l) && is_done_with(m, s, i) { h.link = NO_FORMULA }
+    if is_single(l) {
+        if is_only_counted(m, s, if h.closes { .None } else if from { .Some(l.to) } else { .Some(l.from) }, [i]) {
+            h.ways = m.ways
+            h.only_counts = l.others.all({ j => m.links[j].hops is .None })
+        }
+        if h.ways != NO_FORMULA || is_done_with(m, s, i) { h.link = NO_FORMULA }
+    }
     // What only asks about the node at the end is checked before anybody makes a list of the links.
     if l.hops is .Some(_) && !h.closes && !h.reaches && l.column != NO_FORMULA { h.ends = tests_of_node(m, mut s, if h.turned { l.from } else { l.to }) }
     c.hops.push(move h)

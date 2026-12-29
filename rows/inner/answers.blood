@@ -3,6 +3,8 @@ namespace capillary
 
 priv struct Answers {
     priv how: InnerHow = .Any
+    /// See [[RowInner.ways]].
+    priv ways: u64 = NO_FORMULA
     /// Many rows go through it together. Then each row in there has the number of its owner in the first column, and what it takes is
     /// written down for its owner instead of being counted at once.
     priv is_shared: bool = false
@@ -23,9 +25,9 @@ priv struct Answers {
     priv at: u64 = 0
 }
 
-priv fn answers_of(how: InnerHow, owners: u64, is_shared: bool, at: u64) -> Answers {
-    let a = Answers { how, is_shared, open: owners, at, counts: Vec.filled(owners, 0u64), over: Vec.filled(owners, false) }
-    if how is .List {
+priv fn answers_of(ask: RowInner, owners: u64, is_shared: bool, at: u64) -> Answers {
+    let a = Answers { how: ask.how, ways: ask.ways, is_shared, open: owners, at, counts: Vec.filled(owners, 0u64), over: Vec.filled(owners, false) }
+    if ask.how is .List {
         a.lists = [[] for _ in 0..owners]
         a.sizes = Vec.filled(owners, 0u64)
     }
@@ -42,7 +44,7 @@ priv fn is_answered(r: Runner) -> bool { r.is_inner && r.asked.open == 0 }
 /// Takes the rows that come out of the last step.
 priv fn take_answers(mut r: Runner, c: Course, s: Sheet) needs { Patience } fails { Error, TextError } {
     if r.asked.how is .Count && s.tolls.is_empty() {
-        if r.asked.is_shared { for i in 0..s.rows { r.asked.counts.items.set(owner_in(s, i), r.asked.counts[owner_in(s, i)] + 1) } } else { r.asked.counts.items.set(0, r.asked.counts[0] + s.rows) }
+        if r.asked.ways != NO_FORMULA { for i in 0..s.rows { count_answer(mut r.asked, s, i) } } else if r.asked.is_shared { for i in 0..s.rows { r.asked.counts.items.set(owner_in(s, i), r.asked.counts[owner_in(s, i)] + 1) } } else { r.asked.counts.items.set(0, r.asked.counts[0] + s.rows) }
         return settle_tail(mut r, s)?
     }
     for i in 0..s.rows {
@@ -67,7 +69,7 @@ priv fn take_answers(mut r: Runner, c: Course, s: Sheet) needs { Patience } fail
             if nests_over(item, MAX_CELL_DEPTH - 1) { fail wrong_at("", r.asked.at, too_nested_text(), .TooBig) }
             r.asked.lists[owner].push(move item)
         }
-        r.asked.counts.items.set(owner, r.asked.counts[owner] + 1)
+        count_answer(mut r.asked, s, i)
         if r.asked.how is .Any {
             r.asked.over.items.set(owner, true)
             r.asked.open -= 1
@@ -75,6 +77,13 @@ priv fn take_answers(mut r: Runner, c: Course, s: Sheet) needs { Patience } fail
     }
     busy(mut r.desk.work, 8 * s.rows)?
     settle_tail(mut r, s)?
+}
+
+/// Counts row `i` of a sheet for its owner, as often as it says.
+@inline
+priv fn count_answer(mut a: Answers, s: Sheet, i: u64) {
+    let owner = if a.is_shared { owner_in(s, i) } else { 0 }
+    a.counts.items.set(owner, add_ways(a.counts[owner], if a.ways == NO_FORMULA { 1 } else { ways_at(s.columns[a.ways], i) }))
 }
 
 /// What came after the last row counts too, if anybody waited for more.

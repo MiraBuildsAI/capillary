@@ -20,6 +20,8 @@ priv struct RowFinds {
     priv second_column: u64 = NO_FORMULA
     priv link_column: u64 = NO_FORMULA
     priv second_link_column: u64 = NO_FORMULA
+    /// Nobody needs any of it, only how much there is for each row. That goes into this column.
+    priv ways: u64 = NO_FORMULA
     /// The columns of links that nothing in here may have.
     priv others: Vec<u64> = []
     /// What each of them took, and what each row took after its last one, or nothing.
@@ -53,6 +55,7 @@ priv fn is_new_for(f: RowFinds, columns: [Series], row: u64, k: u64) -> bool {
 /// The next rows from what a step has found, or `.None` when there are no more in here.
 priv fn next_of_found(mut d: Desk, mut s: Station, c: Course, step: RowStep, waiting: u64) -> Option<Sheet> needs { Patience } fails { Error } {
     let .Some(f) = s.found else { return .None }
+    if f.ways != NO_FORMULA { return rows_that_count(mut d, mut s, c, step)? }
     ready_desk(mut d, Sheet {}, 0, 1, waiting)
     let width: u64 = 8 + LINK_ROOM
     for column in s.sheet.columns { width += shared_bytes(column) / std.num.max(s.sheet.rows, 1) + 1 }
@@ -87,6 +90,41 @@ priv fn next_of_found(mut d: Desk, mut s: Station, c: Course, step: RowStep, wai
     if s.feed.row >= s.taken { if s.wander is .None { end_items(mut s, tails) } else { s.found = .None } }
     if n == 0 { .None } else { .Some(Sheet { rows: n, columns: move columns, tolls: move tolls }) }
 }
+
+/// The same when nobody needs what was found: one row for all of it, which counts as often.
+priv fn rows_that_count(mut d: Desk, mut s: Station, c: Course, step: RowStep) -> Option<Sheet> needs { Patience } fails { Error } {
+    let .Some(f) = s.found else { return .None }
+    let (rows, ways): (Vec<u32>, Vec<u64>) = ([], [])
+    for j in 0..s.taken {
+        let n = f.spans[j].to - f.spans[j].from
+        if !f.others.is_empty() {
+            for k in f.spans[j].from..f.spans[j].to { if !is_new_for(f, s.sheet.columns, s.done + j, k) { n -= 1 } }
+            busy(mut d.work, 8 * (f.spans[j].to - f.spans[j].from))?
+        }
+        if n == 0 { continue }
+        rows.push(j.to_u32())
+        ways.push(times_ways(n, ways_at(s.sheet.columns[f.ways], s.done + j)))
+    }
+    busy(mut d.work, 16 * s.taken)?
+    let columns = with_ways(s, column_order(c, step, s.sheet.columns.len()), rows, f.ways, move ways)
+    let tolls = tolls_of_items(mut s, rows)
+    let n = rows.len()
+    end_items(mut s)
+    if n == 0 { .None } else { .Some(Sheet { rows: n, columns: move columns, tolls: move tolls }) }
+}
+
+/// Some of the rows that a step is at, with something new in the column that says how often they count.
+priv fn with_ways(s: Station, order: Vec<u64>, rows: [u32], at: u64, move ways: Vec<u64>) -> Vec<Series> {
+    let out: Vec<Series> = []
+    for i in order { out.push(if i == at { number_series(.Int, std.mem.take(mut ways), []) } else { gathered(s.sheet.columns[i], s.done, rows) }) }
+    out
+}
+
+/// How often a row counts.
+@inline
+priv fn ways_at(ways: Series, row: u64) -> u64 { if is_null_at(ways, row) { 1 } else { ways.numbers[row] } }
+
+priv fn too_many_ways() -> str { "this count is too large for a whole number, which has 64 bits" }
 
 priv fn found_nodes(nodes: [NodeRef], picks: [u64]) -> Series { Series { kind: .Node, len: picks.len, numbers: [nodes[k].number.to_u64() for k in picks] } }
 

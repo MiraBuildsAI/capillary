@@ -1,0 +1,115 @@
+/// Nodes that belong together because a property is the same, and that are only counted, against trying every pair and every three of them.
+namespace capillary
+
+/// A node with a label or without, and its values as a text writes them. Null is none.
+priv struct ValueNode { priv has_label: bool, priv x: str, priv y: Option<u64> }
+
+/// Whether two of these values are the same. All of those here are written in one way only.
+priv fn is_like(a: ValueNode, b: ValueNode) -> bool { a.x == b.x && a.x != "null" }
+
+test "nodes with the same value are counted right" {
+    let (found, stopped): (u64, u64) = (0, 0)
+    let proof = verify.check(name: "same_values", seed: 20261232, trials: 60) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let long = "'${std.text.join(["long" for _ in 0..50], " ")}"
+                let nodes: Vec<ValueNode> = [ValueNode { has_label: t.pick(3) > 0, x: choose(mut t, ["null", "1", "2.5", "'b'", "[1, 2]", "$long'", "$long too'"]), y: if t.pick(4) == 0 { .None } else { .Some(t.pick(4)) } } for _ in 0..1 + t.pick(9)]
+                let text = "CREATE ${std.text.join(["(${if node.has_label { ":A" } else { "" }} {x: ${node.x}, y: ${if node.y is .Some(y) { "$y" } else { "null" }}})" for node in nodes], ", ")}"
+                let indexes = IndexOptions { without: if t.bool() { ["x"] } else { [] } }
+                let g = crowd_graph("/g", text, Sizes { batch: 1, entries: 1 + t.pick(4) })?
+                defer g.close_quiet()
+                g.set_indexes(indexes)?
+                let h = crowd_graph("/h", text, Sizes { batch: 1 + t.pick(4), entries: 1 + t.pick(4), long_prop: 20 })?
+                defer h.close_quiet()
+                h.set_indexes(indexes)?
+                let k = crowd_graph("/k", text, Sizes {})?
+                defer k.close_quiet()
+                k.set_indexes(indexes)?
+                let (is_right, free) = (true, Options {})
+                for _ in 0..5 {
+                    let (times, labelled, small, three) = (t.pick(4), t.bool(), t.pick(3) == 0, t.bool())
+                    // Conditions for the other one too, so that each of them can come first. Without `x`, they have nothing to do with each other.
+                    let (first_labelled, first_small, any_x) = (t.bool(), t.pick(3) == 0, t.pick(3) == 0)
+                    let (rows, sum, all): (u64, u64, u64) = (0, 0, 0)
+                    let groups = Vec.filled(4, 0u64)
+                    for a in nodes {
+                        if first_labelled && !a.has_label || first_small && (a.y ?? 9) >= 2 { continue }
+                        for b in nodes {
+                            if !any_x && !is_like(a, b) || labelled && !b.has_label || small && (b.y ?? 9) >= 2 { continue }
+                            for c in 0..if three { nodes.len() } else { 1 } {
+                                if three && (nodes[c].y is .None || nodes[c].y != a.y) { continue }
+                                rows += 1
+                                sum += a.y ?? 0
+                                if a.y is .Some(y) { groups.items.set(y, groups[y] + 1) } else { all += 1 }
+                            }
+                        }
+                    }
+                    let begin = if times == 0 { "" } else { "UNWIND range(1, $times) AS u " }
+                    let by = std.num.max(times, 1)
+                    let where: Vec<str> = []
+                    for (is_there, asked) in [(!any_x, "a.x = b.x"), (first_small, "a.y < 2"), (small, "b.y < 2"), (three, "c.y = a.y")] { if is_there { where.push(asked.clone()) } }
+                    let pattern = "${begin}MATCH (a${if first_labelled { ":A" } else { "" }}), (b${if labelled { ":A" } else { "" }})${if three { ", (c)" } else { "" }}${if where.is_empty() { "" } else { " WHERE ${std.text.join(where, " AND ")}" }}"
+                    let shown: Vec<str> = ["$y, ${groups[y] * by}" for y in 0..4 if groups[y] > 0]
+                    if all > 0 { shown.push("null, ${all * by}") }
+                    found += rows
+                    for (asked, want) in [("$pattern RETURN count(*), sum(a.y)", "${rows * by}, ${sum * by}"), ("$pattern RETURN a.y, count(*) ORDER BY a.y", std.text.join(shown, " | "))] {
+                        for options in [free, draw_find_options(mut t), draw_find_options(mut t)] {
+                            let some: Vec<str> = [said(mut g, asked, [], options), said(mut h, asked, [], options), said(mut k, asked, [], options)]
+                            let is_stopped = some[0].starts_with("Error.TooMany")
+                            if is_stopped { stopped += 1 }
+                            if some.all({ got => got == some[0] }) && (some[0] == want || is_stopped && options != free) { continue }
+                            let _ = dbg("$asked\n  with ${std.text.show(options)}\n  gives ${std.text.join(some, "\n  or    ")}\n  not   $want\n  for $text")
+                            is_right = false
+                        }
+                    }
+                }
+                is_right
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    let _ = dbg("$found rows, $stopped stopped")
+    assert found > 1000 && stopped > 200
+}
+
+test "looking at what is only counted takes as many visits as there are nodes, but once" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        try {
+            let text = "CREATE (:One {x: 1}), ${std.text.join(["({x: 1}), (:Few {z: ${i / 25}}), ({y: ${i / 25}})" for i in 0..100], ", ")}"
+            let g = crowd_graph("/g", text, Sizes { batch: 1 })?
+            defer g.close_quiet()
+            let h = crowd_graph("/h", text, Sizes {})?
+            defer h.close_quiet()
+            for (asked, want) in [("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x = a.x RETURN count(*)", "202"), ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x <> 7 RETURN count(*)", "202"), ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x <> 1 RETURN count(*)", "0"), ("MATCH (a:Few) RETURN sum(COUNT { MATCH (b) WHERE b.y = a.z })", "2500")] {
+                let least: u64 = 0
+                for most in 1..1200 {
+                    let (one, all) = (said(mut g, asked, [], Options { max_visits: most }), said(mut h, asked, [], Options { max_visits: most }))
+                    if one != all { let _ = dbg("$asked with $most: $one and $all") }
+                    assert one == all
+                    if one == want && least == 0 { least = most }
+                    assert one == (if least == 0 { "Error.TooManyVisits { max: $most }" } else { want })
+                }
+                let _ = dbg("$asked: $least")
+                assert least > 101
+            }
+        } catch {
+            TextError { why, .. } => {
+                dbg(why)
+                assert false
+            }
+            e => {
+                dbg(std.text.show(e))
+                assert false
+            }
+        }
+    }
+}

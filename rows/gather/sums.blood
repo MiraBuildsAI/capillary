@@ -10,6 +10,8 @@ priv struct RowSum {
     /// just the values.
     priv share: u64 = NO_FORMULA
     priv distinct: bool = false
+    /// The column that says how often each row counts, or [[NO_FORMULA]]. See [[ways_at]].
+    priv ways: u64 = NO_FORMULA
     /// Where it is in the text, and where its value and the share are.
     priv at: u64
     priv of_at: u64
@@ -105,6 +107,10 @@ priv fn easy_room(sum: RowSum, columns: [Series], n: u64) -> u64 {
 
 /// Adds the rows from `from` up to `to` to their groups, which are in `groups`.
 priv fn add_to_sums(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, columns: [Series], groups: [u32], from: u64, to: u64) needs { Patience } fails { Error, TextError } {
+    if sum.ways != NO_FORMULA && !(columns[sum.ways].kind is .Nulls) && sum.function is .Count {
+        for i in from..to { if sum.of == NO_FORMULA || !is_null_at(columns[sum.of], i) { s.counts.items.set(groups[i - from].to_u64(), add_ways(s.counts[groups[i - from].to_u64()], ways_at(columns[sum.ways], i))) } }
+        return
+    }
     if sum.of == NO_FORMULA {
         for i in from..to { s.counts.items.set(groups[i - from].to_u64(), s.counts[groups[i - from].to_u64()] + 1) }
         return
@@ -122,7 +128,7 @@ priv fn add_to_sums(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, column
     }
     match sum.function {
         .Count => for i in from..to { if !is_null_at(of, i) { s.counts.items.set(groups[i - from].to_u64(), s.counts[groups[i - from].to_u64()] + 1) } }
-        .Sum | .Avg => add_to_totals(mut d, mut s, c, sum, of, groups, from, to)?
+        .Sum | .Avg => add_to_totals(mut d, mut s, c, sum, columns, groups, from, to)?
         .Min | .Max if sum.share != NO_FORMULA => keep_best_named(mut d, mut s, sum.function is .Max, of, columns[sum.share], groups, from, to)?
         .Min | .Max => keep_best_of(mut d, mut s, sum.function is .Max, of, groups, from, to)?
         .StDev | .StDevP => for i in from..to {
@@ -161,8 +167,10 @@ priv fn need_number(c: Course, sum: RowSum, p: Peek) -> f64 fails { TextError } 
     float_of(p)
 }
 
-priv fn add_to_totals(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, of: Series, groups: [u32], from: u64, to: u64) fails { Error, TextError } {
-    if of.kind is .Int && of.nulls.is_empty() {
+priv fn add_to_totals(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, columns: [Series], groups: [u32], from: u64, to: u64) fails { Error, TextError } {
+    let of: view Series = columns[sum.of]
+    let has_ways = sum.ways != NO_FORMULA && !(columns[sum.ways].kind is .Nulls)
+    if of.kind is .Int && of.nulls.is_empty() && !has_ways {
         for i in from..to {
             let g = groups[i - from].to_u64()
             add_whole(mut s.totals[g], of.numbers[i].to_i64(), 1)
@@ -173,16 +181,17 @@ priv fn add_to_totals(mut d: Desk, mut s: SumState, c: Course, sum: RowSum, of: 
     let l = Lane { of }
     for i in from..to {
         let g = groups[i - from].to_u64()
+        let times = if has_ways { ways_at(columns[sum.ways], i) } else { 1 }
         match peek(l, i) {
             .Null => {}
             .Int(n) => {
-                add_whole(mut s.totals[g], n, 1)
-                s.totals[g].count += 1
+                add_whole(mut s.totals[g], n, times)
+                s.totals[g].count = add_ways(s.totals[g].count, times)
             }
             .Float(x) => {
                 s.totals[g].decimals.any = true
-                s.totals[g].count += 1
-                if x.is_finite() { add_decimal(mut d.work, mut s.totals[g], x, 1)? } else { s.odd.items.set(g, s.odd[g] + x) }
+                s.totals[g].count = add_ways(s.totals[g].count, times)
+                if x.is_finite() { add_decimal(mut d.work, mut s.totals[g], x, times)? } else { s.odd.items.set(g, s.odd[g] + x) }
             }
             other => { let _ = need_number(c, sum, other)? }
         }
@@ -284,7 +293,10 @@ priv fn share_from(c: Course, sum: RowSum, p: Peek) -> f64 fails { TextError } {
 priv fn sum_column(mut d: Desk, move s: SumState, c: Course, sum: RowSum, n: u64) -> Series needs { Patience } fails { Error, TextError } {
     let out = Series {}
     match sum.function {
-        .Count => return number_series(.Int, move s.counts, [])
+        .Count => {
+            if s.counts.any({ count => count > std.i64.MAX.to_u64() }) { fail wrong_at(c.text, sum.at, too_many_ways()) }
+            return number_series(.Int, move s.counts, [])
+        }
         .Min | .Max => for cell in move s.best {
             let size = cell_size(cell)
             push_cell_of(mut out, move cell, size)?

@@ -33,6 +33,7 @@ priv fn nodes_in_column(c: Course, f: Frame, column: u64, at: u64) -> ColumnNode
 /// Finds all links of the node in each row. Each of them is a visit.
 priv fn follow_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let nodes = nodes_in_column(c, f, h.from, h.at)?
+    if h.ways != NO_FORMULA && h.only_counts { return count_rows_of(mut g, mut d, h, nodes, f)? }
     let whole = h.link != NO_FORMULA || !h.others.is_empty()
     let .Some(links) = links_from(mut g, mut d.work, h.kinds, h.way, nodes.once, whole, std.num.min(MANY_LINKS, d.most / 8))? else { fail TooWide {} }
     let spans: Vec<Span> = Vec.with_capacity(f.rows)
@@ -47,7 +48,38 @@ priv fn follow_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -
         spans.push(span)
     }
     let NodeLinks { others, links, .. } = move links
-    RowFinds { spans: move spans, nodes: move others, links: move links, node_column: h.to, link_column: h.link, others: h.others.clone() }
+    RowFinds { spans: move spans, nodes: move others, links: move links, node_column: h.to, link_column: h.link, others: h.others.clone(), ways: h.ways }
+}
+
+/// The same when nobody needs what it finds: how many links there are, without reading them. All of those of a row are one visit.
+priv fn count_rows_of(mut g: Graph, mut d: Desk, h: RowHop, nodes: ColumnNodes, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let counts = count_lists(mut g, mut d.work, h, nodes.once)?
+    let out = RowFinds { ways: h.ways }
+    for j in 0..f.rows {
+        if nodes.places[j] == NO_PLACE {
+            out.spans.push(Span {})
+            continue
+        }
+        let i = nodes.places[j].to_u64()
+        take_found(mut d, f, j, 1, 0)?
+        out.spans.push(Span { from: 0, to: counts[i].saturating_sub(count_known(h, f, j, nodes.once[i])) })
+    }
+    out
+}
+
+/// How many of the links that a row has already are among those of this node.
+priv fn count_known(h: RowHop, f: Frame, j: u64, node: NodeRef) -> u64 {
+    let known: Vec<LinkRef> = []
+    for at in h.others {
+        let .Link(l) = peek(Lane { of: f.columns[at] }, f.from + j) else { continue }
+        let leads = match h.way {
+            .Out => l.from == node
+            .Back => l.to == node
+            .Both => l.from == node || l.to == node
+        }
+        if leads && h.kinds.any({ kind => kind is .None || kind == .Some(l.kind) }) && !known.contains(l) { known.push(l) }
+    }
+    known.len()
 }
 
 /// Finds the links between two nodes that each row has already. Each of them is a visit.
@@ -55,7 +87,7 @@ priv fn close_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) ->
     let nodes = nodes_in_column(c, f, h.from, h.at)?
     let ends = nodes_in_column(c, f, h.to, h.at)?
     let whole = h.link != NO_FORMULA || !h.others.is_empty()
-    let out = RowFinds { link_column: h.link, others: h.others.clone() }
+    let out = RowFinds { link_column: h.link, others: h.others.clone(), ways: h.ways }
     // When there are too many links to read all of them, each row looks up its own.
     let links = links_from(mut g, mut d.work, h.kinds, h.way, nodes.once, whole, links_unasked(d, f.rows), false, true)?
     if links is .None {

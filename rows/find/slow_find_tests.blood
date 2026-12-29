@@ -280,6 +280,41 @@ priv fn steps_said(steps: Vec<SlowStep>, names: Vec<u64>) -> str {
     std.text.join(out, " ")
 }
 
+/// The question up to its `RETURN`, with another one that doesn't show every row. Then comes what that gives, in the order of the alphabet.
+priv fn counted_said(mut t: std.Tape, steps: Vec<SlowStep>, names: Vec<u64>, found: Vec<SlowRow>) -> (str, str) {
+    let whole = steps_said(steps, [])
+    let start = whole[0..whole.len() - 13].clone()
+    // Only things that have one value: the id of a node or the number of a link.
+    let plain: Vec<u64> = [name for name in names if name < 200]
+    if plain.is_empty() || t.pick(3) == 0 {
+        let n = found.len()
+        if t.bool() { return ("${start}RETURN count(*) AS n", "$n") }
+        return ("RETURN COUNT { $whole } AS n", "$n")
+    }
+    let key = plain[t.pick(plain.len())]
+    let shown = if key < 100 { "id(n$key)" } else { "r$key.w" }
+    let groups: Map<str, (u64, u64, u64)> = Map.new()
+    let of = plain[t.pick(plain.len())]
+    let added = if of < 100 { "count(n$of)" } else { "sum(r$of.w)" }
+    for row in found {
+        let (rows, sum, having) = groups.lookup(row_said(row, [key])) ?? (0, 0, 0)
+        let (more, has): (u64, u64) = match slow_thing(row, of) ?? .Nothing { .Nothing => (0, 0), .Link(i) => (i, 1), _ => (1, 1) }
+        groups.insert(row_said(row, [key]), (rows + 1, sum + more, having + has))
+    }
+    let rows: Vec<str> = []
+    if t.pick(4) == 0 {
+        for said in groups.keys_view() { rows.push(said.clone()) }
+        rows.sort()
+        return ("${start}RETURN DISTINCT $shown AS x", std.text.join(rows, " | "))
+    }
+    for said in groups.keys_view() {
+        let (n, sum, _) = groups.lookup(said) ?? (0, 0, 0)
+        rows.push("$said, $n, $sum")
+    }
+    rows.sort()
+    ("${start}RETURN $shown AS x, count(*) AS n, $added AS s", std.text.join(rows, " | "))
+}
+
 /// The same row as its cells would be shown.
 priv fn row_said(row: SlowRow, names: Vec<u64>) -> str {
     if names.is_empty() { return "1" }

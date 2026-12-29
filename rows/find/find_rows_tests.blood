@@ -127,6 +127,29 @@ test "whole nodes, links and paths go through every step" {
     ])? == ""
 }
 
+test "when nobody needs what is found, it's only counted" {
+    let many = std.text.join(["()" for _ in 0..28], ", ")
+    assert village_says([
+        ("MATCH (a:Person), (b:Person) RETURN count(*)", "16")
+        ("MATCH (a:Person), (b:Person), (c:Firm) RETURN sum(a.age), avg(a.age), max(a.age), count(DISTINCT a), count(a.age), count(*)", "420, 35.0, 41, 4, 12, 16")
+        ("MATCH (a:Person), (b:Person) WHERE a.city = b.city RETURN a.name, count(*) ORDER BY a.name", "'Ann', 2 | 'Ben', 1 | 'Cat', 2")
+        ("MATCH (a:Person), (b:Person) WHERE a.age / 2.0 = b.age / 2.0 RETURN count(*)", "3")
+        ("UNWIND ['a', 'b', 'x'] AS i MATCH (p {id: i}) MATCH (p)-[:knows]-(), (p)-[:knows]-() RETURN p.name, count(*) ORDER BY p.name", "'Ann', 2 | 'Ben', 6")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:knows]->() RETURN p.name, count(*) ORDER BY p.name", "'Ann', 2 | 'Ben', 1 | 'Cat', 1 | 'Dan', 1")
+        ("MATCH (p:Person) OPTIONAL MATCH (p)-[:works]->(f) MATCH (q:Person) RETURN count(f), count(*), sum(p.age * 0.5)", "8, 16, 210.0")
+        ("RETURN COUNT { MATCH (a:Person), (b:Person) }, COUNT { MATCH (a), (b) WHERE a.age > b.age }, COUNT { MATCH (a:Person), (b) WITH a, count(*) AS n WHERE n = 5 RETURN a }", "16, 3, 4")
+        ("MATCH (a), (b) RETURN DISTINCT a:Firm AS x ORDER BY x", "false | true")
+        // These need every row.
+        ("MATCH (a:Firm), (b:Person) RETURN collect(a.name), stDev(1.0)", "['Eve', 'Eve', 'Eve', 'Eve'], 0.0")
+        ("MATCH (a:Firm), (b:Person) WITH rand() AS x, count(*) AS n RETURN count(*)", "4")
+        ("MATCH (a:Firm), (b:Person) RETURN a.name LIMIT 3", "'Eve' | 'Eve' | 'Eve'")
+        ("MATCH $many RETURN max(1)", "1")
+        ("MATCH $many RETURN count(*)", "1:125 this count is too large for a whole number, which has 64 bits")
+        ("MATCH $many RETURN sum(1)", "1:125 this sum is too large for a whole number, which has 64 bits. A decimal number like 1.0 can be larger")
+        ("RETURN COUNT { MATCH $many }", "1:8 this count is too large for a whole number, which has 64 bits")
+    ])? == ""
+}
+
 test "a property without an index is found too" {
     for batch in [1u64, 1024] {
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
@@ -152,6 +175,8 @@ test "how many rows go at once never decides what fits into a limit" {
         "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}) OPTIONAL MATCH (p)-[r:knows*]->(f) WHERE f.age > 40 WITH p, r RETURN DISTINCT r, p.name"
         "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}) OPTIONAL MATCH (p)-[:knows]->(f)-[:knows]->(g) RETURN collect([p.name, g.name])"
         "UNWIND ['a', 'x', 'c'] AS i OPTIONAL MATCH (p {id: i}), (q:Firm) RETURN DISTINCT i, q.name"
+        "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}), (q:Person), (s)-[:knows]-() WHERE q.name = p.name RETURN i, count(*)"
+        "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}), (q) WHERE q.city = p.city RETURN count(*)"
         "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}) MATCH (p)-[r:knows]-(f)-[:knows]-(g)-[s:knows]-(p), (g)-[t:knows]-(f) RETURN count(*), collect(s)"
         "UNWIND ['a', 'b', 'c', 'd', 'e'] AS i MATCH (p {id: i}) MATCH (p)-[r:knows]-(f)-[:knows]-(g)-[s:knows]-(p) RETURN collect([r, s])"
         // This is an error as soon as something is found, whatever the rows after that one take.
@@ -181,5 +206,5 @@ test "how many rows go at once never decides what fits into a limit" {
     }
     for some in least { assert std.text.show(some) == std.text.show(least[0]) }
     // The error needs no memory.
-    for i in 0..least[0].len() { assert (if i != 13 { 1u64 } else { 0 }) < least[0][i] && least[0][i] < 100_000 }
+    for i in 0..least[0].len() { assert (if i != 17 { 1u64 } else { 0 }) < least[0][i] && least[0][i] < 100_000 }
 }
