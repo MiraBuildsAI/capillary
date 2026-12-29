@@ -38,7 +38,7 @@ priv fn plan_routes(mut p: Planner, mut c: Checker) fails { TextError } {
                 TextError { kind: .Unsupported, .. } => .None
                 e => fail e
             } } else { .None }
-            if move route is .Some(route) && !meets_between(route) {
+            if move route is .Some(route) && !meets_between(route) && !checks_sooner(c, route) {
                 for stop in route.stops { note_walked(mut p, stop.thing) }
                 for step in route.moves { note_walked(mut p, step.thing) }
                 p.routes.push(move route)
@@ -54,6 +54,37 @@ priv fn plan_routes(mut p: Planner, mut c: Checker) fails { TextError } {
 priv fn meets_between(route: Route) -> bool {
     for i in 1..route.moves.len() { if route.moves[i - 1].hops is .None && route.moves[i].hops is .None && has_id(route.stops[i - 1]) && has_id(route.stops[i + 1]) { return true } }
     false
+}
+
+/// Whether steps can check a condition before the whole pattern is there. A walk leaves what it can't check to the step after it.
+priv fn checks_sooner(c: Checker, route: Route) -> bool {
+    let n = route.moves.len()
+    n > 0 && route.rest.any({ e => !needs_one_of(c, e, route.stops[n].thing, route.moves[n - 1].thing) })
+}
+
+/// Whether a condition needs one of these two things. It's also true for random numbers, and when that's hard to say.
+priv fn needs_one_of(c: Checker, e: u64, one: u64, two: u64) -> bool {
+    let (things, parts): (Vec<u64>, Vec<u64>) = ([], [e])
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if thing_in(c.tree, part) is .Some(thing) { things.push(thing) }
+        match form_of(c.tree, part) {
+            .Call { function: .Rand | .RandomUUID, .. } => return true
+            .Path(i) => add_things_of_path(c, i, mut things)
+            .PathsOf(i) => add_things_of_path(c, c.tree.loops[i].path, mut things)
+            .Ask { clauses, .. } => for i in 0..clauses.n {
+                let .Match { paths, filter, .. } = c.tree.clauses[kid(c.tree, clauses, i)].what else { return true }
+                parts.push(filter)
+                for j in 0..paths.n {
+                    add_things_of_path(c, kid(c.tree, paths, j), mut things)
+                    add_path_parts(c.tree, kid(c.tree, paths, j), mut parts)
+                }
+            }
+            _ => {}
+        }
+        add_inner(c.tree, part, mut parts)
+    }
+    things.contains(one) || things.contains(two)
 }
 
 priv fn has_id(stop: Stop) -> bool { stop.tests.any({ cond => cond.what is .Compare { spot, op: .Is, .. } && spot.name is .None }) }
@@ -151,9 +182,25 @@ priv fn plan_find(mut p: Planner, c: Checker, time: u64) fails { TextError } {
     p.course.finds.push(CourseFind { whole: move whole, query: AsQuery { slots: c.tree.params.clone(), things: c.things.clone(), route, returned: move returned, is_exact: !c.sets_params_apart, ready: .None } })
     drop_old(mut p, time)
     if rest.is_empty() { return }
-    let parts: Vec<u64> = []
-    for e in rest { parts.push(formula_from(mut p, c, e)?) }
-    add_step(mut p, .Keep(if parts.len() == 1 { parts[0] } else { add_formula(mut p, .And(add_list_of(mut p, parts)), expr_at(c.tree, rest[0]), needs_of(p, parts)) }))
+    // What is never an error comes first, and random numbers last. In between, each can still rule out a row that another one fails for.
+    let (parts, risky, random): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for e in rest {
+        let formula = formula_from(mut p, c, e)?
+        if p.needs[formula] == EVERY_LEVEL { random.push(formula) } else if is_safe_condition(p, c, e) { parts.push(formula) } else { risky.push(formula) }
+    }
+    if risky.len() > 1 {
+        let mark = hold_own(mut p, new_column(mut p))
+        let at = p.spots[mark].at
+        parts.append_copy(risky)
+        add_step(mut p, .Blank(1))
+        add_step(mut p, .Sift { tests: add_list_of(mut p, parts), mark: at })
+        add_step(mut p, .Fail { tests: add_formula(mut p, .And(add_list_of(mut p, risky)), p.course.formulas[risky[0]].at, needs_of(p, risky)), mark: at })
+        release(mut p, mark)
+        parts = []
+        risky = []
+    }
+    for all in [risky, random] { parts.append_copy(all) }
+    if !parts.is_empty() { add_step(mut p, if parts.len() == 1 { .Keep(parts[0]) } else { .Sift { tests: add_list_of(mut p, parts), mark: NO_FORMULA } }) }
     drop_old(mut p, time + 2)
 }
 

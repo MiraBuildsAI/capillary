@@ -53,6 +53,10 @@ priv struct MatchState {
     priv counts: Vec<u64> = []
     /// Which tests are still to be checked.
     priv tests: Vec<bool>
+    /// Some rows may have a mark.
+    priv has_marks: bool = false
+    /// Everything is found and checked.
+    priv is_over: bool = false
 }
 
 /// The next thing to do, and about how many rows it makes out of one.
@@ -71,7 +75,7 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
         c.steps.push(RowStep { what: .Open(c.regions) })
         c.regions += 1
     }
-    add_tests(mut c, m, mut s, false)
+    add_tests(mut c, m, mut s)
     loop {
         Patience.check()?
         let next = next_find(g, m, s) ?? break
@@ -92,7 +96,7 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
                 c.steps.push(RowStep { what: .Seek(c.seeks.len() - 1) })
             }
         }
-        add_tests(mut c, m, mut s, false)
+        add_tests(mut c, m, mut s)
     }
     add_tests(mut c, m, mut s, true)
     for (column, formula) in m.paths {
@@ -105,20 +109,43 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
 }
 
 /// Adds a step for the conditions that can be checked now.
-priv fn add_tests(mut c: Course, m: RowMatch, mut s: MatchState, all: bool) {
-    let parts: Vec<u64> = []
-    // What is quickly known and never an error comes first. The others stay in their order, because each can rule out a row that the next one
-    // fails for.
-    for is_quick in [true, false] {
+///
+/// For some rows, one of them may be an error. That only counts if no other condition rules out the row, whatever was looked for first. So a
+/// row with an error gets a mark and goes on, and the last step fails for the first one that is still there. See [[RowWork.Sift]].
+priv fn add_tests(mut c: Course, m: RowMatch, mut s: MatchState, is_end: bool = false) {
+    if s.is_over { return }
+    s.is_over = is_end || s.nodes.all({ is_there => is_there }) && s.links.all({ is_there => is_there })
+    let (parts, risky, random): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    // What is quickly known comes first.
+    for asks in [false, true] {
         for t in 0..m.tests.len() {
-            if is_quick && (m.tests[t].asks || m.tests[t].can_fail) || !s.tests[t] || !all && (m.tests[t].can_fail || !m.tests[t].needs.all({ need => is_found_now(s, need) })) { continue }
+            let asked: view MatchTest = m.tests[t]
+            if asked.asks != asks || asked.can_fail || !s.tests[t] || !can_check(s, asked) { continue }
             s.tests.items.set(t, false)
-            parts.push(m.tests[t].formula)
+            parts.push(asked.formula)
         }
     }
-    if parts.is_empty() { return }
-    c.steps.push(RowStep { what: .Keep(joined_tests(mut c, parts)) })
+    for t in 0..m.tests.len() {
+        let asked: view MatchTest = m.tests[t]
+        if !asked.can_fail || !s.tests[t] || !can_check(s, asked) || (asked.is_random || m.mark == NO_FORMULA) && !s.is_over { continue }
+        s.tests.items.set(t, false)
+        if asked.is_random { random.push(asked.formula) } else { risky.push(asked.formula) }
+    }
+    // When only one is left, nothing comes after it that could rule out a row.
+    let rules_out = s.is_over && risky.len() < 2 && !s.has_marks
+    parts.append_copy(risky)
+    if rules_out { parts.append_copy(std.mem.take(mut random)) }
+    if !parts.is_empty() {
+        let needs_marks = !risky.is_empty() && !rules_out
+        s.has_marks = s.has_marks || needs_marks
+        c.steps.push(RowStep { what: if parts.len() == 1 && !needs_marks { .Keep(parts[0]) } else { .Sift { tests: kids_of(mut c, parts), mark: if needs_marks { m.mark } else { NO_FORMULA } } } })
+    }
+    if s.is_over && s.has_marks { c.steps.push(RowStep { what: .Fail { tests: joined_tests(mut c, [asked.formula for asked in m.tests if asked.can_fail && !asked.is_random]), mark: m.mark } }) }
+    if !random.is_empty() { c.steps.push(RowStep { what: .Sift { tests: kids_of(mut c, random), mark: NO_FORMULA } }) }
 }
+
+/// Whether everything in a condition is found.
+priv fn can_check(s: MatchState, asked: MatchTest) -> bool { s.is_over || asked.needs.all({ need => is_found_now(s, need) }) }
 
 /// Takes the conditions that only ask about one node and can't be an error.
 priv fn tests_of_node(m: RowMatch, mut s: MatchState, node: u64) -> Vec<u64> {

@@ -73,6 +73,8 @@ priv enum StepWork {
     Columns(Vec<Series>)
     /// Which rows stay.
     Kept(Vec<u32>)
+    /// The only row stays, and gets a mark because a condition is an error for it.
+    Marked
     Lists(Listing)
     Finds(RowFinds)
     /// The first ways of a single row. The others are still to come.
@@ -374,6 +376,15 @@ priv fn next_sheet(mut g: Graph, mut r: Runner, c: Course, at: u64) -> Option<Sh
                 if give_rows(r.desk.tolls, mut r.stations[at], c, c.steps[at], .Kept(move kept), n) is .Some(sheet) { return .Some(move sheet) }
                 continue
             }
+            .Fail { mark, .. } => {
+                // The rows before the first mark go on, and nobody has to pay for that. Then that row is alone.
+                let n = rows_before_mark(r.stations[at], mark)
+                if n > 0 {
+                    if give_rows([], mut r.stations[at], c, c.steps[at], .Kept([i.to_u32() for i in 0..n]), n) is .Some(sheet) { return .Some(move sheet) }
+                    continue
+                }
+                r.stations[at].size = 1
+            }
             _ => {}
         }
         let work = try_rows(mut g, mut r, c, at)?
@@ -448,6 +459,12 @@ priv fn step_work(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, what: RowW
             let states = states_of(c, c.formulas[filter].at, lane_of(got, c, o, f), p.n)?
             .Kept([j.to_u32() for j in 0..p.n if states[j] == IS_TRUE])
         }
+        .Sift { tests, mark } => sifted(mut g, mut d, mut o, c, tests, mark != NO_FORMULA, f)?
+        .Fail { tests, .. } => {
+            let got = work_out(mut g, mut d, mut o, c, tests, f, p)?
+            let _ = states_of(c, c.formulas[tests].at, lane_of(got, c, o, f), p.n)?
+            .Kept([j.to_u32() for j in 0..p.n])
+        }
         .Unwind(list) => .Lists(listing_of(mut g, mut d, mut o, c, list, f, p, true)?)
         .Seek(i) => if c.seeks[i].by is .Key { name, formula } { .Finds(seek_keys(mut g, mut d, mut o, c, i, name, formula, f)?) } else { .Kept([]) }
         .Hop(i) => .Finds(if c.hops[i].closes { close_rows(mut g, mut d, c, c.hops[i], f)? } else { follow_rows(mut g, mut d, c, c.hops[i], f)? })
@@ -491,6 +508,11 @@ priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move wo
             begin_items(mut s, tolls, n)
             .None
         }
+        .Marked => {
+            let sheet = give_rows(now, mut s, c, step, .Kept([0]), 1) ?? return .None
+            if step.what is .Sift { mark, .. } { sheet.columns.items.set(mark, number_series(.Bool, [1], [])) }
+            .Some(move sheet)
+        }
         .Columns(new) => {
             s.done += n
             let all = n == s.sheet.rows
@@ -526,6 +548,14 @@ priv fn give_rows(now: [Toll], mut s: Station, c: Course, step: RowStep, move wo
             .Some(Sheet { rows: kept.len(), columns: move columns, tolls: move some, tail })
         }
     }
+}
+
+/// How many of the next rows come before the first one with a mark in this column.
+priv fn rows_before_mark(s: Station, mark: u64) -> u64 {
+    let marks: view Series = s.sheet.columns[mark]
+    let i = s.done
+    while i < s.sheet.rows && (marks.kind is .Nulls || is_null_at(marks, i)) { i += 1 }
+    i - s.done
 }
 
 /// Gets ready to go through the items of the next `n` rows.
