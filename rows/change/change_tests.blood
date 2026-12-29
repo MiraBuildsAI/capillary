@@ -1,0 +1,185 @@
+/// What a clause of a changing text sees, one small case for each rule.
+namespace capillary
+
+/// Three nodes: `a` and `c` have the label A, and there's `(a)-[:m]->(a)`, `(c)-[:k]->(a)` and `(c)-[:k {m: 2}]->(b)`.
+priv fn three_nodes() -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = Graph.open("/s")?
+    errdefer g.close_quiet()
+    g.write("MATCH (n) DETACH DELETE n")?
+    g.write("CREATE (a:A {id: 'a', n: 2}), (b {id: 'b', n: 0}), (c:A {id: 'c', n: 1}), (a)-[:m]->(a), (c)-[:k]->(a), (c)-[:k {m: 2}]->(b)")?
+    g
+}
+
+/// The rows of a text and its changes, or its error.
+priv fn told(mut g: Graph, text: str, params: Vec<Param> = []) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    try {
+        let done = g.write(text, params)?
+        let rows = std.text.join([std.text.join([cell_text(cell) for cell in row], ", ") for row in done.answer.rows], " | ")
+        if done.answer.columns.is_empty() { std.text.join([line.clone() for line in changes_text(done.changes).trim().lines()], ", ") } else { rows }
+    } catch { TextError { why, .. } => why.clone(), e => fail e }
+}
+
+/// Each text on a graph of its own, compared with what is next to it.
+priv fn wrongly_told(all: [(str, str)]) -> str fails { Error, TextError } {
+    let wrong: Vec<str> = []
+    for (text, want) in all {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = three_nodes()?
+            defer g.close_quiet()
+            let got = told(mut g, text)?
+            if got != want { wrong.push("$text\n  $got") }
+            let faults = faults_in(mut g)?
+            if !faults.is_empty() { wrong.push("$text\n  leaves $faults") }
+        }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "a clause sees what the ones before it changed, and nothing of its own" {
+    assert wrongly_told([
+        ("MATCH (n) CREATE (:X) RETURN count(*)", "3")
+        ("CREATE (a:X) WITH a MATCH (b:X) RETURN count(b)", "1")
+        ("MATCH (n:A) DETACH DELETE n WITH 1 AS o MATCH (m:A) RETURN count(m)", "0")
+        ("MATCH (n:A) DETACH DELETE n WITH count(*) AS o MATCH (m) RETURN o, count(m)", "2, 1")
+        ("MATCH (n) SET n.n = 7 WITH count(*) AS o MATCH (m {n: 7}) RETURN count(m)", "3")
+        ("MATCH (n {n: 1}) SET n.n = 0 WITH n MATCH (m {n: 0}) RETURN count(m)", "2")
+        ("MATCH (n:A) REMOVE n:A WITH count(*) AS o MATCH (m:A) RETURN count(m)", "0")
+        ("MATCH (n {id: 'b'}) SET n:A WITH n MATCH (m:A) RETURN count(m)", "3")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) CREATE (a)-[:k]->(b) WITH a MATCH (a)-[:k]->(x) RETURN x.id", "b")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) CREATE (a)-[:new]->(b) WITH a WHERE EXISTS { (a)-[:new]->() } RETURN COUNT { (a)-[:new]-() }", "1")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) CREATE (a)-[:new]->(b) WITH b MATCH p = shortestPath((b)-[:new*]-(x)) RETURN x.id, length(p)", "a, 1")
+        ("MATCH (c {id: 'c'})-[r:k]->() DELETE r WITH c MATCH (c)-[*0..3]-(x) RETURN x.id", "c | c")
+        ("MATCH (a {id: 'a'}) MATCH (x)-[:m]->(a) CREATE (x)-[:m]->(:B) WITH x MATCH (x)-[:m]->(y) RETURN count(y)", "2")
+        // Somebody who has seen a node before sees its new value too.
+        ("MATCH (n:A) WITH collect(n) AS all, sum(n.n) AS before MATCH (m:A) SET m.n = 5 WITH DISTINCT all, before RETURN before, [x IN all | x.n]", "3, [5, 5]")
+        ("MATCH (n {id: 'a'}) WITH n, n.n AS old SET n.n = 9 RETURN old, n.n", "2, 9")
+        ("MATCH p = (c {id: 'c'})-->(b {id: 'b'}) SET b.n = 8 RETURN [x IN nodes(p) | x.n]", "[1, 8]")
+        ("UNWIND [1, 2, 3] AS i MATCH (n {id: 'a'}) SET n.n = n.n + i RETURN DISTINCT n.n", "8")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) SET a.n = b.n, b.n = a.n RETURN a.n, b.n", "0, 0")
+        ("MATCH (a {id: 'a'}) SET a = {x: 1}, a.y = a.x + 1, a += {x: null}", "put (a:A {y: 2})")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) SET a = properties(b), b = a", "put (a:A {n: 0})")
+        ("OPTIONAL MATCH (z:None) SET z.n = 1, z:X REMOVE z.n DETACH DELETE z RETURN z", "null")
+    ])? == ""
+}
+
+test "what is deleted is gone for all that comes after" {
+    assert wrongly_told([
+        ("MATCH (x:A) DETACH DELETE x WITH x MATCH (x) RETURN count(*)", "0")
+        ("MATCH (x:A) DETACH DELETE x WITH x MATCH (x:A) WHERE x.n = 1 RETURN count(*)", "0")
+        ("MATCH (x:A) DETACH DELETE x WITH x OPTIONAL MATCH (x)--(y) RETURN count(*), count(y)", "2, 0")
+        ("MATCH (x:A) DETACH DELETE x WITH x MATCH (x)-[*0..1]-(y) RETURN count(*)", "0")
+        ("MATCH (x:A) DETACH DELETE x WITH x MATCH p = shortestPath((x)-[*0..]-(x)) RETURN count(*)", "0")
+        ("MATCH (x:A) DETACH DELETE x WITH x MATCH (y) WHERE y = x RETURN count(*)", "0")
+        ("MATCH (x:A) DETACH DELETE x WITH x MATCH (y) WHERE x.n = 1 RETURN count(*)", "this node is deleted before this")
+        // Nobody asks when there's no other node.
+        ("MATCH (x:A) DETACH DELETE x WITH x MATCH (y {id: 'none'}) WHERE x.n = 1 RETURN count(*)", "0")
+        ("MATCH (x:A)-[r]->(y) DELETE r WITH x, r, y MATCH (x)-[r]->(y) RETURN count(*)", "0")
+        ("MATCH (x:A)-[r]->(y) DELETE r WITH r MATCH ()-[r]->() RETURN count(*)", "0")
+        ("MATCH (x:A)-[r]->(y) DELETE r WITH collect(r) AS all MATCH ()-[all*1..3]->() RETURN count(*)", "0")
+        ("MATCH (x:A) DETACH DELETE x WITH x WHERE EXISTS { MATCH (x)-[*0..2]-() } RETURN count(*)", "0")
+        ("MATCH (x:A) DETACH DELETE x RETURN COUNT { (x)--() }, COUNT { (x) }, [(x)-[*0..1]-(y) | id(y)]", "0, 0, [] | 0, 0, []")
+        ("MATCH (x:A) DETACH DELETE x MERGE (x)-[:k]->(:New)", "\"x\" is deleted before this")
+        ("MATCH (x:A) DETACH DELETE x CREATE (x)-[:k]->(:New)", "\"x\" is deleted before this")
+        ("MATCH (x:A) DETACH DELETE x SET x.n = 1", "\"x\" is deleted before this")
+        ("MATCH (x:A) DETACH DELETE x RETURN x.n", "this node is deleted before this")
+        ("MATCH (x:A) DETACH DELETE x RETURN labels(x)", "this node is deleted before this")
+        ("MATCH (x:A) DETACH DELETE x RETURN x:A", "this node is deleted before this")
+        ("MATCH (x:A) DETACH DELETE x RETURN properties(x)", "this node is deleted before this")
+        // These need no more than what everybody knows about it.
+        ("MATCH (x:A) DETACH DELETE x RETURN id(x) ORDER BY id(x)", "a | c")
+        ("MATCH ()-[r:m]->() DELETE r RETURN type(r), id(startNode(r)), number(r)", "m, a, 0")
+        ("MATCH ()-[r:m]->() DELETE r RETURN r.x", "this link is deleted before this")
+        ("MATCH (x:A) DETACH DELETE x DELETE x DETACH DELETE x RETURN count(x)", "2")
+        ("MATCH (x {id: 'b'})<-[r]-() DELETE x, r", "remove (b)")
+        ("MATCH (x {id: 'b'})<-[r]-() DELETE x WITH r DELETE r", "remove (b)")
+        ("MATCH (x {id: 'b'}) DELETE x", "\"b\" still has links. DETACH DELETE deletes those too")
+        ("MATCH (x {id: 'b'})<-[r]-() DELETE r CREATE (x)-[:k]->(x) DELETE x", "\"b\" still has links. DETACH DELETE deletes those too")
+        ("MATCH p = (c {id: 'c'})-[*2]->(x) DETACH DELETE p RETURN count(*)", "1")
+        ("MATCH (x:A) WITH collect(x) AS all DETACH DELETE all[0], all[1] RETURN 1", "1")
+    ])? == ""
+}
+
+test "a node or a link that comes back is compared with the one before" {
+    assert wrongly_told([
+        ("MATCH (x {id: 'b'}) DETACH DELETE x CREATE (:A {id: 'b'})", "put (b:A), disconnect (c)-[:k]->(b)")
+        ("MATCH (x {id: 'b'}) DETACH DELETE x CREATE ({id: 'b', n: 0})", "disconnect (c)-[:k]->(b)")
+        ("MATCH (c)-[r:k]->(x {id: 'b'}) DETACH DELETE x CREATE (c)-[:k {m: 2}]->({id: 'b', n: 0})", "nothing")
+        ("MATCH (c)-[r:k]->(x {id: 'b'}) DELETE r CREATE (c)-[:k {m: 3}]->(x)", "connect (c)-[:k {m: 3}]->(b)")
+        ("MATCH (x {id: 'b'}) DETACH DELETE x CREATE (y {id: 'b'}) DELETE y", "remove (b)")
+        ("MATCH (x {id: 'b'}) DETACH DELETE x MERGE (:N {id: 'z'})<-[:q]-({id: 'b', n: 0})", "put (z:N), disconnect (c)-[:k]->(b), connect (b)-[:q]->(z)")
+        ("CREATE (x:New {id: 'x'}) DELETE x", "nothing")
+        ("CREATE (x:New {id: 'x'}) DELETE x CREATE (:Other {id: 'x'})", "put (x:Other)")
+        ("CREATE (:New {id: 'x'}) CREATE (:Other {id: 'x'})", "this makes the node \"x\" a second time. CREATE runs once for each row that MATCH finds")
+        ("MATCH (a {id: 'a'}) SET a.n = 5, a:X SET a.n = 2 REMOVE a:X", "nothing")
+        ("MATCH ()-[r:m]->(a) DELETE r WITH count(*) AS o, a MATCH (x)-[q]->(a) RETURN type(q)", "k")
+        // The last link of a kind goes, somebody looks, and the kind comes back.
+        ("MATCH ()-[r:m]->(a) DELETE r WITH a MATCH (x)-[:k]->(a) CREATE (a)-[:m]->(x) WITH a MATCH (a)-[q:m]->(x) RETURN x.id, number(q)", "c, 0")
+    ])? == ""
+}
+
+test "MERGE goes from row to row" {
+    assert wrongly_told([
+        ("UNWIND [1, 1, 2] AS i MERGE (x:X {n: i}) RETURN count(DISTINCT x)", "2")
+        ("UNWIND ['x', 'x'] AS i MERGE (x:X {id: i}) ON CREATE SET x.n = 1 ON MATCH SET x.n = x.n + 10", "put (x:X {n: 11})")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) MERGE (a)-[r:k]-(b) RETURN id(startNode(r))", "a")
+        ("MATCH (a {id: 'a'}), (c {id: 'c'}) MERGE (a)-[r:k]-(c) RETURN id(startNode(r))", "c")
+        ("MATCH (a {id: 'a'}) MERGE (a)-[r:m]-(a) RETURN number(r)", "0")
+        ("MATCH (a {id: 'a'}) MERGE (a)-[r:k]->(a) MERGE (a)-[q:k]->(a) RETURN r = q", "true")
+        ("MATCH (c {id: 'c'}) MERGE (c)-[r:k]->(x) RETURN x.id ORDER BY x.id", "a | b")
+        ("MATCH (c {id: 'c'}) MERGE (c)-[:k]->(x {n: 9}) RETURN COUNT { (c)-->() }", "3")
+        ("MERGE (x:A) RETURN x.id ORDER BY x.id", "a | c")
+        ("MERGE (x:A {n: null})", "MERGE can't look for null")
+        ("UNWIND ['x', null] AS i MERGE (:X {id: i})", "MERGE can't look for null")
+        ("OPTIONAL MATCH (z:None) MERGE (z)-[:k]->(:X)", "\"z\" is null, and a link needs a node at both ends")
+        ("MERGE (:X {id: 'a'})", "there's already a node with the id \"a\", but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first")
+        // Two of them that change the same nodes.
+        ("UNWIND [1, 2, 3] AS i MERGE (x:X {n: i % 2}) MERGE (x)-[:has]->(y:Y {n: 1}) RETURN count(DISTINCT y)", "2")
+        ("UNWIND [1, 2] AS i MERGE (x:X) ON MATCH SET x.n = i MERGE (y:X {n: 2}) RETURN count(DISTINCT x)", "1")
+    ])? == ""
+}
+
+test "a list of changes says the same as the steps" {
+    let wrong: Vec<str> = []
+    for (text, want) in [
+        // Two links are two rows, so the second one finds what the first one made.
+        ("MATCH (c {id: 'c'}), (a {id: 'a'}) MERGE (c)-[:k]->(a) MERGE (z:Z {id: 'z'}) ON MATCH SET z.n = 1", "put (z:Z {n: 1})")
+        ("MATCH (c {id: 'c'}), (a {id: 'a'}) MERGE (c)-[:k]->(a) MERGE (z:Z {id: 'z'})", "put (z:Z)")
+        // A value that can't be used is no trouble when there's no row.
+        ("MATCH (x:None) MERGE (:X {id: 'x', n: null})", "nothing")
+        ("MATCH (x:None) CREATE (:X {id: null})", "nothing")
+        ("MATCH (a {id: 'a'}) CREATE (:X {id: null})", "a new node needs an id, and this is null")
+        // What was deleted can be made again.
+        ("MATCH (b {id: 'b'}) DETACH DELETE b CREATE (:New {id: 'b'})", "put (b:New), disconnect (c)-[:k]->(b)")
+        ("MATCH (b {id: 'b'}) DETACH DELETE b MERGE (:New {id: 'x'})", "remove (b), put (x:New)")
+        ("MATCH (b {id: 'b'}), (a {id: 'a'}) DETACH DELETE b CREATE (a)-[:k]->(b)", "\"b\" is deleted before this")
+    ] {
+        for road in [Road.Best, .AsQuery, .Steps] {
+            provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+                let g = three_nodes()?
+                defer g.close_quiet()
+                g.write("MATCH (c {id: 'c'}), (a {id: 'a'}) CREATE (c)-[:k]->(a)")?
+                let got = try { std.text.join([line.clone() for line in changes_text(read_change(text, road)?.run(mut g)?.changes).trim().lines()], ", ") } catch { TextError { why, .. } => why.clone(), e => fail e }
+                if got != want { wrong.push("$text\n  $got") }
+            }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "an error leaves nothing behind, also after many rows" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = three_nodes()?
+        defer g.close_quiet()
+        let before = picture_of(mut g)?
+        for text in [
+            "UNWIND range(0, 5000) AS i CREATE (:X {n: 1 / (5000 - i)})"
+            "UNWIND range(0, 5000) AS i CREATE (x:X {id: 'x' + i}) WITH x MATCH (y:X {id: x.id}) SET y.n = 1 WITH count(*) AS n RETURN 1 / (n - 5001)"
+            "UNWIND range(0, 5000) AS i CREATE (:X {id: 'x' + (i % 5000)})"
+            "UNWIND range(0, 300) AS i MERGE (x:X {n: i}) SET x.m = 1 / (300 - i)"
+            "MATCH (n) DETACH DELETE n WITH count(*) AS o CREATE (:X {n: 1 / 0})"
+        ] {
+            assert !told(mut g, text)?.starts_with("put") && picture_of(mut g)? == before
+        }
+        assert faults_in(mut g)? == ""
+    }
+}
