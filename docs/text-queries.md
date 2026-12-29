@@ -512,6 +512,8 @@ RETURN [x IN range(1, 5) WHERE x % 2 = 1 | x * x] AS squares, any(x IN [1, 2] WH
 
 `null` stands for something that nobody knows. What is calculated from it is `null` too, and so is `null = null`. A condition that is `null` isn't true.
 
+When something can't be calculated, like `1 / 0` or `toUpper(3)`, the whole text fails. In the conditions of a `MATCH`, that only counts for a row that all the others let through, whichever comes first. So `WHERE p.age > 0 AND 100 / p.age > 3` and `WHERE 100 / p.age > 3 AND p.age > 0` both leave out everybody whose age is 0.
+
 | Functions | |
 |---|---|
 | Texts | `toUpper` or `upper`, `toLower` or `lower`, `trim` or `btrim`, `lTrim`, `rTrim`, `replace`, `split`, `substring`, `left`, `right`, `reverse`, `size` or `char_length`, `isEmpty` |
