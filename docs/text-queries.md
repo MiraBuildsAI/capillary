@@ -313,6 +313,8 @@ MATCH ({id: 'sara'})-[r:knows*1..3]->(p) WHERE all(link IN r WHERE link.since > 
 | Ali |
 | Omar |
 
+A walk checks that on its way, and goes no further along a link that isn't right. It has to wait until the end when the condition calculates something, or needs a node that the same `MATCH` looks for. So for a slow question with a long walk, find its beginning in a `MATCH` before it.
+
 Conditions can be about different nodes and links, and compare them with each other:
 
 ```cypher
