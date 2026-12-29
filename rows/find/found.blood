@@ -19,6 +19,9 @@ priv struct RowFinds {
     priv link_column: u64 = NO_FORMULA
     /// The columns of links that nothing in here may have.
     priv others: Vec<u64> = []
+    /// What each of them took, and what each row took after its last one, or nothing.
+    priv tolls: Vec<Toll> = []
+    priv tails: Vec<Toll> = []
 }
 
 /// The links of walk `i`.
@@ -74,9 +77,11 @@ priv fn next_of_found(mut d: Desk, mut s: Station, c: Course, step: RowStep, wai
     for i in column_order(c, step, s.sheet.columns.len()) {
         columns.push(if i == f.node_column { found_nodes(f.nodes, picks) } else if i == f.second_column { found_nodes(f.seconds, picks) } else if i == f.link_column { found_links(f, picks) } else { gathered(s.sheet.columns[i], s.done, rows) })
     }
-    let tolls = tolls_of_items(mut s, rows)
+    let own: Vec<Toll> = if f.tolls.is_empty() { [] } else { [f.tolls[k] for k in picks] }
+    let tails = f.tails.clone()
+    let tolls = tolls_of_items(mut s, rows, own, tails)
     let n = rows.len()
-    if s.feed.row >= s.taken { if s.wander is .None { end_items(mut s) } else { s.found = .None } }
+    if s.feed.row >= s.taken { if s.wander is .None { end_items(mut s, tails) } else { s.found = .None } }
     if n == 0 { .None } else { .Some(Sheet { rows: n, columns: move columns, tolls: move tolls }) }
 }
 
@@ -93,24 +98,33 @@ priv fn found_links(f: RowFinds, picks: [u64]) -> Series {
     out
 }
 
-/// What the rows took that some items are from. The first item of a row has that of all rows up to it that weren't counted yet.
-priv fn tolls_of_items(mut s: Station, from: [u32]) -> Vec<Toll> {
+/// What the rows took that some items are from. The first item of a row has that of all rows up to it that weren't counted yet. `own` is what
+/// each item took itself, and `tails` what each row took after its last one, if that's known.
+priv fn tolls_of_items(mut s: Station, from: [u32], own: [Toll] = [], tails: [Toll] = []) -> Vec<Toll> {
     let tolls: Vec<Toll> = []
-    if s.sheet.tolls.is_empty() { return tolls }
-    for row in from {
-        while s.owes <= row.to_u64() {
-            s.owed = after_toll(s.owed, s.sheet.tolls[s.done + s.owes])
-            s.owes += 1
-        }
-        tolls.push(s.owed)
-        s.owed = Toll {}
+    if s.sheet.tolls.is_empty() && own.len == 0 && tails.len == 0 && !is_worth(s.owed) { return tolls }
+    for i in 0..from.len {
+        owe_rows(mut s, from[i].to_u64() + 1, tails)
+        tolls.push(after_toll(take_owed(mut s), toll_of(own, i)))
     }
     tolls
 }
 
+/// What the next rows took that a step is at is owed from now on, up to row `to`.
+priv fn owe_rows(mut s: Station, to: u64, tails: [Toll]) {
+    while s.owes < to {
+        if s.owes > 0 { owe(mut s, toll_of(tails, s.owes - 1)) }
+        owe(mut s, toll_at(s.sheet, s.done + s.owes))
+        s.owes += 1
+    }
+}
+
 /// All items of the rows that a step is at are gone.
-priv fn end_items(mut s: Station) {
-    if !s.sheet.tolls.is_empty() { for i in s.owes..s.taken { s.owed = after_toll(s.owed, s.sheet.tolls[s.done + i]) } }
+priv fn end_items(mut s: Station, tails: [Toll] = []) {
+    if !s.sheet.tolls.is_empty() || tails.len > 0 {
+        owe_rows(mut s, s.taken, tails)
+        if s.taken > 0 { owe(mut s, toll_of(tails, s.taken - 1)) }
+    }
     s.done += s.taken
     s.taken = 0
     s.lists = .None

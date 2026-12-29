@@ -42,6 +42,21 @@ test "steps after a walk stay inside the limits" {
     }
 }
 
+test "a long chain takes little more than its nodes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = Graph.open("chain")?
+        defer g.close_quiet()
+        let all: Vec<Change> = [.Put(Node { id: "n$i", labels: [], props: [] }) for i in 0..5000]
+        for i in 0..4999 { all.push(link("n$i", "next", "n${i + 1}", [prop("x", .Int(i.to_i64()))])) }
+        g.apply_all(all)?
+        for (text, options, want) in [
+            ("MATCH (a {id: 'n0'})-[:next*]->(b) RETURN count(*)", Options { max_bytes: 1_000_000 }, "4999")
+            ("MATCH (a {id: 'n0'})-[r:next*]->(b {id: 'n4999'}) RETURN size(r)", Options { max_bytes: 3_000_000 }, "4999")
+            ("MATCH (a {id: 'n0'})-[:next*]->(b) RETURN b.id LIMIT 3", Options { max_bytes: 50_000, max_visits: 2000 }, "'n1' | 'n2' | 'n3'")
+        ] { assert "$text: ${said(mut g, text, [], options)}" == "$text: $want" }
+    }
+}
+
 test "steps after a walk look at the clock" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let g = tangle(60)?
