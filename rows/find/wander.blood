@@ -43,16 +43,10 @@ priv const WANDER_ROOM: u64 = 64
 priv const FRAME_ROOM: u64 = 32
 
 /// Begins at the node of each row.
-priv fn open_wander(c: Course, h: RowHop, f: Frame) -> Wander fails { TextError } {
+priv fn open_wander(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame) -> Wander needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let w = Wander { counts: Vec.filled(f.rows, 0u64), owed: Vec.filled(f.rows, Toll {}), frames: [WanderFrame { from: 0, given: 0, next: 0 }] }
-    let l = Lane { of: f.columns[h.from], from: f.from }
-    for j in 0..f.rows {
-        match peek(l, j) {
-            .Node(node) => come_to(mut w, NO_PLACE, NO_LINK, node, j.to_u32())
-            .Null => {}
-            other => fail wrong_at(c.text, h.at, "this has to be a node, and it's ${peek_text(other)}")
-        }
-    }
+    let (nodes, rows) = walk_starts(mut g, mut d, mut o, c, h, f)?
+    for i in 0..nodes.len() { come_to(mut w, NO_PLACE, NO_LINK, nodes[i], rows[i]) }
     w
 }
 
@@ -130,12 +124,18 @@ priv fn wander_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop,
     while !w.frames.is_empty() {
         let depth = w.frames.len() - 1
         let end = w.nodes.len()
-        if depth >= hops.least {
-            while w.frames[depth].given < end {
-                if is_alone && is_part_full(w, out) { return false }
-                add_way(mut out, mut w, h, f, w.frames[depth].given)
+        while depth >= hops.least && w.frames[depth].given < end {
+            if is_alone && is_part_full(w, out) { return false }
+            let given = w.frames[depth].given
+            if h.ends.is_empty() {
+                add_way(mut out, mut w, h, f, given)
                 w.frames[depth].given += 1
+                continue
             }
+            try { add_right_ways(mut g, mut d, mut o, c, h, f, mut w, given, std.num.min(end, given + WANDER_PLACES), mut out)? } catch { e => {
+                if is_alone && !out.rows.is_empty() { return false }
+                fail e
+            } }
         }
         let from = w.frames[depth].next
         if from >= end || depth == hops.most {
@@ -196,7 +196,8 @@ priv fn go_further(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop
             come_to(mut w, i.to_u32(), l, near.others[k], row)
         }
     }
-    for loop_at in h.each { keep_places(mut g, mut d, mut o, c, loop_at, f, mut w, from)? }
+    for i in h.each { keep_places(mut g, mut d, mut o, c, i, f, mut w, from, link_series(w.links.view_of()[from..]))? }
+    for i in h.nodes { keep_places(mut g, mut d, mut o, c, i, f, mut w, from, node_series(w.nodes.view_of()[from..]))? }
     if !is_alone { check_each(w, from)? }
     let last_row = NO_PLACE
     for i in first..to {
@@ -213,39 +214,13 @@ priv fn go_further(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop
     w.frames[depth].next = to
 }
 
-/// Leaves out the places from `from` on whose last link doesn't pass the condition for each link.
-priv fn keep_places(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, loop_at: u64, f: Frame, mut w: Wander, from: u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
-    let end = w.nodes.len()
-    let kept = links_that_fit(mut g, mut d, mut o, c, loop_at, f, w.links.view_of()[from..], w.rows.view_of()[from..])?
-    if kept.len() == end - from { return }
+/// Leaves out the places from `from` on whose last link or node doesn't pass a condition about each of them.
+priv fn keep_places(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, each: u64, f: Frame, mut w: Wander, from: u64, things: Series) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let kept = those_that_fit(mut g, mut d, mut o, c, .Each(each), f, things, w.rows.view_of()[from..])?
+    if kept.len() == things.len { return }
     let some: Vec<(u32, LinkRef, NodeRef, u32)> = [(w.parents[from + i.to_u64()], w.links[from + i.to_u64()], w.nodes[from + i.to_u64()], w.rows[from + i.to_u64()]) for i in kept]
     cut_places(mut w, from)
     for (parent, l, node, row) in some { come_to(mut w, parent, l, node, row) }
-}
-
-/// Which of these links pass a condition. Each is for one of the rows in the frame.
-priv fn links_that_fit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, loop_at: u64, f: Frame, links: [LinkRef], rows: [u32]) -> Vec<u32> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
-    let filter = c.loops[loop_at].filter
-    let (at, kept): (u64, Vec<u32>) = (0, [])
-    while at < links.len {
-        let to = std.num.min(links.len, at + WANDER_PLACES)
-        let columns = [Series { kind: .Link, len: to - at, links: links[at..to].to_vec() }]
-        let owners = rows[at..to].to_vec()
-        let outer = go_in(mut d, to - at)
-        let inner = Frame { columns, from: 0, rows: to - at, above: .Some(f), owners }
-        let states = try {
-            let got = work_out(mut g, mut d, mut o, c, filter, inner, Picked { n: to - at })?
-            states_of(c, c.formulas[filter].at, lane_of(got, c, o, inner), to - at)?
-        } catch { e => {
-            let _ = go_out(mut d, move outer)
-            fail e
-        } }
-        let inside = go_out(mut d, move outer)
-        for k in 0..inside.len() { take_inside(mut d, f.rows, owners[k].to_u64(), inside[k]) }
-        for k in 0..states.len() { if states[k] == IS_TRUE { kept.push((at + k).to_u32()) } }
-        at = to
-    }
-    kept
 }
 
 /// Fails when one of several rows has so many places that it would go on from only some of them at once if it were alone.
@@ -262,6 +237,35 @@ priv fn check_each(w: Wander, from: u64) fails { TooWide } {
 priv fn wander_room(w: Wander, row: u64) -> u64 { w.counts[row] * WANDER_ROOM + w.frames.len() * FRAME_ROOM }
 
 priv fn ways_room(out: WanderWays) -> u64 { LINK_ROOM * out.walks.len() + 16 * out.rows.len() }
+
+/// Adds the ways to the places from `from` up to `to` that end at a node for which the conditions are true. When there's no room for more
+/// ways, it stops before that.
+priv fn add_right_ways(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame, mut w: Wander, from: u64, to: u64, mut out: WanderWays) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let is_right = Vec.filled(to - from, true)
+    // What each place took is only for its row once it's that one's turn.
+    let own = Frame { columns: [], from: 0, rows: to - from }
+    let places: Vec<u32> = [i.to_u32() for i in 0..to - from]
+    let before = go_in(mut d, to - from)
+    let inside = try {
+        for formula in h.ends {
+            let some: Vec<u32> = [i for i in places if is_right[i.to_u64()]]
+            let kept = those_that_fit(mut g, mut d, mut o, c, .End { formula, column: h.to, width: f.columns.len }, own, node_series([w.nodes[from + i.to_u64()] for i in some]), some)?
+            for i in some { is_right.items.set(i.to_u64(), false) }
+            for k in kept { is_right.items.set(some[k.to_u64()].to_u64(), true) }
+        }
+        go_out(mut d, move before)
+    } catch { e => {
+        let _ = go_out(mut d, move before)
+        fail e
+    } }
+    for i in 0..to - from {
+        if f.rows == 1 && is_part_full(w, out) { return }
+        let row = w.rows[from + i].to_u64()
+        w.owed.items.set(row, after_toll(w.owed[row], toll_of(inside, i)))
+        if is_right[i] { add_way(mut out, mut w, h, f, from + i) }
+        w.frames[w.frames.len() - 1].given = from + i + 1
+    }
+}
 
 /// Adds the way to a place, unless it doesn't end where it should.
 priv fn add_way(mut out: WanderWays, mut w: Wander, h: RowHop, f: Frame, place: u64) {
@@ -339,12 +343,12 @@ priv fn ways_from_rows(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: Ro
     let .Some(hops) = h.hops else { return .Kept([]) }
     let out = WanderWays {}
     if h.reaches {
-        let r = open_reach(c, h, f)?
+        let r = open_reach(mut g, mut d, mut o, c, h, f)?
         let is_done = reach_on(mut g, mut d, mut o, c, h, hops, f, mut r, mut out)?
         let found = ways_found(h, move out, r.owed, is_done, f.rows)
         return if is_done { .Finds(move found) } else { .Ways { found: move found, wander: Wander { reach: .Some(move r) } } }
     }
-    let w = open_wander(c, h, f)?
+    let w = open_wander(mut g, mut d, mut o, c, h, f)?
     let is_done = wander_on(mut g, mut d, mut o, c, h, hops, f, mut w, mut out)?
     let found = ways_found(h, move out, w.owed, is_done, f.rows)
     if is_done { .Finds(move found) } else { .Ways { found: move found, wander: move w } }

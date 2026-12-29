@@ -32,18 +32,12 @@ priv struct Reach {
     priv part: u64 = FIRST_WAYS
 }
 
-priv fn open_reach(c: Course, h: RowHop, f: Frame) -> Reach fails { TextError } {
-    let w = Reach { counts: Vec.filled(f.rows, 0u64), owed: Vec.filled(f.rows, Toll {}), is_back: Vec.filled(f.rows, false), is_over: Vec.filled(f.rows, false), slots: Vec.filled(64, 0u32) }
-    let l = Lane { of: f.columns[h.from], from: f.from }
-    for j in 0..f.rows {
-        match peek(l, j) {
-            .Node(node) => {
-                w.starts.push(.Some(node))
-                reach_place(mut w, node, j.to_u32(), NO_PLACE)
-            }
-            .Null => w.starts.push(.None)
-            other => fail wrong_at(c.text, h.at, "this has to be a node, and it's ${peek_text(other)}")
-        }
+priv fn open_reach(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame) -> Reach needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let w = Reach { counts: Vec.filled(f.rows, 0u64), owed: Vec.filled(f.rows, Toll {}), starts: Vec.filled(f.rows, .None), is_back: Vec.filled(f.rows, false), is_over: Vec.filled(f.rows, false), slots: Vec.filled(64, 0u32) }
+    let (nodes, rows) = walk_starts(mut g, mut d, mut o, c, h, f)?
+    for i in 0..nodes.len() {
+        w.starts.items.set(rows[i].to_u64(), .Some(nodes[i]))
+        reach_place(mut w, nodes[i], rows[i], NO_PLACE)
     }
     w.levels.push(w.nodes.len())
     w
@@ -164,20 +158,22 @@ priv fn look_around(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHo
     for k in 0..picked.len() {
         let (start, end) = (near.first[places[k].to_u64()], near.first[places[k].to_u64() + 1])
         if d.counts { looked.items.set(w.rows[picked[k].to_u64()].to_u64(), looked[w.rows[picked[k].to_u64()].to_u64()] + end - start) }
-        if h.each.is_empty() { meet_links(mut w, h, hops, picked[k].to_u64(), near.others.view_of()[start..end]) } else {
+        if h.each.is_empty() && h.nodes.is_empty() { meet_links(mut w, h, hops, picked[k].to_u64(), near.others.view_of()[start..end]) } else {
             for x in start..end { befores.push(picked[k]) }
             others.append_move(near.others.slice(start, end))
-            links.append_move(near.links.slice(start, end))
+            if !h.each.is_empty() { links.append_move(near.links.slice(start, end)) }
         }
         busy(mut d.work, 16 * (end - start))?
     }
     if !befores.is_empty() {
-        for loop_at in h.each {
-            let kept = links_that_fit(mut g, mut d, mut o, c, loop_at, f, links, [w.rows[i.to_u64()] for i in befores])?
-            if kept.len() == links.len() { continue }
-            links = [links[i.to_u64()] for i in kept]
-            befores = [befores[i.to_u64()] for i in kept]
-            others = [others[i.to_u64()] for i in kept]
+        for at in 0..h.each.len() + h.nodes.len() {
+            let is_link = at < h.each.len()
+            let i = if is_link { h.each[at] } else { h.nodes[at - h.each.len()] }
+            let kept = those_that_fit(mut g, mut d, mut o, c, .Each(i), f, if is_link { link_series(links) } else { node_series(others) }, [w.rows[k.to_u64()] for k in befores])?
+            if kept.len() == others.len() { continue }
+            if is_link { links = [links[k.to_u64()] for k in kept] }
+            befores = [befores[k.to_u64()] for k in kept]
+            others = [others[k.to_u64()] for k in kept]
         }
         for i in 0..befores.len() { meet_links(mut w, h, hops, befores[i].to_u64(), others.view_of()[i..i + 1]) }
     }

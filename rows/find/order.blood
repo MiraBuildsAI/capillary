@@ -80,10 +80,7 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
             .Node { node, key } => {
                 let seek = RowSeek { column: m.nodes[node].column, width: m.width + m.adds, is_first: m.is_first && !s.nodes.contains(true), by: if key is .Some(k) { .Key { name: m.nodes[node].keys[k].name.clone(), formula: m.nodes[node].keys[k].formula } } else { .Same(std.mem.take(mut s.filters[node])) } }
                 s.nodes.items.set(node, true)
-                if key is .None { for t in 0..m.tests.len() { if s.tests[t] && !m.tests[t].can_fail && !m.tests[t].needs_row && !m.tests[t].asks && m.tests[t].needs.all({ need => need == 2 * node }) {
-                    s.tests.items.set(t, false)
-                    seek.tests.push(m.tests[t].formula)
-                } } }
+                if key is .None { seek.tests = tests_of_node(m, mut s, node) }
                 c.seeks.push(move seek)
                 c.steps.push(RowStep { what: .Seek(c.seeks.len() - 1) })
             }
@@ -109,6 +106,17 @@ priv fn add_tests(mut c: Course, m: RowMatch, mut s: MatchState, all: bool) {
     }
     if parts.is_empty() { return }
     c.steps.push(RowStep { what: .Keep(joined_tests(mut c, parts)) })
+}
+
+/// Takes the conditions that only ask about one node and can't be an error.
+priv fn tests_of_node(m: RowMatch, mut s: MatchState, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in 0..m.tests.len() {
+        if !s.tests[t] || m.tests[t].can_fail || m.tests[t].needs_row || m.tests[t].asks || !m.tests[t].needs.all({ need => need == 2 * node }) { continue }
+        s.tests.items.set(t, false)
+        out.push(m.tests[t].formula)
+    }
+    out
 }
 
 priv fn is_found_now(s: MatchState, need: u64) -> bool { if need % 2 == 0 { s.nodes[need / 2] } else { s.links[need / 2] } }
@@ -152,6 +160,11 @@ priv fn next_find(g: Graph, m: RowMatch, s: MatchState) -> Option<NextFind> {
             }
         }
     }
+    if best is .Some(.Link(i)) && m.links[i].hops is .Some(_) {
+        // When a walk has to end at one node, it's good to know which one that is.
+        let end = if s.nodes[m.links[i].from] { m.links[i].to } else { m.links[i].from }
+        if !s.nodes[end] && s.counts[end] <= 1 { return .Some(.Node { node: end, key: .None }) }
+    }
     if best is .Some(_) { return best }
     let node: Option<u64> = .None
     for i in 0..m.nodes.len() { if !s.nodes[i] && (if node is .Some(other) { s.counts[i] < s.counts[other] } else { true }) { node = .Some(i) } }
@@ -194,7 +207,9 @@ priv fn add_link_step(mut g: Graph, mut c: Course, m: RowMatch, mut s: MatchStat
     // From the other end, it goes against the direction.
     let turns = !from
     let way: Way = if !turns { l.way } else if l.way is .Out { .Back } else if l.way is .Back { .Out } else { .Both }
-    let h = RowHop { from: m.nodes[if turns { l.to } else { l.from }].column, to: m.nodes[if turns { l.from } else { l.to }].column, link: l.column, kinds: kinds_named(g, l.kinds), way, others, closes: from && to, hops: l.hops, each: l.each.clone(), reaches: l.reaches, how: l.how, turned: turns, at: l.at }
+    let h = RowHop { from: m.nodes[if turns { l.to } else { l.from }].column, to: m.nodes[if turns { l.from } else { l.to }].column, link: l.column, kinds: kinds_named(g, l.kinds), way, others, closes: from && to, hops: l.hops, each: l.each.clone(), nodes: l.each_node.clone(), reaches: l.reaches, how: l.how, turned: turns, at: l.at }
+    // What only asks about the node at the end is checked before anybody makes a list of the links.
+    if l.hops is .Some(_) && !h.closes && !h.reaches && l.column != NO_FORMULA { h.ends = tests_of_node(m, mut s, if turns { l.from } else { l.to }) }
     c.hops.push(move h)
     c.steps.push(RowStep { what: if l.hops is .Some(_) { .Wander(c.hops.len() - 1) } else { .Hop(c.hops.len() - 1) } })
 }

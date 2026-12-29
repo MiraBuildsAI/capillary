@@ -1,0 +1,69 @@
+/// Conditions about what is on a way, which a walk checks while it goes along. So it never goes on from where it can't be right anymore.
+namespace capillary
+
+/// A condition about something that a walk comes to.
+@derive(Copy)
+priv enum OnWay {
+    /// Each link or each node of a way, by the place in `Course.loops`.
+    Each(u64)
+    /// The node where it ends. It goes into a column, and there are so many.
+    End { formula: u64, column: u64, width: u64 }
+}
+
+/// Which of these nodes or links pass a condition. `rows` says which row of the frame each of them is for, and that takes what it costs.
+priv fn those_that_fit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, asked: OnWay, f: Frame, things: Series, rows: [u32]) -> Vec<u32> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let filter = match asked { .Each(i) => c.loops[i].filter, .End { formula, .. } => formula }
+    let kept: Vec<u32> = []
+    let (at, most) = (0u64, WANDER_PLACES)
+    while at < things.len {
+        let to = std.num.min(things.len, at + most)
+        let (n, onces) = (to - at, o.all.len())
+        let owners = rows[at..to].to_vec()
+        let columns: Vec<Series> = if asked is .End { width, .. } { [Series {} for _ in 0..width] } else { [Series {}] }
+        columns[(if asked is .End { column, .. } { column } else { 0 })] = rows_between(things, at, to)
+        let inner = if asked is .End { .. } { Frame { columns, from: 0, rows: n } } else { Frame { columns, from: 0, rows: n, above: .Some(f), owners } }
+        let outer = go_in(mut d, n)
+        let states = try {
+            let got = work_out(mut g, mut d, mut o, c, filter, inner, Picked { n })?
+            states_of(c, c.formulas[filter].at, lane_of(got, c, o, inner), n)?
+        } catch { e => {
+            let _ = go_out(mut d, move outer)
+            if !can_halve(d, n) { fail e }
+            forget_onces(mut o, onces)
+            most = n / 2
+            continue
+        } }
+        let inside = go_out(mut d, move outer)
+        for k in 0..inside.len() { take_inside(mut d, f.rows, owners[k].to_u64(), inside[k]) }
+        for k in 0..n { if states[k] == IS_TRUE { kept.push((at + k).to_u32()) } }
+        at = to
+    }
+    kept
+}
+
+/// The nodes where a walk begins, and the row of each. Those that no way can have are left out.
+priv fn walk_starts(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame) -> (Vec<NodeRef>, Vec<u32>) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let (nodes, rows): (Vec<NodeRef>, Vec<u32>) = ([], [])
+    let l = Lane { of: f.columns[h.from], from: f.from }
+    for j in 0..f.rows {
+        match peek(l, j) {
+            .Node(node) => {
+                nodes.push(node)
+                rows.push(j.to_u32())
+            }
+            .Null => {}
+            other => fail wrong_at(c.text, h.at, "this has to be a node, and it's ${peek_text(other)}")
+        }
+    }
+    for i in h.nodes {
+        let kept = those_that_fit(mut g, mut d, mut o, c, .Each(i), f, node_series(nodes), rows)?
+        if kept.len() == nodes.len() { continue }
+        nodes = [nodes[k.to_u64()] for k in kept]
+        rows = [rows[k.to_u64()] for k in kept]
+    }
+    (nodes, rows)
+}
+
+priv fn node_series(nodes: [NodeRef]) -> Series { Series { kind: .Node, len: nodes.len, numbers: [node.number.to_u64() for node in nodes] } }
+
+priv fn link_series(links: [LinkRef]) -> Series { Series { kind: .Link, len: links.len, links: links.to_vec() } }
