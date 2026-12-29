@@ -99,3 +99,22 @@ test "what two nodes lead to is right for any lists of links" {
     proof.assert_ok()
     assert found > 200
 }
+
+test "two lists of links next to each other take as much in any batch" {
+    // Two that know the same 200, and two that know the same one. That one also has another link to the first of them, which may not come twice.
+    let parts: Vec<str> = ["(p1 {id: 'p1'})", "(p2 {id: 'p2'})", "(s1 {id: 's1'})", "(s2 {id: 's2'})", "(t {id: 't'})", "(y {id: 'y'})", "(s1)-[:k]->(t)", "(s2)-[:k]->(t)", "(t)-[:m]->(s1)", "(y)-[:m]->(p1)"]
+    for i in 0..200 { parts.push("(p1)-[:k]->(v$i {id: 'v$i'}), (p2)-[:k]->(v$i)") }
+    let text = "UNWIND ['p', 's', 'p'] AS i MATCH (a {id: i + '1'}), (b {id: i + '2'}) MATCH (z)-[:m]->(a)-[:k|m]-(c)-[:k]-(b) RETURN max(c.id)"
+    let least: Vec<(u64, u64)> = []
+    for (batch, few_links) in [(1u64, 0u64), (1, 16), (2, 16), (1024, 0), (1024, 16)] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = crowd_graph("/g", "CREATE ${std.text.join(parts, ", ")}", Sizes { batch, few_links })?
+            defer g.close_quiet()
+            assert first_cells(g.read(text)?) == ["v99"]
+            least.push((least_for(mut g, text, true), least_for(mut g, text, false)))
+        }
+    }
+    for some in least { assert some == least[0] }
+    // Both lists are there at once, and then the nodes that they share.
+    assert least[0].1 >= 200 * 2 * (4 + LINK_ROOM) + 200 * 4
+}
