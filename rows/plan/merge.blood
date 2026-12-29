@@ -1,0 +1,150 @@
+/// Plans a `MERGE`: how to find its pattern, what to make when it isn't there, and what to change then or else. See [[Merger]].
+namespace capillary
+
+/// How a `MERGE` finds its pattern, as far as that's decided before there are any steps.
+@derive(std.Default)
+priv struct MergePlan {
+    /// The expression that gives everything that fits. For a node with an id and for a single link between known nodes, there's none.
+    priv ask: Option<u64> = .None
+    /// The conditions that are left then.
+    priv tests: Vec<u64> = []
+}
+
+/// Every node and link in a pattern that isn't known before.
+priv fn new_things(c: Checker, path: u64) -> Vec<u64> {
+    let parts = c.tree.paths[path].parts
+    let out: Vec<u64> = []
+    for j in 0..parts.n {
+        let part = kid(c.tree, parts, j)
+        if j % 2 == 0 && c.tree.nodes[part].is_new { out.push(c.tree.nodes[part].thing) }
+        if j % 2 == 1 { out.push(c.tree.links[part].thing) }
+    }
+    out
+}
+
+/// Notes everything that a `MERGE` needs from before, and decides how it finds its pattern.
+priv fn note_merge(mut p: Planner, mut c: Checker, path: u64, settings: Kids, time: u64) fails { TextError } {
+    note_new_things(mut p, mut c, path, time)?
+    note_settings(mut p, mut c, settings, time)?
+    let parts = c.tree.paths[path].parts
+    let at = c.tree.paths[path].at
+    let out = MergePlan {}
+    let node = c.tree.nodes[kid(c.tree, parts, 0)]
+    if parts.n == 1 && has_entry(c.tree, node.props, "id") {
+        if node.labels.n > 0 {
+            c.tree.exprs.push(Expr { form: .Thing(node.thing), at, depth: 1 })
+            c.tree.exprs.push(Expr { form: .Labelled { of: c.tree.exprs.len() - 1, labels: node.labels }, at, depth: 2 })
+            out.tests.push(c.tree.exprs.len() - 1)
+        }
+        out.tests.append_move(tests_but_id(mut c, node.thing, node.props))
+    } else if parts.n == 3 && !node.is_new && !c.tree.nodes[kid(c.tree, parts, 2)].is_new { out.tests = prop_tests(mut c, c.tree.links[kid(c.tree, parts, 1)].thing, c.tree.links[kid(c.tree, parts, 1)].props) } else {
+        let ask = all_that_fits(mut c, path, new_things(c, path), at)
+        out.ask = .Some(ask)
+        note_uses(mut p, mut c, ask, time)?
+        if inner_at(p, ask) is .Some(i) { p.course.inners[p.inners[i].at].is_merge = true }
+    }
+    p.merges.push((path, move out))
+}
+
+priv fn has_entry(t: Tree, props: u64, name: str) -> bool {
+    let .Map(entries) = form_of(t, props) else { return false }
+    for i in 0..entries.n { if token_name(t, t.entries[kid(t, entries, i)].name) == name { return true } }
+    false
+}
+
+priv fn tests_but_id(mut c: Checker, thing: u64, props: u64) -> Vec<u64> {
+    let .Map(entries) = form_of(c.tree, props) else { return [] }
+    let out: Vec<u64> = []
+    for i in 0..entries.n { if token_name(c.tree, c.tree.entries[kid(c.tree, entries, i)].name) != "id" { out.push(prop_is(mut c.tree, thing, c.tree.entries[kid(c.tree, entries, i)])) } }
+    out
+}
+
+/// The expression `[pattern | [everything new in it]]`. With only one new thing, it has no list around it.
+priv fn all_that_fits(mut c: Checker, path: u64, new: Vec<u64>, at: u64) -> u64 {
+    let first = c.tree.exprs.len()
+    c.tree.exprs.push(Expr { form: .Missing, at, depth: 1 })
+    for thing in new { c.tree.exprs.push(Expr { form: .Thing(thing), at, depth: 1 }) }
+    let then = first + 1
+    if new.len() > 1 {
+        let from = c.tree.kids.len()
+        for i in 0..new.len() { c.tree.kids.push(first + 1 + i) }
+        c.tree.exprs.push(Expr { form: .List(Kids { from, n: new.len() }), at, depth: 2 })
+        then = c.tree.exprs.len() - 1
+    }
+    c.tree.loops.push(Loop { at, list: first, filter: first, then, path })
+    c.tree.exprs.push(Expr { form: .PathsOf(c.tree.loops.len() - 1), at, depth: 3 })
+    let ask = c.tree.exprs.len() - 1
+    // Whatever was there before the pattern is from outside.
+    let from = c.things.len()
+    for thing in new { from = std.num.min(from, thing) }
+    c.insides.push((ask, from))
+    ask
+}
+
+/// `MERGE`, with `ON CREATE SET` and `ON MATCH SET`.
+priv fn plan_merge(mut p: Planner, c: Checker, path: u64, settings: Kids, time: u64) fails { TextError } {
+    let plan = std.mem.take(mut p.merges[p.merges.find_index({ merge => merge.0 == path }) ?? 0].1)
+    let new = new_things(c, path)
+    let inside: Vec<u64> = []
+    add_path_parts(c.tree, path, mut inside)
+    for e in inside { if uses_one_of(c.tree, e, new) { fail refuse(c, expr_at(c.tree, e), "this needs something that the same MERGE has to find or make first") } }
+    let asking = inside.clone()
+    for i in 0..settings.n { if c.tree.settings[kid(c.tree, settings, i)].what is .Prop { value, .. } | .Props { value, .. } { asking.push(value) } }
+    plan_questions(mut p, c, asking, new)?
+    let waits = must_wait(p)
+    let find: MergeFind = if plan.ask is .Some(ask) {
+        let formula = formula_from(mut p, c, ask)?
+        // Another row can find something else, also when it asks for the same.
+        p.course.formulas[formula].once = false
+        .Pattern(formula)
+    } else if c.tree.paths[path].parts.n == 1 { .ById } else { .Between { both: c.tree.links[kid(c.tree, c.tree.paths[path].parts, 1)].way is .Both } }
+    let parts: Vec<NewThing> = []
+    // The nodes come first, because links need them. Whoever finds the pattern gives everything in the order of the pattern.
+    let shown: Vec<u64> = []
+    for side in 0..2 {
+        for j in 0..c.tree.paths[path].parts.n {
+            let part = kid(c.tree, c.tree.paths[path].parts, j)
+            if j % 2 != side || side == 0 && !c.tree.nodes[part].is_new { continue }
+            parts.push(if side == 0 { .Node(new_node_part(mut p, c, c.tree.nodes[part])?) } else { .Link(new_link_part(mut p, c, c.tree.paths[path].parts, j)?) })
+            let thing = if side == 0 { c.tree.nodes[part].thing } else { c.tree.links[part].thing }
+            hold_new(mut p, thing)
+            shown.push(new.find_index({ other => other == thing }) ?? 0)
+        }
+    }
+    let tests: Vec<u64> = []
+    for e in plan.tests { tests.push(formula_from(mut p, c, e)?) }
+    let all: Vec<Setting> = [c.tree.settings[kid(c.tree, settings, i)] for i in 0..settings.n]
+    let before = p.course.formulas.len()
+    let made = setter_from(mut p, c, [s for s in all if s.when is .Created])?
+    let found = setter_from(mut p, c, [s for s in all if s.when is .Matched])?
+    let asks = p.course.formulas.view_of()[before..].any({ formula => formula.what is .Inner { .. } })
+    let in_order = changes_pattern(p, c, path, inside, all)
+    add_change(mut p, .Merge(Merger { find, tests, parts, shown, made, found, in_order, asks }), waits)
+    for thing in new { if p.last[thing] <= time { release(mut p, thing) } }
+    forget_summed(mut p)
+    drop_old(mut p, time)
+}
+
+/// Whether the changes after `ON CREATE SET` or `ON MATCH SET` can matter to another row while it looks for the pattern: it reads what they
+/// change, or it asks for a property or a label that they change.
+priv fn changes_pattern(p: Planner, c: Checker, path: u64, inside: [u64], all: [Setting]) -> bool {
+    if all.len == 0 { return false }
+    let changed = ChangedParts {}
+    let labels: Vec<str> = []
+    for s in all {
+        note_changed(c, s.what, mut changed)
+        if s.what is .Labels { labels: names, .. } { labels.append_move(kid_names(c.tree, names)) }
+    }
+    if inside.any({ e => reads_in(p, c, e).any({ read => is_changed_here(read, changed) }) }) { return true }
+    let parts = c.tree.paths[path].parts
+    for j in 0..parts.n {
+        let part = kid(c.tree, parts, j)
+        if j % 2 == 0 && kid_names(c.tree, c.tree.nodes[part].labels).any({ label => labels.contains(label) }) { return true }
+        let .Map(entries) = form_of(c.tree, if j % 2 == 0 { c.tree.nodes[part].props } else { c.tree.links[part].props }) else { continue }
+        for i in 0..entries.n {
+            let name = token_name(c.tree, c.tree.entries[kid(c.tree, entries, i)].name)
+            if name != "id" && (changed.all_props || changed.names.contains(name)) { return true }
+        }
+    }
+    false
+}

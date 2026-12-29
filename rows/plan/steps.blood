@@ -9,7 +9,9 @@ priv fn course_from(mut c: Checker) -> Course fails { TextError } {
     p.spots = Vec.filled(c.things.len(), ThingSpot {})
     p.last = Vec.filled(c.things.len(), 0)
     find_last_uses(mut p, mut c)?
+    p.deletes = false
     plan_clauses(mut p, c, whole.n)?
+    if !(planned_clause(p, c, whole.n - 1).what is .Return(_)) && p.course.steps[p.course.steps.len() - 1].what is .Change(i) { p.course.changes[i].is_last = true }
     finish_steps(mut p)
     note_stops(mut p.course)
     for find in mut p.course.finds { if p.course.params.is_empty() { find.query.ready = .Some(question_for(p.course.text, find.query, [])?) } }
@@ -56,12 +58,18 @@ priv fn plan_clauses(mut p: Planner, c: Checker, n: u64) fails { TextError } {
                 add_step(mut p, .Pick(add_list_of(mut p, picked)))
                 ends.push(p.course.steps.len() - 1)
             }
+            .Create(paths) => plan_create(mut p, c, paths, time_of(p, i))?
+            .Merge { path, settings } => plan_merge(mut p, c, path, settings, time_of(p, i))?
+            .Set(settings) | .Remove(settings) => plan_set(mut p, c, settings, time_of(p, i))?
+            .Delete { items, detach } => plan_delete(mut p, c, items, detach, time_of(p, i))?
             .Union { all } => {
                 is_whole = all
                 start_over(mut p, 0)
                 is_first = true
+                p.part_at = p.course.steps.len()
+                p.changed_at = 0
+                p.changed_formulas = p.course.formulas.len()
             }
-            _ => fail unsupported_clause(c, clause)
         }
     }
     if ends.is_empty() { return }
@@ -121,8 +129,15 @@ priv fn find_last_uses(mut p: Planner, mut c: Checker) fails { TextError } {
                 for e in [give.skip, give.limit, give.filter] { note_uses(mut p, mut c, e, time_of(p, i) + 2)? }
                 p.grouped_by.clear()
             }
-            .Union { .. } => p.is_grouped = false
-            _ => {}
+            .Union { .. } => {
+                p.is_grouped = false
+                p.sees_changes = false
+            }
+            .Create(_) | .Merge { .. } | .Set(_) | .Remove(_) | .Delete { .. } => {
+                note_change(mut p, mut c, clause.what, time_of(p, i))?
+                p.deletes = p.deletes || clause.what is .Delete { .. }
+            }
+            .Match { .. } => {}
         }
     }
     if p.gives != NO_FORMULA { note_uses(mut p, mut c, p.gives, time_of(p, p.clauses.n))? }
@@ -135,7 +150,7 @@ priv fn note_uses(mut p: Planner, mut c: Checker, e: u64, time: u64, after_group
     while !parts.is_empty() {
         let part = parts.pop() ?? break
         if after_groups && is_sum_alone(c.tree, part) { continue }
-        if !p.field_of.is_empty() && note_field(mut p, mut c, part, time)? { continue }
+        if !p.sees_changes && !p.field_of.is_empty() && note_field(mut p, mut c, part, time)? { continue }
         if form_of(c.tree, part) is .Ask { .. } | .Path(_) | .PathsOf(_) {
             note_inner(mut p, mut c, part, time)?
             continue

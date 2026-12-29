@@ -1,0 +1,343 @@
+/// Turns the clauses that change the graph into steps. See [[RowChange]].
+namespace capillary
+
+/// Adds a step for a change. Everything that a row needs is in its columns.
+priv fn add_change(mut p: Planner, move what: ChangeWhat, waits: bool) {
+    if what is .Make(_) | .Merge(_) && p.course.changes.any({ change => change.what is .Delete { .. } }) { p.course.makes_again = true }
+    p.course.changes.push(RowChange { what: move what, waits })
+    add_step(mut p, .Change(p.course.changes.len() - 1))
+    p.changed_at = p.course.steps.len()
+    p.changed_formulas = p.course.formulas.len()
+}
+
+/// Whether a change has to wait for all rows, because a step since the last change looks at the graph, or at something that the text changed.
+/// After a change, all rows are there anyway.
+priv fn must_wait(p: Planner) -> bool {
+    let has_things = p.changed_at > 0
+    for i in 0..p.course.steps.len() {
+        if i < p.part_at { continue }
+        if p.course.steps[i].what is .Find(_) | .Match(_) {
+            if i >= p.changed_at { return true }
+            has_things = true
+        }
+    }
+    has_things && p.course.formulas.view_of()[p.changed_formulas..].any({ formula => reads_things(formula.what) })
+}
+
+/// Whether a formula can read something of a node or a link.
+priv fn reads_things(what: Calc) -> bool { what is .Prop { .. } | .Item { .. } | .MapOf { .. } | .Labelled { .. } | .Call { .. } | .Inner { .. } | .SortForm { .. } }
+
+/// Works out every question inside of these expressions before the change begins, so that it sees the graph as it is then. Whatever else is in
+/// the expressions comes later. A question about one of the `new` things stays where it is.
+priv fn plan_questions(mut p: Planner, c: Checker, all: [u64], new: [u64] = []) fails { TextError } {
+    let found: Vec<u64> = []
+    let parts = all.to_vec()
+    while !parts.is_empty() {
+        let e = parts.pop() ?? break
+        match form_of(c.tree, e) {
+            // What it asks about is only there later.
+            .Ask { .. } | .Path(_) | .PathsOf(_) => if !asks_about(p, e, new) { found.push(e) }
+            // What is inside of a loop isn't there outside of it.
+            .Each(_, _) | .ListOf(_) | .Reduce(_) => if asks_inside(c.tree, e) { found.push(e) }
+            _ => add_inner(c.tree, e, mut parts)
+        }
+    }
+    if found.is_empty() { return }
+    let places = plan_columns(mut p, c, found)?
+    for i in 0..found.len() { p.summed.push((found[i], hold_own(mut p, places[i]))) }
+}
+
+priv fn asks_about(p: Planner, e: u64, things: [u64]) -> bool {
+    let i = inner_at(p, e) ?? return false
+    p.inners[i].things.any({ thing => things.any({ other => other == thing }) })
+}
+
+priv fn asks_inside(t: Tree, e: u64) -> bool {
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if form_of(t, part) is .Ask { .. } | .Path(_) | .PathsOf(_) { return true }
+        add_inner(t, part, mut parts)
+    }
+    false
+}
+
+/// Notes everything that such a clause needs from before.
+priv fn note_change(mut p: Planner, mut c: Checker, what: ClauseWhat, time: u64) fails { TextError } {
+    p.sees_changes = true
+    match what {
+        .Create(paths) => for i in 0..paths.n { note_new_things(mut p, mut c, kid(c.tree, paths, i), time)? }
+        .Set(settings) | .Remove(settings) => note_settings(mut p, mut c, settings, time)?
+        .Delete { items, .. } => for i in 0..items.n { note_uses(mut p, mut c, kid(c.tree, items, i), time)? }
+        .Merge { path, settings } => note_merge(mut p, mut c, path, settings, time)?
+        _ => {}
+    }
+}
+
+priv fn note_new_things(mut p: Planner, mut c: Checker, path: u64, time: u64) fails { TextError } {
+    let parts = c.tree.paths[path].parts
+    for j in 0..parts.n {
+        let part = kid(c.tree, parts, j)
+        if j % 2 == 0 && !c.tree.nodes[part].is_new { note_thing(mut p, mut c, c.tree.nodes[part].thing, time) }
+        note_uses(mut p, mut c, if j % 2 == 0 { c.tree.nodes[part].props } else { c.tree.links[part].props }, time)?
+    }
+}
+
+priv fn note_settings(mut p: Planner, mut c: Checker, settings: Kids, time: u64) fails { TextError } {
+    for i in 0..settings.n {
+        match c.tree.settings[kid(c.tree, settings, i)].what {
+            .Prop { of, value, .. } | .Props { of, value, .. } => for e in [of, value] { note_uses(mut p, mut c, e, time)? }
+            .Labels { of, .. } => note_uses(mut p, mut c, of, time)?
+            .Whole(_) => {}
+        }
+    }
+}
+
+/// `CREATE`. What needs something that the same clause makes before it gets a step of its own.
+priv fn plan_create(mut p: Planner, c: Checker, paths: Kids, time: u64) fails { TextError } {
+    let inside: Vec<u64> = []
+    for i in 0..paths.n { add_path_parts(c.tree, kid(c.tree, paths, i), mut inside) }
+    plan_questions(mut p, c, inside)?
+    let waits = must_wait(p)
+    let made: Vec<u64> = []
+    let new: Vec<NewThing> = []
+    // Things of the step that comes next.
+    let fresh: Vec<u64> = []
+    for i in 0..paths.n {
+        let parts = c.tree.paths[kid(c.tree, paths, i)].parts
+        // First the nodes, and then the links between them.
+        for side in 0..2 {
+            for j in 0..parts.n {
+                if j % 2 != side { continue }
+                let part = kid(c.tree, parts, j)
+                if side == 0 && !c.tree.nodes[part].is_new { continue }
+                let props = if side == 0 { c.tree.nodes[part].props } else { c.tree.links[part].props }
+                if uses_one_of(c.tree, props, fresh) {
+                    add_change(mut p, move .Make(std.mem.take(mut new)), waits)
+                    waits = false
+                    fresh.clear()
+                }
+                new.push(if side == 0 { .Node(new_node_part(mut p, c, c.tree.nodes[part])?) } else { .Link(new_link_part(mut p, c, parts, j)?) })
+                let thing = if side == 0 { c.tree.nodes[part].thing } else { c.tree.links[part].thing }
+                hold_new(mut p, thing)
+                fresh.push(thing)
+                made.push(thing)
+            }
+        }
+    }
+    add_change(mut p, move .Make(move new), waits)
+    for thing in made { if p.last[thing] <= time { release(mut p, thing) } }
+    forget_summed(mut p)
+    drop_old(mut p, time)
+}
+
+/// Gives something new a column of its own, whether anybody needs it later or not.
+priv fn hold_new(mut p: Planner, thing: u64) {
+    let column = new_column(mut p)
+    p.spots.items.set(thing, ThingSpot { at: column })
+    p.held[column].push(thing)
+}
+
+/// Whether an expression has one of these things in it.
+priv fn uses_one_of(t: Tree, e: u64, things: [u64]) -> bool {
+    if things.len == 0 { return false }
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if thing_in(t, part) is .Some(thing) && things.any({ other => other == thing }) { return true }
+        add_inner(t, part, mut parts)
+    }
+    false
+}
+
+priv fn new_node_part(mut p: Planner, c: Checker, node: NodePart) -> NewNodePart fails { TextError } {
+    let labels = std.bytes.Bytes.new()
+    let names = kid_names(c.tree, node.labels)
+    for i in 0..names.len() {
+        if !can_name(names[i]) { fail refuse(c, node.at, refusal_of(.BadName { name: "" })) }
+        if !names.view_of()[..i].any({ name => name == names[i] }) { push_sized(mut labels, names[i]) }
+    }
+    let props = new_props(mut p, c, node.props, true)?
+    let id = NO_FORMULA
+    if props.names.find_index({ name => name == "id" }) is .Some(i) {
+        id = props.values[i]
+        let _ = props.names.try_remove(i)
+        let _ = props.values.try_remove(i)
+    }
+    NewNodePart { at: node.at, labels, id, props }
+}
+
+priv fn new_link_part(mut p: Planner, c: Checker, parts: Kids, j: u64) -> NewLinkPart fails { TextError } {
+    let link = c.tree.links[kid(c.tree, parts, j)]
+    let ends = [c.tree.nodes[kid(c.tree, parts, j - 1)].thing, c.tree.nodes[kid(c.tree, parts, j + 1)].thing]
+    if link.way is .Back { ends = [ends[1], ends[0]] }
+    let kind = token_name(c.tree, kid(c.tree, link.kinds, 0))
+    if !can_name(kind) { fail refuse(c, link.at, refusal_of(.BadName { name: "" })) }
+    NewLinkPart { at: link.at, from: p.spots[ends[0]].at, to: p.spots[ends[1]].at, called: [c.things[ends[0]].name.clone(), c.things[ends[1]].name.clone()], kind: kind_of_course(mut p, kind), props: new_props(mut p, c, link.props, false)? }
+}
+
+/// The place of a kind of link in [[Course.kinds]].
+priv fn kind_of_course(mut p: Planner, kind: str) -> u64 {
+    if p.course.kinds.find_index({ other => other == kind }) is .Some(i) { return i }
+    p.course.kinds.push(kind.clone())
+    p.course.kinds.len() - 1
+}
+
+priv fn new_props(mut p: Planner, c: Checker, props: u64, on_node: bool) -> NewProps fails { TextError } {
+    let out = NewProps {}
+    if is_missing(c.tree, props) { return out }
+    let .Map(entries) = form_of(c.tree, props) else {
+        out.whole = formula_from(mut p, c, props)?
+        return out
+    }
+    for i in 0..entries.n {
+        let entry = c.tree.entries[kid(c.tree, entries, i)]
+        let name = token_name(c.tree, entry.name)
+        if !can_name(name) { fail refuse(c, entry.at, refusal_of(.BadName { name: "" })) }
+        out.values.push(formula_from(mut p, c, entry.value)?)
+        out.names.push(name)
+    }
+    out
+}
+
+/// `SET` and `REMOVE`.
+priv fn plan_set(mut p: Planner, c: Checker, settings: Kids, time: u64) fails { TextError } {
+    let all: Vec<Setting> = [c.tree.settings[kid(c.tree, settings, i)] for i in 0..settings.n]
+    let inside: Vec<u64> = []
+    for s in all { if s.what is .Prop { of, value, .. } | .Props { of, value, .. } { inside.append_copy([of, value]) } else if s.what is .Labels { of, .. } { inside.push(of) } }
+    plan_questions(mut p, c, inside)?
+    let waits = must_wait(p)
+    let out = setter_from(mut p, c, all)?
+    add_change(mut p, move .Set(move out), waits)
+    forget_summed(mut p)
+    drop_old(mut p, time)
+}
+
+priv fn setter_from(mut p: Planner, c: Checker, all: [Setting]) -> Setter fails { TextError } {
+    let out = Setter { items: [] }
+    let changed = ChangedParts {}
+    for s in all {
+        let (of, what): (u64, SetWhat) = match s.what {
+            .Prop { of, name, value } => {
+                let name_here = token_name(c.tree, name)
+                if name_here == "id" && !can_be(sorts_of_thing(c, of), IS_LINK) { fail wrong_at(c.tree.text, c.tree.tokens[name].from, fixed_id()) }
+                if !can_name(name_here) { fail refuse(c, s.at, refusal_of(.BadName { name: "" })) }
+                note_reads(p, c, value, changed, mut out)
+                (of, .Prop { name: name_here, value: if is_missing(c.tree, value) { add_known_cell(mut p, .Null, s.at)? } else { formula_from(mut p, c, value)? } })
+            }
+            .Props { of, value, keep } => {
+                let formula = formula_from(mut p, c, value)?
+                note_reads(p, c, value, changed, mut out)
+                if form_of(c.tree, value) is .Map(_) | .MapOf { .. } | .Param(_) { (of, .Props { value: formula, keep }) } else {
+                    note_all_of(p, c, value, changed, mut out)
+                    let args = add_list_of(mut p, [formula])
+                    (of, .Props { value: add_formula(mut p, .Call { function: .Properties, args }, p.course.formulas[formula].at, p.needs[formula]), keep })
+                }
+            }
+            .Labels { of, labels, add } => {
+                let names = kid_names(c.tree, labels)
+                for name in names { if !can_name(name) { fail refuse(c, s.at, refusal_of(.BadName { name: "" })) } }
+                (of, .Labels { labels: names, add })
+            }
+            .Whole(of) => fail unsupported_form(c, of, false)
+        }
+        note_reads(p, c, of, changed, mut out)
+        let formula = formula_from(mut p, c, of)?
+        // Only the columns say which rows change the same.
+        if !(p.course.formulas[formula].what is .Slot { up: 0, .. }) { out.in_order = true }
+        out.items.push(SetItem { at: s.at, of: formula, called: if thing_in(c.tree, of) is .Some(i) { c.things[i].name.clone() } else { "" }, what: move what })
+        note_changed(c, s.what, mut changed)
+    }
+    // What a row changes can be read in any of the items of another row.
+    for s in all {
+        match s.what {
+            .Prop { value, .. } => add_read_columns(p, c, value, changed, false, mut out)
+            .Props { value, .. } => add_read_columns(p, c, value, changed, !(form_of(c.tree, value) is .Map(_) | .MapOf { .. } | .Param(_)), mut out)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What the items of a `SET` change, as far as that's known before.
+priv struct ChangedParts { priv names: Vec<str> = [], priv all_props: bool = false, priv labels: bool = false }
+
+priv fn note_changed(c: Checker, what: SettingWhat, mut into: ChangedParts) {
+    match what {
+        .Prop { name, .. } => into.names.push(token_name(c.tree, name))
+        .Props { .. } => into.all_props = true
+        .Labels { .. } => into.labels = true
+        .Whole(_) => {}
+    }
+}
+
+/// Something that an expression reads of a node or a link: of which thing, and the name of the property, or `.None` for all of them.
+priv struct ReadPart { priv thing: Option<u64>, priv name: Option<str> = .None, priv labels: bool = false }
+
+/// Everything that an expression reads of nodes and links. When it doesn't say of which one, it's of any thing in there.
+priv fn reads_in(p: Planner, c: Checker, e: u64) -> Vec<ReadPart> {
+    let out: Vec<ReadPart> = []
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        // That was worked out before.
+        if p.summed.any({ known => known.0 == part }) { continue }
+        match form_of(c.tree, part) {
+            .Prop { of, name } => out.push(ReadPart { thing: thing_in(c.tree, of), name: .Some(token_name(c.tree, name)) })
+            .Item { of, .. } | .MapOf { of, .. } => out.push(ReadPart { thing: thing_in(c.tree, of) })
+            .Labelled { of, .. } => out.push(ReadPart { thing: thing_in(c.tree, of), labels: true })
+            .Call { function: .Properties | .Keys, args, .. } => out.push(ReadPart { thing: thing_in(c.tree, kid(c.tree, args, 0)) })
+            .Call { function: .Labels, args, .. } => out.push(ReadPart { thing: thing_in(c.tree, kid(c.tree, args, 0)), labels: true })
+            // A name in here is only known in the loop.
+            .Each(_, _) | .ListOf(_) | .Reduce(_) => out.push(ReadPart { thing: .None })
+            _ => {}
+        }
+        add_inner(c.tree, part, mut parts)
+    }
+    out
+}
+
+priv fn is_changed_here(read: ReadPart, changed: ChangedParts) -> bool {
+    if read.labels { return changed.labels }
+    let .Some(name) = read.name else { return changed.all_props || !changed.names.is_empty() }
+    changed.all_props || changed.names.contains(name)
+}
+
+/// Notes whether an item reads what one before it changes.
+priv fn note_reads(p: Planner, c: Checker, e: u64, changed: ChangedParts, mut out: Setter) { if reads_in(p, c, e).any({ read => read.thing is .Some(_) && is_changed_here(read, changed) }) { out.in_order = true } }
+
+/// The same for a value that stands for all of its properties.
+priv fn note_all_of(p: Planner, c: Checker, e: u64, changed: ChangedParts, mut out: Setter) { if changed.all_props || !changed.names.is_empty() { out.in_order = true } }
+
+/// Notes the columns of everything that an expression reads and that changes somewhere in the same clause. With `is_whole`, the value itself is a
+/// node or a link, and all of its properties are read.
+priv fn add_read_columns(p: Planner, c: Checker, e: u64, changed: ChangedParts, is_whole: bool, mut out: Setter) {
+    let reads = reads_in(p, c, e)
+    if is_whole { reads.push(ReadPart { thing: thing_in(c.tree, e) }) }
+    for read in reads {
+        if !is_changed_here(read, changed) { continue }
+        if read.thing is .Some(thing) && p.spots[thing].at != NO_FORMULA && p.spots[thing].level == 0 {
+            if !out.reads.contains(p.spots[thing].at) { out.reads.push(p.spots[thing].at) }
+            continue
+        }
+        let parts: Vec<u64> = [e]
+        while !parts.is_empty() {
+            let part = parts.pop() ?? break
+            if thing_in(c.tree, part) is .Some(thing) && p.spots[thing].at != NO_FORMULA && p.spots[thing].level == 0 && !out.deep.contains(p.spots[thing].at) { out.deep.push(p.spots[thing].at) }
+            add_inner(c.tree, part, mut parts)
+        }
+    }
+}
+
+/// `DELETE`.
+priv fn plan_delete(mut p: Planner, c: Checker, items: Kids, detach: bool, time: u64) fails { TextError } {
+    let all: Vec<u64> = [kid(c.tree, items, i) for i in 0..items.n]
+    plan_questions(mut p, c, all)?
+    let waits = must_wait(p)
+    let lost: Vec<LostThing> = []
+    for e in all { lost.push(LostThing { of: formula_from(mut p, c, e)?, at: expr_at(c.tree, e) }) }
+    add_change(mut p, move .Delete { items: move lost, detach }, waits)
+    p.deletes = true
+    forget_summed(mut p)
+    drop_old(mut p, time)
+}
