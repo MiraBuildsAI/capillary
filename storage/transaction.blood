@@ -16,7 +16,12 @@ priv struct Inside {
     priv last: u64 = 0
     priv least: u64 = 0
     priv before: Before
+    /// A part of it is on its way that may still be undone alone, see [[begin_part]]. Then `before` is only about that part.
+    priv parts: Vec<OpenPart> = []
 }
+
+/// What was there when a part of a transaction began: the number of the last record, and what the transaction noted until then.
+priv struct OpenPart { priv last: u64, priv before: Before }
 
 priv fn nothing_inside(key: std.crypto.SipKey) -> Inside { Inside { before: nothing_before(key) } }
 
@@ -112,14 +117,37 @@ priv fn keep_inside(mut g: Graph, b: Builder) needs { std.sys.Fs } fails { Error
 priv fn leave_out_old(mut g: Graph) needs { std.sys.Fs } fails { Error } {
     let old = std.mem.replace(mut g.inside.news, kv.MemTable.new())
     let kept = kv.MemTable.new()
-    let copied = try each_newest(mut g.held[0], old, { key, kind, value => kept.put(key, 1, kind, value) })
+    let copied = try { if g.inside.parts.is_empty() { each_newest(mut g.held[0], old, { key, kind, value => kept.put(key, 1, kind, value) })? } else { keep_both(old, g.inside.parts[0].last, mut kept)? } }
     if copied is .Err(e) {
         g.inside.news = move old
         fail .Storage { cause: e }
     }
     g.inside.news = move kept
     g.inside.last = 1
+    if !g.inside.parts.is_empty() {
+        g.inside.parts[0].last = 1
+        g.inside.last = 2
+    }
     g.inside.least = g.inside.news.byte_size()
+}
+
+/// While a part is on its way, the newest version of each record from before that part stays too.
+priv fn keep_both(news: kv.MemTable, last: u64, mut kept: kv.MemTable) fails { kv.Error } {
+    let it = kv.MemIter.new()
+    it.seek_first(news)?
+    while it.valid() {
+        let key = news.iter_key(it)
+        let is_new = it.seq() > last
+        kept.put(key, if is_new { 2 } else { 1 }, it.kind(), news.iter_val(it))
+        it.next(news)?
+        while it.valid() && std.bytes.eq(news.iter_key(it), key) {
+            if is_new && it.seq() <= last {
+                kept.put(key, 1, it.kind(), news.iter_val(it))
+                is_new = false
+            }
+            it.next(news)?
+        }
+    }
 }
 
 /// Visits the newest version of each new record, except of those that are gone and never were in the store.
@@ -229,6 +257,53 @@ priv fn keep_all(mut g: Graph) needs { std.sys.Fs } fails { Error } {
         fail e
     }
     map_new_tables(mut g)
+}
+
+/// Begins something that may still be undone alone: a part of the transaction that goes on, or a new transaction.
+priv fn begin_part(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    if !is_inside(g) { return go_inside(mut g)? }
+    let before = std.mem.replace(mut g.inside.before, all_before(g))
+    g.inside.parts.push(OpenPart { last: g.inside.last, before })
+}
+
+/// Keeps what [[begin_part]] began. A part of a transaction only counts together with the rest.
+priv fn keep_part(mut g: Graph) needs { std.sys.Fs } fails { Error } {
+    let OpenPart { before, .. } = g.inside.parts.pop() ?? return keep_all(mut g)?
+    join_before(mut before, std.mem.replace(mut g.inside.before, nothing_before(g.key)))
+    g.inside.before = move before
+}
+
+/// Forgets what [[begin_part]] began inside of a transaction, unless nothing did.
+@cold
+priv fn undo_part(mut g: Graph) {
+    let OpenPart { last, before } = g.inside.parts.pop() ?? return
+    let old = std.mem.replace(mut g.inside.news, kv.MemTable.new())
+    g.inside.news = news_until(old, last)
+    g.inside.last = last
+    g.inside.least = g.inside.news.byte_size()
+    restore(mut g, std.mem.replace(mut g.inside.before, move before))
+}
+
+/// The newest version of each record among those up to number `last`. All of this is in memory, so it can't fail.
+priv fn news_until(news: kv.MemTable, last: u64) -> kv.MemTable {
+    let out = kv.MemTable.new()
+    let _ = (try {
+        let it = kv.MemIter.new()
+        it.seek_first(news)?
+        while it.valid() {
+            let key = news.iter_key(it)
+            let is_found = false
+            loop {
+                if !is_found && it.seq() <= last {
+                    out.put(key, it.seq(), it.kind(), news.iter_val(it))
+                    is_found = true
+                }
+                it.next(news)?
+                if !it.valid() || !std.bytes.eq(news.iter_key(it), key) { break }
+            }
+        }
+    }).is_ok()
+    out
 }
 
 /// Forgets all of it, so that the graph is as before.

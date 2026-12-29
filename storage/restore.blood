@@ -109,6 +109,27 @@ priv fn place_of_index(x: Indexes, index: [u8]) -> Option<u64> {
     if place == NO_INDEX { .None } else { .Some(place.to_u64()) }
 }
 
+/// Adds what a part of a transaction noted to what the transaction itself did before that part. Whatever that knows already is older, so it stays.
+priv fn join_before(mut old: Before, move new: Before) {
+    for page in new.pages.values_view() {
+        if page.number >= old.page_count { continue }
+        if old.pages.index_of_opt(page.number) is .Some(i) { old.pages.with_value_mut(i) { mut o => also_parts(mut o.is_built, mut o.parts, page.is_built, page.parts) } } else { old.pages.insert(page.number, page.clone()) }
+    }
+    for list in new.ids.items_view() { let _ = old.ids.insert(list) }
+    for lists in new.lists.values_view() {
+        let key = (lists.table, lists.page)
+        if old.lists.index_of_opt(key) is .Some(i) { old.lists.with_value_mut(i) { mut o => also_parts(mut o.is_built, mut o.parts, lists.is_built, lists.parts) } } else { old.lists.insert(key, lists.clone()) }
+    }
+    for i in 0..new.kinds.len() { if !old.kinds.contains(new.kinds.keys_view()[i]) { old.kinds.insert(new.kinds.keys_view()[i].clone(), new.kinds.values_view()[i]) } }
+    for (name, label) in move std.mem.take(mut new.labels) {
+        let is_known = old.indexes.keys_view().any({ index => index[0] == LABEL && std.bytes.eq(index.view_of()[1..index.len() - 1], name) })
+        if !is_known { old.labels.push((move name, move label)) }
+    }
+    for i in 0..new.indexes.len() { if !old.indexes.contains(new.indexes.keys_view()[i]) { old.indexes.insert(new.indexes.keys_view()[i].clone(), new.indexes.values_view()[i].clone()) } }
+    for (key, put) in move std.mem.take(mut new.stopped) { if old.started.remove(key) is .None { old.stopped.push((move key, put)) } }
+    for key in new.started.keys_cloned() { if new.started.get_cloned(key) is .Some(put) { old.started.insert(key.clone(), put) } }
+}
+
 priv fn restore(mut g: Graph, move old: Before) {
     g.settled = old.settled
     g.among = std.mem.take(mut old.among)
