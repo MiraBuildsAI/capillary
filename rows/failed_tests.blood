@@ -1,0 +1,55 @@
+/// Texts that fail for one of their rows, when a limit may come before that.
+namespace capillary
+
+/// The least number of visits with which a text gets as far as its end or its error.
+priv fn least_visits(mut g: Graph, text: str, most: u64) -> (u64, str) needs { std.sys.Fs, std.sys.Clock } {
+    let last = said(mut g, text, [], Options { max_visits: most })
+    for i in 1..=most {
+        let got = said(mut g, text, [], Options { max_visits: most - i })
+        if got != last { return (most - i + 1, if got == "Error.TooManyVisits { max: ${most - i} }" { move last } else { move got }) }
+    }
+    (0, move last)
+}
+
+test "everything that a row took before an error counts" {
+    // The error is always for the last node, or for a link or an item that belongs to it.
+    let texts = [
+        "MATCH (n) WITH * WHERE n:A AND 1 / 0 = 1 RETURN 1", "MATCH (n) WITH * WHERE n:A AND size([x IN [1, 2] WHERE 1 / 0 = x]) > 0 RETURN 1", "MATCH (n) WITH * WHERE all(x IN range(1, 5) WHERE 1 / (x - 5 * n.x) < 9) RETURN 1"
+        "MATCH (n) WITH * WHERE reduce(s = 1, x IN range(1, 5) | s + 1 / (x - 5 * n.x)) < 9 RETURN 1", "MATCH (n) WITH * WHERE reduce(s = 1, x IN range(1, 5) | (s * 2) / (x - 5 * n.x)) < 9 RETURN 1"
+        "MATCH (n) WHERE all(x IN range(1, 5) WHERE 1 / (x - 5 * n.x) < 9) RETURN 1", "UNWIND [1, 2] AS i MATCH (n) WHERE all(x IN range(1, 5) WHERE 1 / (x - 5 * n.x) < 9) RETURN count(*)"
+        "MATCH (n) WITH * WHERE EXISTS { (n)-[r]->(o) WHERE all(x IN range(1, 5) WHERE 1 / (x - 5 * n.x) < 9) } RETURN 1", "MATCH (n) WITH * WHERE COUNT { MATCH (o) WHERE 1 / (o.x + n.x - 2) < 9 RETURN o } = 3 RETURN 1"
+        "MATCH (n) WITH n MATCH (n)-[r*1..3]->(o) WHERE all(l IN r WHERE 1 / (l.w - 4 * n.x) < 9) RETURN count(*) AS c", "MATCH (n) WITH n MATCH (n)-[*0..2]->(o) WHERE all(x IN range(1, 3) WHERE 1 / (o.x + n.x - 2 + x / 9) < 9) RETURN n.x, o.x"
+        "MATCH (n) WITH n MATCH p = shortestPath((n)-[*0..]->(o)) WHERE all(x IN range(1, 3) WHERE 1 / (o.x + n.x - 2 + x / 9) < 9) RETURN n.x, o.x", "MATCH (n) WITH n MATCH p = allShortestPaths((n)-[r*]->(o)) WHERE all(l IN r WHERE 1 / (l.w - 3 * n.x) < 9) RETURN n.x, o.x"
+        "MATCH (n) WITH n OPTIONAL MATCH (n)-[*0..3]->(o) WHERE 1 / (o.x + n.x - 2) < 0 RETURN n.x, o.x", "MATCH (n) WITH n MATCH (o) WHERE o.x = 1 / (n.x - 1) RETURN n.x", "MATCH (n) WITH n MATCH (n)-[*]->(o) WHERE all(l IN [1] WHERE 1 / (o.x + n.x - 2) < 9) RETURN DISTINCT o.x"
+    ]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let make = "CREATE (a {id: 'a', x: 0}), (b {id: 'b', x: 0}), (c {id: 'c', x: 0}), (d:A {id: 'd', x: 1}), (a)-[:k {w: 1}]->(b), (b)-[:k {w: 1}]->(c), (c)-[:k {w: 1}]->(a), (c)-[:k {w: 2}]->(a), (d)-[:k {w: 3}]->(a), (a)-[:k {w: 1}]->(d), (d)-[:k {w: 4}]->(d)"
+        let g = crowd_graph("one", make, Sizes { batch: 1 })?
+        defer g.close_quiet()
+        let h = crowd_graph("two", make, Sizes { batch: 2 })?
+        defer h.close_quiet()
+        let k = crowd_graph("many", make, Sizes {})?
+        defer k.close_quiet()
+        let wrong: u64 = 0
+        for text in texts {
+            let want = least_visits(mut g, text, 300)
+            for got in [least_visits(mut h, text, 300), least_visits(mut k, text, 300)] {
+                if got == want && want.1.contains("divided by zero") { continue }
+                wrong += 1
+                dbg("$text: ${want.0} ${want.1}, and then ${got.0} ${got.1}")
+            }
+        }
+        assert wrong == 0
+        // The nodes that come before the one with the error are enough for these.
+        for (text, answer) in [
+            ("MATCH (n {id: 'a'}) WITH n MATCH (n)-[*0..3]->(o) WHERE 1 / (o.x - 1) < 9 RETURN o.id LIMIT 2", "'a' | 'b'")
+            ("MATCH (n {id: 'a'}) WITH n MATCH p = shortestPath((n)-[*0..]->(o)) WHERE 1 / (o.x - 1) < 9 RETURN o.id LIMIT 2", "'a' | 'b'")
+        ] {
+            for one in [said(mut g, text), said(mut h, text), said(mut k, text)] {
+                if one != answer { dbg("$text: $one") }
+                assert one == answer
+            }
+            assert said(mut k, text.replace(" LIMIT 2", "")).contains("divided by zero")
+        }
+    }
+}

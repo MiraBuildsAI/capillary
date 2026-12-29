@@ -240,11 +240,12 @@ priv fn ways_room(out: WanderWays) -> u64 { LINK_ROOM * out.walks.len() + 16 * o
 /// Adds the ways to the places from `from` up to `to` that end at a node for which the conditions are true. When there's no room for more
 /// ways, it stops before that.
 priv fn add_right_ways(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame, mut w: Wander, from: u64, to: u64, mut out: WanderWays) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
-    let is_right = Vec.filled(to - from, true)
+    let (n, onces) = (to - from, o.all.len())
+    let is_right = Vec.filled(n, true)
     // What each place took is only for its row once it's that one's turn.
-    let own = Frame { columns: [], from: 0, rows: to - from }
-    let places: Vec<u32> = [i.to_u32() for i in 0..to - from]
-    let before = go_in(mut d, to - from)
+    let own = Frame { columns: [], from: 0, rows: n }
+    let places: Vec<u32> = [i.to_u32() for i in 0..n]
+    let before = go_in(mut d, n)
     let inside = try {
         for formula in h.ends {
             let some: Vec<u32> = [i for i in places if is_right[i.to_u64()]]
@@ -254,10 +255,14 @@ priv fn add_right_ways(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: Ro
         }
         go_out(mut d, move before)
     } catch { e => {
-        let _ = go_out(mut d, move before)
-        fail e
+        let is_too_many = can_halve_after(d, before, n)
+        go_out_failed(mut d, move before)
+        if !is_too_many { fail e }
+        // The places before the one that fails go first, and they may be enough.
+        forget_onces(mut o, onces)
+        return add_right_ways(mut g, mut d, mut o, c, h, f, mut w, from, from + n / 2, mut out)?
     } }
-    for i in 0..to - from {
+    for i in 0..n {
         if f.rows == 1 && is_part_full(w, out) { return }
         let row = w.rows[from + i].to_u64()
         w.owed.items.set(row, after_toll(w.owed[row], toll_of(inside, i)))
@@ -346,15 +351,24 @@ priv fn ways_from_rows(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: Ro
     let out = WanderWays {}
     if h.reaches {
         let r = open_reach(mut g, mut d, mut o, c, h, f)?
-        let is_done = reach_on(mut g, mut d, mut o, c, h, hops, f, mut r, mut out)?
+        let is_done = try { reach_on(mut g, mut d, mut o, c, h, hops, f, mut r, mut out)? } catch { e => {
+            owe_alone(mut d, f, r.owed[0])
+            fail e
+        } }
         let found = ways_found(h, move out, r.owed, is_done, f.rows)
         return if is_done { .Finds(move found) } else { .Ways { found: move found, wander: Wander { reach: .Some(move r) } } }
     }
     let w = open_wander(mut g, mut d, mut o, c, h, f)?
-    let is_done = wander_on(mut g, mut d, mut o, c, h, hops, f, mut w, mut out)?
+    let is_done = try { wander_on(mut g, mut d, mut o, c, h, hops, f, mut w, mut out)? } catch { e => {
+        owe_alone(mut d, f, w.owed[0])
+        fail e
+    } }
     let found = ways_found(h, move out, w.owed, is_done, f.rows)
     if is_done { .Finds(move found) } else { .Ways { found: move found, wander: move w } }
 }
+
+/// After an error, a row that is alone also has to pay for the way there.
+priv fn owe_alone(mut d: Desk, f: Frame, owed: Toll) { if f.rows == 1 { take_inside(mut d, 1, 0, owed) } }
 
 /// Finds the next ways of a single row. Those before are gone, and counted.
 priv fn go_on_wandering(mut g: Graph, mut r: Runner, c: Course, at: u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
@@ -374,6 +388,7 @@ priv fn go_on_wandering(mut g: Graph, mut r: Runner, c: Course, at: u64) needs {
     if move short is .Some(one) {
         one.part = std.num.min(4 * one.part, MOST_WAYS)
         is_done = try { short_on(mut g, mut r.desk, mut r.onces, c, h, hops, f, mut one, mut out)? } catch { e => {
+            fail_on_way(mut r, at, one.owed)
             r.stations[at].wander = .Some(Wander { short: .Some(move one) })
             fail e
         } }
@@ -382,6 +397,7 @@ priv fn go_on_wandering(mut g: Graph, mut r: Runner, c: Course, at: u64) needs {
     } else if move reach is .Some(all) {
         all.part = std.num.min(4 * all.part, MOST_WAYS)
         is_done = try { reach_on(mut g, mut r.desk, mut r.onces, c, h, hops, f, mut all, mut out)? } catch { e => {
+            fail_on_way(mut r, at, all.owed[0])
             r.stations[at].wander = .Some(Wander { reach: .Some(move all) })
             fail e
         } }
@@ -390,6 +406,7 @@ priv fn go_on_wandering(mut g: Graph, mut r: Runner, c: Course, at: u64) needs {
     } else {
         w.part = std.num.min(4 * w.part, MOST_WAYS)
         is_done = try { wander_on(mut g, mut r.desk, mut r.onces, c, h, hops, f, mut w, mut out)? } catch { e => {
+            fail_on_way(mut r, at, w.owed[0])
             r.stations[at].wander = .Some(move w)
             fail e
         } }
@@ -400,4 +417,10 @@ priv fn go_on_wandering(mut g: Graph, mut r: Runner, c: Course, at: u64) needs {
     r.stations[at].found = .Some(ways_found(h, move out, owed, is_done, 1))
     r.stations[at].feed = Feed {}
     if !is_done { r.stations[at].wander = .Some(move w) }
+}
+
+/// Notes what the row took that a step fails for in the middle of its ways.
+priv fn fail_on_way(mut r: Runner, at: u64, owed: Toll) {
+    let row = r.stations[at].done
+    note_failed(mut r, if r.stations[at].owes == 0 { toll_at(r.stations[at].sheet, row) } else { Toll {} }, after_toll(owed, toll_of(r.desk.tolls, 0)))
 }
