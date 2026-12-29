@@ -1,0 +1,273 @@
+/// A second version of `MATCH`, as slow and as simple as possible: every node and every link is tried in every place. It also has
+/// `OPTIONAL MATCH`, walks of any length, and questions inside of conditions.
+namespace capillary
+
+/// A small graph as plain lists. Link `i` has `w: i`, so that every answer can show which one it is.
+priv struct SlowGraph { priv nodes: Vec<SlowNode> = [], priv links: Vec<SlowLink> = [] }
+
+priv struct SlowNode { priv labels: Vec<str>, priv n: Option<i64> }
+
+priv struct SlowLink { priv from: u64, priv kind: str, priv to: u64 }
+
+/// What a name stands for in a row.
+@derive(Eq)
+priv enum SlowThing { Nothing, Node(u64), Link(u64), Walk(Vec<u64>) }
+
+/// `(name:Label {n: 3})`. Name `i` is `n$i` for a node, `r$i` for a link and `w$i` for a walk.
+priv struct DrawnNode { priv name: Option<u64> = .None, priv label: Option<str> = .None, priv n: Option<i64> = .None }
+
+priv struct DrawnLink {
+    priv name: Option<u64> = .None
+    priv kinds: Vec<str> = []
+    priv way: Way = .Out
+    /// The fewest and the most links in a row.
+    priv hops: Option<(u64, Option<u64>)> = .None
+    /// Each link has `w` below this.
+    priv below: Option<u64> = .None
+}
+
+priv struct DrawnPath { priv nodes: Vec<DrawnNode>, priv links: Vec<DrawnLink> }
+
+priv enum SlowTest {
+    /// `a.n < b.n`
+    Less(u64, u64)
+    /// `a.n = b.n`
+    Equal(u64, u64)
+    /// `a = b`, or `a <> b`
+    Same { a: u64, b: u64, is_not: bool }
+    Over(u64, i64)
+    Labelled(u64, str)
+    /// `EXISTS { ... }`, or with `NOT` before it. `is_short` leaves out the word and the brackets.
+    Any { paths: Vec<DrawnPath>, tests: Vec<SlowTest>, is_not: bool, is_short: bool }
+    /// `COUNT { ... } > n`
+    More { paths: Vec<DrawnPath>, tests: Vec<SlowTest>, n: u64 }
+    /// `size([... | b.n]) > n`
+    Long { path: DrawnPath, tests: Vec<SlowTest>, n: u64 }
+    /// `(a OR b)`
+    Either(Vec<SlowTest>)
+}
+
+/// What happens to the rows, one after the other.
+priv enum SlowStep {
+    Find { paths: Vec<DrawnPath>, tests: Vec<SlowTest>, optional: bool }
+    /// `WITH DISTINCT` these names.
+    Once(Vec<u64>)
+    /// `WITH *, ... WHERE`
+    Only(Vec<SlowTest>)
+}
+
+/// The names of a row, and what each stands for.
+priv struct SlowRow { priv names: Vec<u64> = [], priv things: Vec<SlowThing> = [] }
+
+priv fn slow_thing(r: SlowRow, name: u64) -> Option<SlowThing> { if r.names.find_index({ other => other == name }) is .Some(i) { .Some(r.things[i].clone()) } else { .None } }
+
+priv fn named_too(r: SlowRow, name: Option<u64>, move thing: SlowThing) -> SlowRow {
+    let out = r.clone()
+    if name is .Some(i) && !r.names.contains(i) {
+        out.names.push(i)
+        out.things.push(move thing)
+    }
+    out
+}
+
+/// Whoever draws a text may draw one with far too many ways.
+@derive(Copy, Eq, Show)
+priv struct TooMuch {}
+
+priv fn need_few(mut left: u64, n: u64) fails { TooMuch } { left = if n <= left { left - n } else { fail TooMuch {} } }
+
+/// Where a pattern is on its way: which row it made so far, which links it took, and where it stands.
+priv struct SlowPlace { priv row: SlowRow, priv used: Vec<u64>, priv at: u64 = 0 }
+
+priv fn fits_node(g: SlowGraph, row: SlowRow, d: DrawnNode, node: u64) -> bool {
+    if d.name is .Some(name) && slow_thing(row, name) is .Some(known) && known != .Node(node) { return false }
+    if d.label is .Some(label) && !g.nodes[node].labels.contains(label) { return false }
+    d.n is .None || d.n == g.nodes[node].n
+}
+
+/// Every way to go along the drawn links from a node, with at most as many as the graph has.
+priv fn slow_ways(g: SlowGraph, d: DrawnLink, from: u64, used: Vec<u64>, mut left: u64) -> Vec<(u64, Vec<u64>)> fails { TooMuch } {
+    let (least, most): (u64, u64) = if d.hops is .Some((least, most)) { (least, most ?? g.links.len()) } else { (1, 1) }
+    let out: Vec<(u64, Vec<u64>)> = []
+    let open: Vec<(u64, Vec<u64>)> = [(from, [])]
+    while !open.is_empty() {
+        need_few(mut left, 1)?
+        let (at, way) = open.pop() ?? break
+        if way.len() >= least { out.push((at, way.clone())) }
+        if way.len() >= most { continue }
+        for i in 0..g.links.len() {
+            let l: view SlowLink = g.links[i]
+            if used.contains(i) || way.contains(i) || !d.kinds.is_empty() && !d.kinds.contains(l.kind) { continue }
+            if d.below is .Some(w) && i >= w { continue }
+            let next = way.clone()
+            next.push(i)
+            if l.from == at && !(d.way is .Back) { open.push((l.to, next.clone())) }
+            if l.to == at && !(d.way is .Out) && !(d.way is .Both && l.from == l.to) { open.push((l.from, move next)) }
+        }
+    }
+    out
+}
+
+/// All rows that patterns make out of one.
+priv fn slow_find(g: SlowGraph, row: SlowRow, paths: Vec<DrawnPath>, tests: Vec<SlowTest>, mut left: u64) -> Vec<SlowRow> fails { TooMuch } {
+    let places: Vec<SlowPlace> = [SlowPlace { row: row.clone(), used: [] }]
+    for path in paths {
+        let next: Vec<SlowPlace> = []
+        for place in places { for node in 0..g.nodes.len() { if fits_node(g, place.row, path.nodes[0], node) { next.push(SlowPlace { row: named_too(place.row, path.nodes[0].name, .Node(node)), used: place.used.clone(), at: node }) } } }
+        places = move next
+        for k in 0..path.links.len() {
+            let d: view DrawnLink = path.links[k]
+            let next: Vec<SlowPlace> = []
+            for place in places {
+                for (end, way) in slow_ways(g, d, place.at, place.used, mut left)? {
+                    let thing: SlowThing = if d.hops is .Some(_) { .Walk(way.clone()) } else { .Link(way[0]) }
+                    if d.name is .Some(name) && slow_thing(place.row, name) is .Some(known) && known != thing { continue }
+                    let here = named_too(place.row, d.name, move thing)
+                    if !fits_node(g, here, path.nodes[k + 1], end) { continue }
+                    let used = place.used.clone()
+                    used.append_copy(way)
+                    next.push(SlowPlace { row: named_too(here, path.nodes[k + 1].name, .Node(end)), used, at: end })
+                }
+            }
+            places = move next
+        }
+    }
+    let out: Vec<SlowRow> = []
+    for place in places { if all_true(g, place.row, tests, mut left)? { out.push(place.row.clone()) } }
+    out
+}
+
+priv fn all_true(g: SlowGraph, row: SlowRow, tests: Vec<SlowTest>, mut left: u64) -> bool fails { TooMuch } {
+    for asked in tests { if slow_test(g, row, asked, mut left)? != .Some(true) { return false } }
+    true
+}
+
+/// Whether something is true for a row, or `.None` when nobody knows.
+priv fn slow_test(g: SlowGraph, row: SlowRow, asked: SlowTest, mut left: u64) -> Option<bool> fails { TooMuch } {
+    match asked {
+        .Less(a, b) => if slow_number(g, row, a) is .Some(x) && slow_number(g, row, b) is .Some(y) { .Some(x < y) } else { .None }
+        .Equal(a, b) => if slow_number(g, row, a) is .Some(x) && slow_number(g, row, b) is .Some(y) { .Some(x == y) } else { .None }
+        .Over(a, n) => if slow_number(g, row, a) is .Some(x) { .Some(x > n) } else { .None }
+        .Same { a, b, is_not } => {
+            let (x, y) = (slow_thing(row, a) ?? .Nothing, slow_thing(row, b) ?? .Nothing)
+            if x is .Nothing || y is .Nothing { .None } else { .Some((x == y) != is_not) }
+        }
+        .Labelled(a, label) => if slow_thing(row, a) is .Some(.Node(node)) { .Some(g.nodes[node].labels.contains(label)) } else { .None }
+        .Any { paths, tests, is_not, .. } => .Some(slow_find(g, row, paths, tests, mut left)?.is_empty() == is_not)
+        .More { paths, tests, n } => .Some(slow_find(g, row, paths, tests, mut left)?.len() > n)
+        .Long { path, tests, n } => .Some(slow_find(g, row, [path.clone()], tests, mut left)?.len() > n)
+        .Either(all) => {
+            let out: Option<bool> = .Some(false)
+            for one in all {
+                let got = slow_test(g, row, one, mut left)?
+                if got == .Some(true) { return got }
+                if got is .None { out = .None }
+            }
+            out
+        }
+    }
+}
+
+priv fn slow_number(g: SlowGraph, row: SlowRow, name: u64) -> Option<i64> { if slow_thing(row, name) is .Some(.Node(node)) { g.nodes[node].n } else { .None } }
+
+priv fn slow_answer(g: SlowGraph, steps: Vec<SlowStep>, mut left: u64) -> Vec<SlowRow> fails { TooMuch } {
+    let rows: Vec<SlowRow> = [SlowRow {}]
+    for step in steps {
+        let next: Vec<SlowRow> = []
+        for row in rows {
+            match step {
+                .Find { paths, tests, optional } => {
+                    let found = slow_find(g, row, paths, tests, mut left)?
+                    need_few(mut left, found.len())?
+                    if found.is_empty() && optional {
+                        let bare = row.clone()
+                        for name in names_of_paths(paths) { bare = named_too(bare, .Some(name), .Nothing) }
+                        found.push(move bare)
+                    }
+                    next.append_move(move found)
+                }
+                .Once(names) => {
+                    let short = SlowRow { names: names.clone(), things: [slow_thing(row, name) ?? .Nothing for name in names] }
+                    if !next.any({ other => other.things == short.things }) { next.push(move short) }
+                }
+                .Only(tests) => if all_true(g, row, tests, mut left)? { next.push(row.clone()) }
+            }
+        }
+        rows = move next
+    }
+    rows
+}
+
+priv fn names_of_paths(paths: Vec<DrawnPath>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for path in paths {
+        for d in path.nodes { if d.name is .Some(name) && !out.contains(name) { out.push(name) } }
+        for d in path.links { if d.name is .Some(name) && !out.contains(name) { out.push(name) } }
+    }
+    out
+}
+
+// Writing it as a text. The names below 100 are nodes, those below 200 links, and the others walks.
+
+priv fn name_said(name: u64) -> str { if name < 100 { "n$name" } else if name < 200 { "r$name" } else { "w$name" } }
+
+priv fn path_said(path: DrawnPath) -> str {
+    let out = node_said(path.nodes[0])
+    for k in 0..path.links.len() {
+        let d: view DrawnLink = path.links[k]
+        let inside = if d.name is .Some(name) { name_said(name) } else { "" }
+        if !d.kinds.is_empty() { inside.push(":${std.text.join(d.kinds, "|")}") }
+        if d.hops is .Some((least, most)) { inside.push(if most is .Some(n) { if n == least { "*$n" } else if least == 1 { "*..$n" } else { "*$least..$n" } } else if least == 1 { "*" } else { "*$least.." }) }
+        out.push("${if d.way is .Back { "<" } else { "" }}-[$inside]-${if d.way is .Out { ">" } else { "" }}${node_said(path.nodes[k + 1])}")
+    }
+    out
+}
+
+priv fn node_said(d: DrawnNode) -> str { "(${if d.name is .Some(name) { name_said(name) } else { "" }}${if d.label is .Some(label) { ":$label" } else { "" }}${if d.n is .Some(n) { " {n: $n}" } else { "" }})" }
+
+priv fn find_said(paths: Vec<DrawnPath>, tests: Vec<SlowTest>) -> str {
+    let all: Vec<str> = [test_said(asked) for asked in tests]
+    // A condition for each link of a walk or for a link.
+    for path in paths { for d in path.links { if d.below is .Some(w) && d.name is .Some(name) { all.push(if d.hops is .Some(_) { "all(x IN ${name_said(name)} WHERE x.w < $w)" } else { "${name_said(name)}.w < $w" }) } } }
+    "${std.text.join([path_said(path) for path in paths], ", ")}${if all.is_empty() { "" } else { " WHERE ${std.text.join(all, " AND ")}" }}"
+}
+
+priv fn test_said(asked: SlowTest) -> str {
+    match asked {
+        .Less(a, b) => "n$a.n < n$b.n"
+        .Equal(a, b) => "n$a.n = n$b.n"
+        .Over(a, n) => "n$a.n > $n"
+        .Same { a, b, is_not } => "n$a ${if is_not { "<>" } else { "=" }} n$b"
+        .Labelled(a, label) => "n$a:$label"
+        .Any { paths, tests, is_not, is_short } => "${if is_not { "NOT " } else { "" }}${if is_short { path_said(paths[0]) } else { "EXISTS { MATCH ${find_said(paths, tests)} }" }}"
+        .More { paths, tests, n } => "COUNT { ${find_said(paths, tests)} } > $n"
+        .Long { path, tests, n } => "size([${find_said([path.clone()], tests)} | 1]) > $n"
+        .Either(all) => "(${std.text.join([test_said(one) for one in all], " OR ")})"
+    }
+}
+
+/// The whole text. It shows every name at the end: the id of a node, and the numbers of links.
+priv fn steps_said(steps: Vec<SlowStep>, names: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for step in steps {
+        match step {
+            .Find { paths, tests, optional } => out.push("${if optional { "OPTIONAL " } else { "" }}MATCH ${find_said(paths, tests)}")
+            .Once(all) => out.push("WITH DISTINCT ${std.text.join([name_said(name) for name in all], ", ")}")
+            .Only(tests) => out.push("WITH * WHERE ${std.text.join([test_said(asked) for asked in tests], " AND ")}")
+        }
+    }
+    let shown: Vec<str> = [if name < 100 { "id(n$name) AS n$name" } else if name < 200 { "r$name.w AS r$name" } else { "[x IN w$name | x.w] AS w$name" } for name in names]
+    out.push("RETURN ${if shown.is_empty() { "1 AS x" } else { std.text.join(shown, ", ") }}")
+    std.text.join(out, " ")
+}
+
+/// The same row as its cells would be shown.
+priv fn row_said(row: SlowRow, names: Vec<u64>) -> str {
+    if names.is_empty() { return "1" }
+    std.text.join([match slow_thing(row, name) ?? .Nothing {
+        .Nothing => "null"
+        .Node(node) => "'v$node'"
+        .Link(i) => "$i"
+        .Walk(all) => "[${std.text.join(["$i" for i in all], ", ")}]"
+    } for name in names], ", ")
+}

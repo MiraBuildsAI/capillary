@@ -1,0 +1,235 @@
+/// Random texts with patterns, on random graphs with circles, links from a node to itself and links side by side. They have to give the same
+/// rows as the slow version, and with a small limit always the same, however large the batches are.
+namespace capillary
+
+/// Which names there are while a text is drawn.
+priv struct SlowPen { priv names: Vec<u64> = [], priv next: u64 = 0, priv deep: u64 = 0 }
+
+priv fn new_name(mut pen: SlowPen, from: u64) -> u64 {
+    pen.next += 1
+    pen.names.push(from + pen.next)
+    from + pen.next
+}
+
+/// One of the names from `from` on, below 100 more, or `.None` when there's none.
+priv fn old_name(mut t: std.Tape, pen: SlowPen, from: u64) -> Option<u64> {
+    let some: Vec<u64> = [name for name in pen.names if name >= from && name < from + 100]
+    if some.is_empty() { .None } else { .Some(some[t.pick(some.len())]) }
+}
+
+priv fn draw_slow_graph(mut t: std.Tape) -> SlowGraph {
+    let g = SlowGraph {}
+    let n = 1 + t.pick(5)
+    for _ in 0..n { g.nodes.push(SlowNode { labels: [label.clone() for label in ["A", "B"] if t.bool()], n: if t.pick(4) == 0 { .None } else { .Some(t.pick(3).to_i64()) } }) }
+    for _ in 0..2 + t.pick(8) { g.links.push(SlowLink { from: t.pick(n), kind: choose(mut t, ["k", "k", "m"]), to: t.pick(n) }) }
+    g
+}
+
+priv fn draw_slow_node(mut t: std.Tape, mut pen: SlowPen, makes_names: bool) -> DrawnNode {
+    let name: Option<u64> = match t.pick(8) {
+        0 | 1 => old_name(mut t, pen, 0)
+        _ => .None
+    }
+    if name is .None && makes_names && t.pick(5) > 0 { name = .Some(new_name(mut pen, 0)) }
+    DrawnNode { name, label: if t.pick(9) == 0 { .Some(choose(mut t, ["A", "B"])) } else { .None }, n: if t.pick(25) == 0 { .Some(t.pick(3).to_i64()) } else { .None } }
+}
+
+/// Draws a pattern. `taken` has the names of links that this `MATCH` has already.
+priv fn draw_slow_path(mut t: std.Tape, mut pen: SlowPen, mut taken: Vec<u64>, makes_names: bool, least: u64) -> DrawnPath {
+    let out = DrawnPath { nodes: [draw_slow_node(mut t, mut pen, makes_names)], links: [] }
+    for _ in 0..std.num.max(least, choose(mut t, [0u64, 1, 1, 1, 2, 2, 3])) {
+        let d = DrawnLink { way: choose(mut t, [Way.Out, .Out, .Back, .Both]), kinds: choose(mut t, [Vec.new<str>(), ["k"], ["k"], ["m"], ["k", "m"]]) }
+        if t.pick(4) == 0 {
+            let fewest = choose(mut t, [0u64, 1, 1, 1, 2])
+            d.hops = .Some((fewest, if t.pick(3) == 0 { .None } else { .Some(std.num.max(fewest + t.pick(3), 1)) }))
+        }
+        let from: u64 = if d.hops is .Some(_) { 200 } else { 100 }
+        if t.pick(6) == 0 && old_name(mut t, pen, from) is .Some(name) && !taken.contains(name) {
+            d.name = .Some(name)
+            taken.push(name)
+        } else if makes_names && t.bool() {
+            let name = new_name(mut pen, from)
+            d.name = .Some(name)
+            taken.push(name)
+            if t.pick(4) == 0 { d.below = .Some(t.pick(8)) }
+        }
+        out.links.push(move d)
+        out.nodes.push(draw_slow_node(mut t, mut pen, makes_names))
+    }
+    out
+}
+
+priv fn draw_slow_tests(mut t: std.Tape, mut pen: SlowPen, most: u64) -> Vec<SlowTest> {
+    let out: Vec<SlowTest> = []
+    for _ in 0..t.pick(most + 1) { if draw_slow_test(mut t, mut pen) is .Some(asked) { out.push(move asked) } }
+    out
+}
+
+priv fn draw_slow_test(mut t: std.Tape, mut pen: SlowPen) -> Option<SlowTest> {
+    let a = old_name(mut t, pen, 0)?
+    let b = old_name(mut t, pen, 0)?
+    let what = t.pick(if pen.deep < 2 { 12 } else { 6 })
+    match what {
+        0 => return .Some(.Less(a, b))
+        1 => return .Some(.Over(a, t.pick(3).to_i64() - 1))
+        2 | 3 => return .Some(.Same { a, b, is_not: t.bool() })
+        4 => return .Some(.Equal(a, b))
+        5 => return .Some(.Labelled(a, choose(mut t, ["A", "B"])))
+        _ => {}
+    }
+    if what == 6 {
+        let some = draw_slow_tests(mut t, mut pen, 3)
+        return if some.is_empty() { .None } else { .Some(.Either(move some)) }
+    }
+    // What gets a name in there can't be seen outside.
+    let names = pen.names.clone()
+    pen.deep += 1
+    let taken: Vec<u64> = []
+    let out: SlowTest = if what == 7 { .Any { paths: [draw_slow_path(mut t, mut pen, mut taken, false, 1)], tests: [], is_not: t.bool(), is_short: true } } else if what == 8 {
+        let path = draw_slow_path(mut t, mut pen, mut taken, true, 1)
+        .Long { path, tests: draw_slow_tests(mut t, mut pen, 1), n: t.pick(3) }
+    } else {
+        let paths = [draw_slow_path(mut t, mut pen, mut taken, true, 0) for _ in 0..1 + t.pick(3) / 2]
+        let tests = draw_slow_tests(mut t, mut pen, 2)
+        if what == 9 { .More { paths, tests, n: t.pick(3) } } else { .Any { paths, tests, is_not: t.bool(), is_short: false } }
+    }
+    pen.deep -= 1
+    pen.names = move names
+    .Some(move out)
+}
+
+priv fn draw_slow_steps(mut t: std.Tape, mut pen: SlowPen) -> Vec<SlowStep> {
+    let out: Vec<SlowStep> = []
+    for i in 0..1 + t.pick(3) {
+        let taken: Vec<u64> = []
+        let paths = [draw_slow_path(mut t, mut pen, mut taken, true, 0) for _ in 0..1 + t.pick(3) / 2]
+        out.push(.Find { paths, tests: draw_slow_tests(mut t, mut pen, 1), optional: t.pick(4) == 0 })
+        if t.pick(6) == 0 && !pen.names.is_empty() {
+            pen.names = [name for name in pen.names if t.pick(3) > 0]
+            if pen.names.is_empty() { pen.names.push(0) }
+            if pen.names[0] == 0 { return [] }
+            out.push(.Once(pen.names.clone()))
+        }
+        if t.pick(6) == 0 {
+            let tests = draw_slow_tests(mut t, mut pen, 2)
+            if !tests.is_empty() { out.push(.Only(move tests)) }
+        }
+    }
+    out
+}
+
+priv fn build_slow_graph(g: SlowGraph, dir: str, sizes: Sizes, indexes: IndexOptions) -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let out = open_sized(dir, sizes)?
+    errdefer out.close_quiet()
+    let nodes: Vec<str> = ["(v$i${g.nodes[i].labels.fold("") { all, label => "$all:$label" }} {id: 'v$i'${if g.nodes[i].n is .Some(n) { ", n: $n" } else { "" }}})" for i in 0..g.nodes.len()]
+    // Only this way, there can be several links of a kind between the same nodes.
+    for i in 0..g.links.len() { nodes.push("(v${g.links[i].from})-[:${g.links[i].kind} {w: $i}]->(v${g.links[i].to})") }
+    out.write("CREATE ${std.text.join(nodes, ", ")}")?
+    out.set_indexes(indexes)?
+    out
+}
+
+/// The rows as texts, in the order of the alphabet, or the error.
+priv fn sorted_said(mut g: Graph, text: str, options: Options = Options {}) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let table = try { g.read(text, [], options)? } catch {
+        TextError { why, line, column, .. } => return "$line:$column $why"
+        e => return std.text.show(e)
+    }
+    let rows: Vec<str> = [std.text.join([cell_said(cell) for cell in row], ", ") for row in table.rows]
+    rows.sort()
+    std.text.join(rows, " | ")
+}
+
+/// The rows in the order in which they come, or the error.
+priv fn read_in_order(mut g: Graph, text: str, options: Options) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let table = try { g.read(text, [], options)? } catch {
+        TextError { why, line, column, .. } => return "$line:$column $why"
+        e => return std.text.show(e)
+    }
+    std.text.join([std.text.join([cell_said(cell) for cell in row], ", ") for row in table.rows], " | ")
+}
+
+priv fn draw_find_options(mut t: std.Tape) -> Options { if t.bool() { Options { max_visits: 1 + t.pick(1 << t.pick(10)) } } else { Options { max_bytes: 1 + t.pick(1 << (4 + t.pick(12))) } } }
+
+/// How many texts there were, how many rows they gave, and what limits did.
+@derive(Copy)
+priv struct SlowCount { priv texts: u64 = 0, priv rows: u64 = 0, priv empty: u64 = 0, priv stopped: u64 = 0, priv inside: u64 = 0, priv failed: u64 = 0 }
+
+priv fn random_finds(mut t: std.Tape, mut count: SlowCount) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let slow = draw_slow_graph(mut t)
+    let sizes = if t.pick(3) == 0 { tiny_sizes(mut t) } else { Sizes { batch: 1 + t.pick(5), first_batch: 1 + t.pick(3), entries: 1 + t.pick(4) } }
+    let (tiny, large) = (sizes.clone(), sizes.clone())
+    tiny.batch = 1
+    large.batch = 1024
+    large.bytes = 1_000_000
+    // Every question gives the same whichever indexes there are.
+    let indexes = if t.pick(3) == 0 { IndexOptions { without: ["n"], pairs: if t.pick(3) == 0 { [("n", "id")] } else { [] } } } else { IndexOptions {} }
+    let g = build_slow_graph(slow, "/a", sizes, indexes)?
+    defer g.close_quiet()
+    let h = build_slow_graph(slow, "/b", tiny, indexes)?
+    defer h.close_quiet()
+    let k = build_slow_graph(slow, "/c", large, indexes)?
+    defer k.close_quiet()
+    for _ in 0..6 {
+        let pen = SlowPen {}
+        let steps = draw_slow_steps(mut t, mut pen)
+        if steps.is_empty() { continue }
+        let left: u64 = 6_000
+        let found = try { slow_answer(slow, steps, mut left)? } catch { TooMuch {} => continue }
+        if found.len() > 200 { continue }
+        let rows: Vec<str> = [row_said(row, pen.names) for row in found]
+        rows.sort()
+        let (text, want) = (steps_said(steps, pen.names), std.text.join(rows, " | "))
+        count.texts += 1
+        count.rows += rows.len()
+        if rows.is_empty() { count.empty += 1 }
+        let got = [sorted_said(mut g, text), sorted_said(mut h, text), sorted_said(mut k, text)]
+        for one in got { if one != want { return .Some("$text\n  gives $one\n  not   $want\n${graph_said(slow)}\n${std.text.show(sizes.batch)}") } }
+        // A walk that comes first counts its memory by batches. So here, a row comes before it.
+        let other = "WITH 0 AS o $text"
+        if sorted_said(mut k, other) != want { return .Some("$other\n  gives ${sorted_said(mut k, other)}\n  not   $want\n${graph_said(slow)}") }
+        // Which rows come first, and which error, doesn't depend on the batches either.
+        for _ in 0..2 {
+            let risky = if t.pick(4) > 0 { other.replace(".n < ", ".n < 3 / ").replace(".n = ", ".n = 1 / ").replace(".n > ", ".n > 2 / ") } else { other.clone() }
+            if t.bool() { risky.push(" LIMIT ${t.pick(4)}") }
+            let options = if t.bool() { Options {} } else { draw_find_options(mut t) }
+            let some = [read_in_order(mut g, risky, options), read_in_order(mut h, risky, options), read_in_order(mut k, risky, options)]
+            if some[0].contains("zero") { count.failed += 1 }
+            if some[0] != some[1] || some[0] != some[2] { return .Some("$risky\n  with ${std.text.show(options)}\n  gives ${some[0]}\n  or    ${some[1]}\n  or    ${some[2]}\n${graph_said(slow)}\n${std.text.show(sizes.batch)}") }
+        }
+        for _ in 0..3 {
+            let options = draw_find_options(mut t)
+            let some = [sorted_said(mut g, other, options), sorted_said(mut h, other, options), sorted_said(mut k, other, options)]
+            if some[0] != some[1] || some[0] != some[2] { return .Some("$other\n  with ${std.text.show(options)}\n  gives ${some[0]}\n  or    ${some[1]}\n  or    ${some[2]}\n${graph_said(slow)}\n${std.text.show(sizes.batch)}") }
+            if some[0] == want { count.inside += 1 } else if some[0].starts_with("Error.TooMany") { count.stopped += 1 } else { return .Some("$other\n  with ${std.text.show(options)}\n  gives ${some[0]}\n  not   $want\n${graph_said(slow)}") }
+        }
+    }
+    .None
+}
+
+priv fn graph_said(g: SlowGraph) -> str { "${std.text.join(["v$i:${std.text.join(g.nodes[i].labels, ":")} ${std.text.show(g.nodes[i].n)}" for i in 0..g.nodes.len()], ", ")}; ${std.text.join(["$i: v${g.links[i].from}-${g.links[i].kind}->v${g.links[i].to}" for i in 0..g.links.len()], ", ")}" }
+
+test "random patterns find the same as the slow version" {
+    let count = SlowCount {}
+    let proof = verify.check(name: "random_finds", seed: 20261229, trials: 150, shrink_replays: 400) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let wrong = random_finds(mut t, mut count)?
+                if wrong is .Some(text) { dbg(text.clone()) }
+                wrong is .None
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    let _ = dbg("${count.texts} texts, ${count.rows} rows, ${count.empty} without any, ${count.stopped} stopped by a limit, ${count.inside} not, ${count.failed} errors")
+    assert count.texts > 600 && count.rows > 2500 && count.stopped > 800 && count.inside > 800 && count.failed > 20
+}
