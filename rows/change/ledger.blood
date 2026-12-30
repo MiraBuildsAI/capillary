@@ -32,8 +32,13 @@ priv struct Ledger {
     /// Names of kinds that the graph may not have now.
     priv kind_names: Map<u32, str> = Map.new()
     priv next_kind: u32
-    /// Not everything in here is in the graph.
-    priv is_dirty: bool = false
+    /// Where those are that the graph doesn't have as they are here, each once.
+    priv new_nodes: Vec<u32> = []
+    priv new_links: Vec<u32> = []
+    /// Nodes that came and went. The graph only learns about their numbers when a later one stays.
+    priv unused: Vec<u32> = []
+    /// At how many nodes and links all writes together had to look.
+    priv looked: u64 = 0
     /// There are nodes or links here that are deleted.
     priv has_gone: bool = false
     /// The nodes that were deleted without their links, and where the text says so.
@@ -59,6 +64,7 @@ priv struct NodeEntry {
     priv is_gone: bool = false
     /// Its links went with it.
     priv is_detached: bool = false
+    /// It's in [[Ledger.new_nodes]] or in [[Ledger.unused]].
     priv is_dirty: bool = false
     /// The graph has it, as far as that's written.
     priv is_there: bool
@@ -194,7 +200,14 @@ priv fn add_node_entry(mut l: Ledger, e: NodeEntry) -> u64 {
     let i = l.nodes.len().to_u32()
     if e.number >= l.first { l.made_at.push(i) } else { l.node_at.insert(e.number, i) }
     l.nodes.push(e)
+    if e.is_dirty { l.new_nodes.push(i) }
     i.to_u64()
+}
+
+/// Puts back an entry that isn't what the graph has anymore.
+priv fn put_node_entry(mut l: Ledger, i: u64, e: NodeEntry) {
+    if !e.is_dirty { l.new_nodes.push(i.to_u32()) }
+    l.nodes.items.set(i, NodeEntry { is_dirty: true, ..e })
 }
 
 /// Gives a node another record.
@@ -203,9 +216,7 @@ priv fn change_node(mut l: Ledger, mut w: Work, i: u64, record: [u8]) fails { Er
     let e = l.nodes[i]
     if !is_same_span(e.was, e.now) { drop_bytes(mut l, mut w, e.now) }
     e.now = now
-    e.is_dirty = true
-    l.nodes.items.set(i, e)
-    l.is_dirty = true
+    put_node_entry(mut l, i, e)
 }
 
 /// The node that has this id now, as far as the text knows, and else the graph.
@@ -237,7 +248,14 @@ priv fn add_link_entry(mut l: Ledger, e: LinkEntry, was: Span) -> u64 {
     l.link_at.insert(e.link, i.to_u32())
     l.links.push(e)
     l.links_were.push(was)
+    if e.is_dirty { l.new_links.push(i.to_u32()) }
     i
+}
+
+/// The same as [[put_node_entry]] for a link.
+priv fn put_link_entry(mut l: Ledger, i: u64, e: LinkEntry) {
+    if !e.is_dirty { l.new_links.push(i.to_u32()) }
+    l.links.items.set(i, LinkEntry { is_dirty: true, ..e })
 }
 
 /// Gives a link other properties.
@@ -246,9 +264,7 @@ priv fn change_link(mut l: Ledger, mut w: Work, i: u64, props: [u8]) fails { Err
     let e = l.links[i]
     if !is_same_span(l.links_were[i], e.now) { drop_bytes(mut l, mut w, e.now) }
     e.now = now
-    e.is_dirty = true
-    l.links.items.set(i, e)
-    l.is_dirty = true
+    put_link_entry(mut l, i, e)
 }
 
 /// The numbers for one more link between two nodes: one that no other link had since the text began, and the one that others see. That's the

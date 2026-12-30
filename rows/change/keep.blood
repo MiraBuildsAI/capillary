@@ -3,31 +3,52 @@
 namespace capillary
 
 /// Writes everything so far, because the next step looks for something in the graph. Nothing of that is on the disk before the end.
+///
+/// A text can do this very often, so it only looks at what is new since the last time.
 @cold
 priv fn write_so_far(mut g: Graph, mut d: Desk, c: Course) needs { std.sys.Fs, Patience } fails { Error } {
     if !d.ledger[0].is_written {
         begin_part(mut g)?
         d.ledger[0].is_written = true
     }
-    if d.ledger[0].has_gone {
-        g.kinds.by_name.for_each { name, kind => d.ledger[0].kind_names.insert(kind.number, name.clone()) }
-        keep_links_of_gone(mut g, mut d, c.makes_again)?
-    }
-    let p = pending_from(mut g, mut d, c, false)?
+    let nodes = d.ledger[0].new_nodes.clone()
+    let links = d.ledger[0].new_links.clone()
+    let loses_nodes = nodes.any({ i => d.ledger[0].nodes[i.to_u64()].is_gone })
+    if loses_nodes || links.any({ i => d.ledger[0].links[i.to_u64()].is_gone }) { g.kinds.by_name.for_each { name, kind => d.ledger[0].kind_names.insert(kind.number, name.clone()) } }
+    if loses_nodes { keep_links_of_gone(mut g, mut d, nodes, c.makes_again)? }
+    let (before, next) = (g.next_node, next_after(d.ledger[0], nodes, g.next_node))
+    if next > before { nodes.append_copy(d.ledger[0].unused) }
+    nodes.sort()
+    links.sort()
+    let p = pending_from(mut g, mut d, c, nodes, links, next, false)?
     p.is_checked = true
     write(mut g, p)?
-    note_written(mut d.ledger[0], g.next_node)
+    if next > before { d.ledger[0].unused.clear() }
+    note_written(mut d.ledger[0], nodes, links, next)
+    // Links went away with their nodes.
+    if loses_nodes { note_written(mut d.ledger[0], [], every(d.ledger[0].links.len()), next) }
 }
+
+/// The number for the next node once these are written. Those of nodes that came and went are only used up when a later one stays.
+priv fn next_after(l: Ledger, nodes: [u32], next: u32) -> u32 {
+    let out = next
+    for i in nodes { if !l.nodes[i.to_u64()].is_gone { out = std.num.max(out, l.nodes[i.to_u64()].number + 1) } }
+    out
+}
+
+priv fn every(n: u64) -> Vec<u32> { [i.to_u32() for i in 0..n] }
 
 /// Whether there's something that isn't in the graph yet.
 @inline
-priv fn has_unwritten(d: Desk) -> bool { !d.ledger.is_empty() && d.ledger[0].is_dirty }
+priv fn has_unwritten(d: Desk) -> bool { !d.ledger.is_empty() && !(d.ledger[0].new_nodes.is_empty() && d.ledger[0].new_links.is_empty()) }
 
 /// Links go away with their nodes. Those that somebody may still ask about are put into the ledger before that: all links of a node that was
 /// deleted without them, and with `all` also those of the others.
-priv fn keep_links_of_gone(mut g: Graph, mut d: Desk, all: bool) needs { std.sys.Fs, Patience } fails { Error } {
-    let nodes: Vec<NodeRef> = [NodeRef { number: e.number } for e in d.ledger[0].nodes if e.is_gone && e.is_there && (all || !e.is_detached)]
-    for node in nodes { keep_links_of(mut g, mut d, node)? }
+priv fn keep_links_of_gone(mut g: Graph, mut d: Desk, nodes: [u32], all: bool) needs { std.sys.Fs, Patience } fails { Error } {
+    for i in nodes {
+        let e = d.ledger[0].nodes[i.to_u64()]
+        if e.is_gone && e.is_there && (all || !e.is_detached) { keep_links_of(mut g, mut d, NodeRef { number: e.number })? }
+    }
 }
 
 /// Puts all links that the graph has of a node into the ledger.
@@ -50,19 +71,26 @@ priv fn note_again(mut g: Graph, mut d: Desk, i: u64) needs { std.sys.Fs, Patien
     if d.ledger[0].nodes[i].is_there { keep_links_of(mut g, mut d, NodeRef { number: d.ledger[0].nodes[i].number })? }
 }
 
-/// What has to be written, with everything that isn't in the graph yet. At the end, each link gets the number that others see, and the ledger lets
-/// go of its records.
-priv fn pending_from(mut g: Graph, mut d: Desk, c: Course, is_end: bool) -> Pending needs { Patience } fails { Error } {
+/// What has to be written for the nodes and links at these places of the ledger, as far as the graph doesn't have them yet. `next` is from
+/// [[next_after]]. At the end, each link gets the number that others see, and the ledger lets go of its records.
+priv fn pending_from(mut g: Graph, mut d: Desk, c: Course, nodes: [u32], links: [u32], next: u32, is_end: bool) -> Pending needs { Patience } fails { Error } {
     let p = nothing_pending(g)
-    // Numbers of nodes that came and went are only used up when a later one stays.
-    for e in d.ledger[0].nodes { if !e.is_gone && e.number >= p.next_node { p.next_node = e.number + 1 } }
+    p.next_node = next
+    d.ledger[0].looked += nodes.len + links.len
     let room: u64 = 0
-    for e in d.ledger[0].nodes { if e.is_dirty { room += 64 + e.now.to - e.now.from } }
-    for e in d.ledger[0].links { if e.is_dirty { room += 32 + e.now.to - e.now.from } }
+    for i in nodes {
+        let e = d.ledger[0].nodes[i.to_u64()]
+        if e.is_dirty { room += 64 + e.now.to - e.now.from }
+    }
+    for i in links {
+        let e = d.ledger[0].links[i.to_u64()]
+        if e.is_dirty { room += 32 + e.now.to - e.now.from }
+    }
     hold(mut d.work, room)?
     busy(mut d.work, room)?
-    for e in d.ledger[0].nodes {
-        if !e.is_dirty || !e.is_there && e.is_gone && e.number >= p.next_node { continue }
+    for i in nodes {
+        let e = d.ledger[0].nodes[i.to_u64()]
+        if !e.is_dirty || !e.is_there && e.is_gone && e.number >= next { continue }
         let stored: u32 = if e.is_there { e.number } else { 0 }
         if e.is_gone { let _ = p.removed.insert(e.number) }
         let span = e.now
@@ -72,16 +100,17 @@ priv fn pending_from(mut g: Graph, mut d: Desk, c: Course, is_end: bool) -> Pend
         }
         p.rows.push(NodeEdit { stored, number: if e.is_gone { 0 } else { e.number }, from: span.from, to: span.to })
     }
-    for e in d.ledger[0].links {
-        let is_gone = is_link_gone(d.ledger[0], e.link)
-        if !e.is_there || !is_gone && !(is_end && e.number != e.link.number) || is_node_gone(d.ledger[0], e.link.from) || is_node_gone(d.ledger[0], e.link.to) { continue }
+    // Links of a node that goes need nothing here, and those of one that never came can't be written at all.
+    for i in links {
+        let e = d.ledger[0].links[i.to_u64()]
+        if !e.is_there || !is_link_gone(d.ledger[0], e.link) && !(is_end && e.number != e.link.number) || is_node_gone(d.ledger[0], e.link.from) || is_node_gone(d.ledger[0], e.link.to) { continue }
         p.links.push(edit_of(e.link.to, e.link.kind, e.link.from, p.props.len().to_u32()))
         push_count(mut p.props, e.link.number)
         p.props.push_byte(0)
     }
-    for e in d.ledger[0].links {
+    for i in links {
+        let e = d.ledger[0].links[i.to_u64()]
         let is_moved = is_end && e.is_there && e.number != e.link.number
-        // A node without its number may never have been in the graph.
         if !e.is_dirty && !is_moved || is_link_lost(d.ledger[0], e.link) { continue }
         if p.props.len() > MAX_WAITING { fail .TooBig { bytes: p.props.len() } }
         if e.link.from == e.link.to { g.kinds.loops.insert(e.link.kind.number, true) }
@@ -96,21 +125,23 @@ priv fn pending_from(mut g: Graph, mut d: Desk, c: Course, is_end: bool) -> Pend
     p
 }
 
-/// Everything up to node `next` is in the graph now.
-priv fn note_written(mut l: Ledger, next: u32) {
-    for e in mut l.nodes {
-        if !e.is_dirty || e.is_gone && e.number >= next { continue }
-        e.is_dirty = false
-        e.is_there = !e.is_gone
+/// The graph has everything at these places now, up to node `next`.
+priv fn note_written(mut l: Ledger, nodes: [u32], links: [u32], next: u32) {
+    l.new_nodes.clear()
+    l.new_links.clear()
+    for i in nodes {
+        let e = l.nodes[i.to_u64()]
+        if e.is_gone && e.number >= next {
+            l.unused.push(i)
+            continue
+        }
+        l.nodes.items.set(i.to_u64(), NodeEntry { is_dirty: false, is_there: !e.is_gone, ..e })
     }
-    for i in 0..l.links.len() {
-        let e = l.links[i]
-        let is_gone = is_link_gone(l, e.link) || is_node_gone(l, e.link.from) || is_node_gone(l, e.link.to)
-        e.is_dirty = false
-        e.is_there = !is_gone
-        l.links.items.set(i, e)
+    l.looked += links.len
+    for i in links {
+        let e = l.links[i.to_u64()]
+        l.links.items.set(i.to_u64(), LinkEntry { is_dirty: false, is_there: !is_link_lost(l, e.link), ..e })
     }
-    l.is_dirty = false
 }
 
 /// Ends a text: makes the list of everything that is different now, and writes it. With `keeps: false` it only makes the list, and whoever asked
@@ -120,7 +151,9 @@ priv fn finish_changes(mut g: Graph, mut d: Desk, c: Course, keeps: bool) -> Vec
     let changes = changes_since(mut g, mut d)?
     if !keeps || changes.is_empty() && !d.ledger[0].is_written { return changes }
     let is_written = d.ledger[0].is_written
-    let p = pending_from(mut g, mut d, c, true)?
+    // A link can need another number now, although nothing else is new about it.
+    let (nodes, links) = (every(d.ledger[0].nodes.len()), every(d.ledger[0].links.len()))
+    let p = pending_from(mut g, mut d, c, nodes, links, next_after(d.ledger[0], nodes, g.next_node), true)?
     p.is_checked = is_written
     write(mut g, p)?
     if is_written {
