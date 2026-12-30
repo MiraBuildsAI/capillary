@@ -1006,6 +1006,7 @@ put (sam:Person {name: Sam})
 - A condition about a shortest way can only ask about each of its nodes or links, with `all`, `none` or `NOT any`. Any other one can come after `WITH`, where it leaves out ways that were found. Neo4j looks for another way then, which can take very long.
 - `properties(n)`, `keys(n)` and `n {.*}` don't have the id of a node in them. `n.id` and `n {.id}` give it.
 - A question inside a change sees the graph as it was before that clause. In Neo4j, it can depend on the rows before.
+- `SET a.x = 1, a.y = a.x` gives `a.y = 1`, because each item sees what the ones before it changed. In Neo4j, `a.y` gets the old `a.x`. With many rows, all items happen for one row before the next one, where Neo4j does each item for all rows.
 - A node that a text deleted and then returns has only its id, and a link has no properties.
 - In a condition with a pattern in it, or about every link of a walk, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 - `x IN p.tags` is `null` when `tags` isn't a list. Neo4j takes it as a list with one item.
