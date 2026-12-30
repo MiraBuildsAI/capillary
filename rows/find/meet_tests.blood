@@ -29,7 +29,7 @@ priv fn crowd_graph(dir: str, text: str, sizes: Sizes) -> Graph needs { std.sys.
 
 test "what two nodes lead to is right for any lists of links" {
     let found: u64 = 0
-    let proof = verify.check(name: "meetings", seed: 20261231, trials: 40) { mut t =>
+    let proof = verify.check(name: "meetings", seed: 20261231, trials: 150) { mut t =>
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
             try {
                 let nodes = 2 + t.pick(5)
@@ -37,9 +37,9 @@ test "what two nodes lead to is right for any lists of links" {
                 let parts: Vec<str> = ["(v$i {id: 'v$i'})" for i in 0..nodes]
                 for i in 0..links.len() { parts.push("(v${links[i].0})-[:${links[i].2} {w: $i}]->(v${links[i].1})") }
                 let text = "CREATE ${std.text.join(parts, ", ")}"
-                let g = crowd_graph("/g", text, Sizes { few_links: 0, batch: choose(mut t, [1u64, 3, 1024]) })?
+                let g = crowd_graph("/g", text, Sizes { few_links: 0, known: 0, batch: choose(mut t, [1u64, 3, 1024]) })?
                 defer g.close_quiet()
-                let h = crowd_graph("/h", text, Sizes { few_links: 1, batch: choose(mut t, [1u64, 3, 1024]) })?
+                let h = crowd_graph("/h", text, Sizes { few_links: 1, known: 100, batch: choose(mut t, [1u64, 3, 1024]) })?
                 defer h.close_quiet()
                 let k = crowd_graph("/k", text, Sizes { batch: choose(mut t, [1u64, 3, 1024]) })?
                 defer k.close_quiet()
@@ -73,6 +73,8 @@ test "what two nodes lead to is right for any lists of links" {
                     }
                     let third = arrow_said(ways[2], "", kinds[2])
                     let pattern = "(a)${arrow_said(ways[0], "r", kinds[0])}(x)${arrow_said(turned_way(ways[1]), "s", kinds[1])}(b)"
+                    // Rows with the same second node next to each other are also something else than those with the same first one.
+                    if t.bool() { pairs.sort_by { x, y => if x.1 == y.1 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } } }
                     let text = "UNWIND [${std.text.join(["['v${a}', 'v${b}']" for (a, b) in pairs], ", ")}] AS p MATCH (a {id: p[0]}), (b {id: p[1]}) ${match with { 0 => "", 1 => "WITH a, b ", _ => "MATCH (a)$third(b) " }}MATCH ${if with == 1 { "(a)$third(b), " } else { "" }}$pattern RETURN a.id, b.id, x.id, count(*)${if shows_r { ", sum(r.w)" } else { "" }}${if shows_s { ", sum(s.w)" } else { "" }} ORDER BY a.id, b.id, x.id"
                     let want = std.text.join(rows, " | ")
                     found += rows.len()
@@ -97,24 +99,28 @@ test "what two nodes lead to is right for any lists of links" {
         }
     }
     proof.assert_ok()
-    assert found > 200
+    assert found > 800
 }
 
 test "two lists of links next to each other take as much in any batch" {
-    // Two that know the same 200, and two that know the same one. That one also has another link to the first of them, which may not come twice.
+    // Two that know the same 1,500, and two that know the same one. That one also has another link to the first of them, which may not come twice.
     let parts: Vec<str> = ["(p1 {id: 'p1'})", "(p2 {id: 'p2'})", "(s1 {id: 's1'})", "(s2 {id: 's2'})", "(t {id: 't'})", "(y {id: 'y'})", "(s1)-[:k]->(t)", "(s2)-[:k]->(t)", "(t)-[:m]->(s1)", "(y)-[:m]->(p1)"]
-    for i in 0..200 { parts.push("(p1)-[:k]->(v$i {id: 'v$i'}), (p2)-[:k]->(v$i)") }
-    let text = "UNWIND ['p', 's', 'p'] AS i MATCH (a {id: i + '1'}), (b {id: i + '2'}) MATCH (z)-[:m]->(a)-[:k|m]-(c)-[:k]-(b) RETURN max(c.id)"
-    let least: Vec<(u64, u64)> = []
-    for (batch, few_links) in [(1u64, 0u64), (1, 16), (2, 16), (1024, 0), (1024, 16)] {
-        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
-            let g = crowd_graph("/g", "CREATE ${std.text.join(parts, ", ")}", Sizes { batch, few_links })?
-            defer g.close_quiet()
-            assert first_cells(g.read(text)?) == ["v99"]
-            least.push((least_for(mut g, text, true), least_for(mut g, text, false)))
+    let more = "MATCH (a {id: 'p1'}), (b {id: 'p2'}) UNWIND range(0, 1499) AS i CREATE (a)-[:k]->(v {id: 'v' + i}), (b)-[:k]->(v)"
+    let find = "UNWIND ['p', 's', 'p'] AS i MATCH (a {id: i + '1'}), (b {id: i + '2'})"
+    // In the second one, nobody needs to know which links those are, and `known` lets all of them stay in memory.
+    for (text, room) in [("$find MATCH (z)-[:m]->(a)-[:k|m]-(c)-[:k]-(b) RETURN max(c.id)", 4 + LINK_ROOM), ("$find MATCH (a)-[:k]->(c)<-[:k]-(b) RETURN max(c.id)", 4)] {
+        let least: Vec<(u64, u64)> = []
+        for (batch, few_links, known) in [(1u64, 0u64, 0u64), (1, 16, 0), (2, 16, 0), (1024, 0, 0), (1024, 16, 0), (1, 16, 1000), (2, 0, 1000), (1024, 16, 1000)] {
+            provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+                let g = crowd_graph("/g", "CREATE ${std.text.join(parts, ", ")}", Sizes { batch, few_links, known })?
+                defer g.close_quiet()
+                g.write(more)?
+                assert first_cells(g.read(text)?) == ["v999"]
+                least.push((least_for(mut g, text, true), least_for(mut g, text, false)))
+            }
         }
+        for some in least { assert some == least[0] }
+        // Both lists are there at once, and then the nodes that they share.
+        assert least[0].1 >= 1500 * 2 * room + 1500 * 4
     }
-    for some in least { assert some == least[0] }
-    // Both lists are there at once, and then the nodes that they share.
-    assert least[0].1 >= 200 * 2 * (4 + LINK_ROOM) + 200 * 4
 }

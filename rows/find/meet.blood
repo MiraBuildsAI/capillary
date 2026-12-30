@@ -24,7 +24,7 @@ priv fn meet_rows(mut g: Graph, mut d: Desk, c: Course, one: RowHop, two: RowHop
     let a = MeetSide { nodes: move first.once, places: move first.places }
     let b = MeetSide { nodes: move second.once, places: move second.places }
     // Which links it were only matters when somebody needs them, or when one could be there twice.
-    let may_clash = !one.others.is_empty() || !two.others.is_empty() || may_share(g, one, two)
+    let may_clash = !counts_pairs(one, two) && (!one.others.is_empty() || !two.others.is_empty() || may_share(g, one, two))
     let whole = one.link != NO_FORMULA || two.link != NO_FORMULA
     if may_clash { for j in 0..f.rows { whole = whole || a.places[j] != NO_PLACE && b.places[j] != NO_PLACE && a.nodes[a.places[j].to_u64()] == b.nodes[b.places[j].to_u64()] } }
     let room: u64 = if may_clash || whole { 4 + LINK_ROOM } else { 4 }
@@ -125,10 +125,15 @@ priv fn counts_of_row(a: MeetSide, b: MeetSide, j: u64) -> (u64, u64) { (if a.pl
 priv fn take_lists(mut d: Desk, a: MeetSide, b: MeetSide, room: u64, f: Frame) fails { Error, TooWide } {
     for j in 0..f.rows {
         let (x, y) = counts_of_row(a, b, j)
-        let (short, long) = (std.num.min(x, y), std.num.max(x, y))
-        if short == 0 { continue }
-        take_found(mut d, f, j, short, (short + if long <= short.saturating_mul(LINKS_FOR_SEEK) { long } else { 0 }).saturating_mul(room))?
+        if x > 0 && y > 0 { take_shorter(mut d, x, y, room, f, j)? }
     }
+}
+
+/// The same for one row, with so many links on both sides.
+@inline
+priv fn take_shorter(mut d: Desk, x: u64, y: u64, room: u64, f: Frame, j: u64) fails { Error, TooWide } {
+    let (short, long) = (std.num.min(x, y), std.num.max(x, y))
+    take_read(mut d, f, j, short, (short + if long <= short.saturating_mul(LINKS_FOR_SEEK) { long } else { 0 }).saturating_mul(room))?
 }
 
 /// Goes through the rows. It gives `.None` when somebody has to know which links those are, but only the nodes were read.
@@ -148,6 +153,7 @@ priv fn meet_all(mut g: Graph, mut d: Desk, one: RowHop, two: RowHop, a: MeetSid
         let (at, other) = (a.places[j].to_u64(), b.places[j].to_u64())
         let (i, k) = (a.read[at], b.read[other])
         let clash = Clash { columns: f.columns, row: f.from + j, one: one.others, two: two.others }
+        let is_plain = counts_pairs(one, two)
         let pending: u64 = 0
         if i != NO_PLACE && k != NO_PLACE {
             let (p, q) = (a.links.first[i.to_u64()], b.links.first[k.to_u64()])
@@ -167,8 +173,8 @@ priv fn meet_all(mut g: Graph, mut d: Desk, one: RowHop, two: RowHop, a: MeetSid
                 let (p_next, q_next) = (p + 1, q + 1)
                 while p_next < p_end && left[p_next].number == x { p_next += 1 }
                 while q_next < q_end && right[q_next].number == x { q_next += 1 }
-                let n = (p_next - p).saturating_mul(q_next - q)
-                if whole {
+                let n = if is_plain { free_pairs(f, j, one, two, a.nodes[at], b.nodes[other], left[p], p_next - p, q_next - q) } else { (p_next - p).saturating_mul(q_next - q) }
+                if whole && !is_plain {
                     take_pairs(mut d, f, j, mut pending, n, each)?
                     add_pairs(mut out, clash, left[p], a.links.links.view_of()[p..p_next], b.links.links.view_of()[q..q_next])
                 } else {
@@ -189,8 +195,10 @@ priv fn meet_all(mut g: Graph, mut d: Desk, one: RowHop, two: RowHop, a: MeetSid
                 let next = p + 1
                 while next < links.len && other_end(links[next], at_short) == node { next += 1 }
                 if is_first { links_between(mut g, mut d.work, mut scan, two, b.nodes[other], node, mut second)? } else { links_between(mut g, mut d.work, mut scan, one, a.nodes[at], node, mut first)? }
-                take_pairs(mut d, f, j, mut pending, (next - p).saturating_mul(if is_first { second.len() } else { first.len() }), each)?
-                if is_first { add_pairs(mut out, clash, node, links[p..next], second) } else { add_pairs(mut out, clash, node, first, links[p..next]) }
+                let (x, y) = if is_first { (next - p, second.len()) } else { (first.len(), next - p) }
+                let n = if is_plain { free_pairs(f, j, one, two, a.nodes[at], b.nodes[other], node, x, y) } else { x.saturating_mul(y) }
+                take_pairs(mut d, f, j, mut pending, n, each)?
+                if is_plain { for _ in 0..n { out.nodes.push(node) } } else if is_first { add_pairs(mut out, clash, node, links[p..next], second) } else { add_pairs(mut out, clash, node, first, links[p..next]) }
                 p = next
             }
         }

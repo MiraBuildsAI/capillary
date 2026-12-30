@@ -1,0 +1,117 @@
+/// Links that nobody needs, apart from the rule that one `MATCH` goes along each link only once.
+///
+/// Two links in a row can only be the same one when they lead from the same node to the same node. So a step can say from the nodes alone how many of
+/// the links that it finds are others than those before. Nobody has to know then which links those are.
+namespace capillary
+
+/// The columns of the two nodes that a link leads from and to.
+@derive(Copy)
+priv struct LinkTwin { priv from: u64, priv to: u64 }
+
+/// One kind of link, and only in one direction.
+@inline
+priv fn is_directed(h: RowHop) -> bool { h.hops is .None && !(h.way is .Both) && h.kinds.len() == 1 && h.kinds[0] is .Some(_) }
+
+/// Whether it's enough for a [[RowWork.Meet]] to know how many links lead to each node.
+@inline
+priv fn counts_pairs(one: RowHop, two: RowHop) -> bool { one.link == NO_FORMULA && two.link == NO_FORMULA && one.others.is_empty() && two.others.is_empty() && is_directed(one) && is_directed(two) }
+
+/// A link whose column may be left out.
+@derive(Copy)
+priv struct TwinFound { priv column: u64, priv kind: Option<KindRef>, priv ends: LinkTwin }
+
+/// Leaves out the columns of links that only have to be others than those of such steps. The steps of a `MATCH` begin at `first`, and its
+/// hops at `first_hop`.
+priv fn drop_twins(mut c: Course, m: RowMatch, first: u64, first_hop: u64) {
+    let found: Vec<TwinFound> = []
+    for l in m.links {
+        if !l.is_mark || l.is_known || l.column == NO_FORMULA || l.hops is .Some(_) { continue }
+        for h in c.hops.view_of()[first_hop..] {
+            if h.link != l.column || !is_directed(h) || h.from == NO_FORMULA || h.to == NO_FORMULA { continue }
+            found.push(TwinFound { column: l.column, kind: h.kinds[0], ends: if h.way is .Back { LinkTwin { from: h.to, to: h.from } } else { LinkTwin { from: h.from, to: h.to } } })
+        }
+    }
+    // One that has to stay can be a reason for others to stay as well.
+    while found.find_index({ t => !can_go(c, first, t, found) }) is .Some(i) { let _ = found.swap_remove(i) ?? break }
+    for t in found {
+        for i in first_hop..c.hops.len() {
+            if c.hops[i].link == t.column { c.hops[i].link = NO_FORMULA }
+            if !c.hops[i].others.contains(t.column) { continue }
+            c.hops[i].others.retain { column => column != t.column }
+            c.hops[i].twins.push(t.ends)
+        }
+    }
+}
+
+/// Whether all steps that ask for a link can do without it, when those in `found` have no column.
+priv fn can_go(c: Course, first: u64, t: TwinFound, found: [TwinFound]) -> bool {
+    for step in c.steps.view_of()[first..] {
+        match step.what {
+            .Hop(k) => if c.hops[k].others.contains(t.column) && !(is_free_hop(c.hops[k], found) && c.hops[k].kinds[0] == t.kind) { return false }
+            .Wander(k) => if c.hops[k].others.contains(t.column) { return false }
+            .Trace(k) => if c.traces[k].others.contains(t.column) { return false }
+            .Meet { one, two } => {
+                if !(c.hops[one].others.contains(t.column) || c.hops[two].others.contains(t.column)) { continue }
+                for k in [one, two] {
+                    if !is_free_hop(c.hops[k], found) || c.hops[k].others.contains(t.column) && c.hops[k].kinds[0] != t.kind { return false }
+                    // This step can't do both.
+                    if !c.hops[k].others.all({ column => found.find_index({ other => other.column == column }) is .Some(_) }) { return false }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether nobody needs to know which link a hop finds.
+priv fn is_free_hop(h: RowHop, found: [TwinFound]) -> bool { is_directed(h) && (h.link == NO_FORMULA || found.find_index({ t => t.column == h.link }) is .Some(_)) }
+
+/// In how many ways a row can take one of `n` links between `x` and `node`, and then another one of `m` between `y` and `node`.
+priv fn free_pairs(f: Frame, j: u64, one: RowHop, two: RowHop, x: NodeRef, y: NodeRef, node: NodeRef, n: u64, m: u64) -> u64 {
+    let (first, second) = (n - std.num.min(taken_between(f, j, one, x, node), n), m - std.num.min(taken_between(f, j, two, y, node), m))
+    // Then both have the very same links.
+    let is_same = x == y && one.kinds[0] == two.kinds[0] && ((one.way is .Back) == (two.way is .Back) || node == x)
+    first.saturating_mul(if is_same { second.saturating_sub(1) } else { second })
+}
+
+/// How many of the links that a hop finds between two nodes the row has already.
+priv fn taken_between(f: Frame, j: u64, h: RowHop, at: NodeRef, node: NodeRef) -> u64 {
+    let (from, to) = if h.way is .Back { (node, at) } else { (at, node) }
+    let n: u64 = 0
+    for twin in h.twins { if has_node_at(f.columns, twin.from, f.from + j, from) && has_node_at(f.columns, twin.to, f.from + j, to) { n += 1 } }
+    n
+}
+
+/// How many of the `n` links between two nodes the row hasn't yet. `links` has those, when some of the others have a column.
+priv fn free_links(f: Frame, j: u64, h: RowHop, at: NodeRef, node: NodeRef, n: u64, links: [LinkRef]) -> u64 {
+    let taken = taken_between(f, j, h, at, node)
+    if !h.others.is_empty() { for l in links { if has_link_already(f.columns, h.others, f.from + j, l) { taken += 1 } } }
+    n - std.num.min(taken, n)
+}
+
+/// How many of the links that a hop finds from a node the row has already.
+priv fn taken_from(f: Frame, j: u64, h: RowHop, at: NodeRef) -> u64 {
+    let n: u64 = 0
+    for twin in h.twins { if has_node_at(f.columns, if h.way is .Back { twin.to } else { twin.from }, f.from + j, at) { n += 1 } }
+    n
+}
+
+@inline
+priv fn has_node_at(columns: [Series], at: u64, row: u64, node: NodeRef) -> bool { peek(Lane { of: columns[at] }, row) is .Node(other) && other == node }
+
+/// Whether one of the links that a step has found is one that the row has already. `from` is where those for this row begin. When several lead to the
+/// same node, the first ones are left out that aren't left out anyway.
+priv fn is_twin(f: RowFinds, columns: [Series], row: u64, from: u64, k: u64) -> bool {
+    let n: u64 = 0
+    for twin in f.twins {
+        let (at, to) = if f.is_back { (twin.to, twin.from) } else { (twin.from, twin.to) }
+        if has_node_at(columns, to, row, f.nodes[k]) && peek(Lane { of: columns[f.from_column] }, row) is .Node(start) && has_node_at(columns, at, row, start) { n += 1 }
+    }
+    let at = k
+    while n > 0 && at > from && f.nodes[at - 1] == f.nodes[k] {
+        at -= 1
+        if !is_other(f, columns, row, at) { n -= 1 }
+    }
+    n > 0
+}

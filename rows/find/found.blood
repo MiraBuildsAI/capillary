@@ -27,6 +27,10 @@ priv struct RowFinds {
     priv ways: u64 = NO_FORMULA
     /// The columns of links that nothing in here may have.
     priv others: Vec<u64> = []
+    /// The same for links without a column. All links in here begin at the node in `from_column`, or end there with `is_back`. See [[is_twin]].
+    priv twins: Vec<LinkTwin> = []
+    priv from_column: u64 = NO_FORMULA
+    priv is_back: bool = false
     /// What each of them took, and what each row took after its last one, or nothing.
     priv tolls: Vec<Toll> = []
     priv tails: Vec<Toll> = []
@@ -49,10 +53,13 @@ priv fn has_link_already(columns: [Series], others: [u64], row: u64, l: LinkRef)
 }
 
 /// Whether a row can have what was found at place `k`.
-priv fn is_new_for(f: RowFinds, columns: [Series], row: u64, k: u64) -> bool {
-    if f.others.is_empty() { return true }
-    if !f.ends.is_empty() { return !walk_at(f, k).any({ l => has_link_already(columns, f.others, row, l) }) }
-    f.links.is_empty() || !has_link_already(columns, f.others, row, f.links[k])
+priv fn is_new_for(f: RowFinds, columns: [Series], row: u64, from: u64, k: u64) -> bool { !is_other(f, columns, row, k) && (f.twins.is_empty() || !is_twin(f, columns, row, from, k)) }
+
+/// The same for those links alone that have a column.
+priv fn is_other(f: RowFinds, columns: [Series], row: u64, k: u64) -> bool {
+    if f.others.is_empty() { return false }
+    if !f.ends.is_empty() { return walk_at(f, k).any({ l => has_link_already(columns, f.others, row, l) }) }
+    !f.links.is_empty() && has_link_already(columns, f.others, row, f.links[k])
 }
 
 /// The next rows from what a step has found, or `.None` when there are no more in here. With `is_early`, one of them may be enough for the row
@@ -78,7 +85,7 @@ priv fn next_of_found(mut d: Desk, mut s: Station, c: Course, step: RowStep, wai
         }
         if s.feed.item == enough { break }
         s.feed.item += 1
-        if !is_new_for(f, s.sheet.columns, s.done + s.feed.row, k) {
+        if !is_new_for(f, s.sheet.columns, s.done + s.feed.row, span.from, k) {
             busy(mut d.work, 0)?
             continue
         }
@@ -113,8 +120,8 @@ priv fn rows_that_count(mut d: Desk, mut s: Station, c: Course, step: RowStep) -
     let (rows, ways): (Vec<u32>, Vec<u64>) = ([], [])
     for j in 0..s.taken {
         let n = f.spans[j].to - f.spans[j].from
-        if !f.others.is_empty() {
-            for k in f.spans[j].from..f.spans[j].to { if !is_new_for(f, s.sheet.columns, s.done + j, k) { n -= 1 } }
+        if !f.others.is_empty() || !f.twins.is_empty() {
+            for k in f.spans[j].from..f.spans[j].to { if !is_new_for(f, s.sheet.columns, s.done + j, f.spans[j].from, k) { n -= 1 } }
             busy(mut d.work, 8 * (f.spans[j].to - f.spans[j].from))?
         }
         if n == 0 { continue }

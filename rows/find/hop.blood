@@ -44,11 +44,11 @@ priv fn follow_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -
         }
         let i = nodes.places[j].to_u64()
         let span = Span { from: links.first[i], to: links.first[i + 1] }
-        take_found(mut d, f, j, span.to - span.from, (span.to - span.from) * (if whole { 4 + LINK_ROOM } else { 4 }))?
+        take_read(mut d, f, j, span.to - span.from, (span.to - span.from) * (if whole { 4 + LINK_ROOM } else { 4 }))?
         spans.push(span)
     }
     let NodeLinks { others, links, .. } = move links
-    RowFinds { spans: move spans, nodes: move others, links: move links, node_column: h.to, link_column: h.link, others: h.others.clone(), ways: h.ways }
+    RowFinds { spans: move spans, nodes: move others, links: move links, node_column: h.to, link_column: h.link, others: h.others.clone(), twins: h.twins.clone(), from_column: h.from, is_back: h.way is .Back, ways: h.ways }
 }
 
 /// The same when nobody needs what it finds: how many links there are, without reading them. All of those of a row are one visit.
@@ -62,7 +62,7 @@ priv fn count_rows_of(mut g: Graph, mut d: Desk, h: RowHop, nodes: ColumnNodes, 
         }
         let i = nodes.places[j].to_u64()
         take_found(mut d, f, j, 1, 0)?
-        out.spans.push(Span { from: 0, to: counts[i].saturating_sub(count_known(h, f, j, nodes.once[i])) })
+        out.spans.push(Span { from: 0, to: counts[i].saturating_sub(count_known(h, f, j, nodes.once[i]) + taken_from(f, j, h, nodes.once[i])) })
     }
     out
 }
@@ -87,7 +87,9 @@ priv fn close_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) ->
     let nodes = nodes_in_column(c, f, h.from, h.at)?
     let ends = nodes_in_column(c, f, h.to, h.at)?
     let whole = h.link != NO_FORMULA || !h.others.is_empty()
-    let out = RowFinds { link_column: h.link, others: h.others.clone(), ways: h.ways }
+    // Without a column for the link, all of them are the same, so only their number counts.
+    let shows = h.link != NO_FORMULA
+    let out = RowFinds { link_column: h.link, others: if shows { h.others.clone() } else { [] }, ways: h.ways }
     // When there are too many links to read all of them, each row looks up its own.
     let links = links_from(mut g, mut d.work, h.kinds, h.way, nodes.once, whole, links_unasked(d, f.rows), false, true)?
     if links is .None {
@@ -96,8 +98,9 @@ priv fn close_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) ->
         for j in 0..f.rows {
             if nodes.places[j] == NO_PLACE || ends.places[j] == NO_PLACE { found.clear() } else { links_between(mut g, mut d.work, mut scan, h, nodes.once[nodes.places[j].to_u64()], ends.once[ends.places[j].to_u64()], mut found)? }
             take_found(mut d, f, j, found.len(), if whole { found.len() * LINK_ROOM } else { 0 })?
-            out.spans.push(if whole { Span { from: out.links.len(), to: out.links.len() + found.len() } } else { Span { from: 0, to: found.len() } })
-            if whole { out.links.append_copy(found) }
+            let n = if found.is_empty() || shows { found.len() } else { free_links(f, j, h, nodes.once[nodes.places[j].to_u64()], ends.once[ends.places[j].to_u64()], found.len(), found) }
+            out.spans.push(Span { from: out.links.len(), to: out.links.len() + n })
+            if shows { out.links.append_copy(found) }
         }
         return out
     }
@@ -114,11 +117,19 @@ priv fn close_rows(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) ->
         let end = first
         while end < all.first[i + 1] && all.others[end] == to { end += 1 }
         take_found(mut d, f, j, end - first, if whole { (end - first) * LINK_ROOM } else { 0 })?
-        out.spans.push(if whole { Span { from: out.links.len(), to: out.links.len() + end - first } } else { Span { from: 0, to: end - first } })
-        if whole { for k in first..end { out.links.push(all.links[k]) } }
+        let n = if end == first || shows { end - first } else { free_links(f, j, h, nodes.once[i], to, end - first, all.links.view_of()[if whole { first } else { 0 }..if whole { end } else { 0 }]) }
+        out.spans.push(Span { from: out.links.len(), to: out.links.len() + n })
+        if shows { for k in first..end { out.links.push(all.links[k]) } }
     }
     out
 }
+
+/// The links that a row looks at don't count when they take no more bytes than this. They are gone before the next rows come.
+priv const FEW_LINKS: u64 = 4_096
+
+/// Counts links that were read for a row.
+@inline
+priv fn take_read(mut d: Desk, f: Frame, row: u64, visits: u64, bytes: u64) fails { Error, TooWide } { take_found(mut d, f, row, visits, if bytes > FEW_LINKS { bytes } else { 0 })? }
 
 /// Counts what a row has found: links that it looked at, and what it keeps of them until its own rows are gone.
 priv fn take_found(mut d: Desk, f: Frame, row: u64, visits: u64, bytes: u64) fails { Error, TooWide } {
