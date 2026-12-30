@@ -969,7 +969,7 @@ The program has to provide `std.tasks.PoolTasks` for that, like one that [loads 
 
 - The answer is the same as from `read`, with its rows in the same order. So are the errors and the limits.
 - It helps with questions that go through many thousands of rows, and follow links, calculate, compare or make groups. One core reads the graph, and then all of them work on what it read.
-- A question that is over in less than a millisecond takes as long as with `read`.
+- A question that is over in a few milliseconds gains nothing, and some take a little longer than with `read`.
 - Sorting, `OPTIONAL MATCH` with a condition, and following links without doing anything else use one core. So does everything with `Options.max_visits`.
 - It takes more memory, because more rows are there at once. When that would be more than `Options.max_bytes`, the question begins again with one core.
 - `write` always uses one core, also for the questions in a text that changes the graph.

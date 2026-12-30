@@ -26,9 +26,25 @@ Or ask and change it with text, in Cypher, the language of Neo4j:
 ```blood
 g.read("MATCH ({id: $$id})-[:knows]->(p)-[:works_at]->({id: 'acme'}) RETURN p.id, labels(p)", [.new("id", .Text("sara"))])?
 g.write("MATCH (p:Person)-[:works_at]->({id: 'acme'}) SET p.city = 'Leeds'")?
+
+// Who works where, with the names of their friends who work somewhere else.
+g.read("""
+    MATCH (p:Person)-[:works_at]->(c)
+    OPTIONAL MATCH (p)-[:knows]-(f) WHERE NOT (f)-[:works_at]->(c)
+    WITH c, p, collect(f.name) AS friends ORDER BY size(friends) DESC
+    RETURN c.name, p.name, friends
+""")?
 ```
 
-[docs/text-queries.md](docs/text-queries.md) has an example of everything that works, and what is different from Neo4j.
+capillary understands most of Cypher. Of the 3,897 [open tests](tck) for it, 2,771 pass. Most of the others are about things that capillary doesn't have, like durations, time zones and procedures. Without those, it's 2,705 of 2,841. [docs/text-queries.md](docs/text-queries.md) lists what works, what doesn't and what is different from Neo4j, with an example of everything.
+
+`read` uses one core. For a question about a large part of the graph, `par_read` uses all of them, and gives the same answer:
+
+```blood
+g.par_read("MATCH (a:Person)-[:knows]->(b) WHERE b.age < a.age RETURN a.city, count(*), avg(b.age)")?
+```
+
+A program that calls it has to provide `std.tasks.PoolTasks`, like one that [loads a file](#asking-and-changing). [With several cores](docs/text-queries.md#with-several-cores) says when it helps.
 
 ## Install
 
@@ -41,10 +57,10 @@ grants: [Grant { via: ["capillary", "kv"], caps: [.Fs] }]
 Then add capillary:
 
 ```sh
-blood pkg add github:MiraBuildsAI/capillary@v0.1.0 --caps=Clock,Fs,Random,Scheduler
+blood pkg add github:MiraBuildsAI/capillary@v0.2.0 --caps=Clock,Fs,Random,Scheduler
 ```
 
-It needs the clock for time limits, for dates and for the ids that it makes up, random numbers for a key that each new graph gets, and the scheduler to load and repair with several cores. `blood check` looks at all of capillary and wants all four, also when your program doesn't use them.
+It needs the clock for time limits, for dates and for the ids that it makes up, random numbers for a key that each new graph gets, and the scheduler to load, repair and answer with several cores. `blood check` looks at all of capillary and wants all four, also when your program doesn't use them.
 
 A whole program, for `main.blood` in a project called `app`:
 
@@ -159,7 +175,7 @@ g.save_json("copy.jsonl")?
 
 `load_nodes`, `load_links`, `save_nodes` and `save_links` do the same with CSV. [load.blood](load.blood) describes the columns.
 
-Loading and repairing use several cores. So a program that does one of them provides `std.tasks.PoolTasks` next to `std.sys.Host`, and its functions say that they need `std.tasks.Tasks`:
+Loading, repairing and `par_read` use several cores. So a program that does one of them provides `std.tasks.PoolTasks` next to `std.sys.Host`, and its functions say that they need `std.tasks.Tasks`:
 
 ```blood
 pub fn main() -> u8 {
@@ -179,7 +195,7 @@ fn load() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } f
 }
 ```
 
-Programs that never load or repair don't need `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
+Programs that do none of these don't need `PoolTasks`. To use fewer cores, set how many threads there are, like `BLOOD_THREADS=4 ./people`. The graph is the same with any number of them.
 
 Make a backup while the graph is in use. It's a graph like any other, in a new folder:
 
@@ -218,10 +234,11 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Every question gives the same answer whichever indexes there are. Only the time it takes is different.
 - Sorting by a property and asking for the first few uses that index too, and stops once it has enough. Things without the property come first when sorting down, so ask for those that have it, with `.Has("age")` or `p.age IS NOT NULL`, unless all have it.
 - A question with a limit and no order stops as soon as it has enough.
-- A question can be given a limit on how much it may look at, on memory, or on time. It then fails with an error that says which limit it was. Without one, sorting or grouping a big graph keeps the whole answer in memory.
+- A question can be given a limit on how much it may look at, on memory, or on time. It then fails with an error that says which limit it was. If you don't say anything, it may take 1 GB of memory.
 - Questions and changes can be written as text. Values are passed next to it, so what a user types can't change a question. What isn't supported is refused with an error that points at the place.
 - A text can calculate and work in several steps. It can look for several patterns at once, keep what has no match, follow any number of links in a row, find the shortest ways between things, and ask `EXISTS` and `COUNT` about a pattern.
 - A text that changes the graph can do all of that too, and end with a `RETURN`. Each step sees what the ones before it changed, and in the end all of it is there or nothing. With `UNWIND`, one text makes, finds or changes many thousands of things from a list.
+- `Graph.par_read` answers a text with all cores. Rows, errors and limits are the same as with one.
 - `EXPLAIN` in front of a text, or `Graph.explain` for a `Query`, says how a question or a change will run.
 - A question starts at the end that looks like less work, and gives the same answers as from the other end.
 - Every change is written completely or not at all, and so is a list of changes given to `apply_all`. It's on the disk when the call returns, so nothing is lost when the program never gets to close the graph.
@@ -244,7 +261,8 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 
 ## What it doesn't do yet
 
-- Understand all of Cypher. [docs/text-queries.md](docs/text-queries.md) lists what is missing.
+- Understand all of Cypher. [docs/text-queries.md](docs/text-queries.md#what-doesnt-work) lists what is missing.
+- Answer a `Query` with several cores, or change something with them. Only texts that ask can use them.
 - Questions with more than 100 steps, or more than 1,000 conditions and columns.
 - Compare two things with each other in a `Query`, like "friends who are older than Sara", or go on from a thing that an earlier step named. A text can do both.
 - Remember the time zone of a moment. It can be given with one, but it's kept in UTC.
@@ -253,6 +271,21 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
 - Keep a graph in a browser. capillary can be built for WebAssembly, but there it only works in memory, with Blood's `std.sys.MemFs`. Texts can ask for the date, and new ids have the time in them, so `read` and `write` also need a clock there. `std.sys.Clock.Fixed` is one that stands still. So far, that's only tried with a small graph.
+
+## What changed since 0.1.0
+
+- Texts understand most of Cypher now, and not only what a `Query` can say. New are `OPTIONAL MATCH`, `WITH`, `UNWIND`, `UNION`, several patterns at once, `shortestPath`, `EXISTS { }`, `COUNT { }`, `CASE`, calculating, lists, maps, and more than 60 functions. A text that changes the graph can do all of that too, and end with a `RETURN`.
+- `par_read` and `par_run` answer with all cores.
+- `EXPLAIN` has a line for each step of a text, also of one that changes the graph.
+- `read_within` has a counterpart for changes, `write_within`.
+
+A graph from 0.1.0 opens as it is. A program may need these changes:
+
+- `write` and `WriteText.run` return a `Written`. Its `changes` are the list that they returned before, and its `answer` is what the `RETURN` gives.
+- The rows of an answer to a text have a `Cell` for each value, and no longer an `Option<Value>`. So `.Some(.Text("Ali"))` is `.Text("Ali")` now, and `.None` is `.Null`. A `Cell` can also be a node, a link, a whole way, a map or any list. `Param.new` takes one too. What `Graph.rows` gives is the same as before.
+- `read` and `write` need `std.sys.Clock`, because a text can ask for the time.
+- `MERGE` works as in Neo4j: when only a part of its pattern is there, it makes all of it. Before, it failed.
+- A question may take 1 GB of memory unless you say otherwise. Before, there was no limit.
 
 ## Speed
 
@@ -336,11 +369,17 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `text/tree_tests.blood` writes what it read from random expressions back as text, with all the brackets that it means. `text/check_tests.blood` has texts that are wrong in any part of Cypher, also in those that can't run yet.
 
-`text/docs_tests.blood` runs every example in `docs/text-queries.md`.
+`text/docs_tests.blood` runs every example in `docs/text-queries.md`. It also checks that the page names every function, and that everything on its list of what doesn't work is refused by its name.
 
 `rows/second_tests.blood` works out random expressions a second time in the simplest way there is, and checks that a limit gives the same for any size of a batch. `rows/gather/second_rows_tests.blood` does that for random texts with several steps, groups and sorting. `rows/roads_tests.blood` asks random questions as a `Query` and with steps, and compares the answers. `rows/hostile_rows_tests.blood` has short texts that would take all memory or all time there is.
 
 `rows/find/random_find_tests.blood` looks for random patterns in small random graphs, and compares the rows with a second version that tries every node and every link in every place. `rows/shortest/shortest_tests.blood` checks each shortest way in larger graphs, and how many there are.
+
+`rows/change/random_change_tests.blood` changes small random graphs with random texts of many clauses, and compares the graph and the answer with a second version that is as simple as possible. `rows/change/failed_change_tests.blood` lets the disk fail at every step of such a text.
+
+`rows/crew/crew_tests.blood` asks random texts with 1 to 16 cores. Rows, errors and limits have to be the same with any number of them.
+
+`rows/things/link_values_tests.blood`, `rows/find/counted_tests.blood` and `query/parts/parts_tests.blood` compare each faster way to an answer with the slow one.
 
 [tck](tck) runs the open tests for Cypher, and has a list of all that don't pass.
 
