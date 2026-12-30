@@ -21,6 +21,8 @@ priv const MAX_VALUES: u64 = 67_108_864
 priv struct Given {
     priv text: str
     priv values: Vec<Option<Value>>
+    /// Those that no property can have, like a map, and why. Only steps can use them, so it's an error once somebody else wants one.
+    priv unfit: Vec<(u64, TextError)> = []
     /// As in [[Checker]].
     priv is_exact: bool = false
     /// How many bytes the values took so far.
@@ -32,13 +34,18 @@ priv struct Given {
     priv most_at: u64 = 0
 }
 
-/// Finds a value for every parameter of the text.
+/// Finds a value for every parameter of the text that a [[Query]] or a change can have.
 priv fn given_for(text: str, slots: [Slot], params: [Param]) -> Given fails { TextError } {
     let given = Given { text: text.clone(), values: [] }
     for slot in slots {
         let at = params.find_index({ p => p.name == slot.name }) ?? fail wrong_at(text, slot.at, "there's no value for the parameter ${quoted(slot.name)}")
         if params[at + 1..].any({ p => p.name == slot.name }) { fail wrong_at(text, slot.at, "there are two values for the parameter ${quoted(slot.name)}") }
-        given.values.push(param_value(text, slot.at, params[at].value)?)
+        let value = try { param_value(text, slot.at, params[at].value)? } catch { e => {
+            if !(e.kind is .Unsupported) { fail e }
+            given.unfit.push((given.values.len(), e.clone()))
+            .None
+        } }
+        given.values.push(value)
     }
     given
 }
@@ -113,6 +120,7 @@ priv fn value_for(mut given: Given, t: Term) -> Option<Value> fails { TextError 
         }
         .Null => .None
         .Param(i) => {
+            for (other, e) in given.unfit { if other == i { fail e.clone() } }
             let value = given.values[i].clone()
             if value is .Some(v) { take_value(mut given, t.at, v)? }
             value
