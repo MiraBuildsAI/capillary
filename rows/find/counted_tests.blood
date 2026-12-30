@@ -4,6 +4,48 @@ namespace capillary
 /// The number `i` is `i % 7` for `v`. Each has three links of the kind `k`, and every third one also has one of the kind `j`.
 priv const RING: str = "UNWIND range(0, 59) AS i CREATE (:A {id: 'n' + i, v: i % 7}) WITH count(*) AS n UNWIND range(0, 59) AS i MATCH (a {id: 'n' + i}) UNWIND [1, 1, 5] AS d MATCH (b {id: 'n' + (i + d * i) % 60}) CREATE (a)-[:k {w: i}]->(b) WITH a, i, count(*) AS n WHERE i % 3 = 0 MATCH (c {id: 'n' + (i + 1) % 60}) CREATE (a)-[:j]->(c)"
 
+test "count of what may be missing is the same as asking whether it's there" {
+    // `f` and `r` are what the last MATCH finds, or null.
+    let texts = [
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) RETURN count(p), count(f)"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) RETURN p.id AS id, count(f) AS n, count(*) AS m ORDER BY id"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]-(f) RETURN p.id AS id, count(r) + count(f) AS n ORDER BY n DESC, id"
+        "MATCH (p) OPTIONAL MATCH (p)<-[r:j]-(f) WITH p, count(r) AS n WHERE n = 0 RETURN p.id AS id ORDER BY id"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) RETURN p.v AS v, count(f) AS n, count(DISTINCT f) AS m, max(f.v) AS x ORDER BY v"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) RETURN count(f), sum(r.w), sum(COUNT { (f)-->() })"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) RETURN p.v AS v, f IS NULL AS no, count(f) AS n ORDER BY v, no"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) WHERE f.v > p.v RETURN p.v AS v, count(f) AS n ORDER BY v"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) RETURN p.v AS v, count(f) AS n ORDER BY count(f), v"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) WITH *, count(f) AS n RETURN p.id AS id, f.id AS other, n ORDER BY id"
+        "MATCH (p) OPTIONAL MATCH w = (p)-[r:j]->(f) RETURN count(f), sum(length(w))"
+        "MATCH (p), (q {id: 'n1'}) OPTIONAL MATCH (p)-[r:j]->(f) RETURN count(f), count(q), count(*)"
+        "MATCH (p)-[:k]->() OPTIONAL MATCH (p)-[r:j]->(f) RETURN p.v AS v, count(f) AS n, count(r) AS m, count(*) AS all ORDER BY v"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f)<-[:k]-(q) RETURN p.v AS v, count(f) AS n, count(r) AS m, count(q) AS all ORDER BY v"
+        "MATCH (p)-[:j]->(q) OPTIONAL MATCH (p)-[r:k]->(f)<-[s:k]-(q) RETURN p.id AS id, count(f) AS n, count(r) AS m, count(s) AS all ORDER BY id"
+        "MATCH (p), (q {v: 2}) OPTIONAL MATCH (p)-[r:j]->(q) RETURN q.id AS id, count(r) AS n, count(q) AS all ORDER BY id"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) OPTIONAL MATCH (f)-[:j]->(g) RETURN count(f), count(r), count(g)"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) UNWIND [1, 2] AS i RETURN i, count(f) AS n ORDER BY i"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f:A) RETURN count(f) AS n UNION ALL MATCH (f) RETURN count(f) AS n"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j*1..2]->(f) RETURN p.v AS v, count(f) AS n, count(r) AS m ORDER BY v"
+        "MATCH (p) RETURN p.id AS id, COUNT { OPTIONAL MATCH (p)-[r:j]->(f) RETURN count(f) } AS n ORDER BY id"
+        "MATCH (p) OPTIONAL MATCH (p)-[r:j]->(f) RETURN p.v AS v, count([f]) AS n, count(f) AS m ORDER BY v"
+        "OPTIONAL MATCH (p:Nobody)-[r:j]->(f) RETURN count(f), count(r), count(p), count(*)"
+    ]
+    for sizes in [Sizes {}, Sizes { batch: 1, first_batch: 1, few_links: 0 }, Sizes { batch: 3, first_batch: 2, known: 0 }, Sizes { cores: 3, core_rows: 4, batch: 7 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = crowd_graph("/g", RING, sizes)?
+            defer g.close_quiet()
+            for text in texts {
+                let slow = text.clone()
+                for name in ["f", "r"] { slow = slow.replace("count($name)", "count(CASE WHEN $name IS NULL THEN null ELSE 1 END)") }
+                let (got, want) = (said(mut g, "WITH 0 AS o $text"), said(mut g, "WITH 0 AS o $slow"))
+                if got != want { dbg("$text\n  gives $got\n  not   $want") }
+                assert !got.contains("1:") && got == want && got == said(mut g, text)
+            }
+        }
+    }
+}
+
 test "a label that every node has gives the same without a look" {
     // The first two take rows as they are. In the others, a node can also be null, or lose its label on the way.
     let texts = [
