@@ -1,0 +1,73 @@
+/// Texts that delete something, look for something else in the graph, and then delete the same thing again. The graph has it no more by then.
+namespace capillary
+
+/// The nodes `x` and `y` have no links, `a` has one to `b` and one from it, and `c` has one to itself.
+priv fn five_nodes(sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let start: Vec<Change> = [.Put(Node { id: id.clone(), labels: ["T"], props: [prop("n", .Int(1))] }) for id in ["x", "y", "a", "b", "c"]]
+    for (from, to) in [("a", "b"), ("b", "a"), ("c", "c")] { start.push(.Connect(Link { from: from.clone(), kind: "k", to: to.clone(), props: [prop("n", .Int(2))] })) }
+    graph_with("/g", sizes, start, IndexOptions {})?
+}
+
+/// Runs the text in a new graph, and returns how that is then and what is wrong with it.
+priv fn after_text(text: str, sizes: Sizes, inside: bool) -> (str, str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = five_nodes(sizes)?
+    defer g.close_quiet()
+    let before = model_of(mut g)?
+    let changes: Vec<Change> = []
+    if inside {
+        g.transaction() { mut part =>
+            part.write("CREATE (:Other {id: 'other'}) WITH 1 AS one MATCH (o:Other) DETACH DELETE o")?
+            changes = part.write(text)?.changes
+        }?
+    } else { changes = g.write(text)?.changes }
+    let (listed, wanted) = (sorted([std.text.show(change) for change in changes]), changes_between(before, model_of(mut g)?))
+    (picture_of(mut g)?, if listed == wanted { faults_in(mut g)? } else { "a list with ${std.text.join(listed, "\n")} and not ${std.text.join(wanted, "\n")}" })
+}
+
+/// What is wrong with the graph after this text, now or once it's opened again. `nodes` and `links` are how many it should have then.
+priv fn wrong_after(text: str, nodes: i64, links: i64, sizes: Sizes, inside: bool) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let (after, wrong) = after_text(text, sizes, inside)?
+    if !wrong.is_empty() { return wrong }
+    let g = open_sized("/g", sizes)?
+    defer g.close_quiet()
+    let (n, l) = (g.read("MATCH (n) RETURN count(*)")?, g.read("MATCH ()-[r]->() RETURN count(*)")?)
+    if n.rows[0][0] != .Int(nodes) || l.rows[0][0] != .Int(links) { return "${std.text.show(n.rows)} nodes and ${std.text.show(l.rows)} links" }
+    if picture_of(mut g)? != after { "another graph when it's opened again" } else { faults_in(mut g)? }
+}
+
+test "what is deleted again was only there once" {
+    let texts: Vec<(str, i64, i64)> = [
+        // First without its links and then with them, and `MERGE` looks in between.
+        ("MATCH (x {id: 'x'}) DELETE x MERGE (z {id: 'n2'})<-[q:M]-(y {id: 'n1'}) DELETE q DETACH DELETE x", 6, 3)
+        ("MATCH (x {id: 'x'}) DELETE x WITH x MATCH (n) WITH x, count(n) AS n DETACH DELETE x", 4, 3)
+        ("MATCH (x {id: 'x'}) DELETE x WITH x MATCH (n) WITH x, count(n) AS n DELETE x WITH x MATCH (n) WITH x, count(n) AS n DETACH DELETE x WITH x MATCH (n) WITH x, count(n) AS n DETACH DELETE x", 4, 3)
+        ("MATCH (x) WHERE x.id IN ['x', 'y'] DELETE x WITH collect(x) AS all MATCH (n) WITH all, count(n) AS n UNWIND all AS x DETACH DELETE x", 3, 3)
+        // Its links are still there when it goes, and only the end makes that right.
+        ("MATCH (a {id: 'a'}) DELETE a WITH a MATCH (n) WITH a, count(n) AS n DETACH DELETE a", 4, 1)
+        ("MATCH (a {id: 'a'})-[r]-() WITH a, collect(r) AS links DELETE a WITH a, links MATCH (n) WITH a, links, count(n) AS n UNWIND links AS r DELETE r WITH DISTINCT a MATCH (n) WITH a, count(n) AS n DETACH DELETE a", 4, 1)
+        ("MATCH (a {id: 'a'})-[r]-() WITH a, collect(r) AS links UNWIND links AS r DELETE r WITH DISTINCT a, links MATCH (n) WITH a, links, count(n) AS n DETACH DELETE a WITH a, links MATCH (n) WITH links, count(n) AS n UNWIND links AS r DELETE r", 4, 1)
+        ("MATCH (c {id: 'c'})-[r]->(c) DELETE c WITH c, r MATCH (n) WITH c, r, count(n) AS n DELETE r WITH c MATCH (n) WITH c, count(n) AS n DETACH DELETE c", 4, 2)
+        // A node that the text made itself, which the graph had for a while or never.
+        ("CREATE (x:New) WITH x MATCH (n) WITH x, count(n) AS n DELETE x WITH x MATCH (n) WITH x, count(n) AS n DETACH DELETE x", 5, 3)
+        ("CREATE (x:New) DELETE x WITH x MATCH (n) WITH x, count(n) AS n DETACH DELETE x", 5, 3)
+        ("CREATE (x:New) DELETE x WITH x MATCH (n) WITH x, count(n) AS n CREATE (y:New) WITH x, y MATCH (n) WITH x, y, count(n) AS n DETACH DELETE x", 6, 3)
+        ("CREATE (x:New) DELETE x CREATE (y:New) WITH x, y MATCH (n) WITH x, y, count(n) AS n DETACH DELETE x WITH y MATCH (n) WITH y, count(n) AS n DELETE y WITH y MATCH (n) WITH y, count(n) AS n DETACH DELETE y", 5, 3)
+        ("CREATE (x:New)-[r:k]->(y:New) WITH x, y, r MATCH (n) WITH x, y, r, count(n) AS n DELETE x, r WITH x, y, r MATCH (n) WITH x, y, r, count(n) AS n DETACH DELETE x, y DELETE r", 5, 3)
+        // Another node has its id now.
+        ("MATCH (x {id: 'x'}) DELETE x WITH x MATCH (n) WITH x, count(n) AS n CREATE (:New {id: 'x'}) WITH x MATCH (n) WITH x, count(n) AS n DETACH DELETE x", 5, 3)
+        ("MATCH (a {id: 'a'}) DELETE a WITH a MERGE (b:New {id: 'a'}) WITH a, b MATCH (n) WITH a, b, count(n) AS n DETACH DELETE a MERGE (b)-[:k]->(b)", 5, 2)
+        ("MATCH (x {id: 'x'}) DELETE x WITH x MATCH (n) WITH x, count(n) AS n MERGE (b {id: 'x'}) WITH x, b MATCH (n) WITH x, b, count(n) AS n DETACH DELETE x DELETE b WITH x, b MATCH (n) WITH x, b, count(n) AS n DETACH DELETE x, b", 4, 3)
+        // All of them.
+        ("MATCH (x) DELETE x WITH collect(x) AS all OPTIONAL MATCH (n) WITH all, count(n) AS n UNWIND all AS x DETACH DELETE x", 0, 0)
+    ]
+    for page_bits in [1u64, 2, 10] { for batch in [1u64, 1024] { for inside in [false, true] { for (text, nodes, links) in texts {
+        let wrong = provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try { wrong_after(text, nodes, links, Sizes { page_bits, batch }, inside)? } catch {
+                TextError { why, .. } => why.clone()
+                e => std.text.show(e)
+            }
+        }
+        if wrong != "" { dbg("$text, $page_bits, $batch, $inside: $wrong") }
+        assert wrong == ""
+    } } } }
+}
