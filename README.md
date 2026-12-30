@@ -330,7 +330,7 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 
 `query_tests.blood` has questions next to the Cypher they stand for.
 
-`text/model_tests.blood` writes random questions as text and checks that they give the same answers, and `text/write_tests.blood` compares random changes with a simple copy of the graph.
+`text/model_tests.blood` writes random questions as text and checks that they give the same answers, and `text/list/write_tests.blood` compares random changes with a simple copy of the graph.
 
 `text/hostile_tests.blood` tries random and broken texts, and very long and very deep ones. `text/error_tests.blood` has every error message, and the place that it has to point at.
 
