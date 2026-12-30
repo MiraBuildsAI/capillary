@@ -131,6 +131,20 @@ test "MERGE for many rows is the same as for each row alone" {
     assert counts[0] > 100 && counts[1] > 10 && counts[2] > 200 && counts[3] > 20
 }
 
+test "a longer MERGE also finds what an earlier row made the other way round" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = open_sized("/m", Sizes {})?
+        defer g.close_quiet()
+        g.write("CREATE (:Hub {n: 0}), (:Hub {n: 1})")?
+        for (pattern, made) in [("(h)-[:in]->(p:P {a: 1})<-[:in]-(k)", 1i64), ("(h)-[:in]->(p:Q {a: 1})<-[:of]-(k)", 2), ("(h)-[:to]-(p:R {a: 1})-[:to]-(q:R {a: 1})-[:to]-(k)", 2), ("(h)-[:by]-(p:S {a: 1})-[:at]-(k)", 2)] {
+            let text = "UNWIND [0, 1, 0, 1] AS i MATCH (h:Hub {n: i}), (k:Hub {n: 1 - i}) MERGE $pattern"
+            g.write(text)?
+            // Only the nodes that this one made.
+            assert g.write("MATCH (n {a: 1}) SET n.a = null RETURN count(n)")?.answer.rows == [[.Int(made)]]
+        }
+    }
+}
+
 /// At how many nodes and links the writes of a text look that gets this many rows.
 priv fn looked_for(text: str, rows: i64) -> u64 fails { Error, TextError } {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Patience = NoRush } {
