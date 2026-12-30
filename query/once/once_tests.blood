@@ -56,6 +56,28 @@ test "no way goes along the same link twice" {
     }
 }
 
+test "every link from the first node counts for the ways back" {
+    // The walk can begin at the end that is known, and three links lead from there to the same node.
+    let text = "CREATE (a {id: 'a'}), (b {id: 'b'}), (c {id: 'c'}), (a)-[:to]->(b), (a)-[:to]->(b), (a)-[:to]->(b), (b)-[:k]->(c)"
+    let both = "$text, (b)-[:k]->(c)"
+    let asks = "MATCH (x)-[:k]->()-[:k]-()<-[:to]-({id: 'a'}) RETURN x.id"
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        for i in 0u64..3 {
+            let from_end: Option<bool> = if i == 0 { .None } else { .Some(i == 1) }
+            for in_blocks in [true, false] {
+                let g = small_graph("/one$i$in_blocks", text, in_blocks)?
+                defer g.close_quiet()
+                g.sizes.from_end = from_end
+                assert other_answers(mut g, [(asks.clone(), "")]) == ""
+                let two = small_graph("/two$i$in_blocks", both, in_blocks)?
+                defer two.close_quiet()
+                two.sizes.from_end = from_end
+                assert other_answers(mut two, [(asks.clone(), "'b' | 'b' | 'b' | 'b' | 'b' | 'b'")]) == ""
+            }
+        }
+    }
+}
+
 test "a new link from a node to itself is never overlooked" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, Threads(4) } {
         let g = small_graph("/g", "CREATE (x {id: 'x'}), (y {id: 'y'}), (x)-[:k]->(y)", true)?
