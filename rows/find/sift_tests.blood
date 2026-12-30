@@ -212,3 +212,36 @@ test "random conditions with errors only fail for whole patterns" {
     let _ = dbg("${count.texts} texts, ${count.failed} errors, ${count.saved} without one because of another condition, ${count.found} with rows")
     assert count.texts > 800 && count.failed > 100 && count.saved > 100 && count.found > 100
 }
+
+test "lists are compared the same in every condition" {
+    let lists = ["[]", "[1]", "[2, 1]", "['a']", "[1, 'a']", "['a', 1]", "[1, 1.5]", "5", "null", "[true, 'b']"]
+    let makes: Vec<str> = ["(n$i {id: 'n$i', q: ${lists[i]}})" for i in 0..lists.len()]
+    // Two rings, so there are ways with one, two and three links.
+    for i in 0..lists.len() { for by in [1u64, 3] { makes.push("(n$i)-[:k {q: ${lists[(i * by) % lists.len()]}}]->(n${(i + by) % lists.len()})") } }
+    let signs = ["<", "<=", ">", ">=", "=", "<>"]
+    let count: u64 = 0
+    for sizes in [Sizes {}, Sizes { far: 0, batch: 3 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = open_sized("/g", sizes)?
+            defer g.close_quiet()
+            g.write("CREATE ${std.text.join(makes, ", ")}")?
+            for list in lists { for sign in signs {
+                let q = g.read("RETURN $list")?.rows[0][0].clone()
+                for (pattern, asked) in [("(a)-[r:k*1..3]->(b)", "all(l IN r WHERE l.q $sign X)"), ("(a)-[r:k*1..2]->(b)", "none(l IN r WHERE l.q $sign X)"), ("(a {id: 'n1'})-[r:k*]->(b {id: 'n4'})", "NOT any(l IN r WHERE l.q $sign X OR l.q = [1])"), ("(a)-[r:k]->(b)", "r.q $sign X"), ("(a)-[r:k]->(b)", "NOT a.q $sign X"), ("(a)-[r:k]->(b)", "NOT b.q $sign r.q")] {
+                    let (fixed, given) = (asked.replace("X", list), asked.replace("X", "$$q"))
+                    // Here only the steps after all ways are there look at a list.
+                    let slow = said(mut g, "MATCH $pattern WITH a, b, r WHERE $fixed RETURN DISTINCT a.id, b.id ORDER BY a.id, b.id")
+                    let ways = said(mut g, "MATCH $pattern WITH a, b, r WHERE $fixed RETURN a.id, b.id ORDER BY a.id, b.id")
+                    if !slow.is_empty() { count += 1 }
+                    for asks in [fixed, given] {
+                        assert said(mut g, "MATCH $pattern WHERE $asks RETURN DISTINCT a.id, b.id ORDER BY a.id, b.id", [.new("q", q.clone())]) == slow
+                        assert said(mut g, "MATCH $pattern WHERE $asks RETURN a.id, b.id ORDER BY a.id, b.id", [.new("q", q.clone())]) == ways
+                        assert said(mut g, "WITH 0 AS o MATCH $pattern WHERE $asks RETURN DISTINCT a.id, b.id ORDER BY a.id, b.id", [.new("q", q.clone())]) == slow
+                    }
+                }
+            } }
+        }
+    }
+    dbg("$count with an answer")
+    assert count > 100
+}
