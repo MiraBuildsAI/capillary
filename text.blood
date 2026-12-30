@@ -167,7 +167,10 @@ priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options
 
 priv fn answer_text_once(r: ReadText, mut g: Graph, params: [Param], options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
     // Most texts end here, so nothing is copied for them.
-    if r.how is .Walk(walk) && walk.ready is .Some(q) && !walk.may_be_far && !walk.is_wide { return answer_query(r, mut g, q, options)? }
+    if r.how is .Walk(walk) && walk.ready is .Some(q) {
+        if !walk.may_be_far && !walk.is_wide || is_tiny(g) { return answer_query(r, mut g, q, options)? }
+        if !r.explains && may_be_soon(walk) && soon_by_walk(r, mut g, q, options)? is .Some(rows) { return rows }
+    }
     let asked = try { questions_for(r, params)? } catch {
         // A walk can't look for such a value, but the steps can.
         TextError { kind: .Unsupported, .. } if !(r.road is .ParamsApart | .Bare) => return answer_text_once(read_question(r.text, .ParamsApart)?, mut g, params, options)?
@@ -175,12 +178,12 @@ priv fn answer_text_once(r: ReadText, mut g: Graph, params: [Param], options: Op
     }
     let moment = moment_now()
     let (is_far, is_wide, is_early) = match r.how {
-        .Walk(walk) => (walk.may_be_far, walk.is_wide, asked[0].limit is .Some(_) && asked[0].order.is_empty())
-        .Rows(course) if !course.finds.is_empty() && r.road is .Best | .ParamsApart => (course.finds[0].query.may_be_far, course.finds[0].query.is_wide, course.finds[0].stops)
+        // Without parameters, somebody tried that already.
+        .Walk(walk) => (walk.may_be_far, walk.is_wide, walk.ready is .None && may_be_soon(walk))
+        .Rows(course) if !course.finds.is_empty() && r.road is .Best | .ParamsApart => (course.finds[0].query.may_be_far, course.finds[0].query.is_wide, course.finds[0].stops || may_be_soon(course.finds[0].query))
         _ => (false, false, false)
     }
-    if !is_far && !is_wide { return answer_with(r, mut g, params, move asked, moment, options)? }
-    // The first rows can be there very soon.
+    if !is_far && !is_wide || is_tiny(g) { return answer_with(r, mut g, params, move asked, moment, options)? }
     if is_early && !r.explains && soon_answered(r, mut g, params, asked, moment, options)? is .Some(rows) { return rows }
     let work = work_from_ends(mut g, asked[0])?
     if work <= g.sizes.far { return answer_with(r, mut g, params, move asked, moment, options)? }
@@ -207,14 +210,40 @@ priv fn begins_with_groups(r: ReadText) -> bool {
     }
 }
 
+/// Whether the whole graph is so small that it doesn't matter where anybody begins.
+priv fn is_tiny(g: Graph) -> bool {
+    let all = g.nodes.count
+    if g.kinds.by_name.len() > 16 || all > g.sizes.far { return false }
+    for kind in g.kinds.by_name.values_view() { all = all.saturating_add(kind.links) }
+    all <= g.sizes.far
+}
+
+/// Whether all rows may be there after a look at a few nodes: because of a limit, or because of a condition at an end that an index may know.
+priv fn may_be_soon(walk: AsQuery) -> bool {
+    let route: view Route = walk.route
+    if walk.returned.limit is .Some(_) && walk.returned.order.is_empty() { return true }
+    route.stops[0].tests.any({ cond => !(cond.what is .Labelled { .. }) }) || route.stops[route.stops.len() - 1].tests.any({ cond => !(cond.what is .Labelled { .. }) })
+}
+
 /// The rows, if a walk finds enough of them without looking far.
-priv fn soon_answered(r: ReadText, mut g: Graph, params: [Param], asked: Vec<Query>, moment: DateTime, options: Options) -> Option<Vec<Vec<Cell>>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
-    let few = Options { max_visits: std.num.min(options.max_visits, g.sizes.far), ..options }
-    try { .Some(answer_with(r, mut g, params, move asked.clone(), moment, few)?) } catch {
+priv fn soon_answered(r: ReadText, mut g: Graph, params: [Param], asked: [Query], moment: DateTime, options: Options) -> Option<Vec<Vec<Cell>>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    if r.how is .Walk(_) { return soon_by_walk(r, mut g, asked[0], options)? }
+    let few = few_visits(g, options)
+    try { .Some(answer_with(r, mut g, params, asked.to_vec(), moment, few)?) } catch {
         Error.TooManyVisits { .. } if few.max_visits < options.max_visits => .None
         e => fail e
     }
 }
+
+priv fn soon_by_walk(r: ReadText, mut g: Graph, q: Query, options: Options) -> Option<Vec<Vec<Cell>>> needs { std.sys.Fs, Patience } fails { Error } {
+    let few = few_visits(g, options)
+    try { .Some(answer_query(r, mut g, q, few)?) } catch {
+        Error.TooManyVisits { .. } if few.max_visits < options.max_visits => .None
+        e => fail e
+    }
+}
+
+priv fn few_visits(g: Graph, options: Options) -> Options { Options { max_visits: std.num.min(options.max_visits, g.sizes.far), ..options } }
 
 priv fn answer_with(r: ReadText, mut g: Graph, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
     let .Rows(course) = r.how else { return answer_query(r, mut g, asked[0], options)? }
