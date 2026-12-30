@@ -22,6 +22,7 @@ priv fn choose_end(mut g: Graph, move plan: Plan, mut work: Work) -> Plan needs 
     // What comes after the first two links is only a guess, which has to be worth it.
     if last == 0 || last > 2 && plan.after is .Some(_) { return plan }
     let far = entry_for(g, plan.stages[last].tests)
+    if groups_at_start(plan) && is_worth_adding(mut g, plan, far)? { return turn(g, move plan) }
     let is_known: bool = true
     if far.named_by is .None {
         // A label alone says little, so it isn't worth a look when the first node is known, or when a
@@ -31,6 +32,43 @@ priv fn choose_end(mut g: Graph, move plan: Plan, mut work: Work) -> Plan needs 
         if !is_known && !leaves_out(plan.stages[last].tests, far) { return plan }
     }
     if is_far_quicker(mut g, plan, far, is_known, mut work)? { turn(g, move plan) } else { plan }
+}
+
+/// Whether every group is about the node where the question starts, and the rest only counts or adds up. From the other end, a walk can do that on
+/// the way, see [[plan_sums]], and doesn't need to go every way to the end. With a single link, that's only worth it for what the link itself has,
+/// when it's stored at the other end.
+priv fn groups_at_start(plan: Plan) -> bool {
+    let last = plan.stages.len() - 1
+    let first = plan.stages[0].names
+    if !(plan.output.shape is .Groups) || plan.early || first == 0 { return false }
+    for i in 0..last { if !(plan.stages[i].hop is .Some(hop) && hop.hops is .None) { return false } }
+    let (has_groups, adds_link) = (false, false)
+    for part in plan.output.parts {
+        if is_row_count(part) { continue }
+        if part.tally is .None && (part.source == 0 || part.source > first) || part.distinct { return false }
+        has_groups = has_groups || part.tally is .None
+        adds_link = adds_link || part.source == first + 1 && plan.stages[0].hop is .Some(hop) && hop.named && hop.way is .Back
+    }
+    has_groups && (last > 1 || adds_link || plan.after is .Some(_))
+}
+
+/// Whether the other end of such a question has at most a few times as much to look at.
+priv fn is_worth_adding(mut g: Graph, plan: Plan, far: Entry) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if plan.entry.named_by is .Some(_) { return false }
+    let near_end = end_of(mut g, plan, plan.entry, false)?
+    let near_work = work_at(mut g, plan, near_end)?
+    if near_work <= g.sizes.look { return false }
+    let far_end = end_of(mut g, plan, far, true)?
+    work_at(mut g, plan, far_end)? / CLEARLY <= near_work
+}
+
+/// About how many nodes and links there are at an end, for its first two links. The nodes in between may all have a label that few others have.
+priv fn work_at(mut g: Graph, plan: Plan, e: End) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let nodes = nodes_at(mut g, e)?
+    let first = links_about(g, e.hops[..1], nodes, nodes_around(mut g, e.entry.finders)?)
+    let .Some(between) = e.between else { return first }
+    let there = entry_for(g, plan.stages[between].tests)
+    nodes.saturating_add(links_about(g, e.hops[1..], first - nodes, nodes_around(mut g, there.finders)?))
 }
 
 /// Whether there's a condition that no index knows anything about.

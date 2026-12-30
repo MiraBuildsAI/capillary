@@ -61,6 +61,51 @@ test "starting at the better end takes fewer visits" {
     }
 }
 
+/// Whether a question starts where it ends, after checking that its rows are the same from both ends.
+priv fn is_turned_right(mut g: Graph, q: Query) -> bool needs { std.sys.Fs } fails { Error } {
+    let all: Vec<Vec<str>> = []
+    for from_end in [Option.None<bool>, .Some(false), .Some(true)] {
+        g.sizes.from_end = from_end
+        let rows: Vec<str> = [std.text.show(row) for row in g.rows(q)?]
+        rows.sort()
+        all.push(move rows)
+    }
+    g.sizes.from_end = .None
+    assert !all[0].is_empty() && all[0] == all[1] && all[0] == all[2]
+    g.explain(q)?[0].starts_with("Starts where the question ends")
+}
+
+test "groups by the first node are added up on the way back to it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let g = workers()?
+        defer g.close_quiet()
+        g.apply_all([link("p$i", "works_at", if i % 100 == 0 { "tiny" } else { "acme" }, [prop("since", .Int((2000 + i % 20).to_i64()))]) for i in 0..300])?
+        let people = Query.all("Person").named("p")
+        let far = people.clone().out("knows").out("works_at")
+        let city = Column.prop("city").of("p")
+        assert is_turned_right(mut g, far.clone().show([city.clone(), .count()]))?
+        assert is_turned_right(mut g, far.clone().show([Column.id().of("p"), .largest("name")]))?
+        assert is_turned_right(mut g, far.clone().show([city.clone(), Column.smallest("email").of("p")]))?
+        assert is_turned_right(mut g, people.clone().out("knows").out("knows").out("works_at").show([city.clone(), .largest("name"), .count()]))?
+        assert is_turned_right(mut g, people.clone().out("knows").follow(Follow.out("works_at").named("w")).show([city.clone(), Column.sum("since").of("w")]))?
+        // Three hundred links lead to two companies, and that's most of what there is.
+        assert is_turned_right(mut g, Query.all("Company").named("c").back("works_at").labelled("Person").back("knows").show([Column.id().of("c"), .largest("email")]))?
+        assert is_turned_right(mut g, Query.all("Company").named("c").follow(Follow.back("works_at").named("w")).show([Column.id().of("c"), Column.average("since").of("w")]))?
+        // What the links have is stored at the people, or nothing adds up what they have.
+        assert !is_turned_right(mut g, people.clone().follow(Follow.out("works_at").named("w")).show([Column.id().of("p"), Column.average("since").of("w")]))?
+        assert !is_turned_right(mut g, people.clone().out("works_at").show([city.clone(), .largest("name")]))?
+        // These need more than totals, or groups by the other end too.
+        assert !is_turned_right(mut g, far.clone().show([city.clone(), Column.count().once()]))?
+        assert !is_turned_right(mut g, far.clone().show([city.clone(), .prop("name"), .count()]))?
+        assert !is_turned_right(mut g, far.clone().show([.count(), Column.largest("email").of("p")]))?
+        assert !is_turned_right(mut g, people.clone().follow(Follow.out("works_at").named("w")).back("works_at").show([Column.prop("since").of("w"), .count()]))?
+        assert !is_turned_right(mut g, people.clone().follow(Follow.out("knows").up_to(2)).out("works_at").show([city.clone(), .largest("name")]))?
+        // Only a few people are in these groups.
+        assert !is_turned_right(mut g, people.clone().keep(.Is("email", .Text("p7@example.com"))).out("knows").out("works_at").show([city.clone(), .count()]))?
+        assert !is_turned_right(mut g, Query.at("p7").named("p").out("knows").out("works_at").show([move city, .count()]))?
+    }
+}
+
 test "says how a question will run" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = workers()?
