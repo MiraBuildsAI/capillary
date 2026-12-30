@@ -897,7 +897,7 @@ EXPLAIN MATCH (p:Person) WHERE p.age > 20 WITH p.city AS city, collect(p.name) A
 ```text
 Finds 3 nodes with the index of "age".
 Checks the label "Person".
-Gives a row for each way to get there.
+Gives a row for each of these.
 Makes one row out of all that have the same value.
 Keeps the rows for which the condition at 1:95 is true.
 Sorts the rows.
