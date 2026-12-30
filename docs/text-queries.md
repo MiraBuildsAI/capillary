@@ -899,10 +899,12 @@ Finds 3 nodes with the index of "age".
 Checks the label "Person".
 Gives a row for each way to get there.
 Makes one row out of all that have the same value.
-Keeps the rows for which the condition is true.
+Keeps the rows for which the condition at 1:95 is true.
 Sorts the rows.
 Gives a row for each of these.
 ```
+
+`1:95` is a place in the text: line 1, the 95th character. There, the condition `size(names) > 1` begins.
 
 When a pattern can't be a `Query`, there's a line for each part of it, in the order in which it's looked for. The first one says where that begins, and which index finds it:
 
@@ -913,8 +915,8 @@ EXPLAIN MATCH (p:Person), way = shortestPath((p)-[*]-(c {id: 'acme'})) WHERE NOT
 ```text
 Finds the node "acme" for "c".
 Looks for the shortest way from "c" to "p" along links of any kind both ways, the nearest nodes first.
-Keeps the rows for which the condition is true.
-Works out 2 columns.
+Keeps the rows for which the condition at 1:78 is true.
+Works out 2 columns at 1:121 and 1:129.
 The question at 1:82 does this, for many rows at once:
   Looks for "works_at" links forwards from "p" to "c", which are both known.
   Stops at the first row.
