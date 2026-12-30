@@ -179,7 +179,12 @@ priv fn draw_clauses(mut t: std.Tape, mut pen: PlainPen) -> Vec<PlainClause> {
                 for _ in 0..1 + t.pick(2) { if name_of(mut t, pen, [.Node, .Link]) is .Some(x) { names.push(x) } }
                 if names.is_empty() { continue }
                 changes += 1
-                out.push(.Delete { names, detach: t.bool() })
+                out.push(.Delete { names: names.clone(), detach: t.bool() })
+                // Then it looks for something in the graph, and deletes the same again.
+                if !pen.simple && t.pick(2) == 0 { for _ in 0..1 + t.pick(2) {
+                    out.push(draw_look(mut t, before))
+                    out.push(.Delete { names: names.clone(), detach: t.pick(3) > 0 })
+                } }
             }
             _ => {
                 let names: Vec<u64> = [x for x in pen.seen if t.pick(3) > 0]
@@ -196,6 +201,20 @@ priv fn draw_clauses(mut t: std.Tape, mut pen: PlainPen) -> Vec<PlainClause> {
         }
     }
     if changes == 0 { [] } else { out }
+}
+
+/// Something that has to look in the graph, whatever the text did before, and that says nothing about what was deleted.
+priv fn draw_look(mut t: std.Tape, before: PlainPen) -> PlainClause {
+    let stop = PlainStop { label: if t.bool() { .Some(choose(mut t, ["A", "B", "C"])) } else { .None } }
+    if t.bool() { return .Find { paths: [PlainPath { stops: [stop], steps: [] }], tests: [], optional: t.pick(4) > 0 } }
+    stop.id = .Some(draw_plain_id(mut t, PlainPen { gone: before.gone }, true))
+    .Merge { path: PlainPath { stops: [stop], steps: [] }, made: [], found: [] }
+}
+
+/// Whether a text deletes the same twice, one clause after the next one.
+priv fn deletes_again(clauses: Vec<PlainClause>) -> bool {
+    for i in 2..clauses.len() { if clauses[i - 2] is .Delete { names, .. } && clauses[i] is .Delete { names: others, .. } && names == others { return true } }
+    false
 }
 
 // Writing it down.
@@ -404,8 +423,7 @@ priv fn real_end(mut g: Graph, w: WriteText, options: Options, keeps: bool) -> (
     (std.text.join(sorted([std.text.join([told_cell(cell) for cell in row], " ") for row in done.answer.rows]), " | "), move done.changes)
 }
 
-@derive(Copy)
-priv struct PlainCount { priv texts: u64 = 0, priv changed: u64 = 0, priv refused: u64 = 0, priv unsure: u64 = 0, priv changes: u64 = 0, priv rows: u64 = 0, priv stopped: u64 = 0, priv listed: u64 = 0 }
+priv struct PlainCount { priv texts: u64 = 0, priv changed: u64 = 0, priv refused: u64 = 0, priv unsure: u64 = 0, priv changes: u64 = 0, priv rows: u64 = 0, priv stopped: u64 = 0, priv listed: u64 = 0, priv again: u64 = 0 }
 
 priv fn random_change_texts(mut t: std.Tape, mut count: PlainCount) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
     let plain = draw_plain_graph(mut t)
@@ -454,6 +472,7 @@ priv fn random_change_texts(mut t: std.Tape, mut count: PlainCount) -> Option<st
         // The real one takes long for these too, with a batch of one row.
         if want == "too much" { continue }
         count.texts += 1
+        if want != "refused" && deletes_again(clauses) { count.again += 1 }
         let shown = "$text\n on ${plain_said(plain)}\n"
         // Ids that nobody chose may be others in each graph.
         let before = [model_of(mut g)?, model_of(mut h)?, model_of(mut k)?]
@@ -568,5 +587,5 @@ test "random texts change a graph like the simple version" {
         }
     }
     proof.assert_ok()
-    assert count.texts > 100 && count.changed > 20 && count.changes > 150 && count.refused > 10 && count.unsure * 10 < count.texts && count.rows > 30 && count.stopped > 30 && count.listed > 10
+    assert count.texts > 100 && count.changed > 20 && count.changes > 150 && count.refused > 10 && count.unsure * 10 < count.texts && count.rows > 30 && count.stopped > 30 && count.listed > 10 && count.again > 5
 }
