@@ -161,3 +161,63 @@ test "every line of Blood that the pages show for text is also in a test" {
         }
     }
 }
+
+/// The parts of a row in a table. `\\|` is a `|` that belongs to one of them.
+priv fn parts_of_row(line: str) -> Vec<str> { [part.replace("\u{1}", "|").trim().clone() for part in line.replace("\\|", "\u{1}").split("|")] }
+
+/// The texts between backticks.
+priv fn quoted_in(text: str) -> Vec<str> {
+    let parts = text.split("`")
+    [parts[i].clone() for i in 0..parts.len() if i % 2 == 1]
+}
+
+test "everything that the page says doesn't work is refused by its name" {
+    let page = provide { std.sys.Host } { read_page("docs/text-queries.md")? }
+    let lines = page.lines()
+    let first = examples_in(page, "cypher")[0].text.clone()
+    let i: u64 = 0
+    while lines[i] != "| | For example | Instead |" { i += 1 }
+    i += 2
+    let seen: u64 = 0
+    while lines[i].starts_with("|") {
+        let example = quoted_in(parts_of_row(lines[i])[2])
+        assert example.len() == 1
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            let _ = g.write(first)?.changes
+            let params: Vec<Param> = [.new("label", .Text("Person")), .new("name", .Text("age"))]
+            let kind = try {
+                let _ = if example[0].contains("SET ") { g.write(example[0], params)?.changes.len() } else { g.read(example[0], params)?.rows.len() }
+                "it works"
+            } catch {
+                TextError { kind, .. } => std.text.show(kind)
+                e => fail e
+            }
+            assert "${example[0]}: $kind" == "${example[0]}: Kind.Unsupported"
+        }
+        i += 1
+        seen += 1
+    }
+    assert seen > 30
+}
+
+test "the page names every function, those that work and those that don't" {
+    let page = provide { std.sys.Host } { read_page("docs/text-queries.md")? }
+    let lines = page.lines()
+    let named: Set<str> = Set.new()
+    let refused: Set<str> = Set.new()
+    let apart = false
+    for line in lines {
+        if line.starts_with("## ") { apart = line == "## What doesn't work" }
+        if !line.starts_with("|") { continue }
+        for part in quoted_in(if apart { parts_of_row(line)[1] } else { line }) { let _ = if apart { refused.insert(part.clone()) } else { named.insert(part.clone()) } }
+    }
+    for row in WORD_ROWS[KEYWORDS..] {
+        if row.word is .Exists { continue }
+        let works = !(row.word is .Localdatetime | .Time | .Localtime | .Duration | .ElementId)
+        assert "${row.text}: ${named.contains(row.text)}" == "${row.text}: $works"
+        assert works || refused.contains(row.text)
+    }
+    for name in ELSEWHERE { assert "$name: ${refused.contains(name)}" == "$name: true" }
+}

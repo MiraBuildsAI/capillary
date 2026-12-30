@@ -14,7 +14,22 @@ In Blood, `$$` in a text stands for one `$`.
 
 `read` and `write` need `std.sys.Fs` and `std.sys.Clock`. A text can ask for the time, and [new ids](#ids) have it in them.
 
-`read` only reads. It refuses a text that changes something, before it runs. `write` makes the changes, all of them or none. It gives back a list of what it changed, and what a `RETURN` at the end gives.
+`read` only reads. It refuses a text that changes something, before it runs. `write` makes the changes, all of them or none. It gives back a list of what it changed, and what a `RETURN` at the end gives. Both use one core, and [`par_read`](#with-several-cores) uses all of them.
+
+## What works
+
+| | |
+|---|---|
+| [Finding](#finding) | `MATCH` and `OPTIONAL MATCH`, with several patterns. Labels and properties, and links of some kinds in any direction. Many links in a row, like `*1..3`. A name for a whole pattern. `shortestPath` and `allShortestPaths` |
+| [Conditions](#conditions) | `WHERE` with `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IS NULL` and `IS NOT NULL`. `AND`, `OR`, `XOR` and `NOT`. Labels, patterns and `EXISTS { }` |
+| [Answers](#answers) | `RETURN`, also with `DISTINCT` or `*`. `AS`, `ORDER BY`, `SKIP` and `LIMIT`. Nodes, links, whole ways, lists and maps |
+| [Calculating](#calculating) | Numbers, texts, lists, maps, days and moments. `CASE`, `COUNT { }`, `reduce`, `[x IN list WHERE ... \| ...]`, and `all`, `any`, `none` and `single`. More than 60 [functions](#functions) |
+| [Steps](#steps) | `WITH`, `UNWIND`, `UNION` and `UNION ALL`, and a `MATCH` after any step. `count`, `sum`, `avg`, `min`, `max`, `collect` and four more that make groups |
+| [Parameters](#parameters) | `$name`, for values and after `SKIP` and `LIMIT` |
+| [Changing](#changing) | `CREATE`, `MERGE` with `ON CREATE SET` and `ON MATCH SET`, `SET`, `REMOVE`, `DELETE` and `DETACH DELETE`. All of them can be steps of a longer text, with questions in between and a `RETURN` at the end |
+| [How it runs](#how-a-question-runs) | `EXPLAIN` |
+
+Further down is a list of [what doesn't work](#what-doesnt-work), and one of [what is different from Neo4j](#what-is-different-from-neo4j).
 
 Every example on this page is run by a test. They all start with this graph:
 
@@ -438,7 +453,7 @@ MATCH (p:Person) RETURN p.name AS who ORDER BY p.age DESC, who SKIP 1 LIMIT 2
 | Sara |
 | Ali |
 
-Without `ORDER BY`, it's open which rows `LIMIT` gives. They don't have to be the first ones of the whole answer, and another `SKIP` can give some of them again. So going through an answer page by page needs `ORDER BY`.
+Without `ORDER BY`, rows can come in any order, and another version of capillary can give them in another one. Then it's also open which rows `LIMIT` gives. They don't have to be the first ones of the whole answer, and another `SKIP` can give some of them again. So going through an answer page by page needs `ORDER BY`.
 
 `SKIP` still looks at everything that it leaves out. In Blood, `Query.after` goes on after the last row of the page before.
 
@@ -514,13 +529,18 @@ RETURN [x IN range(1, 5) WHERE x % 2 = 1 | x * x] AS squares, any(x IN [1, 2] WH
 
 When something can't be calculated, like `1 / 0` or `toUpper(3)`, the whole text fails. In the conditions of a `MATCH`, that only counts for a row that all the others let through, whichever comes first. So `WHERE p.age > 0 AND 100 / p.age > 3` and `WHERE 100 / p.age > 3 AND p.age > 0` both leave out everybody whose age is 0.
 
-| Functions | |
+### Functions
+
+| | |
 |---|---|
-| Texts | `toUpper` or `upper`, `toLower` or `lower`, `trim` or `btrim`, `lTrim`, `rTrim`, `replace`, `split`, `substring`, `left`, `right`, `reverse`, `size` or `char_length`, `isEmpty` |
+| Nodes and links | `id`, `labels`, `type`, `number`, `startNode`, `endNode`, `properties`, `keys` |
+| Whole ways | `length`, `nodes`, `relationships`, `shortestPath`, `allShortestPaths` |
+| Texts | `toUpper` or `upper`, `toLower` or `lower`, `trim` or `btrim`, `lTrim`, `rTrim`, `replace`, `split`, `substring`, `left`, `right`, `reverse`, `size` or `char_length` or `character_length`, `isEmpty` |
 | Numbers | `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`, `log10`, `e`, `pi`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin` |
 | Lists and maps | `size`, `isEmpty`, `head`, `last`, `tail`, `reverse`, `range`, `keys`, `properties`, `coalesce` |
-| Other types | `toInteger`, `toFloat`, `toString`, `toBoolean`, `date`, `datetime` |
+| Other types | `toInteger`, `toFloat`, `toString`, `toBoolean`, `date`, `datetime`, `timestamp` |
 | New each time | `rand`, `randomUUID` |
+| Many rows into one | `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `stDevP`, `percentileCont`, `percentileDisc`. They are explained in [Steps](#steps) |
 
 `date` and `datetime` also put a day or a moment together:
 
@@ -535,6 +555,16 @@ RETURN date({year: 2026, month: 5, day: 1}) AS day, date({year: 2026, week: 1}) 
 A day has a `year`, and then `month` and `day`, `week` and `dayOfWeek`, `quarter` and `dayOfQuarter`, or `ordinalDay`. What isn't there is the first one. With `date: d`, it begins with another day and changes only these. A moment also takes `hour`, `minute`, `second`, `millisecond`, `microsecond` and `timezone`, or `epochSeconds` or `epochMillis` alone.
 
 `date()`, `datetime()` and `timestamp()` without a value give the moment when the text began, the same in all of its rows. `d.year` is a part of a day or a moment. There's `year`, `quarter`, `month`, `week`, `weekYear`, `day`, `dayOfWeek`, `dayOfQuarter` and `ordinalDay`, and a moment also has `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epochSeconds` and `epochMillis`.
+
+There are no durations. Calculate with `epochMillis` instead, which are the milliseconds since the start of 1970:
+
+```cypher
+WITH datetime('2026-12-24T18:30:00Z') AS d, 24 * 60 * 60 * 1000 AS day RETURN datetime({epochMillis: d.epochMillis + 7 * day}) AS later, (datetime('2027-01-01T00:00:00Z').epochMillis - d.epochMillis) / day AS days
+```
+
+| later | days |
+|---|---|
+| 2026-12-31T18:30:00Z | 7 |
 
 ## Steps
 
@@ -606,6 +636,8 @@ UNWIND $sold AS s WITH s.what AS what, sum(s.cups) AS cups, collect(s.cups) AS e
 | tea | 6 | [2, 4] | 85 |
 
 `DISTINCT` in the brackets, as in `count(DISTINCT x)`, takes equal values only once. It works in all of them.
+
+`avg` divides the exact sum, so it doesn't depend on the order of the rows. A `sum` of decimal numbers that is too large for one is infinite. `Graph.rows` fails then, because a property can't be infinite.
 
 `UNION` puts the rows of several texts under each other, and leaves out the ones that are there already. `UNION ALL` keeps all of them. Every part needs the same columns:
 
@@ -925,6 +957,23 @@ Gives a row for each of these.
 
 When a question has several conditions, a second index can say which of the nodes aren't answers before anything reads them. That's a line like `Leaves out those that the index of "city" doesn't have.` A program can also ask for an index over two properties, with `Graph.set_indexes`. Then one line names both, like `Finds 14 nodes with the index of "city" and "age".`
 
+### With several cores
+
+`read` and `run` use one core. `par_read` and `par_run` use all of them:
+
+```blood
+let far = g.par_read("MATCH (a:Person)-[:knows]-(b)-[:knows]-(c) WHERE NOT (a)--(c) RETURN a.city, count(*)")?
+```
+
+The program has to provide `std.tasks.PoolTasks` for that, like one that [loads a file](../README.md#asking-and-changing). `BLOOD_THREADS` sets how many threads there are.
+
+- The answer is the same as from `read`, with its rows in the same order. So are the errors and the limits.
+- It helps with questions that go through many thousands of rows, and follow links, calculate, compare or make groups. One core reads the graph, and then all of them work on what it read.
+- A question that is over in less than a millisecond takes as long as with `read`.
+- Sorting, `OPTIONAL MATCH` with a condition, and following links without doing anything else use one core. So does everything with `Options.max_visits`.
+- It takes more memory, because more rows are there at once. When that would be more than `Options.max_bytes`, the question begins again with one core.
+- `write` always uses one core, also for the questions in a text that changes the graph.
+
 ## Asking again
 
 A text that is used often can be read once:
@@ -1025,9 +1074,49 @@ put (sam:Person {name: Sam})
 - `toString` of a list or a map fails.
 - `DISTINCT` and groups see one value in all that is no number, like `0.0 / 0`. Neo4j sees a new one in each row.
 - `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.
+- An error in a condition about each link of a walk, as in `all(r IN way WHERE 10 / r.x > 1)`, only counts when all other links let the way through. Neo4j can fail, depending on which link it looks at first.
 - A day or a moment always is in UTC, a moment is exact to the microsecond, and years go from 0 to 9999.
 
-Not supported: `FOREACH`, `CALL { }`, `COLLECT { }`, `LOAD CSV`, `SHORTEST 1`, `CREATE CONSTRAINT`, `CREATE INDEX`, labels and kinds that are worked out, like `SET n:$(label)`, regular expressions, times of day without a date, durations, time zones by their name, lists inside lists as properties, and functions other than the ones on this page.
+## What doesn't work
+
+Each of these is refused by its name, before anything runs.
+
+| | For example | Instead |
+|---|---|---|
+| Procedures and subqueries | `CALL { MATCH (p:Person) RETURN p } RETURN p.name` | `WITH` between two steps, and `EXISTS { }` or `COUNT { }` for each row |
+| `COLLECT { }` | `MATCH (p:Person) RETURN COLLECT { MATCH (p)-[:knows]->(f) RETURN f.name }` | `[(p)-[:knows]->(f) \| f.name]` |
+| `FOREACH` | `MATCH (p) WITH collect(p) AS all FOREACH (x IN all \| SET x.seen = true)` | `UNWIND all AS x SET x.seen = true` |
+| `LOAD CSV` | `LOAD CSV FROM 'people.csv' AS row RETURN row` | `Graph.load_nodes` and `Graph.load_links` |
+| `SHORTEST` | `MATCH way = SHORTEST 1 (a:Admin)-[:knows]-+(b) RETURN way` | `shortestPath(...)` or `allShortestPaths(...)` |
+| How many links in a row, after the link | `MATCH (a:Admin)-[:knows]-{1,3}(b) RETURN b.name` | `-[:knows*1..3]-` |
+| `\|`, `&` and `!` between labels | `MATCH (x:Person\|Company) RETURN x.name` | `WHERE x:Person OR x:Company`, `x:Person:Admin` and `NOT x:Person` |
+| `!` for kinds of links | `MATCH (:Admin)-[:!knows]->(x) RETURN x.name` | `-[r]->` and `WHERE type(r) <> 'knows'` |
+| `WHERE` between the brackets of a pattern | `MATCH (p:Person WHERE p.age > 30) RETURN p.name` | `WHERE` after the pattern |
+| Labels and kinds that are worked out | `MATCH (p:$($label)) RETURN p.name` | `WHERE $label IN labels(p)`, or `type(r) = $kind` |
+| Setting a property whose name is worked out | `MATCH (p:Admin) SET p[$name] = 1` | `SET p += $changes`, with a map |
+| Regular expressions | `MATCH (p) WHERE p.name =~ 'S.*' RETURN p.name` | `STARTS WITH`, `ENDS WITH` and `CONTAINS` |
+| `\|\|` for texts and lists | `RETURN 'a' \|\| 'b' AS both` | `'a' + 'b'` |
+| `CASE x WHEN > 3` | `MATCH (p) RETURN CASE p.age WHEN > 30 THEN 'yes' ELSE 'no' END` | `CASE WHEN p.age > 30` |
+| `trim` with `BOTH`, `LEADING` or `TRAILING` | `RETURN trim(BOTH '-' FROM '-a-') AS text` | `trim`, `lTrim` and `rTrim`, which take away space |
+| Asking for a type | `RETURN 1 IS :: INTEGER AS whole` | |
+| Times without a day: `time`, `localtime`, `localdatetime` | `RETURN time('12:00') AS noon` | `datetime(...)` |
+| Durations: `duration`, `duration.between`, `date.truncate` | `RETURN duration('P1D') AS day` | [`epochMillis`](#calculating), and `date({date: d, day: 1})` for the start of a month |
+| Time zones by their name | `RETURN datetime({year: 2026, timezone: 'Europe/London'}) AS start` | An offset like `+01:00` |
+| Places: `point`, `distance` | `RETURN point({x: 1, y: 2}) AS place` | Two properties with numbers |
+| `isNaN`, `nullIf`, `valueType`, `normalize`, `linenumber`, `file`, `vector.similarity.cosine` | `RETURN nullIf(1, 1) AS nothing` | `CASE` for `nullIf` |
+| `toIntegerOrNull`, `toFloatOrNull`, `toBooleanOrNull`, `toStringOrNull` | `RETURN toIntegerOrNull('x') AS number` | `toInteger` gives `null` for a text that is no number |
+| `toIntegerList`, `toFloatList`, `toBooleanList`, `toStringList` | `RETURN toIntegerList(['1', '2']) AS numbers` | `[x IN list \| toInteger(x)]` |
+| `elementId` | `MATCH (p:Admin) RETURN elementId(p)` | `id(p)` |
+| Functions of APOC | `RETURN apoc.text.join(['a', 'b'], ' ') AS text` | |
+| `PROFILE` | `PROFILE MATCH (p:Person) RETURN p.name` | `EXPLAIN` |
+| `USE` and `USING INDEX` | `MATCH (p:Person) USING INDEX p:Person(age) WHERE p.age = 41 RETURN p.name` | The best index is always chosen |
+| `CREATE INDEX`, `DROP INDEX`, `SHOW INDEXES` | `CREATE INDEX FOR (p:Person) ON (p.age)` | Every property has an index. `Graph.set_indexes` can change that |
+| `CREATE CONSTRAINT`, `DROP CONSTRAINT` | `CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email IS UNIQUE` | [`Graph.set_rules`](#rules) |
+| `FILTER`, `LET`, `FINISH`, `INSERT` | `MATCH (p:Person) FILTER p.age > 30 RETURN p.name` | `WITH * WHERE p.age > 30`, `WITH *, 1 AS x` and `CREATE` |
+| `OFFSET` | `MATCH (p:Person) RETURN p.name ORDER BY p.name OFFSET 1` | `SKIP 1` |
+| `NULLS FIRST`, `NULLS LAST` | `MATCH (p:Person) RETURN p.name ORDER BY p.age NULLS FIRST` | `ORDER BY p.age IS NOT NULL, p.age` |
+
+Of the 3,897 [open tests for Cypher](../tck), 2,771 pass. Most of the others are about durations, times without a day and time zones: without those and procedures, 2,705 of 2,841 pass.
 
 ## Limits
 
