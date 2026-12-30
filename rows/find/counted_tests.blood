@@ -4,6 +4,56 @@ namespace capillary
 /// The number `i` is `i % 7` for `v`. Each has three links of the kind `k`, and every third one also has one of the kind `j`.
 priv const RING: str = "UNWIND range(0, 59) AS i CREATE (:A {id: 'n' + i, v: i % 7}) WITH count(*) AS n UNWIND range(0, 59) AS i MATCH (a {id: 'n' + i}) UNWIND [1, 1, 5] AS d MATCH (b {id: 'n' + (i + d * i) % 60}) CREATE (a)-[:k {w: i}]->(b) WITH a, i, count(*) AS n WHERE i % 3 = 0 MATCH (c {id: 'n' + (i + 1) % 60}) CREATE (a)-[:j]->(c)"
 
+test "a label that every node has gives the same without a look" {
+    // The first two take rows as they are. In the others, a node can also be null, or lose its label on the way.
+    let texts = [
+        "MATCH (p)-[:k]->(q:A) RETURN count(*)"
+        "MATCH (p)-[:j]->(q:A)-[:k]->(s:A) RETURN p.id AS id, count(*) AS n ORDER BY id"
+        "MATCH (p:A)-[:j]->(q:A) WHERE q.v > 2 RETURN p.id AS id, q.id AS other ORDER BY id"
+        "MATCH (p:A) OPTIONAL MATCH (p)-[:j]->(q:A) RETURN p.id AS id, q.v AS v ORDER BY id"
+        "MATCH (p:A) OPTIONAL MATCH (p)-[:j]->(q) WITH p, q WHERE q:A RETURN count(*)"
+        "MATCH (p:A) OPTIONAL MATCH (p)-[:j]->(q) RETURN count(*), sum(COUNT { (q:A)-[:k]->(:A) }), count(q:A)"
+        "MATCH (p:A) OPTIONAL MATCH (p)-[:j]->(q) OPTIONAL MATCH (q:A)-[:k]->(s:A) RETURN p.id AS id, count(s) AS n ORDER BY id"
+        "MATCH (p:A) OPTIONAL MATCH (p)-[:j]->(q) MATCH (q:A) RETURN count(*)"
+        "MATCH (p:A) OPTIONAL MATCH (p)-[:j]->(q) MATCH (q:A), (s:A {id: 'n1'}) RETURN count(*), count(q)"
+        "MATCH (p:A)-[:j]->(q:B) RETURN count(*)"
+        "MATCH (p:A)-[:j]->(q:A:B) RETURN count(*)"
+        "MATCH (p:A)-[:j]->(q) WHERE q:A OR q.v = 1 RETURN count(*)"
+        "MATCH (p:A)-[:j]->(q) WHERE NOT q:A RETURN count(*)"
+        "MATCH (p:A)-[:j]->(x)<-[:k]-(q:A) WHERE x:A RETURN p.id AS id, count(x) AS n ORDER BY id"
+        "MATCH (p:A)-[:k*1..2]->(q:A) RETURN p.v AS v, count(q) AS n ORDER BY v"
+    ]
+    let changes = [
+        "MATCH (p {id: 'n4'}) REMOVE p:A WITH count(*) AS c MATCH (p)-[:k]->(q:A) RETURN count(*)"
+        "MATCH (p {id: 'n4'}) CREATE (p)-[:k]->(:B) WITH count(*) AS c MATCH (p)-[:k]->(q:A) RETURN count(*)"
+    ]
+    for sizes in [Sizes {}, Sizes { batch: 1, first_batch: 1 }, Sizes { cores: 3, core_rows: 4, batch: 7, known: 0 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = crowd_graph("/g", RING, sizes)?
+            defer g.close_quiet()
+            // Here there's one without it that nothing leads to.
+            let h = crowd_graph("/h", RING, sizes)?
+            defer h.close_quiet()
+            h.write("CREATE ()")?
+            for text in texts {
+                let (got, want) = (said(mut g, "WITH 0 AS o $text"), said(mut h, "WITH 0 AS o $text"))
+                if got != want { dbg("$text\n  gives $got\n  not   $want") }
+                assert !got.contains("1:") && got == want
+            }
+            let shown = "EXPLAIN WITH 0 AS o MATCH (p {id: 'n1'})-[:k]->(q:A) RETURN count(*)"
+            // Whoever counts visits gets the same number for any graph with these links.
+            let steps: Vec<str> = [said(mut g, shown), said(mut h, shown), said(mut g, shown, [], Options { max_visits: 1000 })]
+            assert steps[0] != steps[1] && steps[1] == steps[2]
+            for (i, wanted) in [(0u64, "176"), (1, "180")] {
+                let (got, want) = (g.write(changes[i])?.answer.rows, h.write(changes[i])?.answer.rows)
+                assert cell_said(got[0][0]) == wanted && got == want
+                g.write("MATCH (p {id: 'n4'}) SET p:A WITH count(*) AS c MATCH (b:B) DETACH DELETE b")?
+                h.write("MATCH (p {id: 'n4'}) SET p:A WITH count(*) AS c MATCH (b:B) DETACH DELETE b")?
+            }
+        }
+    }
+}
+
 test "a long list that rows share goes with more of them" {
     let long = Series { kind: .Cells, len: 1, sizes: [40 * 16 * 1024] }
     assert rows_at_once(1024, [null_series(1), long.clone()]) == 16 * 1024 && rows_at_once(1024, [null_series(1)]) == 1024

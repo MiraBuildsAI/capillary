@@ -8,8 +8,9 @@ namespace capillary
 /// before isn't taken for a small one.
 priv const MAYBE_MADE: u64 = 1000
 
-/// The same course with real steps in the place of each `MATCH`. `whole` is the course that has the text and the names of its parameters.
-priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param], moment: DateTime, more: u64 = 0) -> Course needs { std.sys.Fs, Patience } fails { Error } {
+/// The same course with real steps in the place of each `MATCH`. `whole` is the course that has the text and the names of its parameters. With
+/// `counts`, every visit counts, so no condition may be left out.
+priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param], moment: DateTime, counts: bool = false, more: u64 = 0) -> Course needs { std.sys.Fs, Patience } fails { Error } {
     let out = c.clone()
     out.steps = []
     // A question inside of another one is asked again and again, and a `MERGE` asks one for each row.
@@ -17,14 +18,14 @@ priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param], mo
     for i in 0..c.inners.len() {
         let inner = c.inners[i].course.clone()
         inner.new_kinds = whole.new_kinds.clone()
-        out.inners[i].course = ready_course(mut g, inner, whole, params, moment, inside)?
+        out.inners[i].course = ready_course(mut g, inner, whole, params, moment, counts, inside)?
         out.inners[i].goes_together = can_go_together(out.inners[i])
     }
     let (first, last): (Vec<u64>, Vec<u64>) = ([], [])
     let made = more
     for step in c.steps {
         first.push(out.steps.len())
-        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], whole, params, moment, made)? } else { out.steps.push(RowStep { what: step.what }) }
+        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], whole, params, moment, counts, made)? } else { out.steps.push(RowStep { what: step.what }) }
         if step.what is .Change(i) && makes_more(c.changes[i]) { made = MAYBE_MADE }
         last.push(out.steps.len() - 1)
         out.steps[out.steps.len() - 1].drops = step.drops
@@ -77,10 +78,11 @@ priv struct MatchState {
 @derive(Copy)
 priv enum NextFind { Link(u64), Node { node: u64, key: Option<u64> }, First(u64) }
 
-priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course, params: [Param], moment: DateTime, more: u64) needs { std.sys.Fs, Patience } fails { Error } {
+priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course, params: [Param], moment: DateTime, counts: bool, more: u64) needs { std.sys.Fs, Patience } fails { Error } {
     let (first, first_hop) = (c.steps.len(), c.hops.len())
     if m.adds > 0 { c.steps.push(RowStep { what: .Blank(m.adds) }) }
     let s = match_state(mut g, m, whole, params, more)?
+    if !counts && whole.changes.is_empty() { for t in 0..m.tests.len() { if s.tests[t] && has_everyone(mut g, c, m, m.tests[t])? { s.tests.items.set(t, false) } } }
     if m.optional {
         c.steps.push(RowStep { what: .Open(c.regions) })
         c.regions += 1
@@ -135,6 +137,16 @@ priv fn match_state(mut g: Graph, m: RowMatch, whole: Course, params: [Param], m
         s.filters.push(move filters)
     }
     s
+}
+
+/// Whether a condition only asks a new node for labels that every node has. One from before could also be null.
+priv fn has_everyone(mut g: Graph, c: Course, m: RowMatch, asked: MatchTest) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let .Labelled { of, labels } = c.formulas[asked.formula].what else { return false }
+    if asked.can_fail || asked.needs_row || labels.n == 0 || asked.needs.len() != 1 || asked.needs[0] % 2 == 1 { return false }
+    let node: view MatchNode = m.nodes[asked.needs[0] / 2]
+    if node.is_known || !(c.formulas[of].what is .Slot { up: 0, at } && at == node.column) { return false }
+    for i in 0..labels.n { if !(learn_label(mut g, c.words[c.kids[labels.from + i]], false)? is .Everyone) { return false } }
+    true
 }
 
 /// Adds a step for the conditions that can be checked now.
