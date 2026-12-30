@@ -1,0 +1,248 @@
+/// Finds nodes by an id or by the value of a property, for many rows at once.
+///
+/// Rows with the same value look together. An index has the nodes with every label, so a value can lead to many of which only few are right. Such
+/// a value is only looked up once in a text: whoever comes with it later gets those that were right.
+namespace capillary
+
+/// What values lead to. It stays until the text ends or, for a question of a `MERGE`, until the graph changes.
+priv struct KeyFinds {
+    /// The [[RowSeek]] that it's for.
+    priv whose: u64
+    priv set: RowSet = RowSet {}
+    /// Which of the nodes each value leads to. When nobody needs to know them, it only says how many.
+    priv spans: Vec<Span> = []
+    priv nodes: Vec<NodeRef> = []
+    /// What it took to find that out, and how many bytes the value takes in here. The first row with a value pays for it. `paid` has the values
+    /// that somebody paid for, and `room` is for all of those.
+    priv costs: Vec<Toll> = []
+    priv rooms: Vec<u64> = []
+    priv is_paid: Vec<bool> = []
+    priv paid: Vec<u32> = []
+    priv room: u64 = 0
+}
+
+/// What a value takes in there besides itself.
+priv const KNOWN_KEY: u64 = 48
+
+/// The memory counts whenever there's so much more of it, or a small part of what a text may have. Then only few rows have to know about it.
+priv const KEYS_COUNTED: u64 = 1 << 20
+
+/// What the rows of a batch with the same value get: some of the nodes in [[RowFinds]]. `known` is the place of the value in [[KeyFinds]].
+@derive(Copy)
+priv struct KeyLook { priv span: Span, priv known: Option<u64> }
+
+/// The place of what is known for a step.
+priv fn place_of_keys(mut o: Onces, whose: u64) -> u64 {
+    if o.keys.find_index({ k => k.whose == whose }) is .Some(at) { return at }
+    o.keys.push(KeyFinds { whose })
+    o.keys.len() - 1
+}
+
+/// Those rows are tried again, so nobody has paid for these values after all.
+priv fn forget_paid(mut k: KeyFinds, before: u64) {
+    while k.paid.len() > before {
+        let key = (k.paid.pop() ?? 0).to_u64()
+        k.is_paid.items.set(key, false)
+        k.room -= k.rooms[key]
+    }
+}
+
+/// Forgets what each value leads to, in a question that is asked again after the graph has changed.
+priv fn forget_keys(mut o: Onces) {
+    o.keys = []
+    for inner in mut o.inner { forget_keys(mut inner) }
+}
+
+/// Notes what the value of row `j` leads to, and what it took to find that out.
+priv fn add_key(mut k: KeyFinds, columns: [Series], j: u64, hash: u64, span: Span, cost: Toll, nodes: u64) -> u64 fails { Error } {
+    let (key, _) = row_number(mut k.set, columns, [0], j, hash)?
+    k.spans.push(span)
+    k.costs.push(Toll { visits: cost.visits, high: cost.high })
+    k.rooms.push(SET_ROOM + KNOWN_KEY + row_room(columns, [0], j) + 4 * nodes)
+    k.is_paid.push(false)
+    key
+}
+
+/// Row `j` pays for a value when nobody else did, and this says how many bytes stay for it. The row `holds` so many itself then.
+priv fn pay_for_key(mut d: Desk, mut k: KeyFinds, f: Frame, j: u64, key: u64, holds: u64) -> Option<u64> {
+    if k.is_paid[key] { return .None }
+    k.is_paid.items.set(key, true)
+    k.paid.push(key.to_u32())
+    let part = std.num.clamp(d.work.max_bytes / 256, 1, KEYS_COUNTED)
+    let before = k.room / part
+    k.room += k.rooms[key]
+    let more = (k.room / part - before) * part
+    take_inside(mut d, f.rows, j, Toll { high: std.num.max(k.costs[key].high, more + holds), kept: more, ..k.costs[key] })
+    .Some(more)
+}
+
+/// Whether the conditions worked out something that is the same for all rows, after there were `before` such things. Only the first row pays for
+/// that. So it has to be alone, and what it took says nothing about its value.
+priv fn pays_for_all(o: Onces, before: u64, rows: u64) -> bool fails { TooWide } {
+    if o.all.len() == before { return false }
+    if rows > 1 { fail TooWide {} }
+    true
+}
+
+/// The nodes whose id or property has the value of a formula, for many rows at once.
+priv fn seek_keys(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, whose: u64, name: Option<str>, formula: u64, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let s: view RowSeek = c.seeks[whose]
+    let p = Picked { n: f.rows }
+    let got = try { work_out(mut g, mut d, mut o, c, formula, f, p)? } catch {
+        // It only counts when there's a node that gets as far as this condition, so all of them are looked at.
+        TextError { .. } if f.rows == 1 => return every_node(mut g, mut d, mut o, c, s, f)?
+        e => fail e
+    }
+    // Without an index, a single row looks at all of them. The condition is checked again later. A question inside of another one is asked for
+    // many rows, whether those go together or not.
+    let has_index = if name is .Some(prop) { has_finder(g, prop) } else { true }
+    if s.ways == NO_FORMULA && !has_index && s.is_first && !d.is_inner && f.rows == 1 { return every_node(mut g, mut d, mut o, c, s, f)? }
+    let columns = [copied_lane(lane_of(got, c, o, f), p.n)?]
+    let before = if o.keys.find_index({ k => k.whose == whose }) is .Some(at) { o.keys[at].paid.len() } else { 0 }
+    let out = RowFinds { node_column: s.column, ways: s.ways }
+    let kept = try { if s.ways != NO_FORMULA { count_keys(mut g, mut d, mut o, c, whose, name, columns, f, mut out)? } else { find_keys(mut g, mut d, mut o, c, whose, name, columns, f, mut out)? } } catch { e => {
+        if o.keys.find_index({ k => k.whose == whose }) is .Some(at) { forget_paid(mut o.keys[at], before) }
+        fail e
+    } }
+    if o.keys.any({ k => k.whose == whose && k.paid.len() > before }) { keep_once(mut o, .Keys { whose, before }, Series {}, kept) }
+    out
+}
+
+/// Finds the nodes for each row, and says how many bytes stay for what these rows paid. Each row takes what it would take alone: a visit for every
+/// node with its value. For a value that many have, only the first row does that, and it's a single visit for the others.
+priv fn find_keys(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, whose: u64, name: Option<str>, columns: [Series], f: Frame, mut out: RowFinds) -> u64 needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let hashes = row_hashes(d.salt, columns, [0], 0, f.rows)
+    let set = RowSet {}
+    let looks: Vec<KeyLook> = []
+    // The value of each row, and for each value the first row that has it.
+    let (groups, firsts): (Vec<u32>, Vec<u64>) = (Vec.with_capacity(f.rows), [])
+    let at = o.keys.find_index({ k => k.whose == whose })
+    for j in 0..f.rows {
+        if peek(Lane { of: columns[0] }, j) is .Null | .Link(_) | .Path(_) | .Map(_) {
+            groups.push(NO_PLACE)
+            continue
+        }
+        let (group, is_new) = row_number(mut set, columns, [0], j, hashes[j])?
+        groups.push(group.to_u32())
+        if !is_new { continue }
+        let from = out.nodes.len()
+        let known: Option<u64> = if at is .Some(i) { place_in_set(o.keys[i].set, columns[0], j, hashes[j]) } else { .None }
+        if at is .Some(i) && known is .Some(key) { for k in o.keys[i].spans[key].from..o.keys[i].spans[key].to { out.nodes.push(o.keys[i].nodes[k]) } } else { add_with_key(mut g, mut d, mut o, whose, name, columns[0], j, hashes[j], f, mut out.nodes)? }
+        looks.push(KeyLook { span: Span { from, to: out.nodes.len() }, known })
+        firsts.push(j)
+        busy(mut d.work, 64)?
+    }
+    let had: Vec<u64> = [look.span.to - look.span.from for look in looks]
+    let onces = o.all.len()
+    let costs = check_new(mut g, mut d, mut o, c, c.seeks[whose], mut looks, mut out.nodes)?
+    let pays = pays_for_all(o, onces, f.rows)?
+    for i in 0..looks.len() {
+        if pays || looks[i].known is .Some(_) || had[i] <= d.work.sizes.same_value { continue }
+        let place = place_of_keys(mut o, whose)
+        at = .Some(place)
+        let (span, from) = (looks[i].span, o.keys[place].nodes.len())
+        for k in span.from..span.to { o.keys[place].nodes.push(out.nodes[k]) }
+        looks.items.set(i, KeyLook { span, known: .Some(add_key(mut o.keys[place], columns, firsts[i], hashes[firsts[i]], Span { from, to: o.keys[place].nodes.len() }, toll_of(costs, i), span.to - span.from)?) })
+    }
+    let kept: u64 = 0
+    for j in 0..f.rows {
+        if groups[j] == NO_PLACE {
+            out.spans.push(Span {})
+            continue
+        }
+        let look = looks[groups[j].to_u64()]
+        let n = look.span.to - look.span.from
+        let visits: u64 = 0
+        if at is .Some(i) && look.known is .Some(key) { if pay_for_key(mut d, mut o.keys[i], f, j, key, 4 * n) is .Some(room) { kept += room } else { visits = 1 } } else { take_inside(mut d, f.rows, j, toll_of(costs, groups[j].to_u64())) }
+        take_found(mut d, f, j, visits, 4 * n)?
+        out.spans.push(look.span)
+    }
+    kept
+}
+
+/// Adds the nodes that have the value of row `j`, whatever else is right for them.
+priv fn add_with_key(mut g: Graph, mut d: Desk, mut o: Onces, whose: u64, name: Option<str>, values: Series, j: u64, hash: u64, f: Frame, mut into: Vec<NodeRef>) needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let value = peek(Lane { of: values }, j)
+    if name is .Some(prop) {
+        if has_finder(g, prop) { return add_with_value(mut g, mut d, f.rows == 1, prop, value, mut into)? }
+        let table = value_table(mut g, mut d, mut o, whose, prop, f, j)?
+        for node in nodes_with(o.values[table], values, j, hash) { into.push(node) }
+    } else if value is .Node(node) { if !is_lost_node(d, node) { into.push(node) } } else if value is .Text(id) && find_node(mut g, id, f.rows > 256)? is .Some(node) { into.push(node) }
+}
+
+/// Leaves out the nodes for which a condition about them alone isn't true, and says what each value took. Those that were known are right already.
+priv fn check_new(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, s: RowSeek, mut looks: Vec<KeyLook>, mut found: Vec<NodeRef>) -> Vec<Toll> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let f = Frame { columns: [], from: 0, rows: looks.len() }
+    let (nodes, owners): (Vec<NodeRef>, Vec<u32>) = ([], [])
+    let outer = go_in(mut d, f.rows)
+    let all = try {
+        for i in 0..f.rows {
+            if looks[i].known is .Some(_) { continue }
+            let span = looks[i].span
+            take_found(mut d, f, i, std.num.max(span.to - span.from, 1), 4 * (span.to - span.from))?
+            if s.tests.is_empty() { continue }
+            for k in span.from..span.to {
+                nodes.push(found[k])
+                owners.push(i.to_u32())
+            }
+        }
+        let n = nodes.len()
+        keep_right(mut g, mut d, mut o, c, s, f, mut nodes, mut owners)?
+        n
+    } catch { e => {
+        go_out_failed(mut d, move outer)
+        fail e
+    } }
+    let costs = go_out(mut d, move outer)
+    if nodes.len() == all { return costs }
+    let next: u64 = 0
+    for i in 0..f.rows {
+        if looks[i].known is .Some(_) { continue }
+        let span = looks[i].span
+        span.to = span.from
+        while next < owners.len() && owners[next].to_u64() == i {
+            found.items.set(span.to, nodes[next])
+            span.to += 1
+            next += 1
+        }
+        looks.items.set(i, KeyLook { span, known: .None })
+    }
+    costs
+}
+
+/// Keeps the nodes for which everything is true that only depends on them. `owners` says which row of the frame each one is for.
+priv fn keep_right(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, s: RowSeek, f: Frame, mut nodes: Vec<NodeRef>, mut owners: Vec<u32>) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    for asked in s.tests {
+        if nodes.is_empty() { return }
+        let right = those_that_fit(mut g, mut d, mut o, c, .End { formula: asked, column: s.column, width: s.width }, f, node_series(nodes), owners)?
+        if right.len() == nodes.len() { continue }
+        nodes = [nodes[k.to_u64()] for k in right]
+        owners = [owners[k.to_u64()] for k in right]
+    }
+}
+
+/// All nodes that are right, for a single row.
+priv fn every_node(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, s: RowSeek, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let out = RowFinds { node_column: s.column }
+    let next: u64 = 1
+    loop {
+        let hits: Vec<Hit> = []
+        if next_numbers(g, mut next, g.sizes.entries, mut hits) == 0 { break }
+        busy(mut d.work, 8 * hits.len())?
+        take_found(mut d, f, 0, hits.len(), 4 * hits.len())?
+        let nodes: Vec<NodeRef> = [hit.node for hit in hits]
+        let owners = Vec.filled(nodes.len(), 0u32)
+        keep_right(mut g, mut d, mut o, c, s, f, mut nodes, mut owners)?
+        out.nodes.append_move(move nodes)
+    }
+    out.spans.push(Span { from: 0, to: out.nodes.len() })
+    out
+}
+
+/// The values of a lane as a series of its own.
+priv fn copied_lane(l: Lane, n: u64) -> Series fails { Error } {
+    if l.step == 1 { return rows_between(l.of, l.from, l.from + n) }
+    let out = Series {}
+    for _ in 0..n { push_at(mut out, l.of, l.from)? }
+    out
+}

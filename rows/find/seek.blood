@@ -1,4 +1,4 @@
-/// Looks for nodes that no link leads to: with an index, by an id, or among all nodes.
+/// Looks for nodes that no link leads to: with an index, by an id, or among all nodes. See [[seek_keys]] for those that depend on the row.
 namespace capillary
 
 /// The nodes that are the same for each row, while they are read. The rows after the first one use them again.
@@ -86,74 +86,6 @@ priv fn read_seek(mut g: Graph, mut d: Desk, mut s: SeekScan, most: u64) needs {
         s.scan = .Some(move found)
     } else { s.is_done = next_numbers(g, mut s.next, size, mut hits) == 0 }
     for hit in hits { s.waiting.push(hit.node) }
-}
-
-/// The nodes whose id or property has the value of a formula, for many rows at once.
-priv fn seek_keys(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, whose: u64, name: Option<str>, formula: u64, f: Frame) -> RowFinds needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
-    let s: view RowSeek = c.seeks[whose]
-    let p = Picked { n: f.rows }
-    let got = try { work_out(mut g, mut d, mut o, c, formula, f, p)? } catch {
-        // It only counts when there's a node that gets as far as this condition, so all of them are looked at.
-        TextError { .. } if f.rows == 1 => return every_node(g, mut d, s, f)?
-        e => fail e
-    }
-    // Without an index, a single row looks at all of them. The condition is checked again later. A question inside of another one is asked for
-    // many rows, whether those go together or not.
-    let has_index = if name is .Some(prop) { has_finder(g, prop) } else { true }
-    if s.ways == NO_FORMULA && !has_index && s.is_first && !d.is_inner && f.rows == 1 { return every_node(g, mut d, s, f)? }
-    let l = lane_of(got, c, o, f)
-    if s.ways != NO_FORMULA { return count_keys(mut g, mut d, mut o, c, whose, name, copied_lane(l, p.n)?, f)? }
-    let out = RowFinds { node_column: s.column }
-    // Rows with the same value look one time, and the first of them has done it.
-    let set = RowSet {}
-    let spans: Vec<Span> = []
-    let columns = [copied_lane(l, p.n)?]
-    let hashes = row_hashes(d.salt, columns, [0], 0, p.n)
-    for j in 0..p.n {
-        let value = peek(l, j)
-        if value is .Null | .Link(_) | .Path(_) | .Map(_) {
-            out.spans.push(Span {})
-            continue
-        }
-        let (group, is_new) = row_number(mut set, columns, [0], j, hashes[j])?
-        if is_new {
-            let from = out.nodes.len()
-            if !has_index && name is .Some(prop) {
-                let table = value_table(mut g, mut d, mut o, whose, prop, f, j)?
-                for node in nodes_with(o.values[table], columns[0], j, hashes[j]) { out.nodes.push(node) }
-                l = lane_of(got, c, o, f)
-            } else if name is .Some(prop) { add_with_value(mut g, mut d, f.rows == 1, prop, value, mut out.nodes)? } else if value is .Node(node) { if !is_lost_node(d, node) { out.nodes.push(node) } } else if value is .Text(id) && find_node(mut g, id, f.rows > 256)? is .Some(node) { out.nodes.push(node) }
-            spans.push(Span { from, to: out.nodes.len() })
-            busy(mut d.work, 64)?
-        }
-        let span = spans[group]
-        take_found(mut d, f, j, std.num.max(span.to - span.from, 1), 4 * (span.to - span.from))?
-        out.spans.push(span)
-    }
-    out
-}
-
-/// All nodes, for a single row.
-priv fn every_node(g: Graph, mut d: Desk, s: RowSeek, f: Frame) -> RowFinds needs { Patience } fails { Error, TooWide } {
-    let out = RowFinds { node_column: s.column }
-    let next: u64 = 1
-    loop {
-        let hits: Vec<Hit> = []
-        if next_numbers(g, mut next, g.sizes.entries, mut hits) == 0 { break }
-        busy(mut d.work, 8 * hits.len())?
-        take_found(mut d, f, 0, hits.len(), 4 * hits.len())?
-        for hit in hits { out.nodes.push(hit.node) }
-    }
-    out.spans.push(Span { from: 0, to: out.nodes.len() })
-    out
-}
-
-/// The values of a lane as a series of its own.
-priv fn copied_lane(l: Lane, n: u64) -> Series fails { Error } {
-    if l.step == 1 { return rows_between(l.of, l.from, l.from + n) }
-    let out = Series {}
-    for _ in 0..n { push_at(mut out, l.of, l.from)? }
-    out
 }
 
 /// Adds all nodes that have this value, and maybe more when it's very long. There has to be an index for it. See [[has_finder]].

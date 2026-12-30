@@ -84,12 +84,21 @@ test "nodes with the same value are counted right" {
 test "looking at what is only counted takes as many visits as there are nodes, but once" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         try {
-            let text = "CREATE (:One {x: 1}), ${std.text.join(["({x: 1}), (:Few {z: ${i / 25}}), ({y: ${i / 25}})" for i in 0..100], ", ")}"
+            let text = "CREATE (:One {x: 1}), ${std.text.join(["({x: 1}), (:Few {z: ${i / 25}}), ({y: ${i / 25}})" for i in 0..100], ", ")}, ${std.text.join(["({y: 9})" for _ in 0..60], ", ")}"
             let g = crowd_graph("/g", text, Sizes { batch: 1 })?
             defer g.close_quiet()
             let h = crowd_graph("/h", text, Sizes {})?
             defer h.close_quiet()
-            for (asked, want) in [("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x = a.x RETURN count(*)", "202"), ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x <> 7 RETURN count(*)", "202"), ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x <> 1 RETURN count(*)", "0"), ("MATCH (a:Few) RETURN sum(COUNT { MATCH (b) WHERE b.y = a.z })", "2500")] {
+            // With a list like that, the first row can't tell what its value takes, so both of them look. In the last one, only the first value is
+            // needed, and the second one is too much for some limits.
+            for (asked, want, floor) in [
+                ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x = a.x RETURN count(*)", "202", 101u64)
+                ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x = a.x AND b.x IN [1, ${std.text.join(["$i" for i in 2..40], ", ")}] RETURN count(*)", "202", 404)
+                ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x <> 7 RETURN count(*)", "202", 101)
+                ("UNWIND [1, 2] AS u MATCH (a:One), (b) WHERE b.x <> 1 RETURN count(*)", "0", 101)
+                ("MATCH (a:Few) RETURN sum(COUNT { MATCH (b) WHERE b.y = a.z })", "2500", 101)
+                ("UNWIND [0, 9] AS i WITH COUNT { (b) WHERE b.y = i } AS n LIMIT 1 RETURN n", "25", 25)
+            ] {
                 let least: u64 = 0
                 for most in 1..1200 {
                     let (one, all) = (said(mut g, asked, [], Options { max_visits: most }), said(mut h, asked, [], Options { max_visits: most }))
@@ -99,7 +108,7 @@ test "looking at what is only counted takes as many visits as there are nodes, b
                     assert one == (if least == 0 { "Error.TooManyVisits { max: $most }" } else { want })
                 }
                 let _ = dbg("$asked: $least")
-                assert least > 101
+                assert least > floor
             }
         } catch {
             TextError { why, .. } => {
@@ -111,5 +120,51 @@ test "looking at what is only counted takes as many visits as there are nodes, b
                 assert false
             }
         }
+    }
+}
+
+/// The fewest visits or bytes that each of these texts needs, for a graph with batches of this size.
+priv fn least_limits(texts: [str], make: str, batch: u64) -> Vec<u64> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = crowd_graph("/$batch", make, Sizes { batch, same_value: 3 })?
+    defer g.close_quiet()
+    g.set_indexes(IndexOptions { without: ["w", "z"] })?
+    let out: Vec<u64> = []
+    for asked in texts {
+        for counts_bytes in [false, true] {
+            let (low, high): (u64, u64) = (0, 100_000)
+            while high - low > 1 {
+                let mid = (low + high) / 2
+                if said(mut g, asked, [], if counts_bytes { Options { max_bytes: mid } } else { Options { max_visits: mid } }).starts_with("Error.TooMany") { low = mid } else { high = mid }
+            }
+            out.push(high)
+        }
+    }
+    out
+}
+
+test "what values lead to takes as much in any batch" {
+    // A list like this one gets a table once, and only the first row pays for that.
+    let long = std.text.join(["$i" for i in 5..40], ", ")
+    let texts: Vec<str> = [text.replace("LONG", long) for text in [
+        "UNWIND range(0, 40) AS i MATCH (b:Few {x: i % 4}) RETURN count(b.y)"
+        "UNWIND range(0, 40) AS i MATCH (b:Few {w: i % 4}) RETURN count(b.y)"
+        "UNWIND range(0, 40) AS i MATCH (b:Few {x: i % 9}) WHERE b.y IN [LONG] RETURN count(b.y)"
+        "UNWIND range(0, 40) AS i MATCH (b:Few {x: i % 9}) WHERE b.y IN [LONG] RETURN count(*)"
+        "UNWIND range(0, 40) AS i MATCH (b:Many {z: i % 4}) WHERE b.y IN [LONG] RETURN count(*)"
+        "UNWIND range(0, 40) AS i RETURN sum(COUNT { (b:Few {x: i % 9}) WHERE b.y IN [LONG] })"
+        "UNWIND range(0, 40) AS i RETURN sum(COUNT { (b:Few {w: i % 9}) })"
+        "UNWIND range(0, 40) AS i WITH i WHERE EXISTS { (b:Few {x: i % 9}) WHERE b.y IN [LONG] } RETURN count(*)"
+        "UNWIND range(0, 40) AS i WITH i WHERE EXISTS { (b:Few {w: i % 9}) WHERE b.y > 9 } RETURN count(*)"
+        "UNWIND range(0, 40) AS i OPTIONAL MATCH (b:Few:Many {x: i % 9}) RETURN count(b)"
+        "UNWIND range(0, 40) AS i RETURN sum(size([(b:Few {x: i % 9})-->() | b.y]))"
+    ]]
+    let make = "CREATE ${std.text.join(["(:Many {x: ${i % 3}, y: $i, z: ${i % 3}}), (:Few {x: ${i % 7}, y: $i, w: ${i % 5}, id: 'f$i'})" for i in 0..30], ", ")}, (:Few {x: 9, y: 9, w: 9})"
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let all: Vec<Vec<u64>> = [least_limits(texts, make, batch)? for batch in [1u64, 2, 3, 7, 1024]]
+        // The table for the list stays, so it always counts.
+        let (wrong, room): (Vec<str>, u64) = ([], table_room(35))
+        for i in 0..all[0].len() { if all.any({ least => least[i] != all[0][i] }) || all[0][i] < (if i % 2 == 1 && texts[i / 2].contains(long) { room } else { 40 }) { wrong.push("${texts[i / 2]} needs ${std.text.show([least[i] for least in all])}") } }
+        for line in wrong { let _ = dbg(line.clone()) }
+        assert std.text.join(wrong, "\n") == ""
     }
 }

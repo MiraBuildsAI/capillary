@@ -1,0 +1,256 @@
+/// Nodes that are found by a value which many others have too, against trying every node for every row.
+namespace capillary
+
+/// A node with its labels and values, as a text writes them. Null is none.
+priv struct SharedNode { priv labels: Vec<str>, priv x: str, priv y: u64 }
+
+/// What a text changes before it looks for something.
+priv enum SharedChange { Nothing, Adds(u64), Removes(u64), Sets { y: u64, x: str }, Makes(str), Deletes(u64) }
+
+/// How a text looks for the nodes with the same `x`.
+@derive(Copy)
+priv enum SharedFind { Match, Few, Optional, Exists, Count, FewCounts, Merge }
+
+/// `labels` is one like `:A:B`, or nothing.
+priv fn shares_labels(node: SharedNode, labels: str) -> bool { labels.split(":").all({ label => label.is_empty() || node.labels.contains(label) }) }
+
+priv fn shared_said(node: SharedNode) -> str { "(${node.labels.fold("") { all, label => "$all:$label" }} {x: ${node.x}, y: ${node.y}})" }
+
+/// Makes a change in the simple version, and gives the text for it.
+priv fn change_shared(mut nodes: Vec<SharedNode>, change: SharedChange) -> str {
+    match change {
+        .Nothing => ""
+        .Adds(y) => {
+            for node in mut nodes { if node.y == y && !node.labels.contains("A") { node.labels.push("A") } }
+            "OPTIONAL MATCH (c {y: $y}) SET c:A WITH count(*) AS o "
+        }
+        .Removes(y) => {
+            for node in mut nodes { if node.y == y { node.labels.retain { label => label != "A" } } }
+            "OPTIONAL MATCH (c {y: $y}) REMOVE c:A WITH count(*) AS o "
+        }
+        .Sets { y, x } => {
+            for node in mut nodes { if node.y == y { node.x = x.clone() } }
+            "OPTIONAL MATCH (c {y: $y}) SET c.x = $x WITH count(*) AS o "
+        }
+        .Makes(x) => {
+            nodes.push(SharedNode { labels: ["A"], x: x.clone(), y: 1 })
+            "CREATE (:A {x: $x, y: 1}) WITH count(*) AS o "
+        }
+        .Deletes(y) => {
+            nodes.retain { node => node.y != y }
+            "OPTIONAL MATCH (c {y: $y}) DETACH DELETE c WITH count(*) AS o "
+        }
+    }
+}
+
+/// Runs a text that may change something or not.
+priv fn any_table(mut g: Graph, text: str, options: Options) -> Table needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } { if ["SET ", "REMOVE ", "CREATE ", "MERGE ", "DELETE "].any({ word => text.contains(word) }) { g.write(text, [], options)?.answer } else { g.read(text, [], options)? } }
+
+/// What a graph says to it, or the error.
+priv fn table_said(mut g: Graph, text: str, options: Options) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let table = try { any_table(mut g, text, options)? } catch {
+        TextError { why, .. } => return why.clone()
+        e => return std.text.show(e)
+    }
+    std.text.join([std.text.join([cell_said(cell) for cell in row], ", ") for row in table.rows], " | ")
+}
+
+priv fn random_shared(mut t: std.Tape, mut found: u64, mut stopped: u64) -> Option<str> needs { std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    // An index can't tell the last two apart, because it has only the first part of such a long value.
+    let long = std.text.join(["long" for _ in 0..300], " ")
+    let values: Vec<str> = ["1", "2.5", "'b'", "[1, 2]", "'$long'", "'$long too'"]
+    let labels: Vec<str> = ["", ":A", ":A", ":B", ":A:B", ":Nobody"]
+    let nodes: Vec<SharedNode> = [SharedNode { labels: [label.clone() for label in ["A", "B"] if t.bool()], x: if t.pick(6) == 0 { "null" } else { choose(mut t, values) }, y: t.pick(5) } for _ in 0..1 + t.pick(12)]
+    let make = "CREATE ${std.text.join([shared_said(node) for node in nodes], ", ")}"
+    let change = match t.pick(8) {
+        0 => SharedChange.Adds(t.pick(5))
+        1 => SharedChange.Removes(t.pick(5))
+        2 => SharedChange.Sets { y: t.pick(5), x: choose(mut t, values) }
+        3 => SharedChange.Makes(choose(mut t, values))
+        4 => SharedChange.Deletes(t.pick(5))
+        _ => SharedChange.Nothing
+    }
+    let begin = change_shared(mut nodes, change)
+    // What comes first counts its memory by batches, so there's always a row before it.
+    if begin.is_empty() { begin.push("WITH 0 AS o ") }
+    let times = 1 + t.pick(3)
+    if t.bool() { begin.push("UNWIND range(1, $times) AS u ") } else { times = 1 }
+    let (first, second) = (choose(mut t, labels), choose(mut t, labels))
+    let find = choose(mut t, [SharedFind.Match, .Match, .Few, .Optional, .Exists, .Count, .FewCounts, .FewCounts, .Merge])
+    // The second one needs a table that is made only once.
+    let least = if find is .Merge { 0 } else { choose(mut t, [0u64, 0, 1, 2]) }
+    let rest = if least == 0 { "" } else if t.bool() { " AND b.y >= $least" } else { " AND b.y IN [${std.text.join(["$i" for i in least..40], ", ")}]" }
+    // The rows, the nodes that were found and the sum of their `y`, for each time.
+    let (rows, sum, there): (u64, u64, u64) = (0, 0, 0)
+    let (made, counts): (Vec<str>, Vec<u64>) = ([], [])
+    for a in nodes {
+        if !shares_labels(a, first) || find is .Merge && a.x == "null" { continue }
+        let right: Vec<u64> = [b.y for b in nodes if b.x == a.x && b.x != "null" && shares_labels(b, second) && b.y >= least]
+        for y in right { sum += y }
+        there += right.len()
+        match find {
+            .Match | .Few => rows += right.len()
+            .Optional => rows += std.num.max(right.len(), 1)
+            .Exists => rows += if right.is_empty() { 0 } else { 1 }
+            .Count | .FewCounts => {
+                rows += 1
+                counts.push(right.len())
+            }
+            .Merge => {
+                rows += std.num.max(right.len(), 1)
+                if right.is_empty() && !made.contains(a.x) { made.push(a.x.clone()) }
+            }
+        }
+    }
+    let begun = "${begin}MATCH (a$first) "
+    let few = 1 + t.pick(6)
+    let (text, want) = match find {
+        .Match => ("${begun}MATCH (b$second) WHERE b.x = a.x$rest RETURN count(*), count(b.y), sum(b.y)", "${rows * times}, ${there * times}, ${sum * times}")
+        .Few => ("${begun}MATCH (b$second) WHERE b.x = a.x$rest WITH b LIMIT $few RETURN count(*), count(b.y)", "${std.num.min(rows * times, few)}, ${std.num.min(rows * times, few)}")
+        .Optional => ("${begun}OPTIONAL MATCH (b$second) WHERE b.x = a.x$rest RETURN count(*), count(b), sum(b.y)", "${rows * times}, ${there * times}, ${sum * times}")
+        .Exists => ("${begun}WHERE EXISTS { (b$second) WHERE b.x = a.x$rest } RETURN count(*)", "${rows * times}")
+        .Count => ("${begun}RETURN count(*), sum(COUNT { (b$second) WHERE b.x = a.x$rest })", if rows == 0 { "0, 0" } else { "${rows * times}, ${there * times}" })
+        .FewCounts => {
+            let first = std.num.min(rows * times, few)
+            let all: u64 = 0
+            for i in 0..first { all += counts[i % rows] }
+            ("${begun}WITH COUNT { (b$second) WHERE b.x = a.x$rest } AS n LIMIT $few RETURN count(*), sum(n)", "$first, $all")
+        }
+        .Merge => ("${begun}WHERE a.x IS NOT NULL MERGE (b$second {x: a.x}) RETURN count(*), sum(b.y)", "${rows * times}, ${sum * times}")
+    }
+    let sizes = Sizes { batch: 1, entries: 1 + t.pick(4), same_value: choose(mut t, [0u64, 1, 2, 4, 8]), long_prop: choose(mut t, [20u64, 128]) }
+    let indexes = IndexOptions { without: if t.bool() { ["x"] } else { [] } }
+    for round in 0..3 {
+        let options = if round == 0 { Options {} } else { draw_find_options(mut t) }
+        let some: Vec<str> = []
+        for (dir, batch) in [("/one", 1u64), ("/few", 2 + t.pick(4)), ("/all", 1024)] {
+            provide { std.sys.MemFs } {
+                let g = crowd_graph(dir, make, Sizes { batch, ..sizes.clone() })?
+                defer g.close_quiet()
+                g.set_indexes(indexes)?
+                some.push(table_said(mut g, text, options))
+                let left = said(mut g, "MATCH (b) RETURN count(b)")
+                if round == 0 && left != "${nodes.len() + made.len()}" { return .Some("$text\n  leaves $left nodes and not ${nodes.len() + made.len()}\n  for $make") }
+            }
+        }
+        let is_stopped = some[0].starts_with("Error.TooMany")
+        if is_stopped { stopped += 1 } else { found += there }
+        if some.any({ one => one != some[0] }) || some[0] != want && !(is_stopped && round > 0) { return .Some("$text\n  with ${std.text.show(options)} and ${std.text.show(sizes.same_value)}\n  gives ${std.text.join(some, "\n  or    ")}\n  not   $want\n  for $make") }
+    }
+    .None
+}
+
+test "nodes with a value that others have too are found right" {
+    let (found, stopped): (u64, u64) = (0, 0)
+    let proof = verify.check(name: "shared_values", seed: 601, trials: 450) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let wrong = random_shared(mut t, mut found, mut stopped)?
+                if wrong is .Some(text) { dbg(text.clone()) }
+                wrong is .None
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    let _ = dbg("$found found, $stopped stopped")
+    assert found > 800 && stopped > 400
+}
+
+test "a value that is worked out is found with its labels" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        for has_index in [true, false] {
+            let g = crowd_graph("/s$has_index", "CREATE (:A {x: 2, y: 1}), (:B {x: 2, y: 2}), (:A:B {x: 2, y: 4}), (:A {x: 3, y: 8}), ({x: 2, y: 16})", Sizes { same_value: 1 })?
+            defer g.close_quiet()
+            g.set_indexes(IndexOptions { without: if has_index { [] } else { ["x"] } })?
+            for (text, want) in [
+                ("MATCH (b:A {x: size([1, 2])}) RETURN sum(b.y)", "5")
+                ("MATCH (b:A:B {x: size([1, 2])}) RETURN sum(b.y)", "4")
+                ("MATCH (b {x: size([1, 2])}) WHERE b.y > 1 RETURN sum(b.y)", "22")
+                ("MATCH (b:Nobody {x: size([1, 2])}) RETURN count(b.y)", "0")
+                // An error only counts when there's a node that gets so far.
+                ("MATCH (b:Nobody) WHERE b.x = 1 / 0 RETURN count(b.y)", "0")
+                ("MATCH (b:B) WHERE b.x = 1 / 0 RETURN count(b.y)", "1:27 a whole number can't be divided by zero")
+                ("UNWIND [1, 2] AS i MATCH (b:Nobody) WHERE b.x = i / 0 RETURN count(b.y)", "0")
+            ] { assert "$text gives ${said(mut g, text)}" == "$text gives $want" }
+        }
+    }
+}
+
+/// Whether a text can be done with so many visits, when so many nodes share seven values and each value has one more node with another label.
+priv fn ends_within(text: str, movies: u64, visits: u64) -> bool fails { Error, TextError } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = open_sized("/s", Sizes {})?
+        defer g.close_quiet()
+        g.write("UNWIND range(1, $movies) AS i CREATE (:Movie {year: i % 7, on: i % 7}) WITH DISTINCT 1 AS o UNWIND range(0, 6) AS i CREATE (:Year {year: i, on: i})")?
+        g.set_indexes(IndexOptions { without: ["on"] })?
+        try {
+            let _ = any_table(mut g, text, Options { max_visits: visits })?
+            true
+        } catch {
+            Error.TooManyVisits { .. } => false
+            e => fail e
+        }
+    }
+}
+
+test "a row costs no more when others have its value too" {
+    let wrong: Vec<str> = []
+    for text in [
+        "MATCH (m:Movie) MATCH (y:Year {year: m.year}) RETURN count(y)"
+        "MATCH (m:Movie) MATCH (y:Year {on: m.on}) RETURN count(y)"
+        "MATCH (m:Movie) OPTIONAL MATCH (y:Year {year: m.year}) RETURN count(y)"
+        "MATCH (m:Movie) WHERE EXISTS { (y:Year {year: m.year}) } RETURN count(*)"
+        "MATCH (m:Movie) WHERE EXISTS { (y:Movie {year: m.year}) } RETURN count(*)"
+        "MATCH (m:Movie) RETURN sum(COUNT { (y:Year {year: m.year}) })"
+        "MATCH (m:Movie) WITH m UNWIND [m.year] AS i MATCH (y:Year {year: i}) RETURN count(y)"
+        "MATCH (m:Movie) MATCH (y:Nobody {year: m.year}) RETURN count(y)"
+        "MATCH (m:Movie) MERGE (y:Year {year: m.year}) MERGE (m)-[:in]->(y)"
+        "MATCH (m:Movie) MERGE (y:New {year: m.year}) MERGE (m)-[:in]->(y)"
+    ] {
+        // Four times the rows take four times as much, and never sixteen times.
+        let (low, high): (u64, u64) = (0, 100_000)
+        while high - low > 1 {
+            let mid = (low + high) / 2
+            if ends_within(text, 70, mid)? { high = mid } else { low = mid }
+        }
+        if high < 70 || !ends_within(text, 280, 5 * high)? { wrong.push("$text\n  takes $high for 70 rows, and more than ${5 * high} for four times as many") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+/// The fewest visits or bytes that a text needs.
+priv fn least_needed(mut g: Graph, text: str, bytes: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let (low, high): (u64, u64) = (0, 1 << 24)
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if said(mut g, text, [], if bytes { Options { max_bytes: mid } } else { Options { max_visits: mid } }).starts_with("Error.TooMany") { low = mid } else { high = mid }
+    }
+    high
+}
+
+test "the first row with a value takes what looking for it costs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = open_sized("/s", Sizes {})?
+        defer g.close_quiet()
+        g.write("UNWIND range(0, 6999) AS i CREATE (:Movie {year: i % 7}) WITH count(*) AS o CREATE (:Year {year: 3})")?
+        // All nodes and all labels once, and very little after that.
+        let (once, often) = (least_needed(mut g, "UNWIND range(1, 1) AS i MATCH (y:Year {year: i + 2}) RETURN count(y.year)", false), least_needed(mut g, "UNWIND range(1, 100) AS i MATCH (y:Year {year: i - i + 3}) RETURN count(y.year)", false))
+        assert once >= 2002 && once < 2020 && often > once + 200 && often < once + 1000
+        // Each row is a visit, and looking for nothing is one too.
+        let none = least_needed(mut g, "UNWIND range(1, 100) AS i MATCH (y {year: i + 100}) RETURN count(y.year)", false)
+        assert none >= 200
+        let bytes: Vec<u64> = [least_needed(mut g, "UNWIND range(0, $last) AS i MATCH (m:Movie {year: i}) RETURN count(m.year)", true) for last in [0u64, 6]]
+        let _ = dbg("$once $often $none ${std.text.show(bytes)}")
+        // Four bytes for each node while a row has it, and as many as long as the text goes on.
+        assert bytes[0] >= 8_000 && bytes[1] >= bytes[0] + 24_000 && bytes[1] < bytes[0] + 40_000
+    }
+}
