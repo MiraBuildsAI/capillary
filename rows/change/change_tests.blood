@@ -121,6 +121,8 @@ test "what is deleted is gone for all that comes after" {
         ("MATCH (x:A) DETACH DELETE x RETURN labels(x)", "this node is deleted before this")
         ("MATCH (x:A) DETACH DELETE x RETURN x:A", "this node is deleted before this")
         ("MATCH (x:A) DETACH DELETE x RETURN properties(x)", "this node is deleted before this")
+        ("MATCH (x {id: 'a'}) DETACH DELETE x RETURN x", "(a:)")
+        ("MATCH ()-[r:k {m: 2}]->() DELETE r RETURN r", "(c)-[:k]->(b)")
         // These need no more than what everybody knows about it.
         ("MATCH (x:A) DETACH DELETE x RETURN id(x) ORDER BY id(x)", "a | c")
         ("MATCH ()-[r:m]->() DELETE r RETURN type(r), id(startNode(r)), number(r)", "m, a, 0")
@@ -182,6 +184,49 @@ test "a map with an id makes a node with this id, and no property" {
     ], [.new("all", .Map([Cell.Entry { name: "id", value: .Text("new") }, Cell.Entry { name: "n", value: .Int(3) }, Cell.Entry { name: "z", value: .Null }]))])? == ""
 }
 
+test "what is the same again in the end leaves no trace" {
+    let first = "MATCH (a {id: 'a'}), (c {id: 'c'})-[r:k]->({id: 'b'}) SET a.m = 1, r.x = 'x'"
+    assert wrongly_told([
+        // Other properties are in the graph for a while.
+        ("MATCH (a {id: 'a'}) SET a.n = 5 WITH a MATCH (b) WITH a, count(*) AS n SET a.n = 2 RETURN n", "3")
+        ("MATCH ({id: 'c'})-[r:k]->({id: 'b'}) SET r.m = 5 WITH r MATCH (b) WITH r, count(*) AS n SET r.m = 2 RETURN n", "3")
+        // They are in another order now.
+        ("MATCH (a {id: 'a'}) SET a.n = null SET a.n = 2", "nothing")
+        ("MATCH ({id: 'c'})-[r:k]->({id: 'b'}) SET r.m = null SET r.m = 2", "nothing")
+    ], [], first)? == ""
+}
+
+test "rules hold in the end, also when a text writes before that" {
+    let look = "WITH count(*) AS o MATCH (b {id: 'b'})"
+    let wrong: Vec<str> = []
+    for (text, want) in [
+        ("MATCH (a {id: 'a'}) SET a.n = 3 $look SET b.m = 1 RETURN 'done'", "done")
+        ("MATCH (a {id: 'a'}) SET a.n = 1 $look SET b.m = 1 RETURN 'done'", "taken")
+        ("MATCH (a {id: 'a'}) SET a.n = 1 $look MATCH (c {id: 'c'}) SET c.n = 2 RETURN 'done'", "done")
+        ("MATCH (a {id: 'a'}) REMOVE a.n $look SET b.m = 1 RETURN 'done'", "missing")
+        ("MATCH (a {id: 'a'}) REMOVE a.n $look MATCH (a {id: 'a'}) SET a.n = 7 RETURN 'done'", "done")
+        ("UNWIND [5, 5] AS i MERGE (x:A {n: i}) RETURN x.n", "5 | 5")
+        ("UNWIND [5, 6] AS i MERGE (x:A {n: 5, m: i}) RETURN x.n", "taken")
+        ("UNWIND [5, 6] AS i MERGE (x:A {n: 5})-[:to]->(:B {m: i}) RETURN x.n", "taken")
+    ] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = three_nodes("/s")?
+            defer g.close_quiet()
+            let copy = three_nodes("/copy")?
+            defer copy.close_quiet()
+            g.set_rules([.Once("A", "n"), .Needed("A", "n")])?
+            copy.set_rules([.Once("A", "n"), .Needed("A", "n")])?
+            let before = picture_of(mut g)?
+            let got = try { told(mut g, text, [], mut copy)? } catch { Error.ValueTaken { .. } => "taken", Error.PropMissing { .. } => "missing", e => fail e }
+            if got != want { wrong.push("$text\n  $got") }
+            if picture_of(mut g)? != picture_of(mut copy)? || got == "taken" && picture_of(mut g)? != before { wrong.push("$text\n  leaves\n${picture_of(mut g)?}") }
+            let faults = faults_in(mut g)?
+            if !faults.is_empty() { wrong.push("$text\n  leaves $faults") }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
 test "MERGE goes from row to row" {
     assert wrongly_told([
         ("UNWIND [1, 1, 2] AS i MERGE (x:X {n: i}) RETURN count(DISTINCT x)", "2")
@@ -201,6 +246,21 @@ test "MERGE goes from row to row" {
         ("UNWIND ['x', null] AS i MERGE (:X {id: i})", "MERGE can't look for null")
         ("OPTIONAL MATCH (z:None) MERGE (z)-[:k]->(:X)", "\"z\" is null, and a link needs a node at both ends")
         ("MERGE (:X {id: 'a'})", "there's already a node with the id \"a\", but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first")
+        // An earlier row made this node, but not with all of the pattern.
+        ("UNWIND [1, 2] AS i MERGE (x:X {id: 'x', n: i})", "there's already a node with the id \"x\", but not with everything in this pattern. MERGE finds all of it or makes all of it, so find the node on its own first")
+        // From a node to itself, both directions are the same one.
+        ("MATCH (a {id: 'a'}) CREATE (a)-[:new]->(a) MERGE (a)-[r:new]-(a) RETURN count(r)", "1")
+        ("MATCH (a {id: 'a'}) CREATE (a)-[:new]->(a) WITH a MATCH (a)-[r:new]-(x) RETURN count(r)", "1")
+        ("MATCH (a {id: 'a'}) MERGE (a)-[:new]->(x:X {n: 1}) ON CREATE SET x.m = COUNT { (x)--() } RETURN x.m", "1")
+        ("MATCH (c {id: 'c'})-[r:k]->(a {id: 'a'}) DELETE r MERGE (c)-[q:k]->(a) ON CREATE SET q.m = 'made' ON MATCH SET q.m = 'found' RETURN q.m", "made")
+        // What a row made is found by its values, or by the node that it begins from too.
+        ("UNWIND [1, 1.0, '1', [1], [1.0], [], []] AS i MERGE (x:X {n: i}) RETURN count(DISTINCT x)", "4")
+        ("UNWIND [1, 2, 1] AS i MATCH (a:A) MERGE (a)-[:to]->(x:X {n: i}) RETURN count(DISTINCT x)", "4")
+        ("UNWIND [1, 2, 1] AS i MATCH (a:A) MERGE (a)-[:to {n: i}]->(x:X) RETURN count(DISTINCT x)", "4")
+        ("UNWIND [[1, 2], [2, 1], [1, 2]] AS i MERGE (x:X {n: i[0]})-[:to]->(y:X {n: i[1]}) RETURN count(DISTINCT x)", "2")
+        ("UNWIND [[1, 2], [2, 1], [1, 2]] AS i MERGE (x:X {n: i[0]})-[:to]-(y:X {n: i[1]}) RETURN count(DISTINCT x), count(*)", "2, 3")
+        ("UNWIND [1, 1] AS i MERGE (x:X {n: i}) ON CREATE SET x.n = 2 RETURN count(DISTINCT x)", "2")
+        ("UNWIND [1, 2, 2] AS i MERGE (x:X {n: i}) ON MATCH SET x.n = 1 WITH DISTINCT x RETURN x.n", "1 | 1")
         // Two of them that change the same nodes.
         ("UNWIND [1, 2, 3] AS i MERGE (x:X {n: i % 2}) MERGE (x)-[:has]->(y:Y {n: 1}) RETURN count(DISTINCT y)", "2")
         ("UNWIND [1, 2] AS i MERGE (x:X) ON MATCH SET x.n = i MERGE (y:X {n: 2}) RETURN count(DISTINCT x)", "1")

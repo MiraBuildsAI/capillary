@@ -295,6 +295,21 @@ test "old versions make room before a change is refused" {
     }
 }
 
+test "a text that fails after it wrote very often leaves what the transaction did before it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = open_sized("/s", Sizes { few_news: 1000 })?
+        defer g.close_quiet()
+        g.write("CREATE (:A {id: 'a', n: 1})")?
+        g.transaction() { mut inside =>
+            inside.write("MATCH (a:A) SET a.n = 2")?
+            // Old versions make room in the middle of this, but not the one from before it.
+            let why = try { inside.write("MATCH (a:A) SET a.n = 3 WITH a UNWIND range(1, 200) AS i MERGE (:X {n: i})-[:to]->(:X {n: i})-[:to]->(:X {n: i}) WITH a, count(*) AS n SET a.n = 1 / (n - 200)")?.changes.len() } catch { TextError { .. } => 0, _ => ? }
+            assert why == 0 && inside.read("MATCH (n) RETURN n.n")?.rows == [[.Int(2)]]
+        }?
+        assert g.read("MATCH (n) RETURN n.n")?.rows == [[.Int(2)]] && faults_in(mut g)? == ""
+    }
+}
+
 test "records are only copied as long as a transaction goes on" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let g = Graph.open("/g")?

@@ -236,6 +236,9 @@ test "each thing that a clause writes is a visit" {
             ("CREATE (x) SET x.n = 1, x:Y", 72)
             ("CREATE (x) DELETE x", 42)
             ("MERGE (:X {id: 'x' + i})", 42)
+            ("MERGE (:X {n: i})", 72)
+            // Five of the rows find what the others made.
+            ("MERGE (:X {n: i % 5})", 62)
         ] {
             let n = work_of(mut g, "UNWIND range(1, 10) AS i $more")?
             assert "$n for $more" == "$want for $more"
@@ -250,6 +253,8 @@ test "a change fails at the same point, however many rows go together" {
         "UNWIND [3, 2, 1, 0] AS i CREATE (:X {all: reduce(a = 0, k IN range(1, 50) | a + k), n: 6 / i})"
         "UNWIND [3, 2, 1, 0] AS i MERGE (:X {id: 'x' + i, all: reduce(a = 0, k IN range(1, 50) | a + k), n: 6 / i})"
         "UNWIND [3, 2, 1, 0] AS i MERGE (:X {all: reduce(a = 0, k IN range(1, 50) | a + k), n: 6 / i})"
+        "UNWIND [3, 3, 2, 3, 1, 3, 3, 0] AS i MERGE (x:X {n: 6 / i}) ON MATCH SET x.m = COUNT { (x)--() }"
+        "UNWIND [3, 3, 2, 3, 1, 3, 3, 0] AS i MATCH (s {id: 'sara'}) MERGE (s)-[:k]->(x:X {n: 6 / i}) ON MATCH SET x.m = 1"
         "UNWIND [3, 2, 1, 0] AS i MATCH (p {id: 'sara'}) SET p.all = reduce(a = 0, k IN range(1, 50) | a + k), p.x = 6 / i"
         "UNWIND [3, 2, 1, 0] AS i CREATE (x) WITH x, i DELETE [null, null][reduce(a = 0, k IN range(1, 50) | a + k) - 1275], [x][6 / i - 6 / i]"
     ] {
@@ -347,6 +352,10 @@ test "a change counts the memory that it needs" {
             ("MATCH (f:Fan) DETACH DELETE f", 211_000)
             ("MATCH (:Fan)-[r:likes]->() DELETE r", 208_000)
             ("MATCH (a:Fan)-[:likes]->(b) CREATE (b)-[:thanks]->(a)", 209_000)
+            // What is written in between counts until the end.
+            ("CREATE (:Fan {id: 'new', bio: $$long}) WITH 1 AS one MATCH (f {id: 'fan1'}) RETURN f.n", 300_000)
+            // The text is there once for each person that this finds.
+            ("WITH $$long AS text MERGE (p:Person) RETURN count(text)", 400_000)
         ]
         let wrong: Vec<str> = []
         for (text, want) in cases {
@@ -362,7 +371,7 @@ test "rows give their memory back after each change" {
         let g = town()?
         defer g.close_quiet()
         let first = "UNWIND range(1, 1000) AS i MERGE (x:X {id: 'x' + i}) SET x.n = i"
-        for more in [" SET x.n = i", " WITH x, i MATCH (y:Person {id: 'sara'}) SET x.n = i", " MERGE (:Person {id: 'sara'})", " MERGE (:X {id: 'x' + i})"] {
+        for more in [" SET x.n = i", " WITH x, i MATCH (y:Person {id: 'sara'}) SET x.n = i", " MERGE (:Person {id: 'sara'})", " MERGE (:X {id: 'x' + i})", " MERGE (:Y {n: i}) MERGE (:Y {n: i})"] {
             // However often the same rows go through this, it takes as much as the first time.
             let (one, many) = (bytes_for(mut g, "$first$more")?, bytes_for(mut g, "$first${again(more, 9)}")?)
             assert "$more: ${many.to_f64() < one.to_f64() * 1.01}, $one and $many" == "$more: true, $one and $many"
