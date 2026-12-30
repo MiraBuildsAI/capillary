@@ -20,14 +20,16 @@ priv struct Scribe {
 @derive(Copy)
 priv struct Turn { priv row: u64, priv way: u64 }
 
-/// Everything that this text would change, without changing it.
-priv fn changes_for(mut g: Graph, text: str, w: AsList, params: [Param], options: Options) -> Vec<Change> needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
+/// Everything that this text would change, without changing it, and the rows of its answer.
+priv fn done_by_list(mut g: Graph, text: str, w: AsList, params: [Param], options: Options) -> Written needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
     let given = given_for(text, w.slots, params)?
     given.is_exact = true
     let scribe = Scribe { text: text.clone(), things: w.things.clone(), ids: ["" for _ in w.things], cells: [0 for _ in w.things], rows: [[]], millis: if w.things.any({ thing => thing.origin is .Fresh }) { std.num.max(moment_now().micros, 0).to_u64() / 1000 } else { 0 } }
     if w.route is .Some(route) { scribe.rows = answer_rows(mut g, found_question(mut given, route, w.things, mut scribe.cells)?, options)? }
+    let d = new_draft(g, options)
+    if !w.known.is_empty() && !finds_all(mut g, mut d, mut given, w.known, mut scribe.ids)? { scribe.rows = [] }
     // A value that can't be used is only wrong for a row that needs it.
-    if scribe.rows.all({ row => ways_to(row) == 0 }) { return [] }
+    if scribe.rows.all({ row => ways_to(row) == 0 }) { return Written { changes: [], answer: Table { columns: [], rows: if w.told is .Some(columns) { rows_told(mut g, mut d, scribe, columns)? } else { [] } } } }
     let acts = acts_for(mut given, w.tasks, w.things)?
     for act in acts {
         match act {
@@ -36,11 +38,11 @@ priv fn changes_for(mut g: Graph, text: str, w: AsList, params: [Param], options
             _ => {}
         }
     }
-    let d = new_draft(g, options)
     for row in scribe.rows { hold(mut d.work, row.fold(ITEM_ROOM) { n, cell => n + CELL_ROOM + (if cell is .Some(value) { value_room(value) } else { 0 }) })? }
     for act in acts { for i in 0..scribe.rows.len() { apply_to_row(mut g, mut d, scribe, act, i)? } }
     check_doomed(mut g, d, text)?
-    changes_in(move d, text)?
+    let rows: Vec<Vec<Cell>> = if w.told is .Some(columns) { rows_told(mut g, mut d, scribe, columns)? } else { [] }
+    Written { changes: changes_in(move d, text)?, answer: Table { columns: [], rows } }
 }
 
 priv fn note_ids(mut ids: Vec<str>, line: Made) { for node in line.nodes { if node.is_new { ids[node.thing] = node.node.id.clone() } } }
@@ -54,11 +56,11 @@ priv fn apply_to_row(mut g: Graph, mut d: Draft, s: Scribe, act: Act, row: u64) 
     let ways = ways_to(s.rows[row])
     match act {
         .Create(lines) => for way in 0..ways { for line in lines { create_line(mut g, mut d, s, line, Turn { row, way }, false)? } }
-        .Merge { line, made, found } => {
+        .Merge { line, made, found, any } => {
             let before: Option<Vec<u64>> = .None
             for way in 0..ways {
                 let turn = Turn { row, way }
-                let links = merged_links(mut g, mut d, s, line, turn)?
+                let links = merged_links(mut g, mut d, s, line, turn, any)?
                 if links is .None { create_line(mut g, mut d, s, line, turn, true)? }
                 for patch in (if links is .Some(_) { found } else { made }) { apply_patch(mut g, mut d, s, patch, turn)? }
                 // When it finds the same as before, it will always find that. But it may still have to change what `CREATE`
@@ -204,7 +206,7 @@ priv fn create_fresh(mut g: Graph, mut d: Draft, s: Scribe, part: MadeNode, turn
 }
 
 /// Every link of the line, when all of the line is there with these labels and properties.
-priv fn merged_links(mut g: Graph, mut d: Draft, s: Scribe, line: Made, turn: Turn) -> Option<Vec<u64>> needs { std.sys.Fs } fails { Error } {
+priv fn merged_links(mut g: Graph, mut d: Draft, s: Scribe, line: Made, turn: Turn, any: bool) -> Option<Vec<u64>> needs { std.sys.Fs } fails { Error, TextError } {
     for part in line.nodes {
         let i = draft_node(mut g, mut d, node_here(d, s, turn, part.thing))?
         let .Some(now) = d.nodes[i].now else { return .None }
@@ -214,7 +216,9 @@ priv fn merged_links(mut g: Graph, mut d: Draft, s: Scribe, line: Made, turn: Tu
     let links: Vec<u64> = []
     for part in line.links {
         let l = new_link(d, s, turn, part)
-        links.push(fitting_link(mut g, mut d, l.from, l.kind, l.to, l.props)? ?? return .None)
+        let i = fitting_link(mut g, mut d, l.from, l.kind, l.to, l.props)? ?? return .None
+        if !any && fitting_link(mut g, mut d, l.from, l.kind, l.to, l.props, .Some(i))? is .Some(_) { fail wrong_at(s.text, part.at, ONLY_STEPS, .Unsupported) }
+        links.push(i)
     }
     for i in 0..links.len() { remember_made(mut d, s, turn, line.links[i].thing, links[i])? }
     .Some(links)

@@ -1,0 +1,94 @@
+/// What `RETURN` gives after a list of changes.
+///
+/// The list says how each node will be, so nobody has to look at the graph again. That's only for the plain things: a whole node, its id, one of
+/// its properties, or how many rows there are. The steps do everything else.
+namespace capillary
+
+/// One column.
+priv enum Told {
+    /// How many rows there are.
+    Count
+    Whole(u64)
+    Id(u64)
+    Prop { thing: u64, name: str }
+}
+
+/// The columns, when all of them are plain.
+priv fn told_from(mut c: Checker, clause: Clause, give: Give) -> Vec<Told> fails { TextError } {
+    if give.star is .Some(_) || give.distinct || give.order.n > 0 || !is_missing(c.tree, give.skip) || !is_missing(c.tree, give.limit) { fail unsupported_clause(c, clause) }
+    let out: Vec<Told> = []
+    for j in 0..give.columns.n {
+        let e = c.tree.columns[kid(c.tree, give.columns, j)].expr
+        let told: Told = match form_of(c.tree, e) {
+            .CountAll => .Count
+            .Thing(_) => .Whole(told_node(mut c, e)?)
+            .Prop { of, name } => {
+                let thing = told_node(mut c, of)?
+                if spot_from(mut c, of, name)?.name is .Some(name) { .Prop { thing, name } } else { .Id(thing) }
+            }
+            .Call { function: .Id, args, .. } => .Id(told_node(mut c, kid(c.tree, args, 0))?)
+            .Call { function: .Count, args, distinct: false } => {
+                let _ = told_node(mut c, kid(c.tree, args, 0))?
+                .Count
+            }
+            _ => fail unsupported_at(c, expr_at(c.tree, e), ONLY_STEPS)
+        }
+        out.push(move told)
+    }
+    // Rows with the same values would be one group.
+    let n = out.fold(0u64) { n, told => if told is .Count { n + 1 } else { n } }
+    if n > 0 && n < out.len() { fail unsupported_clause(c, clause) }
+    out
+}
+
+priv fn told_node(mut c: Checker, e: u64) -> u64 fails { TextError } {
+    if thing_in(c.tree, e) is .Some(thing) && c.things[thing].sort is .Node && !(c.things[thing].origin is .Column(_)) {
+        c.things[thing].used = true
+        return thing
+    }
+    fail unsupported_at(c, expr_at(c.tree, e), ONLY_STEPS)
+}
+
+/// The rows of the answer, after all changes.
+priv fn rows_told(mut g: Graph, mut d: Draft, s: Scribe, columns: [Told]) -> Vec<Vec<Cell>> needs { std.sys.Fs } fails { Error } {
+    if columns.len > 0 && columns[0] is .Count {
+        let n = s.rows.fold(0u64) { n, row => n.saturating_add(ways_to(row)) }
+        return [[.Int(n.to_i64()) for _ in columns]]
+    }
+    let out: Vec<Vec<Cell>> = []
+    for row in 0..s.rows.len() {
+        for way in 0..ways_to(s.rows[row]) {
+            count_work(mut d.work, 1)?
+            hold(mut d.work, ITEM_ROOM)?
+            let cells: Vec<Cell> = Vec.with_capacity(columns.len)
+            for told in columns { cells.push(cell_after(mut g, mut d, s, told, Turn { row, way })?) }
+            out.push(move cells)
+        }
+    }
+    out
+}
+
+priv fn cell_after(mut g: Graph, mut d: Draft, s: Scribe, told: Told, turn: Turn) -> Cell needs { std.sys.Fs } fails { Error } {
+    hold(mut d.work, CELL_ROOM)?
+    match told {
+        .Count => .Null
+        .Id(thing) => {
+            let id = node_here(d, s, turn, thing)
+            hold(mut d.work, id.len())?
+            .Text(move id)
+        }
+        .Whole(thing) => {
+            let i = draft_node(mut g, mut d, node_here(d, s, turn, thing))?
+            let .Some(node) = d.nodes[i].now else { return .Null }
+            hold(mut d.work, node_room(node))?
+            .Node(Box.new(node.clone()))
+        }
+        .Prop { thing, name } => {
+            let i = draft_node(mut g, mut d, node_here(d, s, turn, thing))?
+            let .Some(node) = d.nodes[i].now else { return .Null }
+            let at = node.props.find_index({ prop => prop.name == name }) ?? return .Null
+            hold(mut d.work, value_room(node.props[at].value))?
+            Cell.of(node.props[at].value.clone())
+        }
+    }
+}

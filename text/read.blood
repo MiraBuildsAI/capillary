@@ -153,36 +153,51 @@ priv fn any_change(c: Checker) -> bool {
 /// else can still use `c`.
 priv fn as_list_from(mut c: Checker, road: Road) -> WriteText fails { TextError } {
     let route: Option<Route> = .None
+    let known: Vec<Stop> = []
     let tasks: Vec<Task> = []
+    let told: Option<Vec<Told>> = .None
     for i in 0..c.tree.whole.n {
         let clause = clause_at(c, i)
-        if i == 0 && clause.what is .Match { optional: false, paths, filter } {
+        if clause.what is .Match { optional: false, paths, filter } && route is .None && tasks.is_empty() {
             let path = c.tree.paths[kid(c.tree, paths, 0)]
             for j in 0..path.parts.n / 2 { if c.tree.links[kid(c.tree, path.parts, 2 * j + 1)].hops is .Some(_) { fail unsupported_clause(c, clause) } }
-            route = .Some(route_from(mut c, paths, filter)?)
+            route = match_from(mut c, clause, paths, filter, mut known)?
             continue
         }
-        if clause.what is .Merge { path, settings } && !merges_one(c, i, path, settings) { fail unsupported_clause(c, clause) }
-        tasks.push(task_from(mut c, clause.what)? ?? fail unsupported_clause(c, clause))
+        if clause.what is .Merge { path, .. } && !merges_one(c, path) { fail unsupported_clause(c, clause) }
+        if clause.what is .Return(give) {
+            // What is deleted is still there for a RETURN, but not in the list.
+            if tasks.any({ task => task is .Delete { .. } }) { fail unsupported_clause(c, clause) }
+            told = .Some(told_from(mut c, clause, c.tree.gives[give])?)
+            continue
+        }
+        let any = clause.what is .Merge { path, settings } && takes_any(c, i, path, settings)
+        tasks.push(task_from(mut c, clause.what, any)? ?? fail unsupported_clause(c, clause))
     }
     refuse_big(c)?
-    let list = AsList { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, tasks }
-    WriteText { text: std.mem.take(mut c.tree.text), names: [], explains: false, dot_id: c.dot_id, road, how: .List(move list) }
+    for stop in known { for cond in stop.tests { if cond.what is .Compare { value, .. } { c.things[stop.thing].origin = .Node(value.clone()) } } }
+    let list = AsList { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, known, tasks, told }
+    WriteText { text: std.mem.take(mut c.tree.text), names: if list.told is .Some(_) { std.mem.take(mut c.names) } else { [] }, explains: false, dot_id: c.dot_id, road, how: .List(move list) }
 }
 
-/// Whether a `MERGE` is about a single node with an id, or about one link between two nodes that are known, where it makes no difference how many
-/// there are.
-priv fn merges_one(c: Checker, i: u64, path: u64, settings: Kids) -> bool {
+/// Whether a `MERGE` is about a single node with an id, or about one link between two nodes that are known.
+priv fn merges_one(c: Checker, path: u64) -> bool {
     let parts = c.tree.paths[path].parts
     if parts.n == 1 { return has_entry(c.tree, c.tree.nodes[kid(c.tree, parts, 0)].props, "id") }
     if parts.n > 3 || c.tree.nodes[kid(c.tree, parts, 0)].is_new || c.tree.nodes[kid(c.tree, parts, 2)].is_new { return false }
-    let link = c.tree.links[kid(c.tree, parts, 1)]
-    if link.way is .Both || settings.n > 0 { return false }
-    for e in c.tree.exprs { if e.form is .Thing(thing) && thing == link.thing { return false } }
-    // How many rows there are only matters to these.
+    !(c.tree.links[kid(c.tree, parts, 1)].way is .Both)
+}
+
+/// Whether it makes no difference how many links a `MERGE` finds. There's a row for each of them.
+priv fn takes_any(c: Checker, i: u64, path: u64, settings: Kids) -> bool {
+    let parts = c.tree.paths[path].parts
+    if parts.n == 1 { return true }
+    if settings.n > 0 { return false }
+    let link = c.tree.links[kid(c.tree, parts, 1)].thing
+    for e in c.tree.exprs { if e.form is .Thing(thing) && thing == link { return false } }
     for j in i + 1..c.tree.whole.n {
         let later = clause_at(c, j).what
-        if later is .Create(_) || later is .Merge { settings: more, .. } && more.n > 0 { return false }
+        if later is .Create(_) | .Return(_) || later is .Merge { settings: more, .. } && more.n > 0 { return false }
     }
     true
 }

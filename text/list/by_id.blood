@@ -1,0 +1,62 @@
+/// Nodes that a change finds by their ids.
+///
+/// `MATCH (a {id: 'sara'}), (b {id: 'omar'})` needs no walk. The list of changes reads such nodes anyway, and then it sees whether they have
+/// the labels too.
+namespace capillary
+
+/// Reads a `MATCH`. When all that it does is look up nodes by their ids, they come to `known`, and else there's a route.
+priv fn match_from(mut c: Checker, clause: Clause, paths: Kids, filter: u64, mut known: Vec<Stop>) -> Option<Route> fails { TextError } {
+    let is_alone = known.is_empty() && paths.n == 1
+    for i in 0..paths.n {
+        if c.tree.paths[kid(c.tree, paths, i)].parts.n > 1 { return if is_alone { .Some(route_from(mut c, paths, filter)?) } else { fail unsupported_clause(c, clause) } }
+    }
+    let route = Route { stops: std.mem.take(mut known) }
+    let rest: Vec<u64> = []
+    for i in 0..paths.n {
+        let path = c.tree.paths[kid(c.tree, paths, i)]
+        refuse_named(c, path)?
+        route.stops.push(stop_from(mut c, c.tree.nodes[kid(c.tree, path.parts, 0)], mut rest)?)
+    }
+    if !is_missing(c.tree, filter) { hang(c, mut route, cond_from(mut c, filter)?, false)? }
+    if !route.stops.all({ stop => is_by_id(stop) }) { return if is_alone { .Some(move route) } else { fail unsupported_clause(c, clause) } }
+    known = move route.stops
+    .None
+}
+
+/// Whether nothing is asked about a node but its id and labels.
+priv fn is_by_id(stop: Stop) -> bool {
+    let n: u64 = 0
+    for cond in stop.tests { match cond.what {
+        .Compare { spot, op: .Is, .. } if spot.name is .None => n += 1
+        .Labelled { label, .. } if label.what is .Fixed(_) => {}
+        _ => return false
+    } }
+    n == 1
+}
+
+/// Finds these nodes, and notes their ids. Returns false when one of them isn't there or has other labels.
+priv fn finds_all(mut g: Graph, mut d: Draft, mut given: Given, known: [Stop], mut ids: Vec<str>) -> bool needs { std.sys.Fs } fails { Error, TextError } {
+    // What is wrong with a value is wrong for any graph, so that's first.
+    let is_there = true
+    for stop in known {
+        for cond in stop.tests {
+            let .Compare { value, .. } = cond.what else { continue }
+            match value_for(mut given, value)? {
+                .Some(.Text(id)) => ids[stop.thing] = move id
+                .Some(_) => fail wrong_at(given.text, value.at, ONLY_STEPS, .Unsupported)
+                .None => is_there = false
+            }
+        }
+    }
+    if !is_there { return false }
+    // Like a walk, it has visits of its own.
+    let left = d.work.left
+    count_work(mut d.work, 2 * known.len)?
+    d.work.left = left
+    for stop in known {
+        let i = draft_node(mut g, mut d, ids[stop.thing])?
+        let .Some(node) = d.nodes[i].now else { return false }
+        for cond in stop.tests { if cond.what is .Labelled { label, .. } && label.what is .Fixed(.Text(name)) && !node.labels.contains(name) { return false } }
+    }
+    true
+}
