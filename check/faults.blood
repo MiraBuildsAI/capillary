@@ -175,7 +175,29 @@ priv fn go_through_counters(mut g: Graph, mut c: Check) needs { std.sys.Fs } fai
     push_count(mut want, VERSION)
     is_same = has_version && std.bytes.eq(row.view_of(), want) && is_same
     c.row = move row
-    if !is_same { add_fault(mut c, .Graph, "Something that it needs to be opened again can't be read, or isn't right.") }
+    if !is_same || !adds_up(g) { add_fault(mut c, .Graph, "Something that it needs to be opened again can't be read, or isn't right.") }
+}
+
+/// Whether the counters say the same as what they are about. When it's opened, a graph counts all of that again.
+priv fn adds_up(g: Graph) -> bool {
+    let size = page_size(g.sizes)
+    let (nodes, changed) = (0u64, 0u64)
+    for number in 0..g.nodes.pages.len() {
+        let p: view Page = g.nodes.pages[number]
+        // There are no bits when all of them are gone.
+        let gone = if p.gone.is_empty() && p.lost.to_u64() == size { size } else { bits_in(p.gone, 0, size) }
+        if gone != p.lost.to_u64() || gone > given_out(g.sizes, number, g.next_node) || bits_in(p.changed, 0, size) != p.changes.to_u64() { return false }
+        nodes += given_out(g.sizes, number, g.next_node) - gone
+        changed += p.changes.to_u64()
+    }
+    let l: view LinkPages = g.nodes.links
+    let (records, lists) = (0u64, 0u64)
+    for table in l.tables { for chunk in table.chunks { if !chunk.cuts.is_empty() { records += 1 } } }
+    for p in l.pages {
+        if bits_in(p.changed, 0, size) != p.changes { return false }
+        lists += p.changes
+    }
+    nodes == g.nodes.count && changed == g.nodes.changed && records == l.records && lists == l.changed
 }
 
 /// Lists all records there are, so that one that nobody used stands out.

@@ -314,3 +314,54 @@ test "an index is named by the properties that it's about" {
     assert index_name(whole_index(LABEL, "T").key.view_of()) == "the label \"T\"" && index_name(whole_index(PROPERTY, "age").key.view_of()) == "the property \"age\""
     assert index_name(whole_pair("age", "city").key.view_of()) == "the properties \"age\" and \"city\""
 }
+
+/// Lets a graph count something wrong, in memory and in its record, and returns whether it can be opened again. `what` is one of its counters,
+/// or below 0 for a page that says something else than its bits.
+priv fn miscounted(what: i64, more: bool) -> (str, bool) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let sizes = small_sizes()
+    let said = ""
+    {
+        let g = open_sized("/g", sizes)?
+        defer g.close_quiet()
+        fill_whole(mut g)?
+        g.apply(.Remove { id: "n3" })?
+        assert said_of(mut g)? == ""
+        let step: u64 = if more { 1 } else { std.u64.MAX }
+        match what {
+            2 => g.nodes.count = g.nodes.count.wrapping_add(step)
+            3 => g.nodes.changed = g.nodes.changed.wrapping_add(step)
+            5 => g.nodes.links.records = g.nodes.links.records.wrapping_add(step)
+            6 => g.nodes.links.changed = g.nodes.links.changed.wrapping_add(step)
+            -1 => {
+                g.nodes.pages[0].lost += 1
+                g.nodes.count -= 1
+            }
+            -2 => {
+                g.nodes.pages[0].changes += 1
+                g.nodes.changed += 1
+            }
+            _ => {
+                let last = g.nodes.links.pages.len() - 1
+                g.nodes.links.pages[last].changes += 1
+                g.nodes.links.changed += 1
+            }
+        }
+        let key = std.bytes.Bytes.new()
+        start_key(mut key, 'c')
+        let body = std.bytes.Bytes.new()
+        for n in counters_of(g.next_node, g.next_kind, g.nodes.count, g.nodes.changed, g.nodes.held_ids.len(), g.nodes.links.records, g.nodes.links.changed, g.nodes.indexes.waiting.len(), option_count(g.nodes.indexes)) { push_count(mut body, n) }
+        put_body(mut g, key, body.view_of())?
+        said = said_of(mut g, 1)?
+    }
+    let opened = try open_sized("/g", sizes)
+    let .Ok(g) = move opened else { return (said, false) }
+    g.close_quiet()
+    (said, true)
+}
+
+test "the check counts again what a graph counts when it's opened" {
+    for what in [-3i64, -2, -1, 2, 3, 5, 6] { for more in [false, true] {
+        let (said, opens) = provide { std.sys.MemFs, std.sys.Random.Fixed } { miscounted(what, more)? }
+        assert said == "graph: Something that it needs to be opened again can't be read, or isn't right." && !opens
+    } }
+}
