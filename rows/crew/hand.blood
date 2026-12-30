@@ -1,0 +1,180 @@
+/// What one core does for some of the rows.
+namespace capillary
+
+priv struct Hand {
+    priv runner: Runner
+    /// The rows to work on.
+    priv sheets: Vec<Sheet> = []
+    priv rows: u64 = 0
+    /// The nodes that the section follows links from, each once and in order, and those links.
+    priv nodes: Vec<NodeRef> = []
+    priv links: NodeLinks = NodeLinks {}
+    /// What came out.
+    priv out: Vec<Sheet> = []
+    /// Everything that it needs from the graph is there, and later, everything that came out can be used.
+    priv is_ready: bool = false
+    priv is_done: bool = false
+}
+
+/// What was read from the graph for the rows of one core. Whatever isn't there can't be asked for.
+@derive(Copy)
+priv struct Ready {
+    priv g: view Graph
+    priv known: view KnownValues
+    priv lookup: view Lookup
+    priv labels: [(str, Known)]
+    priv nodes: [NodeRef]
+    priv links: view NodeLinks
+}
+
+priv fn new_hand(r: Runner, c: Course) -> Hand {
+    let work = Work { left: std.u64.MAX, max: std.u64.MAX, bytes_left: 0, max_bytes: r.desk.work.max_bytes, sizes: r.desk.work.sizes.clone(), key: r.desk.work.key }
+    let size = std.num.max(work.sizes.batch, 1)
+    let runner = Runner {
+        desk: Desk { work: move work, counts: false, most: 0, moment: r.desk.moment, dice: r.desk.dice, salt: r.desk.salt }
+        onces: r.onces.clone()
+        stations: [Station { size } for _ in c.steps]
+        at: 0
+        regions: [OpenRows {} for _ in 0..c.regions]
+    }
+    note_regions(mut runner, c)
+    Hand { runner: move runner }
+}
+
+/// What the graph knows about the labels that a section asks for. Returns false when it takes the records of nodes to say who has one.
+priv fn learn_labels(mut g: Graph, s: Section, mut labels: Vec<(str, Known)>) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    for name in s.labels {
+        let known = learn_label(mut g, name, true)?
+        if known is .Nothing { return false }
+        labels.push((name.clone(), known))
+    }
+    true
+}
+
+/// Reads everything that the steps of a section ask the graph for these rows. Returns false when that's too much, or not worth it yet.
+priv fn read_for(mut g: Graph, mut d: Desk, c: Course, s: Section, mut h: Hand) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let rows = h.rows
+    for k in s.follows { if knows_links(mut g, mut d, c.hops[k].kinds, c.hops[k].way, [], rows)? is .None { return false } }
+    if s.hop != NO_FORMULA {
+        let hop: view RowHop = c.hops[s.hop]
+        let nodes: Vec<NodeRef> = []
+        if !add_column_nodes(mut nodes, h.sheets, s.hop_from) { return false }
+        h.nodes = each_once(nodes).0
+        let whole = hop.link != NO_FORMULA || !hop.others.is_empty()
+        let .Some(links) = links_for(mut g, mut d, hop.kinds, hop.way, h.nodes, whole, MANY_LINKS, true)? else { return false }
+        h.links = move links
+    }
+    for ask in s.asks {
+        if ask.name is .None && has_id_prop(mut g)? { return false }
+        if ask.column == ANY_NODE {
+            if !knows_all_values(mut g, mut d, ask.name, rows)? { return false }
+            continue
+        }
+        if ask.column == NO_FORMULA {
+            if knows_values(mut g, mut d, ask.name, h.links.others)? is .None { return false }
+            continue
+        }
+        let nodes: Vec<NodeRef> = []
+        if !add_column_nodes(mut nodes, h.sheets, ask.column) || knows_values(mut g, mut d, ask.name, nodes)? is .None { return false }
+    }
+    true
+}
+
+/// Adds the nodes in a column of all these rows. Returns false when there's anything else in it.
+priv fn add_column_nodes(mut nodes: Vec<NodeRef>, sheets: [Sheet], at: u64) -> bool {
+    for sheet in sheets {
+        let column: view Series = sheet.columns[at]
+        if column.kind is .Nulls { continue }
+        if !(column.kind is .Node) { return false }
+        for row in 0..column.len { if !is_null_at(column, row) { nodes.push(NodeRef { number: column.numbers[row].to_u32() }) } }
+    }
+    true
+}
+
+/// Goes through a section with all rows of a hand.
+priv fn work_alone(g: Graph, known: KnownValues, lookup: Lookup, labels: [(str, Known)], mut h: Hand, c: Course, s: Section) needs { std.sys.Fs, Patience } {
+    if !h.is_ready { return }
+    let own = hollow_graph(g)
+    let ready = Ready { g, known, lookup, labels, nodes: h.nodes, links: h.links }
+    h.is_done = (try go_through_section(mut own, mut h.runner, ready, h.sheets, mut h.out, c, s)).ok() == .Some(true)
+    drop_graph(move own)
+}
+
+/// Returns false when something of these rows would have to stay in memory.
+priv fn go_through_section(mut own: Graph, mut r: Runner, ready: Ready, sheets: [Sheet], mut out: Vec<Sheet>, c: Course, s: Section) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let (left, onces) = (r.desk.work.bytes_left, r.onces.all.len())
+    if s.gathers && c.steps[s.last].what is .Group { keys, sums } {
+        for _ in 0..sums.n { r.stations[s.last].sums.push(SumState {}) }
+        if keys.n == 0 { open_group(mut r.desk, mut r.stations[s.last], c, sums)? }
+    }
+    for sheet in sheets {
+        r.waiting += sheet.bytes
+        r.stations[s.first].sheet = if sheet.nodes.is_empty() { sheet.clone() } else { sheet_alone(ready.g, mut r.desk.work, ready.lookup, c, sheet, c.kids[c.steps[s.first].before.from])? }
+        r.at = s.first
+        while go_on_alone(mut own, mut r, ready, mut out, c, s)? { Patience.check()? }
+    }
+    r.onces.all.len() == onces && r.desk.work.bytes_left + (if s.gathers { r.stations[s.last].held } else { 0 }) == left
+}
+
+/// The next step of a section. Returns false when all rows are through. See [[drive]].
+priv fn go_on_alone(mut own: Graph, mut r: Runner, ready: Ready, mut out: Vec<Sheet>, c: Course, s: Section) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let at = r.at
+    let from = at
+    let next: Option<Sheet> = .None
+    if c.steps[at].what is .Open(i) && r.regions[i].is_open {
+        from = r.regions[i].last
+        next = last_left_out(mut r, c, i)?
+        if next is .None { return true }
+    } else {
+        // What is hard to put together afterwards is a matter for one core.
+        if at == s.last && s.gathers && r.stations[at].sheet.rows > 1 && most_room(c, c.steps[at].what, r.stations[at].sheet) is .None { fail TooWide {} }
+        next = next_sheet(mut own, mut r, c, at, .Some(ready))?
+    }
+    if move next is .Some(sheet) {
+        if from == s.last { out.push(move sheet) } else { pass_on(mut own, mut r, c, from, move sheet)? }
+        return true
+    }
+    if at == s.first { return false }
+    r.at = c.kids[c.steps[at].before.from]
+    true
+}
+
+/// The links of these nodes, from those that were read before. All of them are in there.
+priv fn links_ready(ready: Ready, nodes: [NodeRef]) -> NodeLinks fails { Error } {
+    let out = NodeLinks { first: [0] }
+    let at: u64 = 0
+    for node in nodes {
+        while at < ready.nodes.len && ready.nodes[at].number < node.number { at += 1 }
+        if at == ready.nodes.len || ready.nodes[at] != node { fail damaged("node") }
+        let (from, to) = (ready.links.first[at], ready.links.first[at + 1])
+        for k in from..to { out.others.push(ready.links.others[k]) }
+        if !ready.links.links.is_empty() { for k in from..to { out.links.push(ready.links.links[k]) } }
+        out.first.push(out.others.len())
+    }
+    out
+}
+
+/// The values of nodes whose pages were read before.
+priv fn values_ready(ready: Ready, name: Option<str>, nodes: [NodeRef]) -> Series fails { Error } {
+    let at = ready.known.columns.find_index({ c => c.name == name }) ?? fail damaged("node")
+    let column: view NodeColumn = ready.known.columns[at]
+    let bits = ready.g.sizes.page_bits
+    for node in nodes { if column.states.get_view(node.number.to_u64().wrapping_sub(1) >> bits) is .Some(.Unknown) | .None { fail damaged("node") } }
+    let out = Series {}
+    make_room_for(mut out, column, nodes.len)
+    add_values_of(mut out, column, bits, nodes)?
+    out
+}
+
+/// A graph without anything in it, for functions that could look at one. All it knows is whether nodes have a property that is called `id`.
+priv fn hollow_graph(g: Graph) -> Graph {
+    let out = Graph { db: Vec.new_linear<kv.KvDb>(), held: Vec.new_linear<kv.KvDb>(), inside: nothing_inside(g.key), folder: "", config: g.config, sizes: g.sizes.clone(), nodes: no_nodes(g.key, g.sizes.memory), kinds: no_kinds(g.key), labels: no_labels(g.key), key: g.key }
+    out.nodes.indexes.has_id = g.nodes.indexes.has_id
+    out
+}
+
+/// What was learned about a label before.
+priv fn label_ready(ready: Ready, name: str) -> Known fails { Error } {
+    for (other, known) in ready.labels { if other == name { return known } }
+    fail damaged("label")
+}

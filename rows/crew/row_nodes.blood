@@ -1,0 +1,264 @@
+/// The rows of a walk before anybody looked up their values. That takes longer than anything else, so each core does it for its own rows.
+namespace capillary
+
+/// Which nodes some rows are about.
+priv struct RowNodes {
+    /// Where the last link leads, for each row, when a column needs that.
+    priv ends: Vec<NodeRef> = []
+    /// Rows that come from the same place have the same nodes before that. Here is where each run of those ends, and one node after the other for all
+    /// columns that need one.
+    priv runs: Vec<u64> = []
+    priv marked: Vec<NodeRef> = []
+    /// The properties of the last link, as in [[Lookup.of_link]].
+    priv of_link: Vec<Series> = []
+    /// Lists that nobody has read yet. Their rows come before all others.
+    priv lists: Vec<RowLists> = []
+}
+
+/// Lists of links in one row that is in memory.
+priv struct RowLists {
+    /// Which row it is, and where it was. It may be gone when a core gets there.
+    priv of: RowOf
+    priv place: u64
+    /// The node in its first slot, and those whose links these are.
+    priv first: u32
+    priv back: bool
+    priv nodes: Vec<NodeRef>
+    /// When a node comes more than once, how often its links count for each time: `ways[ends[i - 1]]` up to `ways[ends[i]]` are for node `i`. Otherwise
+    /// both are empty.
+    priv ends: Vec<u64> = []
+    priv ways: Vec<u64> = []
+    /// The same as in [[RowNodes]] for each time, or nothing when it's always the node itself.
+    priv marked: Vec<NodeRef> = []
+}
+
+priv fn nodes_bytes(n: RowNodes) -> u64 {
+    let lists = n.lists.fold(0u64) { sum, l => sum + PIECE_ROOM + 4 * (l.nodes.len() + l.marked.len()) + 8 * (l.ends.len() + l.ways.len()) }
+    n.of_link.fold(lists + 4 * (n.ends.len() + n.marked.len()) + 8 * n.runs.len()) { sum, s => sum + series_bytes(s) }
+}
+
+priv fn has_nodes_waiting(n: RowNodes) -> bool { !n.runs.is_empty() || !n.lists.is_empty() }
+
+/// Whether the next rows of a walk wait for several cores.
+priv fn waits_for_cores(f: Flow) -> bool {
+    if f.runner.crew.is_empty() { return false }
+    let i = f.runner.stations[f.course.steps[f.step].next].section
+    if i == NO_FORMULA { return false }
+    let crew: view Crew = f.runner.crew[0]
+    let s: view Section = crew.sections[i]
+    // Whatever is read for a section needs the columns.
+    crew.lines[i].is_begun && !one_goes_on(crew.lines[i]) && s.hop == NO_FORMULA && s.asks.is_empty()
+}
+
+/// How many of those rows go together.
+priv fn most_nodes(f: Flow) -> u64 {
+    let longest = 8 * f.runner.lookup.from.len()
+    for from in f.runner.lookup.from { if from is .End(column) | .Marked { column, .. } { longest += f.runner.lookup.nodes[column].longest } }
+    std.num.clamp(f.room / longest, 1, std.num.max(f.runner.desk.work.sizes.core_rows, 1))
+}
+
+/// Adds a row for every link in a block and every way to it, without looking up any value. Returns false when the steps need no more.
+priv fn add_nodes_for(mut g: Graph, mut work: Work, mut f: Flow, batch: Batch, near: Near, block: Block, r: RowOfLinks) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    // Those that have values already go first.
+    if f.sheet.rows > 0 && !has_nodes_waiting(f.nodes) && !send_found(mut g, mut work, mut f)? { return false }
+    f.runner.lookup.is_shared = true
+    let needs_ends = f.runner.lookup.from.any({ from => from is .End(_) | .EndNode })
+    // A longer value may have come by since the last time.
+    let most = std.num.max(most_nodes(f), f.sheet.rows + 1)
+    let rows: u64 = if f.nodes.runs.is_empty() { 0 } else { f.nodes.runs[f.nodes.runs.len() - 1] }
+    for _ in f.nodes.of_link.len()..r.values.len() { f.nodes.of_link.push(Series {}) }
+    for part in block.parts {
+        for p in near.first[part.at]..near.first[part.at + 1] {
+            for _ in 0..near.ways[p] {
+                let from = part.from
+                while from < part.to {
+                    let to = std.num.min(part.to, from + most - f.sheet.rows)
+                    if needs_ends { f.nodes.ends.append_copy(block.others.slice(from, to)) }
+                    for k in 0..r.values.len() { add_in_slots(mut f.nodes.of_link[k], r.values[k], block.numbers.view_of()[from..to])? }
+                    for column in f.runner.lookup.from { if column is .Marked { mark, .. } | .MarkedNode(mark) { f.nodes.marked.push(node_before(batch, near.places[p], mark)?) } }
+                    f.sheet.rows += to - from
+                    rows += to - from
+                    f.nodes.runs.push(rows)
+                    from = to
+                    if f.sheet.rows < most { continue }
+                    busy(mut work, 16 * most)?
+                    if !send_found(mut g, mut work, mut f)? { return false }
+                    rows = 0
+                    for _ in 0..r.values.len() { f.nodes.of_link.push(Series {}) }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether a core can read the lists in a row.
+priv fn can_wait(row: HeldRow, f: Flow) -> bool fails { Error } {
+    if !row.list.long.is_empty() || !f.runner.lookup.of_link.is_empty() && !has_no_big(row) { return false }
+    if row.list.has_props { for name in f.runner.lookup.of_link { if strip_called(row.bytes.view_of(), row.block, name)? is .Some(place) && has_long_value(row.bytes.view_of(), row.block, place)? { return false } } }
+    true
+}
+
+/// Adds the lists from `found` on that are in the same row, without reading them. How many rows that makes is only a guess until then.
+priv fn add_lists_for(mut g: Graph, mut work: Work, mut f: Flow, batch: Batch, near: Near, lists: ListScan, found: FoundList) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    // Those come first that have nodes or values already.
+    if f.sheet.rows > 0 && f.nodes.lists.is_empty() || !f.nodes.runs.is_empty() { if !send_found(mut g, mut work, mut f)? { return false } }
+    let (from, to) = (found.at, lists.run_to)
+    let l = RowLists { of: lists.of, place: found.place, first: lists.first, back: lists.back, nodes: near.nodes.slice(from, to) }
+    let (first, last) = (near.first[from], near.first[to])
+    if last - first > to - from || !near.ways.view_of()[first..last].all({ n => n == 1 }) {
+        for at in from..to {
+            for p in near.first[at]..near.first[at + 1] { l.ways.push(near.ways[p]) }
+            l.ends.push(l.ways.len())
+        }
+    }
+    if f.runner.lookup.from.any({ column => column is .Marked { mark, .. } | .MarkedNode(mark) && mark < batch.width }) || !l.ways.is_empty() {
+        for p in first..last { for column in f.runner.lookup.from { if column is .Marked { mark, .. } | .MarkedNode(mark) { l.marked.push(node_before(batch, near.places[p], mark)?) } } }
+    }
+    let row: view HeldRow = row_at(g, lists, found.place)
+    f.sheet.rows += std.num.max(row.list.links * (to - from) / std.num.max(row.list.slots, 1), 1)
+    f.nodes.lists.push(move l)
+    busy(mut work, 4 * (to - from))?
+    f.sheet.rows < std.num.max(f.runner.desk.work.sizes.core_rows, 1) || send_found(mut g, mut work, mut f)?
+}
+
+/// Goes through lists that nobody has read yet.
+priv struct ListReader {
+    priv out: RowNodes
+    priv marks: u64
+    priv needs_ends: bool
+    /// Some node that has gone left a hole. A link to that one would be damage.
+    priv has_holes: bool
+    priv block: Block = Block {}
+    priv values: RowOfLinks = RowOfLinks {}
+    /// How many rows of lists there were, and how many rows that made.
+    priv lists: u64 = 0
+    priv rows: u64 = 0
+}
+
+priv fn list_reader(l: Lookup) -> ListReader {
+    ListReader {
+        out: RowNodes { of_link: [Series {} for _ in l.of_link] }
+        marks: marks_in(l)
+        needs_ends: l.from.any({ from => from is .End(_) | .EndNode })
+        has_holes: l.nodes.any({ column => column.states.contains(.Holey) })
+    }
+}
+
+/// Reads the lists in one row, which has to be in memory.
+priv fn read_row_lists(g: Graph, mut work: Work, l: Lookup, one: RowLists, mut r: ListReader) needs { Patience } fails { Error } {
+    if g.nodes.memory.rows[one.place].of != one.of { fail damaged("links") }
+    let row: view HeldRow = g.nodes.memory.rows[one.place]
+    r.lists += 1
+    if !read_link_values(mut work, row, r.lists, l.of_link, mut r.values)? { fail damaged("links") }
+    let bytes = row.bytes.view_of()
+    let next: u64 = 0
+    for i in 0..one.nodes.len() {
+        let span = list_span(bytes, row.list, (one.nodes[i].number - one.first).to_u64())?
+        let first = next
+        next = if one.ends.is_empty() { i + 1 } else { one.ends[i] }
+        if span.from == span.to { continue }
+        r.block.others.clear()
+        r.block.numbers.clear()
+        read_others(bytes, row.list, span, g.next_node - 1, mut r.block.others)?
+        if !l.of_link.is_empty() { for slot in span.from..span.to { r.block.numbers.push(slot) } }
+        if one.back && l.skips_self { leave_out(mut r.block, 0, one.nodes[i]) }
+        if !l.tests.is_empty() || r.block.has_gaps {
+            r.block.parts.clear()
+            r.block.parts.push(BlockPart { at: i, kind: KindRef { number: 0 }, from: 0, to: r.block.others.len() })
+            test_others(g, mut work, l.tests, mut r.block)?
+        }
+        if r.block.others.is_empty() { continue }
+        if r.needs_ends && r.has_holes { for node in r.block.others { if !is_node(g, node) { fail damaged("node") } } }
+        for p in first..next {
+            for _ in 0..if one.ways.is_empty() { 1 } else { one.ways[p] } {
+                if r.needs_ends { r.out.ends.append_copy(r.block.others) }
+                for k in 0..r.values.values.len() { add_in_slots(mut r.out.of_link[k], r.values.values[k], r.block.numbers)? }
+                for k in 0..r.marks { r.out.marked.push(if one.marked.is_empty() { one.nodes[i] } else { one.marked[p * r.marks + k] }) }
+                r.rows += r.block.others.len()
+                r.out.runs.push(r.rows)
+            }
+        }
+    }
+    busy(mut work, 8 * row.list.links)?
+}
+
+/// Adds the rows whose nodes are known already.
+priv fn add_known_nodes(mut r: ListReader, n: RowNodes) fails { Error } {
+    if n.runs.is_empty() { return }
+    r.out.ends.append_copy(n.ends)
+    r.out.marked.append_copy(n.marked)
+    for k in 0..r.out.of_link.len() { append_part(mut r.out.of_link[k], n.of_link[k], 0, n.of_link[k].len)? }
+    for to in n.runs { r.out.runs.push(r.rows + to) }
+    r.rows += n.runs[n.runs.len() - 1]
+}
+
+/// Makes sure that the row with some lists is in memory. It may be gone by now.
+priv fn hold_again(mut g: Graph, mut one: RowLists) needs { std.sys.Fs } fails { Error } {
+    if g.nodes.memory.rows[one.place].of == one.of { return }
+    let .Links { table, page, part } = one.of else { fail damaged("links") }
+    let (cut, place) = find_lists(g.nodes.links, g.sizes, table, page.to_u64())
+    one.place = hold_links(mut g, table, page.to_u64(), place, cut, part.to_u64(), true)?
+}
+
+/// How many columns are about a node that the walk came by before.
+priv fn marks_in(l: Lookup) -> u64 { l.from.fold(0u64) { n, from => n + if from is .Marked { .. } | .MarkedNode(_) { 1 } else { 0 } } }
+
+/// Looks up the values of such rows. `order` says which of the columns come next.
+priv fn looked_up(l: Lookup, page_bits: u64, n: RowNodes, rows: u64, order: [u64]) -> Vec<Series> fails { Error } {
+    let marks = marks_in(l)
+    let out: Vec<Series> = []
+    for i in order {
+        let s = Series {}
+        match l.from[i] {
+            .End(column) => {
+                make_room_for(mut s, l.nodes[column], rows)
+                add_values_of(mut s, l.nodes[column], page_bits, n.ends)?
+            }
+            .EndNode => for node in n.ends { push_node_ref(mut s, node) }
+            .LastLink(at) => s = n.of_link[at].clone()
+            .Marked { .. } | .MarkedNode(_) => {
+                // Which of the nodes for a run it is.
+                let k: u64 = 0
+                for from in l.from.view_of()[..i] { if from is .Marked { .. } | .MarkedNode(_) { k += 1 } }
+                if l.from[i] is .Marked { column, .. } { make_room_for(mut s, l.nodes[column], rows) }
+                let before: u64 = 0
+                for j in 0..n.runs.len() {
+                    let node = n.marked[j * marks + k]
+                    if l.from[i] is .Marked { column, .. } { repeat_value_of(mut s, l.nodes[column], page_bits, node, n.runs[j] - before)? } else { for _ in before..n.runs[j] { push_node_ref(mut s, node) } }
+                    before = n.runs[j]
+                }
+            }
+        }
+        out.push(move s)
+    }
+    out
+}
+
+/// The sheet with all columns, for a core.
+priv fn sheet_alone(g: Graph, mut work: Work, l: Lookup, c: Course, s: Sheet, step: u64) -> Sheet needs { Patience } fails { Error } {
+    let n: view RowNodes = s.nodes[0]
+    if n.lists.is_empty() { return looked_up_sheet(l, g.sizes.page_bits, n, c, s, step)? }
+    let r = list_reader(l)
+    for one in n.lists { read_row_lists(g, mut work, l, one, mut r)? }
+    free(mut work, r.values.held)
+    add_known_nodes(mut r, n)?
+    looked_up_sheet(l, g.sizes.page_bits, r.out, c, s, step)?
+}
+
+/// The same for whoever can read from the store. Then only one row at a time has to be in memory.
+priv fn sheet_from_store(mut g: Graph, mut work: Work, l: Lookup, c: Course, move s: Sheet, step: u64) -> Sheet needs { std.sys.Fs, Patience } fails { Error } {
+    let r = list_reader(l)
+    for one in mut s.nodes[0].lists {
+        hold_again(mut g, mut one)?
+        read_row_lists(g, mut work, l, one, mut r)?
+    }
+    free(mut work, r.values.held)
+    add_known_nodes(mut r, s.nodes[0])?
+    looked_up_sheet(l, g.sizes.page_bits, r.out, c, s, step)?
+}
+
+priv fn looked_up_sheet(l: Lookup, page_bits: u64, n: RowNodes, c: Course, s: Sheet, step: u64) -> Sheet fails { Error } {
+    let rows = if n.runs.is_empty() { 0 } else { n.runs[n.runs.len() - 1] }
+    Sheet { rows, columns: looked_up(l, page_bits, n, rows, column_order(c, c.steps[step], l.from.len()))?, bytes: s.bytes }
+}

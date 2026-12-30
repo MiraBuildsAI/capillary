@@ -14,6 +14,8 @@ priv struct Sheet {
     priv tail: Toll = Toll {}
     /// How many bytes were in it when it came in front of a step.
     priv bytes: u64 = 0
+    /// Without columns, this says which nodes the rows are about. See [[RowNodes]].
+    priv nodes: Vec<RowNodes> = []
 }
 
 /// One step, with the rows in front of it.
@@ -47,6 +49,8 @@ priv struct Station {
     /// Up to where somebody has paid for that, and the visits of the others.
     priv late_next: u64 = 0
     priv late_visits: u64 = 0
+    /// The section that begins here, by its place in [[Crew.sections]].
+    priv section: u64 = NO_FORMULA
     // Only for steps that keep rows, or something about them.
     /// The keys of the groups, or the rows that were there already.
     priv set: RowSet = RowSet {}
@@ -97,6 +101,12 @@ priv struct Runner {
     priv asked: Answers = Answers {}
     /// How many bytes are in front of all steps.
     priv waiting: u64 = 0
+    /// How many rows went from one step to the next so far. When those are many, somebody looks once whether other cores can help, and with what.
+    priv passed: u64 = 0
+    priv has_looked: bool = false
+    priv crew: Vec<Crew> = []
+    /// What a walk through much of the graph knows about its nodes.
+    priv lookup: Lookup = Lookup {}
     /// The step whose turn it is.
     priv at: u64
     /// The last step that changed something.
@@ -171,21 +181,24 @@ priv fn drive(mut g: Graph, mut r: Runner, c: Course) -> Option<u64> needs { std
             if last_left_out(mut r, c, i)? is .Some(sheet) { pass_on(mut g, mut r, c, shut, move sheet)? }
             continue
         }
+        if r.passed >= r.desk.work.sizes.core_rows && !r.has_looked { look_for_crew(mut r, c) }
+        if r.stations[at].section != NO_FORMULA && wait_for_cores(mut g, mut r, c, at)? { continue }
         r.failed = Toll {}
         let next = try { next_sheet(mut g, mut r, c, at)? } catch {
             // One row alone needs more than there is.
             TooWide {} => {
-                if others_go_first(mut g, mut r, c, at)? { continue }
+                if waiting_goes_first(mut r, c, at) || others_go_first(mut g, mut r, c, at)? { continue }
                 settle_failed(mut r, at)?
                 fail Error.TooManyBytes { max: r.desk.work.max_bytes }
             }
             e => {
-                if others_go_first(mut g, mut r, c, at)? { continue }
+                if waiting_goes_first(mut r, c, at) || others_go_first(mut g, mut r, c, at)? { continue }
                 settle_failed(mut r, at)?
                 fail e
             }
         }
         if next is .None {
+            if end_usual(mut r, at) { continue }
             // It needs more rows from a step before it. When none of those has any, it gives what it kept.
             let before = c.steps[at].before
             let from: u64 = before.n
@@ -248,8 +261,9 @@ priv fn change_after_all(mut g: Graph, mut r: Runner, c: Course, at: u64, i: u64
 /// Puts the rows of a step in front of the next one, or into the table after the last one.
 priv fn pass_on(mut g: Graph, mut r: Runner, c: Course, at: u64, move sheet: Sheet) needs { std.sys.Fs, Patience } fails { Error, TextError } {
     if at == c.steps.len() - 1 { return if r.is_inner { take_answers(mut r, c, sheet)? } else { fill_table(mut g, mut r, c, sheet)? } }
-    sheet.bytes = sheet.columns.fold(0u64) { n, column => n + series_bytes(column) }
+    sheet.bytes = sheet.columns.fold(0u64) { n, column => n + series_bytes(column) } + sheet.nodes.fold(0u64) { n, nodes => n + nodes_bytes(nodes) }
     r.waiting += sheet.bytes
+    r.passed += sheet.rows
     r.at = c.steps[at].next
     r.stations[r.at].sheet = move sheet
     r.stations[r.at].done = 0
@@ -366,8 +380,8 @@ priv fn new_rows(mut r: Runner, which: [u64], at: u64) -> Vec<u32> needs { Patie
     out
 }
 
-/// The next rows that a step gives, or `.None` when it needs more first.
-priv fn next_sheet(mut g: Graph, mut r: Runner, c: Course, at: u64) -> Option<Sheet> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+/// The next rows that a step gives, or `.None` when it needs more first. `ready` is only there for a core that can't look at the graph itself.
+priv fn next_sheet(mut g: Graph, mut r: Runner, c: Course, at: u64, ready: Option<view Ready> = .None) -> Option<Sheet> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     if c.steps[at].what is .Cut { .. } && r.stations[at].left == 0 {
         // The last row that anybody needs is there, so nothing after it counts anymore.
         r.stations[at].done = 0
@@ -452,21 +466,21 @@ priv fn next_sheet(mut g: Graph, mut r: Runner, c: Course, at: u64) -> Option<Sh
             }
             _ => {}
         }
-        let work = try_rows(mut g, mut r, c, at)?
+        let work = try_rows(mut g, mut r, c, at, ready)?
         if give_rows(r.desk.tolls, mut r.stations[at], c, c.steps[at], move work.0, work.1) is .Some(sheet) { return .Some(move sheet) }
     }
 }
 
 /// Works out a step for the next rows in front of it, and says for how many of them. When that fails for several, it tries again with
 /// half as many, because the ones before the row that fails go first.
-priv fn try_rows(mut g: Graph, mut r: Runner, c: Course, at: u64) -> (StepWork, u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+priv fn try_rows(mut g: Graph, mut r: Runner, c: Course, at: u64, ready: Option<view Ready>) -> (StepWork, u64) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     loop {
         let s: view Station = r.stations[at]
         let from = s.done
         let n = std.num.min(s.size, s.sheet.rows - from)
         let onces = r.onces.all.len()
         ready_desk(mut r.desk, s.sheet, from, n, r.waiting)
-        let f = Frame { columns: s.sheet.columns, from, rows: n }
+        let f = Frame { columns: s.sheet.columns, from, rows: n, ready }
         let work = try { step_work(mut g, mut r.desk, mut r.onces, c, c.steps[at].what, f)? } catch { e => {
             Patience.check()?
             if n > 1 && r.desk.gives_up { fail e }

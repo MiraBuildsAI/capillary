@@ -1,0 +1,146 @@
+/// Finds nodes that have a link to each of two others, when the links of one of those two are in memory already. See [[meet_rows]].
+///
+/// Rows often come to the same node one after the other. So each node that it leads to gets a mark, and then the links of the other node are gone
+/// through, whatever that one is.
+namespace capillary
+
+/// The nodes on one side of the rows, and where their links are.
+priv struct KnownSide {
+    /// The node of each row, or 0.
+    priv numbers: Vec<u32>
+    /// The place in [[KnownValues.links]], or `.None` when only the links of these nodes are read.
+    priv at: Option<u64>
+    priv nodes: ColumnNodes = ColumnNodes { once: [], places: [] }
+    priv links: NodeLinks = NodeLinks {}
+}
+
+/// It goes through one list when the other is at most so many times shorter. Otherwise it looks up each link of the shorter one.
+priv const WORTH_A_LOOK: u64 = 16
+
+/// The nodes for each row, or `.None` when that has to go the usual way.
+priv fn meet_known(mut g: Graph, mut d: Desk, c: Course, one: RowHop, two: RowHop, f: Frame) -> Option<RowFinds> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    if !counts_pairs(one, two) { return .None }
+    let (a, b) = (known_side(mut g, mut d, c, one, f)?, known_side(mut g, mut d, c, two, f)?)
+    if a.at is .None && b.at is .None || !read_side(mut g, mut d, one, mut a, f)? || !read_side(mut g, mut d, two, mut b, f)? { return .None }
+    let size = (if f.ready is .Some(ready) { ready.g.next_node } else { g.next_node }).to_u64() / 64 + 1
+    let (same_a, same_b): (u64, u64) = (0, 0)
+    for j in 1..f.rows {
+        if a.numbers[j] == a.numbers[j - 1] { same_a += 1 }
+        if b.numbers[j] == b.numbers[j - 1] { same_b += 1 }
+    }
+    let known = std.mem.replace(mut d.known, KnownValues {})
+    let marks = std.mem.take(mut known.marks)
+    if marks.len() < size { marks = Vec.filled(size, 0u64) }
+    let all: view KnownValues = if f.ready is .Some(ready) { ready.known } else { known }
+    let out = try { if same_a >= same_b { meet_lists(mut d, all, mut marks, a, b, one, two, f)? } else { meet_lists(mut d, all, mut marks, b, a, two, one, f)? } } catch { e => {
+        // The marks are gone then, because some may still be there.
+        d.known = move known
+        fail e
+    } }
+    known.marks = move marks
+    d.known = move known
+    out.node_column = one.to
+    out.ways = one.ways
+    .Some(move out)
+}
+
+priv fn known_side(mut g: Graph, mut d: Desk, c: Course, h: RowHop, f: Frame) -> KnownSide needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let known = if f.ready is .Some(ready) { known_links(ready.known, h.kinds, h.way) } else { known_links(d.known, h.kinds, h.way) }
+    if known is .Some(at) { return KnownSide { numbers: numbers_in_column(c, f, h.from, h.at)?, at: .Some(at) } }
+    let nodes = nodes_in_column(c, f, h.from, h.at)?
+    let at = knows_links(mut g, mut d, h.kinds, h.way, nodes.once)?
+    KnownSide { numbers: [if place == NO_PLACE { 0u32 } else { nodes.once[place.to_u64()].number } for place in nodes.places], at, nodes: move nodes }
+}
+
+/// The same as [[nodes_in_column]], but only their numbers, and 0 for null.
+priv fn numbers_in_column(c: Course, f: Frame, column: u64, at: u64) -> Vec<u32> fails { TextError } {
+    let of: view Series = f.columns[column]
+    if of.kind is .Node && of.nulls.is_empty() { return [n.to_u32() for n in of.numbers.view_of()[f.from..f.from + f.rows]] }
+    let nodes = nodes_in_column(c, f, column, at)?
+    [if place == NO_PLACE { 0u32 } else { nodes.once[place.to_u64()].number } for place in nodes.places]
+}
+
+/// Reads the links of one side if they aren't known. Returns false when there are too many.
+priv fn read_side(mut g: Graph, mut d: Desk, h: RowHop, mut s: KnownSide, f: Frame) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if s.at is .Some(_) { return true }
+    let .Some(links) = links_from(mut g, mut d.work, h.kinds, h.way, s.nodes.once, false, links_unasked(d, f.rows), false, true)? else { return false }
+    s.links = move links
+    true
+}
+
+/// The links of the node in a row: the list that they are in, and where they are in it.
+@inline
+priv fn links_of_row(known: KnownValues, s: KnownSide, j: u64) -> Span {
+    if s.numbers[j] == 0 { return Span {} }
+    if s.at is .Some(at) { return span_known(known.links[at], s.numbers[j]) }
+    let i = s.nodes.places[j].to_u64()
+    Span { from: s.links.first[i], to: s.links.first[i + 1] }
+}
+
+/// Goes through the rows, and marks the links of the first side.
+priv fn meet_lists(mut d: Desk, known: KnownValues, mut marks: Vec<u64>, one: KnownSide, two: KnownSide, first: RowHop, second: RowHop, f: Frame) -> RowFinds needs { Patience } fails { Error, TooWide } {
+    let left: [NodeRef] = if one.at is .Some(at) { known.links[at].others } else { one.links.others }
+    let right: [NodeRef] = if two.at is .Some(at) { known.links[at].others } else { two.links.others }
+    let out = RowFinds {}
+    let marked = Span {}
+    let work: u64 = 0
+    for j in 0..f.rows {
+        let from = out.nodes.len()
+        let (a, b) = (links_of_row(known, one, j), links_of_row(known, two, j))
+        let (x, y) = (a.to - a.from, b.to - b.from)
+        if x == 0 || y == 0 {
+            out.spans.push(Span {})
+            continue
+        }
+        take_shorter(mut d, x, y, 4, f, j)?
+        let (from_x, from_y) = (NodeRef { number: one.numbers[j] }, NodeRef { number: two.numbers[j] })
+        let pending: u64 = 0
+        let is_marked = a.from == marked.from && a.to == marked.to
+        if y > WORTH_A_LOOK * x || !is_marked && x > WORTH_A_LOOK * y {
+            // Each link of the shorter one is looked up in the longer one.
+            work += 16 * std.num.min(x, y)
+            let (p, q) = (a.from, b.from)
+            while p < a.to && q < b.to {
+                if left[p].number < right[q].number { p = skip_to(left, p + 1, a.to, right[q].number) } else if left[p].number > right[q].number { q = skip_to(right, q + 1, b.to, left[p].number) } else {
+                    let node = left[p]
+                    let (p_first, q_first) = (p, q)
+                    while p < a.to && left[p] == node { p += 1 }
+                    while q < b.to && right[q] == node { q += 1 }
+                    add_met(mut d, mut out, mut pending, f, j, node, free_pairs(f, j, first, second, from_x, from_y, node, p - p_first, q - q_first))?
+                }
+            }
+        } else {
+            work += y
+            if !is_marked {
+                work += x
+                for k in marked.from..marked.to { marks[left[k].number.to_u64() >> 6] = 0 }
+                for k in a.from..a.to { marks[left[k].number.to_u64() >> 6] |= 1 << (left[k].number.to_u64() & 63) }
+                marked = a
+            }
+            let q = b.from
+            while q < b.to {
+                let node = right[q]
+                q += 1
+                if marks[node.number.to_u64() >> 6] >> (node.number.to_u64() & 63) & 1 == 0 { continue }
+                let (p, q_first) = (skip_to(left, a.from, a.to, node.number), q - 1)
+                let p_first = p
+                while p < a.to && left[p] == node { p += 1 }
+                while q < b.to && right[q] == node { q += 1 }
+                add_met(mut d, mut out, mut pending, f, j, node, free_pairs(f, j, first, second, from_x, from_y, node, p - p_first, q - q_first))?
+            }
+        }
+        take_found(mut d, f, j, 0, pending)?
+        out.spans.push(Span { from, to: out.nodes.len() })
+        if work > 65_536 { busy(mut d.work, std.mem.replace(mut work, 0))? }
+    }
+    for k in marked.from..marked.to { marks[left[k].number.to_u64() >> 6] = 0 }
+    busy(mut d.work, work)?
+    out
+}
+
+/// Adds a node, once for each pair of links to it.
+@inline
+priv fn add_met(mut d: Desk, mut out: RowFinds, mut pending: u64, f: Frame, j: u64, node: NodeRef, n: u64) fails { Error, TooWide } {
+    take_pairs(mut d, f, j, mut pending, n, 4)?
+    for _ in 0..n { out.nodes.push(node) }
+}

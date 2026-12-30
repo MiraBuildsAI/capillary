@@ -1,0 +1,248 @@
+/// Lets several cores work on the rows of a text.
+///
+/// Rows wait in front of a [[Section]] until there are enough for all cores. One of them reads what is needed from the graph. Then each goes through
+/// the steps with rows of its own, and what comes out goes on in the order of the rows.
+///
+/// Nobody can see any of this, apart from the time that it takes. When something happens for some rows that isn't usual, like an error, what their core
+/// did is thrown away. They go through the steps again in their turn, like without other cores. Everything counts at least as much memory as with one
+/// core. If that's too much, the whole text begins again with one, see [[answer_text]].
+namespace capillary
+
+/// The cores, and what waits for them.
+priv struct Crew {
+    priv cores: u64
+    priv sections: Vec<Section>
+    priv lines: Vec<WaitingLine>
+    priv hands: Vec<Hand> = []
+    /// How many values that are the same for all rows the hands know.
+    priv onces: u64 = 0
+    /// A step before a section failed. So everything that waits has to go first.
+    priv hurries: bool = false
+}
+
+/// What waits in front of a section.
+priv struct WaitingLine {
+    priv sheets: Vec<Sheet> = []
+    priv rows: u64 = 0
+    priv bytes: u64 = 0
+    /// What the cores have done and nobody has taken yet. The first one is at the end.
+    priv done: Vec<DonePart> = []
+    /// The rows in front of the first step go through it like through any other. The very first ones do, because they work out what is the same for all.
+    priv is_usual: bool = false
+    priv is_begun: bool = false
+    /// How often a core did something that couldn't be used, and how often it wasn't worth it yet to read what all of them need.
+    priv failures: u64 = 0
+    priv waits: u64 = 0
+    /// Several cores gain nothing here.
+    priv is_idle: bool = false
+    /// The cores made nearly as many groups as they had rows. So from the next time on, they only do the steps before that.
+    priv has_many_groups: bool = false
+}
+
+priv enum DonePart {
+    Rows(Sheet)
+    /// The groups from these rows.
+    Groups(Station)
+    Again(Sheet)
+}
+
+/// More cores than this gain nothing, because one core still reads the graph.
+priv const MOST_CORES: u64 = 16
+/// After so many failures a section goes on with one core, or after so many times that it wasn't worth it.
+priv const MOST_FAILURES: u64 = 3
+priv const MOST_WAITS: u64 = 100
+/// All that waits, and all that the cores keep, takes at most this part of the memory that is left.
+priv const CREW_PART: u64 = 8
+/// This part of all memory has to stay free. A walk with one core counts a little that isn't counted with several, like the links in one row, and that's
+/// never as much.
+priv const SPARE_PART: u64 = 16
+
+/// How many cores there are. Asking for that takes as long as a small question.
+priv fn cores_for(s: Sizes) -> u64 needs { Patience } { if s.cores == 0 { Patience.cores() } else { s.cores } }
+
+/// Looks for steps that several cores can do. That's only worth it once some rows have come by.
+priv fn look_for_crew(mut r: Runner, c: Course) needs { Patience } {
+    r.has_looked = true
+    // With a limit for visits, it has to be known which row comes to it. Whatever is inside of an expression has a core already.
+    if r.is_inner || r.desk.counts || !r.desk.ledger.is_empty() { return }
+    let cores = std.num.min(cores_for(r.desk.work.sizes), MOST_CORES)
+    if cores < 2 || r.desk.work.bytes_left < 2 * CREW_PART * r.desk.work.sizes.core_bytes { return }
+    let sections = sections_of(c)
+    if sections.is_empty() { return }
+    for i in 0..sections.len() { r.stations[sections[i].first].section = i }
+    r.crew.push(Crew { cores, lines: [WaitingLine {} for _ in sections], sections })
+}
+
+/// Whether one core does this section from now on.
+priv fn one_goes_on(l: WaitingLine) -> bool { l.is_idle || l.failures >= MOST_FAILURES || l.waits >= MOST_WAITS }
+
+/// Takes care of a step that rows wait in front of. Returns false when it goes on now like any other step.
+priv fn wait_for_cores(mut g: Graph, mut r: Runner, c: Course, at: u64) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let i = r.stations[at].section
+    if r.crew[0].lines[i].is_usual { return false }
+    if r.stations[at].sheet.rows > 0 {
+        if !r.crew[0].lines[i].is_begun || one_goes_on(r.crew[0].lines[i]) {
+            r.crew[0].lines[i].is_begun = true
+            r.crew[0].lines[i].is_usual = true
+            let sheet = std.mem.replace(mut r.stations[at].sheet, Sheet {})
+            r.stations[at].sheet = usual_sheet(mut g, mut r, c, at, move sheet)?
+            return false
+        }
+        let sheet = take_sheet(mut r, at)
+        hold(mut r.desk.work, sheet.bytes)?
+        r.crew[0].lines[i].rows += sheet.rows
+        r.crew[0].lines[i].bytes += sheet.bytes
+        r.crew[0].lines[i].sheets.push(move sheet)
+    }
+    if r.crew[0].lines[i].done.try_pop() is .Some(part) { return take_done(mut g, mut r, c, i, move part)? }
+    if r.crew[0].lines[i].sheets.is_empty() { return false }
+    if !r.crew[0].hurries && !is_enough(r, i) {
+        let before = c.steps[at].before
+        for k in 0..before.n {
+            if r.stations[c.kids[before.from + k]].is_over { continue }
+            r.at = c.kids[before.from + k]
+            return true
+        }
+    }
+    work_together(mut g, mut r, c, i)?
+    true
+}
+
+/// Whether so many rows wait that each core gets enough of them, or as many as there is room for.
+priv fn is_enough(r: Runner, i: u64) -> bool { r.crew[0].lines[i].rows >= r.crew[0].cores * rows_for_core(r, r.crew[0].sections[i]) || r.crew[0].lines[i].bytes >= std.num.min(r.desk.work.bytes_left / CREW_PART, MOST_IN_SHEETS) }
+
+/// How many rows a core gets at once. When it follows links, there will be more of them soon.
+priv fn rows_for_core(r: Runner, s: Section) -> u64 { std.num.max(if s.hop == NO_FORMULA { r.desk.work.sizes.core_rows } else { r.desk.work.sizes.core_rows / 4 }, 1) }
+
+/// The next part that the cores have done goes on. Returns false when its rows have to go through the steps again.
+priv fn take_done(mut g: Graph, mut r: Runner, c: Course, i: u64, move part: DonePart) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let (first, last) = (r.crew[0].sections[i].first, r.crew[0].sections[i].last)
+    match move part {
+        .Rows(sheet) => {
+            pass_on(mut g, mut r, c, last, move sheet)?
+            true
+        }
+        .Groups(station) => {
+            add_group_part(mut r.desk, mut r.stations[last], c, c.steps[last].what, move station)?
+            true
+        }
+        .Again(sheet) => {
+            r.crew[0].lines[i].is_usual = true
+            r.waiting += sheet.bytes
+            r.stations[first].sheet = usual_sheet(mut g, mut r, c, first, move sheet)?
+            r.stations[first].done = 0
+            false
+        }
+    }
+}
+
+/// The same rows with all of their values.
+priv fn usual_sheet(mut g: Graph, mut r: Runner, c: Course, at: u64, move sheet: Sheet) -> Sheet needs { std.sys.Fs, Patience } fails { Error } {
+    if sheet.nodes.is_empty() { return sheet }
+    sheet_from_store(mut g, mut r.desk.work, r.lookup, c, move sheet, c.kids[c.steps[at].before.from])?
+}
+
+/// The rows are through the steps that went the usual way. Returns whether more waits right behind them.
+priv fn end_usual(mut r: Runner, at: u64) -> bool {
+    let i = r.stations[at].section
+    if i == NO_FORMULA || !r.crew[0].lines[i].is_usual { return false }
+    r.crew[0].lines[i].is_usual = false
+    !r.crew[0].lines[i].done.is_empty()
+}
+
+/// After a step failed, whatever waits for several cores has to go on first: it came by before the row that failed. Returns whether there's something.
+priv fn waiting_goes_first(mut r: Runner, c: Course, at: u64) -> bool {
+    if r.crew.is_empty() { return false }
+    let found = NO_FORMULA
+    let next = c.steps[at].next
+    while next != NO_FORMULA {
+        let i = r.stations[next].section
+        if i != NO_FORMULA && !r.crew[0].lines[i].sheets.is_empty() { found = next }
+        next = c.steps[next].next
+    }
+    if found == NO_FORMULA { return false }
+    r.crew[0].hurries = true
+    r.at = found
+    true
+}
+
+/// Lets the cores work on everything that waits in front of a section.
+priv fn work_together(mut g: Graph, mut r: Runner, c: Course, i: u64) needs { std.sys.Fs, Patience } fails { Error } {
+    r.crew[0].hurries = false
+    let sheets = std.mem.take(mut r.crew[0].lines[i].sheets)
+    let rows = std.mem.replace(mut r.crew[0].lines[i].rows, 0)
+    let waited = std.mem.replace(mut r.crew[0].lines[i].bytes, 0)
+    free(mut r.desk.work, waited)
+    if r.crew[0].lines[i].has_many_groups { leave_groups(mut r, c, i) }
+    if r.desk.work.bytes_left < r.desk.work.max_bytes / SPARE_PART { fail .TooManyBytes { max: r.desk.work.max_bytes } }
+    let s = r.crew[0].sections[i].clone()
+    let n = std.num.min(r.crew[0].cores, parts_of(rows, rows_for_core(r, s)))
+    let share = r.desk.work.bytes_left / (CREW_PART * n)
+    if sheets.any({ sheet => shares_large(sheet) }) { r.crew[0].lines[i].is_idle = true }
+    if n < 2 || share < r.desk.work.sizes.core_bytes || one_goes_on(r.crew[0].lines[i]) {
+        while sheets.try_pop() is .Some(sheet) { r.crew[0].lines[i].done.push(.Again(move sheet)) }
+        return
+    }
+    let held = waited + share * n
+    hold(mut r.desk.work, held)?
+    let hands = hands_for(mut r, c, n)
+    let each = parts_of(rows, n)
+    let k: u64 = 0
+    for sheet in move sheets {
+        if hands[k].rows >= each && k + 1 < n { k += 1 }
+        hands[k].rows += sheet.rows
+        hands[k].sheets.push(move sheet)
+    }
+    let labels: Vec<(str, Known)> = []
+    let knows_labels = (try learn_labels(mut g, s, mut labels)).ok() == .Some(true)
+    for h in mut hands {
+        h.is_ready = knows_labels && (try read_for(mut g, mut r.desk, c, s, mut h)).ok() == .Some(true)
+        h.runner.desk.work.bytes_left = share
+    }
+    if !hands.any({ h => h.is_ready }) { r.crew[0].lines[i].waits += 1 }
+    if Patience.cores() > 1 { Patience.share_out(g, r.desk.known, r.lookup, labels, mut hands, c, s) } else { for h in mut hands { work_alone(g, r.desk.known, r.lookup, labels, mut h, c, s) } }
+    free(mut r.desk.work, held)
+    let groups: u64 = 0
+    while hands.try_pop() is .Some(h) {
+        if !h.is_done {
+            if h.is_ready { r.crew[0].lines[i].failures += 1 }
+            while h.sheets.try_pop() is .Some(sheet) { r.crew[0].lines[i].done.push(.Again(move sheet)) }
+            continue
+        }
+        if s.gathers {
+            let station = std.mem.replace(mut h.runner.stations[s.last], Station { size: 1 })
+            groups += station.kept
+            r.crew[0].lines[i].done.push(.Groups(move station))
+        }
+        while h.out.try_pop() is .Some(sheet) { r.crew[0].lines[i].done.push(.Rows(move sheet)) }
+        h.sheets.clear()
+        h.rows = 0
+        h.is_done = false
+        r.crew[0].hands.push(move h)
+    }
+    r.crew[0].lines[i].has_many_groups = groups > rows / 2
+}
+
+/// Whether several rows have the same large value. Each core would need a copy of it, and that takes longer than anything a section does with it.
+priv fn shares_large(s: Sheet) -> bool { s.columns.any({ column => !column.places.is_empty() }) }
+
+@inline
+priv fn parts_of(n: u64, size: u64) -> u64 { (n + size - 1) / size }
+
+/// The cores do all steps of a section but the last one, which makes groups.
+priv fn leave_groups(mut r: Runner, c: Course, i: u64) {
+    let last = r.crew[0].sections[i].last
+    r.crew[0].sections[i].gathers = false
+    r.crew[0].lines[i].has_many_groups = false
+    if last == r.crew[0].sections[i].first { r.crew[0].lines[i].is_idle = true } else { r.crew[0].sections[i].last = c.kids[c.steps[last].before.from] }
+}
+
+/// So many hands that know everything that the steps know by now.
+priv fn hands_for(mut r: Runner, c: Course, n: u64) -> Vec<Hand> {
+    let known = r.onces.all.len()
+    if r.crew[0].onces != known { r.crew[0].hands.clear() }
+    r.crew[0].onces = known
+    let out: Vec<Hand> = []
+    for _ in 0..n { out.push(r.crew[0].hands.try_pop() ?? new_hand(r, c)) }
+    out
+}

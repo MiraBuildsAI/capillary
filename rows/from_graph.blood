@@ -17,19 +17,19 @@ priv struct Flow {
     priv bytes: u64 = 0
     priv size: u64 = 1
     priv room: u64 = 0
+    /// The nodes for those rows, when the cores look up the values.
+    priv nodes: RowNodes = RowNodes {}
     /// What is wrong with the text. A walk doesn't know about such errors.
     priv failed: Option<TextError> = .None
     /// How much memory the steps took during this walk.
     priv held: i64 = 0
-    /// What a walk through much of the graph knows about its nodes.
-    priv lookup: Lookup = Lookup {}
 }
 
 /// Does one walk of a course, together with the steps that take its rows.
 priv fn walk_for(mut g: Graph, move flow: Flow, step: u64, asked: [Query]) -> Flow needs { std.sys.Fs, Patience } fails { Error, TextError } {
     let .Find(i) = flow.course.steps[step].what else { return flow }
     flow.step = step
-    flow.lookup = Lookup {}
+    flow.runner.lookup = Lookup {}
     flow.sheet = Sheet { columns: [Series {} for _ in asked[i].columns] }
     let sizes: view Sizes = flow.runner.desk.work.sizes
     flow.size = std.num.max(if flow.course.finds[i].stops { sizes.first_batch } else { sizes.batch }, 1)
@@ -58,13 +58,23 @@ priv fn give_found(mut g: Graph, move flow: Flow, q: Query, stops: bool) -> Flow
     let before = w.work.bytes_left
     flow.held = 0
     w.answer.flow.push(move flow)
-    walk_on(mut g, q, .Flow, stops, true, mut w)?
+    try { let _ = walk_on(mut g, q, .Flow, stops, true, mut w)? } catch { e => return finish_failed(mut g, mut w, before, e)? }
     let out = w.answer.flow.pop() ?? fail damaged("walk")
     // Whatever the walk itself used is free again.
     w.work.bytes_left = (before.to_i64() - out.held).to_u64()
     trade_work(mut w.work, mut out.runner.desk.work)
     if out.sheet.rows > 0 && out.wants == .Some(out.step) && out.failed is .None { let _ = give_batch(mut g, mut out)? }
     out
+}
+
+/// Rows that still wait for several cores came by before a walk failed, so those go on first. When a step fails for one of them, that's what counts.
+priv fn finish_failed(mut g: Graph, mut w: Walk, before: u64, move cause: Error) -> Flow needs { std.sys.Fs, Patience } fails { Error } {
+    let out = w.answer.flow.pop() ?? fail cause
+    w.work.bytes_left = (before.to_i64() - out.held).to_u64()
+    trade_work(mut w.work, mut out.runner.desk.work)
+    let _ = give_waiting(mut g, mut out)?
+    if out.failed is .Some(_) { return out }
+    fail cause
 }
 
 /// The walk keeps its rows until it's done, because it sorts them or puts them into groups.
@@ -104,24 +114,36 @@ priv fn has_batch(f: Flow) -> bool { f.sheet.rows >= f.size || f.bytes >= f.room
 priv fn give_batch(mut g: Graph, mut f: Flow) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let n = f.sheet.columns.len()
     let sheet = std.mem.replace(mut f.sheet, Sheet { columns: [Series {} for _ in 0..n] })
+    if has_nodes_waiting(f.nodes) { sheet.nodes.push(std.mem.replace(mut f.nodes, RowNodes {})) }
     f.bytes = 0
     f.size = std.num.max(std.num.min(f.size.saturating_mul(2), f.runner.desk.work.sizes.batch), 1)
     let step: view RowStep = f.course.steps[f.step]
-    if step.drops.n > 0 { sheet.columns = [std.mem.replace(mut sheet.columns[i], Series {}) for i in column_order(f.course, step, n)] }
-    let wants: Option<u64> = try {
-        pass_on(mut g, mut f.runner, f.course, f.step, move sheet)?
-        if f.step + 1 == f.course.steps.len() { Option.Some(f.step) } else { drive(mut g, mut f.runner, f.course)? }
-    } catch {
+    if step.drops.n > 0 && sheet.nodes.is_empty() { sheet.columns = [std.mem.replace(mut sheet.columns[i], Series {}) for i in column_order(f.course, step, n)] }
+    try { pass_on(mut g, mut f.runner, f.course, f.step, move sheet)? } catch {
         TextError { kind, why, line, column, shown } => {
             f.failed = .Some(TextError { kind, why, line, column, shown })
             return false
         }
         e => fail e
     }
-    f.wants = wants
-    f.room = batch_room(f.runner.desk, f.runner.waiting)
-    wants == .Some(f.step)
+    f.step + 1 == f.course.steps.len() || let_steps_work(mut g, mut f)?
 }
+
+/// The steps work until they need more. Returns false when they need no more, or when one of them failed.
+priv fn let_steps_work(mut g: Graph, mut f: Flow) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    f.wants = try { drive(mut g, mut f.runner, f.course)? } catch {
+        TextError { kind, why, line, column, shown } => {
+            f.failed = .Some(TextError { kind, why, line, column, shown })
+            return false
+        }
+        e => fail e
+    }
+    f.room = batch_room(f.runner.desk, f.runner.waiting)
+    f.wants == .Some(f.step)
+}
+
+/// Lets those rows go on that wait for other cores.
+priv fn give_waiting(mut g: Graph, mut f: Flow) -> bool needs { std.sys.Fs, Patience } fails { Error } { !waiting_goes_first(mut f.runner, f.course, f.step) || let_steps_work(mut g, mut f)? }
 
 /// The same while the walk is on its way.
 priv fn send_found(mut g: Graph, mut work: Work, mut f: Flow) -> bool needs { std.sys.Fs, Patience } fails { Error } {
@@ -139,6 +161,10 @@ priv const MOST_PLAIN: u64 = 65_536
 /// Adds the places in `passed` to the rows of a walk. Returns false when the steps need no more.
 priv fn add_found(mut g: Graph, plan: Plan, mut w: Walk, batch: Batch, passed: [u64]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let f = w.answer.flow.pop() ?? return false
+    if has_nodes_waiting(f.nodes) && !send_found(mut g, mut w.work, mut f)? {
+        w.answer.flow.push(move f)
+        return false
+    }
     let goes_on = if plan.output.parts.is_empty() { add_plain(mut g, mut w.work, mut f, batch, passed)? } else if add_known_rows(mut g, plan, mut w.work, mut f, batch, passed)? is .Some(more) { more } else { add_with_records(mut g, plan, mut w.work, mut f, batch, passed)? }
     // With a limit, the next one can be far away. So what is there goes on now.
     if goes_on && plan.early && f.sheet.rows > 0 { goes_on = send_found(mut g, mut w.work, mut f)? }

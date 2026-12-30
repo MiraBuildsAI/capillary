@@ -8,10 +8,15 @@ priv struct KnownValues {
     priv columns: Vec<NodeColumn> = []
     /// For how many nodes each of them was asked.
     priv asked: Vec<u64> = []
+    /// Those that have all pages.
+    priv all: Vec<u64> = []
     /// How many bytes all of them take.
     priv held: u64 = 0
     /// They took too much, so everything is read node by node from then on.
     priv is_off: bool = false
+    /// The links, and a bit for each node that [[meet_known]] uses. All of those are 0 in between.
+    priv links: Vec<KnownLinks> = []
+    priv marks: Vec<u64> = []
 }
 
 /// Which part of the memory that is left they may take.
@@ -19,6 +24,30 @@ priv const KNOWN_PART: u64 = 4
 
 /// The property of each of these nodes, or the ids, if whole pages of that are worth it. `.None` means that they have to be read node by node.
 priv fn known_values(mut g: Graph, mut d: Desk, name: Option<str>, nodes: [NodeRef]) -> Option<Series> needs { std.sys.Fs, Patience } fails { Error } {
+    let .Some(at) = knows_values(mut g, mut d, name, nodes)? else { return .None }
+    let out = Series {}
+    make_room_for(mut out, d.known.columns[at], nodes.len)
+    add_values_of(mut out, d.known.columns[at], g.sizes.page_bits, nodes)?
+    .Some(move out)
+}
+
+/// Reads all pages that aren't there yet, for so many nodes that nobody knows yet. Returns false when that's not worth it.
+priv fn knows_all_values(mut g: Graph, mut d: Desk, name: Option<str>, n: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let at = d.known.columns.find_index({ c => c.name == name })
+    if at is .Some(i) && d.known.all.contains(i) { return true }
+    if (if at is .Some(i) { d.known.asked[i] } else { 0 }).saturating_add(n).saturating_mul(d.work.sizes.known) < g.nodes.count {
+        // Nothing is read for this, but it counts.
+        let _ = knows_values(mut g, mut d, name, [], n)?
+        return false
+    }
+    let nodes: Vec<NodeRef> = [NodeRef { number: i } for i in 1..g.next_node if is_node(g, NodeRef { number: i })]
+    let .Some(i) = knows_values(mut g, mut d, name, nodes)? else { return false }
+    d.known.all.push(i)
+    true
+}
+
+/// Reads the pages of these nodes that aren't there yet, and returns which column has them. `more` is for nodes that nobody knows yet.
+priv fn knows_values(mut g: Graph, mut d: Desk, name: Option<str>, nodes: [NodeRef], more: u64 = 0) -> Option<u64> needs { std.sys.Fs, Patience } fails { Error } {
     let part = d.work.sizes.known
     // Pages don't have what this text has changed.
     if d.known.is_off || part == 0 || !d.ledger.is_empty() || !d.work.sizes.in_blocks { return .None }
@@ -27,7 +56,7 @@ priv fn known_values(mut g: Graph, mut d: Desk, name: Option<str>, nodes: [NodeR
         d.known.columns.push(NodeColumn { name: name.clone() })
         d.known.asked.push(0)
     }
-    let asked = d.known.asked[at].saturating_add(nodes.len)
+    let asked = d.known.asked[at].saturating_add(nodes.len + more)
     d.known.asked.items.set(at, asked)
     if asked.saturating_mul(part) < g.nodes.count { return .None }
     let left = d.work.bytes_left
@@ -41,8 +70,5 @@ priv fn known_values(mut g: Graph, mut d: Desk, name: Option<str>, nodes: [NodeR
         d.known = KnownValues { is_off: true }
         return .None
     }
-    let out = Series {}
-    make_room_for(mut out, d.known.columns[at], nodes.len)
-    add_values_of(mut out, d.known.columns[at], g.sizes.page_bits, nodes)?
-    .Some(move out)
+    .Some(at)
 }

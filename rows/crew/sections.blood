@@ -1,0 +1,289 @@
+/// Which steps several cores can do at once, each for other rows.
+///
+/// That works for steps that only look at the values of a row. What they need from the graph is read before: the links of some nodes, whole pages of
+/// properties, and which nodes have a label.
+namespace capillary
+
+/// Steps in a row, from `first` up to `last`. How the cores get their rows is in [[Crew]].
+priv struct Section {
+    priv first: u64
+    priv last: u64
+    /// The last step makes groups. Each core has groups of its own, and those are put together afterwards.
+    priv gathers: bool = false
+    /// The step that follows links, by its [[RowHop]], or [[NO_FORMULA]], and the column in front of the section with the nodes that it begins at.
+    priv hop: u64 = NO_FORMULA
+    priv hop_from: u64 = 0
+    /// All other steps that follow links, by their [[RowHop]]s. Nobody knows before from which nodes, so all links of these kinds have to be in memory.
+    priv follows: Vec<u64> = []
+    /// Every property of a node and every label that a formula asks for.
+    priv asks: Vec<NodeAsk> = []
+    priv labels: Vec<str> = []
+}
+
+/// A column with nodes that nobody knows before. See [[Section.follows]].
+priv const ANY_NODE: u64 = NO_FORMULA - 1
+
+/// The property of a node, or its id when there's no name. The node is in this column in front of the section. With [[NO_FORMULA]] it's one that the
+/// links lead to, and with [[ANY_NODE]] it can be any.
+@derive(Eq)
+priv struct NodeAsk { priv column: u64, priv name: Option<str> }
+
+/// What is in a column, as far as that's known without any rows.
+@derive(Copy, Eq)
+priv enum ColumnHas {
+    /// Neither nodes nor links, also not inside of a list.
+    Values
+    /// Nodes and nothing else, apart from null, with the column as in [[NodeAsk]].
+    Nodes(u64)
+    Anything
+}
+
+/// All parts of a course that several cores can do.
+priv fn sections_of(c: Course) -> Vec<Section> {
+    let out: Vec<Section> = []
+    if !c.changes.is_empty() { return out }
+    let given: Vec<Vec<ColumnHas>> = []
+    let taken: Vec<bool> = Vec.filled(c.steps.len(), false)
+    // In between the two steps of an `OPTIONAL MATCH` nothing waits, because the first one has to know when everything went through.
+    let is_inside = false
+    for i in 0..c.steps.len() {
+        let columns = columns_before(c, i, given)
+        if !taken[i] && c.steps[i].what is .Open(_) { is_inside = true }
+        if !taken[i] && (!is_inside || c.steps[i].what is .Open(_)) && section_from(c, i, columns) is .Some(s) {
+            is_inside = false
+            let at = s.first
+            while at != s.last {
+                taken.items.set(at, true)
+                at = c.steps[at].next
+            }
+            taken.items.set(at, true)
+            out.push(move s)
+        }
+        if !taken[i] && c.steps[i].what is .Shut(_) { is_inside = false }
+        given.push(columns_after(c, i, move columns))
+    }
+    out
+}
+
+/// What the columns in front of a step have, when `given` says what all steps before it give.
+priv fn columns_before(c: Course, i: u64, given: [Vec<ColumnHas>]) -> Vec<ColumnHas> {
+    let out: Vec<ColumnHas> = []
+    let before = c.steps[i].before
+    for k in 0..before.n {
+        let from = c.kids[before.from + k]
+        if from >= given.len { return [] }
+        if k == 0 { out = given[from].clone() } else { for j in 0..out.len() { if given[from].get_view(j) != .Some(out[j]) { out.items.set(j, .Anything) } } }
+    }
+    out
+}
+
+/// What the columns have that a step gives, from those in front of it. `found` is for the nodes that a link leads to, as in [[NodeAsk]].
+priv fn columns_after(c: Course, i: u64, move columns: Vec<ColumnHas>, found: u64 = NO_FORMULA) -> Vec<ColumnHas> {
+    let step: view RowStep = c.steps[i]
+    match step.what {
+        .Start => columns.clear()
+        .Find(k) => {
+            let find: view CourseFind = c.finds[k]
+            columns = [if find.whole.contains(j) { .Nodes(NO_FORMULA) } else { .Values } for j in 0..find.query.returned.columns.len()]
+        }
+        .Blank(n) => for _ in 0..n { columns.push(.Values) }
+        .Seek(k) => {
+            put_has(mut columns, c.seeks[k].column, .Nodes(NO_FORMULA))
+            put_has(mut columns, c.seeks[k].ways, .Values)
+        }
+        .Hop(k) | .Wander(k) => put_hop(mut columns, c.hops[k], found)
+        .Meet { one, two } => {
+            put_hop(mut columns, c.hops[one], found)
+            put_hop(mut columns, c.hops[two], found)
+        }
+        .Trace(k) => for at in [c.traces[k].from, c.traces[k].to, c.traces[k].link] { put_has(mut columns, at, .Anything) }
+        .Open(_) => columns.push(.Values)
+        .Shut(_) => { let _ = columns.pop() ?? .Anything }
+        .Columns(all) => {
+            let new = [has_of(c, c.kids[all.from + k], columns) for k in 0..all.n]
+            columns.append_copy(new)
+        }
+        .Unwind(list) => columns.push(if has_of(c, list, columns) is .Values { .Values } else { .Anything })
+        .Group { keys, sums } => {
+            let out = [has_at(columns, c.kids[keys.from + k]) for k in 0..keys.n]
+            for k in 0..sums.n {
+                let sum = c.sums[sums.from + k]
+                out.push(if sum.function is .Count || has_at(columns, sum.of) is .Values { .Values } else { .Anything })
+            }
+            columns = move out
+        }
+        .Pick(all) => columns = [has_at(columns, c.kids[all.from + k]) for k in 0..all.n]
+        .Match(_) | .Change(_) => columns = [ColumnHas.Anything for _ in columns]
+        .Keep(_) | .Sift { .. } | .Fail { .. } | .Distinct(_) | .Sort(_) | .Cut { .. } | .Join => {}
+    }
+    if step.drops.n == 0 { return columns }
+    [has_at(columns, at) for at in column_order(c, step, columns.len())]
+}
+
+priv fn has_at(columns: [ColumnHas], at: u64) -> ColumnHas { if at < columns.len { columns[at] } else { .Anything } }
+
+priv fn put_has(mut columns: Vec<ColumnHas>, at: u64, has: ColumnHas) { if at < columns.len() { columns.items.set(at, has) } }
+
+priv fn put_hop(mut columns: Vec<ColumnHas>, h: RowHop, found: u64) {
+    put_has(mut columns, h.link, .Anything)
+    put_has(mut columns, h.ways, .Values)
+    put_has(mut columns, h.mark, .Values)
+    if !h.closes { put_has(mut columns, h.to, .Nodes(found)) }
+}
+
+/// What a formula can give.
+priv fn has_of(c: Course, e: u64, columns: [ColumnHas]) -> ColumnHas {
+    if c.formulas[e].what is .Slot { up, at } && up == 0 { return has_at(columns, at) }
+    let asked = Section { first: 0, last: 0 }
+    if stands_alone(c, e, columns, mut asked) { .Values } else { .Anything }
+}
+
+/// The longest section that begins with this step, if there's one that's worth it.
+priv fn section_from(c: Course, first: u64, columns: [ColumnHas]) -> Option<Section> {
+    let s = Section { first, last: first }
+    let here: Vec<ColumnHas> = [if columns[j] is .Nodes(_) { .Nodes(j) } else { columns[j] } for j in 0..columns.len]
+    let best: Option<Section> = .None
+    // Whether there's anything to do that takes longer than handing over the rows, and whether an `OPTIONAL MATCH` is still open.
+    let is_work = false
+    let is_open = false
+    let at = first
+    while at != NO_FORMULA && c.steps[at].before.n == 1 {
+        let step: view RowStep = c.steps[at]
+        let fits = match step.what {
+            .Columns(all) => all_stand_alone(c, all, here, mut s)
+            .Keep(asked) => stands_alone(c, asked, here, mut s)
+            .Sift { tests, .. } => all_stand_alone(c, tests, here, mut s)
+            .Fail { tests, .. } => stands_alone(c, tests, here, mut s)
+            .Blank(_) | .Pick(_) | .Open(_) => true
+            .Shut(_) => is_open
+            .Hop(k) => s.hop == NO_FORMULA && can_follow(c.hops[k], here) || can_follow_any(c.hops[k], here)
+            .Meet { one, two } => counts_pairs(c.hops[one], c.hops[two]) && has_at(here, c.hops[one].from) is .Nodes(_) && has_at(here, c.hops[two].from) is .Nodes(_)
+            .Group { sums, .. } => !is_open && can_put_together(c, sums)
+            _ => false
+        }
+        if !fits { break }
+        s.last = at
+        match step.what {
+            .Open(_) => is_open = true
+            .Shut(_) => is_open = false
+            .Hop(k) => {
+                if s.hop == NO_FORMULA && can_follow(c.hops[k], here) {
+                    s.hop = k
+                    if has_at(here, c.hops[k].from) is .Nodes(from) { s.hop_from = from }
+                } else { s.follows.push(k) }
+                is_work = true
+            }
+            .Meet { one, two } => {
+                s.follows.append_copy([one, two])
+                is_work = true
+            }
+            .Group { .. } => {
+                s.gathers = true
+                return .Some(move s)
+            }
+            .Blank(_) | .Pick(_) => {}
+            _ => is_work = true
+        }
+        here = columns_after(c, at, move here, if step.what is .Hop(k) && k == s.hop { NO_FORMULA } else { ANY_NODE })
+        if is_work && !is_open { best = .Some(s.clone()) }
+        at = step.next
+    }
+    // With a limit, most of the rows may be too many.
+    if best is .Some(found) && !is_cut_short(c, found.last) { best } else { .None }
+}
+
+/// Whether the rows of a step come to a `LIMIT` before anything needs all of them.
+priv fn is_cut_short(c: Course, from: u64) -> bool {
+    let at = c.steps[from].next
+    while at != NO_FORMULA {
+        if c.steps[at].what is .Group { .. } | .Sort(_) { return false }
+        if c.steps[at].what is .Cut { .. } { return true }
+        at = c.steps[at].next
+    }
+    false
+}
+
+/// Whether the links for a step can be read before.
+priv fn can_follow(h: RowHop, columns: [ColumnHas]) -> bool { !h.closes && h.hops is .None && !(h.ways != NO_FORMULA && h.only_counts) && has_at(columns, h.from) is .Nodes(from) && from != NO_FORMULA }
+
+/// Whether groups with these can be put together from parts, with the very same result.
+priv fn can_put_together(c: Course, sums: Kids) -> bool {
+    for i in 0..sums.n {
+        let sum = c.sums[sums.from + i]
+        if sum.distinct || sum.share != NO_FORMULA || !(sum.function is .Count | .Sum | .Avg | .Min | .Max) { return false }
+    }
+    true
+}
+
+/// Whether it's enough for a step that all links of its kind are in memory.
+priv fn can_follow_any(h: RowHop, columns: [ColumnHas]) -> bool { h.link == NO_FORMULA && h.others.is_empty() && is_directed(h) && has_at(columns, h.from) is .Nodes(_) && (!h.closes || has_at(columns, h.to) is .Nodes(_)) }
+
+priv fn all_stand_alone(c: Course, all: Kids, columns: [ColumnHas], mut s: Section) -> bool {
+    for i in 0..all.n { if !(c.kids[all.from + i] == NO_FORMULA || stands_alone(c, c.kids[all.from + i], columns, mut s) || node_slot(c, c.kids[all.from + i], columns) is .Some(_)) { return false } }
+    true
+}
+
+/// The column of a formula that is nothing but a node of a row.
+priv fn node_slot(c: Course, e: u64, columns: [ColumnHas]) -> Option<u64> { if c.formulas[e].what is .Slot { up, at } && up == 0 && has_at(columns, at) is .Nodes(from) { .Some(from) } else { .None } }
+
+/// Whether a formula needs nothing but the values of a row, and what is in `s` afterwards.
+priv fn stands_alone(c: Course, e: u64, columns: [ColumnHas], mut s: Section) -> bool {
+    match c.formulas[e].what {
+        .Known(_) | .Param(_) => true
+        .Slot { up, at } => up == 0 && has_at(columns, at) is .Values
+        .List(all) | .Or(all) | .And(all) | .Xor(all) | .Case(all) => are_values(c, all, columns, mut s)
+        .Map(all) => are_values_of(c, all, columns, mut s)
+        .MapOf { of, entries, .. } => stands_alone(c, of, columns, mut s) && are_values_of(c, entries, columns, mut s)
+        .Item { of, key } => stands_alone(c, of, columns, mut s) && stands_alone(c, key, columns, mut s)
+        .Stretch { of, from, to } => stands_alone(c, of, columns, mut s) && (from == NO_FORMULA || stands_alone(c, from, columns, mut s)) && (to == NO_FORMULA || stands_alone(c, to, columns, mut s))
+        .Not(of) | .Truth(of) | .Minus(of) | .Plus(of) => stands_alone(c, of, columns, mut s)
+        .IsNull(of) => node_slot(c, of, columns) is .Some(_) || stands_alone(c, of, columns, mut s)
+        .SortForm { of, only_nodes } => !only_nodes && stands_alone(c, of, columns, mut s)
+        .Compare(parts) => {
+            for i in 0..parts.n { if !(node_slot(c, c.signed[parts.from + i].formula, columns) is .Some(_) || stands_alone(c, c.signed[parts.from + i].formula, columns, mut s)) { return false } }
+            true
+        }
+        .Math(parts) => {
+            for i in 0..parts.n { if !stands_alone(c, c.signed[parts.from + i].formula, columns, mut s) { return false } }
+            true
+        }
+        .In { item, list } => stands_alone(c, item, columns, mut s) && stands_alone(c, list, columns, mut s)
+        .Match { whole, part, .. } => stands_alone(c, whole, columns, mut s) && stands_alone(c, part, columns, mut s)
+        .Prop { of, name } => {
+            if node_slot(c, of, columns) is .Some(column) {
+                ask_for(mut s, NodeAsk { column, name: if c.words[name] == "id" { .None } else { .Some(c.words[name].clone()) } })
+                return true
+            }
+            stands_alone(c, of, columns, mut s)
+        }
+        .Labelled { of, labels } => {
+            for i in 0..labels.n { if !s.labels.contains(c.words[c.kids[labels.from + i]]) { s.labels.push(c.words[c.kids[labels.from + i]].clone()) } }
+            node_slot(c, of, columns) is .Some(_)
+        }
+        .Call { function, args } => {
+            if function is .Id | .ElementId && args.n == 1 && node_slot(c, c.kids[args.from], columns) is .Some(column) {
+                ask_for(mut s, NodeAsk { column, name: .None })
+                return true
+            }
+            !(function is .Rand | .RandomUUID | .Id | .ElementId | .Number | .Labels | .Type | .StartNode | .EndNode | .Nodes | .Relationships | .Length | .Keys | .Properties) && are_values(c, args, columns, mut s)
+        }
+        .Outside(_) | .Each { .. } | .ListOf(_) | .Reduce(_) | .Inner { .. } | .PathOf(_) => false
+    }
+}
+
+priv fn ask_for(mut s: Section, move ask: NodeAsk) { if !s.asks.contains(ask) { s.asks.push(move ask) } }
+
+priv fn are_values(c: Course, all: Kids, columns: [ColumnHas], mut s: Section) -> bool {
+    for i in 0..all.n { if c.kids[all.from + i] != NO_FORMULA && !stands_alone(c, c.kids[all.from + i], columns, mut s) { return false } }
+    true
+}
+
+/// The same for names, each with its value after it.
+priv fn are_values_of(c: Course, all: Kids, columns: [ColumnHas], mut s: Section) -> bool {
+    let i: u64 = 1
+    while i < all.n {
+        if !stands_alone(c, c.kids[all.from + i], columns, mut s) { return false }
+        i += 2
+    }
+    true
+}

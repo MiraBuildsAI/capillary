@@ -1,0 +1,105 @@
+/// The links that a text comes to again and again.
+///
+/// Reading the lists of a few nodes is best as long as they are other nodes each time. A text that comes back to many of them gets all lists of that
+/// kind at once, and they stay as long as there's room. Like [[KnownValues]], they don't count as something that the text keeps.
+namespace capillary
+
+/// All links of one kind and one way.
+priv struct KnownLinks {
+    priv kind: KindRef
+    priv back: bool
+    /// How many nodes came by that weren't after all others before them, and the last one of those.
+    priv again: u64 = 0
+    priv last: u32 = 0
+    /// Those of node `i` are from `first[i - 1]` up to `first[i]`, in the order of where they lead.
+    priv first: Vec<u32> = []
+    priv others: Vec<NodeRef> = []
+    priv is_there: bool = false
+}
+
+/// Where the links of these kinds are, if all of them are known. It has to be one kind and one way.
+priv fn known_links(known: KnownValues, kinds: [Option<KindRef>], way: Way) -> Option<u64> {
+    if known.links.is_empty() || kinds.len != 1 || way is .Both { return .None }
+    let .Some(kind) = kinds[0] else { return .None }
+    let at = known.links.find_index({ l => l.kind == kind && l.back == (way is .Back) })?
+    if known.links[at].is_there { .Some(at) } else { .None }
+}
+
+/// The same for these nodes, which are in order. When many of them came by already, it reads all links. `more` is for nodes that nobody knows yet.
+priv fn knows_links(mut g: Graph, mut d: Desk, kinds: [Option<KindRef>], way: Way, nodes: [NodeRef], more: u64 = 0) -> Option<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    if known_links(d.known, kinds, way) is .Some(at) { return .Some(at) }
+    let part = d.work.sizes.known
+    if d.known.is_off || part == 0 || nodes.len + more == 0 || !d.ledger.is_empty() || !d.work.sizes.in_blocks || kinds.len != 1 || way is .Both { return .None }
+    let .Some(kind) = kinds[0] else { return .None }
+    let back = way is .Back
+    let at = d.known.links.find_index({ l => l.kind == kind && l.back == back }) ?? d.known.links.len()
+    if at == d.known.links.len() { d.known.links.push(KnownLinks { kind, back }) }
+    for node in nodes { if node.number <= d.known.links[at].last { d.known.links[at].again += 1 } }
+    d.known.links[at].again += more
+    if nodes.len > 0 { d.known.links[at].last = std.num.max(d.known.links[at].last, nodes[nodes.len - 1].number) }
+    if d.known.links[at].again.saturating_mul(part) < g.nodes.count { return .None }
+    let left = d.work.bytes_left
+    let room = (left / KNOWN_PART).saturating_sub(d.known.held).saturating_sub(4 * g.next_node.to_u64())
+    let all: Vec<NodeRef> = [NodeRef { number: i } for i in 1..g.next_node]
+    let read: Option<NodeLinks> = if room == 0 { .None } else { links_from(mut g, mut d.work, kinds, way, all, false, std.num.min(room / 4, std.u32.MAX.to_u64()), true, true)? }
+    d.work.bytes_left = left
+    let .Some(links) = move read else {
+        d.known.is_off = true
+        return .None
+    }
+    let NodeLinks { first, others, .. } = move links
+    d.known.held += 4 * (first.len() + others.len())
+    d.known.links[at].first = [n.to_u32() for n in first]
+    d.known.links[at].others = move others
+    d.known.links[at].is_there = true
+    .Some(at)
+}
+
+/// All links of the nodes that a hop goes on from. A core has them already. See [[links_for]].
+priv fn links_of_hop(mut g: Graph, mut d: Desk, h: RowHop, f: Frame, nodes: [NodeRef], whole: bool, most: u64, alone: bool = false) -> Option<NodeLinks> needs { std.sys.Fs, Patience } fails { Error } {
+    let .Some(ready) = f.ready else { return links_for(mut g, mut d, h.kinds, h.way, nodes, whole, most, alone)? }
+    if !whole && known_links(ready.known, h.kinds, h.way) is .Some(at) { return copied_links(ready.known.links[at], nodes, if alone || nodes.len > 1 { most } else { std.u64.MAX }) }
+    .Some(links_ready(ready, nodes)?)
+}
+
+/// Reads all links of these nodes, or takes them from memory. See [[links_from]].
+priv fn links_for(mut g: Graph, mut d: Desk, kinds: [Option<KindRef>], way: Way, nodes: [NodeRef], whole: bool, most: u64, alone: bool = false) -> Option<NodeLinks> needs { std.sys.Fs, Patience } fails { Error } {
+    let known: Option<u64> = if whole { .None } else { knows_links(mut g, mut d, kinds, way, nodes)? }
+    let .Some(at) = known else { return links_from(mut g, mut d.work, kinds, way, nodes, whole, most, false, alone)? }
+    let out = copied_links(d.known.links[at], nodes, if alone || nodes.len > 1 { most } else { std.u64.MAX })?
+    busy(mut d.work, 8 * out.others.len())?
+    .Some(move out)
+}
+
+/// The links of these nodes, unless there are more than `most`.
+priv fn copied_links(l: KnownLinks, nodes: [NodeRef], most: u64) -> Option<NodeLinks> {
+    let n: u64 = 0
+    let first: Vec<u64> = Vec.with_capacity(nodes.len + 1)
+    first.push(0)
+    for node in nodes {
+        let span = span_known(l, node.number)
+        n += span.to - span.from
+        first.push(n)
+    }
+    if n > most { return .None }
+    let others: Vec<NodeRef> = Vec.with_capacity(n)
+    for node in nodes {
+        let span = span_known(l, node.number)
+        for other in l.others.view_of()[span.from..span.to] { others.push(other) }
+    }
+    .Some(NodeLinks { first: move first, others: move others })
+}
+
+/// How many links each of these nodes has.
+priv fn counted_links(l: KnownLinks, nodes: [NodeRef]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(nodes.len)
+    for node in nodes {
+        let span = span_known(l, node.number)
+        out.push(span.to - span.from)
+    }
+    out
+}
+
+/// Where the links of a node are.
+@inline
+priv fn span_known(l: KnownLinks, node: u32) -> Span { Span { from: l.first[node.to_u64() - 1].to_u64(), to: l.first[node.to_u64()].to_u64() } }

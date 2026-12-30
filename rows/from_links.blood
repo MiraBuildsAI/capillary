@@ -25,6 +25,11 @@ priv struct Lookup {
     priv from: Vec<ValueFrom> = []
     priv nodes: Vec<NodeColumn> = []
     priv of_link: Vec<str> = []
+    /// The tests for the nodes where the last links lead. Whether links from a node to itself don't count when they are followed backwards.
+    priv tests: Vec<Test> = []
+    priv skips_self: bool = false
+    /// Several cores use this.
+    priv is_shared: bool = false
     /// How many bytes the node columns take, and how many they may.
     priv held: u64 = 0
     priv most: u64 = 0
@@ -68,6 +73,8 @@ priv fn is_looked_up(plan: Plan, work: Work, mut l: Lookup) -> bool {
         if column == l.nodes.len() { l.nodes.push(NodeColumn { name: move name }) }
         l.from.push(if p.source == 0 { .End(column) } else { .Marked { mark: p.source - 1, column } })
     }
+    l.tests = plan.stages[last].tests.clone()
+    l.skips_self = last > 0 && plan.stages[last - 1].hop is .Some(hop) && hop.way is .Both
     l.most = work.bytes_left / COLUMNS_PART
     l.is_on = true
     true
@@ -79,8 +86,10 @@ priv fn place_or_new(mut names: Vec<str>, move name: str) -> u64 {
     names.len() - 1
 }
 
-/// Forgets the node columns, because they would take too much memory. Everything goes through records from then on.
-priv fn stop_looking_up(mut work: Work, mut l: Lookup) {
+/// Forgets the node columns, because they would take too much memory. Everything goes through records from then on. That can change the order of the
+/// rows, so with several cores it fails. See [[answer_text]].
+priv fn stop_looking_up(mut work: Work, mut l: Lookup) fails { Error } {
+    if l.is_shared { fail .TooManyBytes { max: work.max_bytes } }
     free(mut work, l.held)
     l.held = 0
     l.nodes.clear()
@@ -89,13 +98,13 @@ priv fn stop_looking_up(mut work: Work, mut l: Lookup) {
 
 /// How many rows can go into the sheet of a walk before anyone looks whether that's enough. They can't take much more than the room for them.
 priv fn rows_left(f: Flow) -> u64 {
-    let longest = 8 * f.lookup.from.len()
-    for from in f.lookup.from { if from is .End(column) | .Marked { column, .. } { longest += f.lookup.nodes[column].longest } }
+    let longest = 8 * f.runner.lookup.from.len()
+    for from in f.runner.lookup.from { if from is .End(column) | .Marked { column, .. } { longest += f.runner.lookup.nodes[column].longest } }
     std.num.clamp(f.room.saturating_sub(f.bytes) / longest, 1, std.num.max(f.size.saturating_sub(f.sheet.rows), 1))
 }
 
 /// Makes room for a whole batch in an empty sheet.
-priv fn ready_sheet(mut f: Flow) { for i in 0..f.lookup.from.len() { if f.lookup.from[i] is .End(column) | .Marked { column, .. } { make_room_for(mut f.sheet.columns[i], f.lookup.nodes[column], f.size) } } }
+priv fn ready_sheet(mut f: Flow) { for i in 0..f.runner.lookup.from.len() { if f.runner.lookup.from[i] is .End(column) | .Marked { column, .. } { make_room_for(mut f.sheet.columns[i], f.runner.lookup.nodes[column], f.size) } } }
 
 /// How many bytes the values of a series from this row on take.
 priv fn bytes_from(s: Series, row: u64) -> u64 {
@@ -108,14 +117,14 @@ priv fn bytes_from(s: Series, row: u64) -> u64 {
 /// Adds the places in `passed` to the rows of a walk, without records for them. Returns `.None` when that isn't possible, and otherwise
 /// whether the steps need more.
 priv fn add_known_rows(mut g: Graph, plan: Plan, mut work: Work, mut f: Flow, batch: Batch, passed: [u64]) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
-    if !batch.is_sweep || batch.has_records || !is_looked_up(plan, work, mut f.lookup) || !f.lookup.of_link.is_empty() { return .None }
+    if !batch.is_sweep || batch.has_records || !is_looked_up(plan, work, mut f.runner.lookup) || !f.runner.lookup.of_link.is_empty() { return .None }
     let nodes: Vec<NodeRef> = []
-    for from in f.lookup.from {
+    for from in f.runner.lookup.from {
         if from is .EndNode | .MarkedNode(_) { continue }
         nodes.clear()
         let column = add_nodes_of(mut nodes, batch, from, passed)?
-        if !know_nodes(mut g, mut work, mut f.lookup.nodes[column], nodes, f.lookup.most, mut f.lookup.held)? {
-            stop_looking_up(mut work, mut f.lookup)
+        if !know_nodes(mut g, mut work, mut f.runner.lookup.nodes[column], nodes, f.runner.lookup.most, mut f.runner.lookup.held)? {
+            stop_looking_up(mut work, mut f.runner.lookup)?
             return .None
         }
     }
@@ -143,10 +152,10 @@ priv fn add_known_rows(mut g: Graph, plan: Plan, mut work: Work, mut f: Flow, ba
         let some: [u64] = if is_plain { passed[done..done + n] } else { places.view_of() }
         let before = f.bytes
         if f.sheet.rows == 0 { ready_sheet(mut f) }
-        for i in 0..f.lookup.from.len() {
+        for i in 0..f.runner.lookup.from.len() {
             nodes.clear()
-            let column = add_nodes_of(mut nodes, batch, f.lookup.from[i], some)?
-            if f.lookup.from[i] is .EndNode | .MarkedNode(_) { for node in nodes { push_node_ref(mut f.sheet.columns[i], node) } } else { add_values_of(mut f.sheet.columns[i], f.lookup.nodes[column], g.sizes.page_bits, nodes)? }
+            let column = add_nodes_of(mut nodes, batch, f.runner.lookup.from[i], some)?
+            if f.runner.lookup.from[i] is .EndNode | .MarkedNode(_) { for node in nodes { push_node_ref(mut f.sheet.columns[i], node) } } else { add_values_of(mut f.sheet.columns[i], f.runner.lookup.nodes[column], g.sizes.page_bits, nodes)? }
             f.bytes += bytes_from(f.sheet.columns[i], f.sheet.rows)
         }
         if is_plain { done += n }
@@ -198,11 +207,11 @@ priv struct RowOfLinks {
 /// no more, and `.None` when it can't do this.
 priv fn add_from_links(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, passed: [u64]) -> Option<bool> needs { std.sys.Fs, Patience } fails { Error } {
     let f = w.answer.flow.pop() ?? return .Some(false)
-    if !is_looked_up(plan, w.work, mut f.lookup) {
+    if !is_looked_up(plan, w.work, mut f.runner.lookup) {
         w.answer.flow.push(move f)
         return .None
     }
-    if !know_marked(mut g, mut w.work, mut f.lookup, batch, passed)? {
+    if !know_marked(mut g, mut w.work, mut f.runner.lookup, batch, passed)? {
         w.answer.flow.push(move f)
         return .None
     }
@@ -217,7 +226,13 @@ priv fn add_from_links(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
         let lists = scan_lists(g, hop.kinds, back, true)
         block.row = 0
         r.row = 0
+        let has_all = waits_for_cores(f) && f.runner.lookup.is_on && hop.keep is .None && knows_ends(mut g, mut w.work, mut f.runner.lookup)?
         while goes_on && next_list(mut g, mut lists, near.nodes)? is .Some(found) {
+            if has_all && found.place != OWN && waits_for_cores(f) && can_wait(row_at(g, lists, found.place), f)? {
+                goes_on = add_lists_for(mut g, mut w.work, mut f, batch, near, lists, found)?
+                lists.next = lists.run_to
+                continue
+            }
             read_found(mut g, mut w.work, hop, near.nodes, mut lists, found, true, mut block)?
             let visits: u64 = 0
             for part in block.parts {
@@ -226,7 +241,7 @@ priv fn add_from_links(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
             }
             if !last.tests.is_empty() { test_others(g, mut w.work, last.tests, mut block)? }
             for part in block.parts { visits += (part.to - part.from) * (near.first[part.at + 1] - near.first[part.at]) * costs }
-            if f.lookup.is_on && read_link_values(mut w.work, row_at(g, lists, found.place), lists.rows, f.lookup.of_link, mut r)? && know_ends(mut g, mut w.work, mut f.lookup, block.others)? {
+            if f.runner.lookup.is_on && read_link_values(mut w.work, row_at(g, lists, found.place), lists.rows, f.runner.lookup.of_link, mut r)? && know_ends(mut g, mut w.work, mut f.runner.lookup, block.others)? {
                 spend(mut w.work, visits)?
                 goes_on = add_rows_of(mut g, mut w.work, mut f, batch, near, block, r, g.sizes.page_bits)?
             } else {
@@ -266,8 +281,25 @@ priv fn read_link_values(mut work: Work, row: HeldRow, number: u64, names: [str]
 priv fn know_ends(mut g: Graph, mut work: Work, mut l: Lookup, others: [NodeRef]) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     for from in l.from {
         if from is .End(column) && !know_nodes(mut g, mut work, mut l.nodes[column], others, l.most, mut l.held)? {
-            stop_looking_up(mut work, mut l)
+            stop_looking_up(mut work, mut l)?
             return false
+        }
+    }
+    true
+}
+
+/// The same for all nodes that there are, if most of their pages are there already. Then a core can read lists without knowing where they lead.
+priv fn knows_ends(mut g: Graph, mut work: Work, mut l: Lookup) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    l.is_shared = true
+    for from in l.from {
+        let .End(column) = from else { continue }
+        match know_rest(mut g, mut work, mut l.nodes[column], l.most, mut l.held)? {
+            .Some(true) => {}
+            .Some(false) => {
+                stop_looking_up(mut work, mut l)?
+                return false
+            }
+            .None => return false
         }
     }
     true
@@ -281,7 +313,7 @@ priv fn know_marked(mut g: Graph, mut work: Work, mut l: Lookup, batch: Batch, p
         nodes.clear()
         for j in places { nodes.push(node_before(batch, j, mark)?) }
         if !know_nodes(mut g, mut work, mut l.nodes[column], nodes, l.most, mut l.held)? {
-            stop_looking_up(mut work, mut l)
+            stop_looking_up(mut work, mut l)?
             return false
         }
     }
@@ -294,6 +326,8 @@ priv fn node_before(batch: Batch, place: u64, mark: u64) -> NodeRef fails { Erro
 
 /// Adds a row for every link in a block and every way to it. Returns false when the steps need no more.
 priv fn add_rows_of(mut g: Graph, mut work: Work, mut f: Flow, batch: Batch, near: Near, block: Block, r: RowOfLinks, page_bits: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if waits_for_cores(f) { return add_nodes_for(mut g, mut work, mut f, batch, near, block, r)? }
+    if has_nodes_waiting(f.nodes) && !send_found(mut g, mut work, mut f)? { return false }
     let runs: Vec<Run> = []
     let rows: u64 = 0
     let most = rows_left(f)
@@ -330,10 +364,10 @@ priv fn add_runs(mut work: Work, mut f: Flow, batch: Batch, block: Block, r: Row
     let joined: [Run] = if is_joined { all } else { runs }
     let before = f.bytes
     if f.sheet.rows == 0 { ready_sheet(mut f) }
-    for i in 0..f.lookup.from.len() {
-        match f.lookup.from[i] {
-            .End(column) => for run in joined { add_values_of(mut f.sheet.columns[i], f.lookup.nodes[column], page_bits, block.others.view_of()[run.from..run.to])? }
-            .Marked { mark, column } => for run in runs { repeat_value_of(mut f.sheet.columns[i], f.lookup.nodes[column], page_bits, node_before(batch, run.place, mark)?, run.to - run.from)? }
+    for i in 0..f.runner.lookup.from.len() {
+        match f.runner.lookup.from[i] {
+            .End(column) => for run in joined { add_values_of(mut f.sheet.columns[i], f.runner.lookup.nodes[column], page_bits, block.others.view_of()[run.from..run.to])? }
+            .Marked { mark, column } => for run in runs { repeat_value_of(mut f.sheet.columns[i], f.runner.lookup.nodes[column], page_bits, node_before(batch, run.place, mark)?, run.to - run.from)? }
             .EndNode => for run in joined { for node in block.others.view_of()[run.from..run.to] { push_node_ref(mut f.sheet.columns[i], node) } }
             .MarkedNode(mark) => for run in runs {
                 let node = node_before(batch, run.place, mark)?

@@ -137,12 +137,28 @@ priv fn rows_until(r: ReadText, mut g: Graph, start: u64, time: std.time.Duratio
     answer_until(r, mut g, start, time, params, options)?
 }
 
+/// Several cores need more memory than one. When that's too much, the text begins again with one. So nobody can see from an answer or an error how many
+/// there were.
 priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
+    let done = try { answer_text_once(r, mut g, params, options)? } catch {
+        Error.TooManyBytes { max } => {
+            if cores_for(g.sizes) < 2 { fail Error.TooManyBytes { max } }
+            let asked = g.sizes.cores
+            g.sizes.cores = 1
+            defer g.sizes.cores = asked
+            answer_text_once(r, mut g, params, options)?
+        }
+        e => fail e
+    }
+    move done
+}
+
+priv fn answer_text_once(r: ReadText, mut g: Graph, params: [Param], options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
     // Most texts end here, so nothing is copied for them.
     if r.how is .Walk(walk) && walk.ready is .Some(q) && !walk.may_be_far && !walk.is_wide { return answer_query(r, mut g, q, options)? }
     let asked = try { questions_for(r, params)? } catch {
         // A walk can't look for such a value, but the steps can.
-        TextError { kind: .Unsupported, .. } if !(r.road is .ParamsApart | .Bare) => return answer_text(read_question(r.text, .ParamsApart)?, mut g, params, options)?
+        TextError { kind: .Unsupported, .. } if !(r.road is .ParamsApart | .Bare) => return answer_text_once(read_question(r.text, .ParamsApart)?, mut g, params, options)?
         e => fail e
     }
     let moment = moment_now()
@@ -163,7 +179,10 @@ priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options
     let bare = read_question(r.text, .Bare)?
     let parts = try { questions_for(bare, params)? } catch { TextError { .. } => return answer_with(r, mut g, params, move asked, moment, options)? }
     try { answer_with(bare, mut g, params, move parts, moment, options)? } catch {
-        Error.TooManyBytes { .. } => answer_with(r, mut g, params, move asked, moment, options)?
+        Error.TooManyBytes { max } => {
+            if cores_for(g.sizes) > 1 { fail Error.TooManyBytes { max } }
+            answer_with(r, mut g, params, move asked, moment, options)?
+        }
         e => fail e
     }
 }

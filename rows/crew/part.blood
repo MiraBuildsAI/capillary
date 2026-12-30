@@ -1,0 +1,55 @@
+/// Puts the groups of several cores together.
+namespace capillary
+
+/// Adds the groups that one core has made, which come after all others. The result is the same as with all of its rows, one after the other.
+priv fn add_group_part(mut d: Desk, mut s: Station, c: Course, what: RowWork, move part: Station) needs { Patience } fails { Error } {
+    let .Group { keys, sums } = what else { return }
+    if part.kept == 0 { return }
+    let before = d.work.bytes_left
+    let groups: Vec<u32> = [0]
+    if keys.n > 0 { groups = groups_in(mut d, mut s, c, [k for k in 0..keys.n], sums, part.set.keys, 0, part.kept)? }
+    let k = sums.from
+    for state in move part.sums {
+        add_sum_part(mut d, mut s.sums[k - sums.from], c.sums[k], move state, groups)?
+        k += 1
+    }
+    s.held = (s.held + before).saturating_sub(d.work.bytes_left)
+}
+
+/// The same for one function. `groups` says where each group of the part belongs.
+priv fn add_sum_part(mut d: Desk, mut s: SumState, sum: RowSum, move part: SumState, groups: [u32]) needs { Patience } fails { Error } {
+    match sum.function {
+        .Count => for i in 0..groups.len { s.counts.items.set(groups[i].to_u64(), add_ways(s.counts[groups[i].to_u64()], part.counts[i])) }
+        .Sum | .Avg => for i in 0..groups.len {
+            let to = groups[i].to_u64()
+            join_totals(mut d.work, mut s.totals[to], part.totals[i])?
+            s.odd.items.set(to, s.odd[to] + part.odd[i])
+        }
+        .Min | .Max => {
+            let best = Series {}
+            for cell in move part.best {
+                let size = cell_size(cell)
+                push_cell_of(mut best, move cell, size)?
+            }
+            keep_best_of(mut d, mut s, sum.function is .Max, best, groups, 0, groups.len)?
+        }
+        _ => fail damaged("sum")
+    }
+}
+
+/// Adds an exact sum to another one. Afterwards nobody can tell that there were two.
+@overflow(wrap)
+priv fn join_totals(mut work: Work, mut t: Total, other: Total) fails { Error } {
+    t.count = add_ways(t.count, other.count)
+    let (low, carry) = std.u64.add_carry(t.low, other.low, 0)
+    t.low = low
+    t.high += other.high + carry
+    t.decimals.any = t.decimals.any || other.decimals.any
+    if other.decimals.range > 0 { join_range(mut work, mut t, other.decimals)? }
+    if other.more.get_view(0) is .Some(more) { for d in more.others { join_range(mut work, mut t, d)? } }
+}
+
+/// The same for a single range, which stays also when it's 0 by now.
+priv fn join_range(mut work: Work, mut t: Total, d: Decimals) fails { Error } {
+    if t.decimals.range == d.range { add_same_range(mut t.decimals, d) } else if t.decimals.range == 0 { t.decimals = d } else { add_other_range(mut work, mut t, d)? }
+}

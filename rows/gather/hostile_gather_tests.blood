@@ -52,10 +52,8 @@ test "steps, groups and sorting stay inside the memory" {
     }
 }
 
-priv layer NoRest: Patience { fn check() fails { Error } {} }
-
 test "nothing waits or is kept when the steps are done" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Patience = NoRest } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Patience = NoRush } {
         let g = town()?
         defer g.close_quiet()
         for text in [
@@ -66,10 +64,15 @@ test "nothing waits or is kept when the steps are done" {
             "UNWIND range(1, 5000) AS x WITH DISTINCT x % 900 AS k LIMIT 4 RETURN k UNION UNWIND range(1, 5000) AS k WITH k ORDER BY k SKIP 2 LIMIT 2 RETURN k"
         ] {
             let .Rows(course) = read_question(text)?.how else { fail Error.BadQuery { why: "it needs steps" } }
-            let r = runner_for(mut g, course, [], moment_now(), Options {})?
-            assert drive(mut g, mut r, course)? is .None
-            assert r.waiting == 0
-            assert r.stations.all({ station => station.held == 0 })
+            for cores in [1u64, 3] {
+                g.sizes.cores = cores
+                g.sizes.core_rows = 50
+                let r = runner_for(mut g, course, [], moment_now(), Options {})?
+                assert drive(mut g, mut r, course)? is .None
+                assert r.waiting == 0
+                assert r.stations.all({ station => station.held == 0 })
+                assert r.crew.all({ crew => crew.lines.all({ line => line.bytes == 0 && line.sheets.is_empty() && line.done.is_empty() }) })
+            }
         }
     }
 }
@@ -84,10 +87,12 @@ priv fn least_for(mut g: Graph, text: str, visits: bool) -> u64 needs { std.sys.
     low
 }
 
-test "a text needs the same memory and visits for any size of a batch" {
+test "a text needs the same memory and visits for any size of a batch and any number of cores" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let g = town()?
         defer g.close_quiet()
+        g.sizes.core_rows = 5
+        g.sizes.core_bytes = 1
         let lists = "UNWIND range(1, 40) AS x WITH x, [y IN range(1, 100) | x + y] AS l"
         let wrong: Vec<str> = []
         for text in [
@@ -109,12 +114,14 @@ test "a text needs the same memory and visits for any size of a batch" {
             "$lists RETURN sum(size([z IN [1, 2] | [w IN [x, z] WHERE w < 9 | size(l) + size([v IN [1] WHERE v < w | size(l)])]]))"
         ] {
             g.sizes.batch = 1
+            g.sizes.cores = 1
             let (bytes, visits) = (least_for(mut g, text, false), least_for(mut g, text, true))
             assert bytes > 1000 && visits > 40
-            for batch in [2u64, 7, 1024] {
+            for (batch, cores) in [(2u64, 1u64), (7, 1), (1024, 1), (2, 3), (1024, 4)] {
                 g.sizes.batch = batch
+                g.sizes.cores = cores
                 let got = (least_for(mut g, text, false), least_for(mut g, text, true))
-                if got != (bytes, visits) { wrong.push("$text\n  $got for $batch rows, and ${(bytes, visits)} for one") }
+                if got != (bytes, visits) { wrong.push("$text\n  $got for $batch rows and $cores cores, and ${(bytes, visits)} for one") }
             }
         }
         assert std.text.join(wrong, "\n") == ""
