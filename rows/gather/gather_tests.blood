@@ -118,3 +118,27 @@ test "equal rows come once, and UNION puts answers together" {
         ]) == ""
     }
 }
+
+test "a sum of decimals that is too large is infinite, and its average isn't" {
+    let texts: Vec<(str, str)> = [
+        ("MATCH (n:A) RETURN sum(n.x), avg(n.x)", "Infinity, 1.6E308")
+        ("MATCH (n:A) RETURN n.g AS g, sum(n.x), avg(n.x), count(*) ORDER BY g", "1, Infinity, 1.6499999999999999E308, 2 | 2, 1.5E308, 1.5E308, 1")
+        ("MATCH (n:A) WITH n.g AS g, sum(n.x) AS s RETURN g, s > 1 ORDER BY s DESC, g LIMIT 1", "1, true")
+        ("MATCH (n:A)-[:k]->(m) RETURN sum(m.x)", "Infinity")
+        ("MATCH (n:A) WHERE n.x > $$x RETURN sum(-n.x), avg(-n.x)", "-Infinity, -1.6E308")
+        ("MATCH (n:A) RETURN avg(DISTINCT n.x), sum(DISTINCT n.x)", "1.6E308, Infinity")
+    ]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = open_sized("/g", Sizes { far: 0 })?
+        defer g.close_quiet()
+        g.write("CREATE (a:A {x: 1.6e308, g: 1})-[:k]->(b:A {x: 1.7e308, g: 1})-[:k]->(c:A {x: 1.5e308, g: 2}), (:B)")?
+        for (text, wanted) in texts { for road in [Road.Best, .AsQuery, .Steps, .ParamsApart, .Bare, .AnyNode] {
+            let got = [std.text.join([cell_said(cell) for cell in row], ", ") for row in read_question(text, road)?.run(mut g, [.new("x", .Float(1.0))])?.rows]
+            if std.text.join(got, " | ") != wanted { dbg("$text on ${std.text.show(road)}: ${std.text.join(got, " | ")}") }
+            assert std.text.join(got, " | ") == wanted
+        } }
+        let done = g.write("MATCH (n:A) WITH sum(n.x) AS s, avg(n.x) AS a CREATE (m:C {id: 'c', big: s > 1, a: a}) RETURN m.big, m.a")?
+        assert [cell_said(cell) for cell in done.answer.rows[0]] == ["true", "1.6E308"]
+        assert (try g.rows(Query.all("A").show([.sum("x")]))).is_err() && g.rows(Query.all("A").show([.average("x")]))?.len() == 1
+    }
+}

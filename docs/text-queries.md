@@ -1018,9 +1018,8 @@ put (sam:Person {name: Sam})
 - A question inside a change sees the graph as it was before that clause. In Neo4j, it can depend on the rows before.
 - With many rows, `SET` does all of its items for one row before the next one, where Neo4j does each item for all rows.
 - A node that a text deleted and then returns has only its id, and a link has no properties.
-- In a condition with a pattern in it, or about every link of a walk, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 - `x IN p.tags` is `null` when `tags` isn't a list. Neo4j takes it as a list with one item.
-- An error is better here than a wrong answer: `toInteger(1e300)` fails, where Neo4j gives the largest whole number. So does `sum` when whole numbers don't fit in 64 bits, where Neo4j goes on with a decimal number. A sum of decimal numbers that is too large for one fails in a question that a `Query` can say, and is infinite after other steps.
+- An error is better here than a wrong answer: `toInteger(1e300)` fails, where Neo4j gives the largest whole number. So does `sum` when whole numbers don't fit in 64 bits, where Neo4j goes on with a decimal number.
 - `toString` of a list or a map fails.
 - `DISTINCT` and groups see one value in all that is no number, like `0.0 / 0`. Neo4j sees a new one in each row.
 - `toUpper('straße')` is `STRASSE`, as in Neo4j. A few old Greek letters with two accents, which have no single large letter, stay as they are.

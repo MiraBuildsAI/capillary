@@ -262,11 +262,14 @@ priv fn total(t: Total, tally: Tally) -> Option<Value> fails { Error } {
         .Sum if !t.decimals.any => if is_short(t) { .Some(.Int(t.low.to_i64())) } else { fail .BadValue { why: "a sum doesn't fit in 64 bits" } }
         .Sum => .Some(.Float(finite(decimal_sum(t))?))
         .Average if t.count == 0 => .None
-        .Average => .Some(.Float(finite(decimal_sum(t) / t.count.to_f64())?))
+        .Average => .Some(.Float(decimal_average(t)))
     }
 }
 
-priv fn finite(x: f64) -> f64 fails { Error } { if x.is_finite() { x } else { fail .BadValue { why: "a sum is too big" } } }
+priv fn finite(x: f64) -> f64 fails { Error } { if x.is_finite() { x } else { fail .BadValue { why: SUM_TOO_BIG } } }
+
+/// In a text, such a sum is infinite. So whoever answers one asks the steps then, which can say that.
+priv const SUM_TOO_BIG: str = "a sum is too big"
 
 /// All ones for a number below zero, and all zeros for others.
 @inline(always)
@@ -278,21 +281,27 @@ priv fn is_short(t: Total) -> bool { t.high == sign_of(t.low) }
 /// The power of two that the lowest bit of range 0 stands for.
 priv const LOWEST_POWER: i64 = -1115
 
-/// Everything added up, as the nearest `f64`. Between two of them it's the even one, as always.
-priv fn decimal_sum(t: Total) -> f64 {
+/// The average of what a total has. That fits also when the sum of it doesn't.
+priv fn decimal_average(t: Total) -> f64 {
+    let (sum, n) = (decimal_sum(t), t.count.to_f64())
+    if sum.is_finite() { sum / n } else { times_power(decimal_sum(t, 64) / n, 64) }
+}
+
+/// Everything added up, as the nearest `f64`. Between two of them it's the even one, as always. It's divided by two so many times.
+priv fn decimal_sum(t: Total, halved: i64 = 0) -> f64 {
     let is_whole = t.decimals.range == 0
-    if is_whole && is_short(t) { return t.low.to_i64().to_f64() }
+    if is_whole && is_short(t) && halved == 0 { return t.low.to_i64().to_f64() }
     let has_others = if t.more.get_view(0) is .Some(more) { !more.others.is_empty() } else { false }
     if t.low == 0 && t.high == 0 && !has_others {
         let words = [t.decimals.low, t.decimals.middle, t.decimals.high]
-        return rounded(mut words, LOWEST_POWER + 32 * t.decimals.range.to_i64())
+        return rounded(mut words, LOWEST_POWER + 32 * t.decimals.range.to_i64() - halved)
     }
     // Enough for all ranges together.
     let words = [0u64; 37]
     add_at(mut words, (0 - LOWEST_POWER).to_u64(), [t.low, t.high, sign_of(t.high)])
     add_at(mut words, 32 * t.decimals.range.to_u64(), [t.decimals.low, t.decimals.middle, t.decimals.high])
     if t.more.get_view(0) is .Some(more) { for d in more.others { add_at(mut words, 32 * d.range.to_u64(), [d.low, d.middle, d.high]) } }
-    rounded(mut words, LOWEST_POWER)
+    rounded(mut words, LOWEST_POWER - halved)
 }
 
 /// Adds a number of 192 bits to a longer one, so many bits from its end.
