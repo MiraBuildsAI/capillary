@@ -44,9 +44,23 @@ priv fn plan_of_seek(mut g: Graph, filters: Vec<Filter>) -> Plan needs { std.sys
     plan
 }
 
+/// The id, when these filters only want a node with an id, and maybe with some labels. Then nobody has to plan how to find it.
+priv fn wanted_id(filters: [Filter]) -> Option<str> fails { Error } {
+    let id: Option<str> = .None
+    for filter in filters {
+        match filter {
+            .Id(one) => id = .Some(one.clone())
+            .Labelled(label) => check_name(label)?
+            _ => return .None
+        }
+    }
+    id
+}
+
 /// How many nodes these filters lead to, about. There may be `more` nodes by then. Of those, half have a label and a few have a value.
 priv fn count_for_index(mut g: Graph, filters: Vec<Filter>, more: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
     if filters.is_empty() { return g.nodes.count + more }
+    if wanted_id(filters)? is .Some(_) { return 1 }
     let plan = plan_of_seek(mut g, filters)?
     if plan.entry.named_by is .Some(_) { return plan.entry.ids.len() }
     if plan.entry.finders.is_empty() { return g.nodes.count + more }
@@ -55,8 +69,12 @@ priv fn count_for_index(mut g: Graph, filters: Vec<Filter>, more: u64) -> u64 ne
 }
 
 priv fn open_seek(mut g: Graph, filters: Vec<Filter>, size: u64) -> SeekScan needs { std.sys.Fs, Patience } fails { Error } {
-    let plan = plan_of_seek(mut g, filters)?
     let s = SeekScan { size: std.num.max(size, 1) }
+    if wanted_id(filters)? is .Some(id) {
+        s.ids = .Some([move id])
+        return s
+    }
+    let plan = plan_of_seek(mut g, filters)?
     if plan.entry.named_by is .Some(_) { s.ids = .Some(std.mem.take(mut plan.entry.ids)) } else if !plan.entry.finders.is_empty() {
         let (best, _) = best_finder(mut g, mut plan.entry.finders, true)?
         s.scan = .Some(scan_of(mut plan.entry.finders[best]))
