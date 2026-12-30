@@ -1,0 +1,125 @@
+/// Chooses the node where a `MATCH` begins when nothing that it's about is known yet.
+///
+/// The indexes say how many nodes there are at least to look at. Other conditions can leave out most of those, and then it can be far less work to
+/// begin there. So a few nodes are checked first, see [[count_passing]].
+namespace capillary
+
+/// How many bytes looking at a few nodes may take.
+priv const LOOK_BYTES: u64 = 65_536
+
+/// The node to begin with instead of `first`, which has the fewest nodes that an index knows of, and about how many of those pass all conditions.
+priv fn better_first(mut g: Graph, c: Course, m: RowMatch, s: MatchState, whole: Course, params: [Param], moment: DateTime, first: u64) -> (u64, u64) needs { std.sys.Fs, Patience } fails { Error } {
+    if s.counts[first] <= g.sizes.look || s.nodes.len() < 2 { return (first, s.counts[first]) }
+    let most = work_from(mut g, m, s, first, s.counts[first])? / WORTH_IT
+    let out = (first, s.counts[first])
+    let least = most
+    for i in 0..m.nodes.len() {
+        if i == first || s.nodes[i] || s.counts[i] > least || !leads_on(m, s, i) { continue }
+        let .Some(n) = few_passing(mut g, c, m, s, whole, params, moment, i)? else { continue }
+        let work = work_from(mut g, m, s, i, n)?
+        if work > least { continue }
+        out = (i, n)
+        least = work
+    }
+    if few_passing(mut g, c, m, s, whole, params, moment, first)? is .Some(n) { return if out.0 == first || work_from(mut g, m, s, first, n)? / WORTH_IT < least { (first, n) } else { out } }
+    if out.0 != first { return out }
+    // Without a link to a node, all of those that it can be go together with every row of the others. So it's best to have only a few of them.
+    for i in 0..m.nodes.len() {
+        if i == first || s.nodes[i] || leads_on(m, s, i) { continue }
+        if few_passing(mut g, c, m, s, whole, params, moment, i)? is .Some(n) { return (i, n) }
+    }
+    out
+}
+
+/// Whether the steps of a text have far less to look at than a walk that begins at an end of the same pattern, which has to look at about `work`
+/// nodes and links.
+priv fn is_far_better(mut g: Graph, c: Course, params: [Param], moment: DateTime, work: u64) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let m: view RowMatch = c.matches[0]
+    let s = match_state(mut g, m, c, params, 0)?
+    let .Some(.First(first)) = next_find(g, m, s) else { return false }
+    let (begin, n) = better_first(mut g, c, m, s, c, params, moment, first)?
+    // From an end, a walk does the same, unless it can't check something.
+    let is_end = begin == m.links[0].from || begin == m.links[m.links.len() - 1].to
+    if is_end && !m.tests.any({ asked => !asked.is_filter && asked.needs.len() == 1 && asked.needs[0] == 2 * begin }) { return false }
+    work_from(mut g, m, s, begin, n)?.saturating_mul(WORTH_IT) <= work
+}
+
+/// About how many nodes and links there are to look at, when `n` of those that node `i` can be go on along the best link.
+priv fn work_from(mut g: Graph, m: RowMatch, s: MatchState, i: u64, n: u64) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let around = nodes_around(mut g, plan_of_seek(mut g, s.filters[i])?.entry.finders)?
+    let least: Option<f64> = .None
+    for j in 0..m.links.len() {
+        let l: view MatchLink = m.links[j]
+        if s.links[j] || l.is_known || l.from != i && l.to != i { continue }
+        let links = links_from_one(g, s, l, around + s.more)
+        if least is .Some(few) && links >= few { continue }
+        least = .Some(links)
+    }
+    s.counts[i].saturating_add((n.to_f64() * (least ?? 0.0)).to_u64())
+}
+
+/// Whether a link leads from this node to another one.
+priv fn leads_on(m: RowMatch, s: MatchState, i: u64) -> bool {
+    for j in 0..m.links.len() { if !s.links[j] && !m.links[j].is_known && (m.links[j].from == i || m.links[j].to == i) { return true } }
+    false
+}
+
+/// The conditions about only this node, or nothing when the indexes know all of the answers.
+priv fn tests_to_look_at(m: RowMatch, i: u64, plan: Plan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let is_new = leaves_out(plan.stages[0].tests, plan.entry)
+    for asked in m.tests {
+        if asked.needs_row || asked.is_random || asked.asks || asked.needs.len() != 1 || asked.needs[0] != 2 * i { continue }
+        out.push(asked.formula)
+        is_new = is_new || !asked.is_filter
+    }
+    if is_new { out } else { [] }
+}
+
+/// About how many of the nodes that `i` can be pass the conditions about it, or `.None` when it could be most of them.
+priv fn few_passing(mut g: Graph, c: Course, m: RowMatch, s: MatchState, whole: Course, params: [Param], moment: DateTime, i: u64) -> Option<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let plan = plan_of_seek(mut g, s.filters[i])?
+    let tests = tests_to_look_at(m, i, plan)
+    if tests.is_empty() { return .None }
+    let (range, all) = most_even(mut g, plan.entry.finders)?
+    let r = try { runner_to_look(g, c, whole, params, moment)? } catch {
+        TextError { .. } => return .None
+        e => fail e
+    }
+    let seek = RowSeek { column: m.nodes[i].column, by: .Same([]), width: m.width + m.adds }
+    let passed: u64 = 0
+    for (from, to) in [(0u64, CHECKED_FIRST), (CHECKED_FIRST, CHECKED)] {
+        let nodes: Vec<NodeRef> = []
+        nodes_apart(mut g, range, from, to - from, mut nodes)?
+        for node in nodes { if passes_all(mut g, mut r, c, seek, tests, node)? { passed += 1 } }
+        if from == 0 && passed > 2 { return .None }
+    }
+    .Some(std.num.min(scaled(all, passed + 1, CHECKED + 1), s.counts[i]))
+}
+
+/// Whether a node passes all of these. An error could still count, so it passes with that too.
+priv fn passes_all(mut g: Graph, mut r: Runner, c: Course, s: RowSeek, tests: [u64], node: NodeRef) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    for asked in tests {
+        let kept: Vec<u32> = [0]
+        let tolls: Vec<Toll> = []
+        try { pass_nodes(mut g, mut r, c, s, asked, [node], mut kept, mut tolls)? } catch {
+            TextError { .. } => continue
+            TooWide { .. } => continue
+            Error.TooManyBytes { .. } => continue
+            e => fail e
+        }
+        if kept.is_empty() { return false }
+    }
+    true
+}
+
+/// Only for conditions, so it has no steps.
+priv fn runner_to_look(g: Graph, c: Course, whole: Course, params: [Param], moment: DateTime) -> Runner fails { Error, TextError } {
+    let work = work_for(g, Options { max_bytes: LOOK_BYTES })
+    Runner {
+        desk: Desk { work: move work, counts: false, most: LOOK_BYTES, moment, dice: RowDice { key: g.key }, salt: salt_from(g.key) }
+        onces: Onces { params: params_for(whole, params)?, at: Vec.filled(c.formulas.len(), 0u64) }
+        stations: []
+        at: 0
+    }
+}

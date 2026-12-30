@@ -1,0 +1,124 @@
+/// Where a question begins, when only a look at some of the nodes shows which end leaves the fewest.
+namespace capillary
+
+/// 900 other nodes, and then 600 with three links each. `x` goes from 0 to 599.
+priv fn wide_graph(dir: str, sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = open_sized(dir, sizes)?
+    errdefer g.close_quiet()
+    g.write("UNWIND range(0, 899) AS i CREATE (:Q {id: 'q' + i, x: i, name: 'q' + i})")?
+    g.write("UNWIND range(0, 599) AS i CREATE (:P {id: 'p' + i, x: i, name: 'n' + i})")?
+    g.write("UNWIND range(0, 599) AS i UNWIND [7, 31, 101] AS far MATCH (a:P {id: 'p' + i}), (b:P {id: 'p' + (i * 7 + far) % 600}) CREATE (a)-[:k {w: far}]->(b)")?
+    g
+}
+
+/// How many visits a text needs, or bytes, and its rows in their own order.
+priv fn visits_of(mut g: Graph, text: str, bytes: bool = false) -> (u64, str) needs { std.sys.Fs, std.sys.Clock } {
+    let want = sorted_said(mut g, text)
+    let low: u64 = 0
+    let high: u64 = if bytes { 4_000_000 } else { 60_000 }
+    while low + 1 < high {
+        let half = (low + high) / 2
+        if sorted_said(mut g, text, if bytes { Options { max_bytes: half } } else { Options { max_visits: half } }) == want { high = half } else { low = half }
+    }
+    (high, move want)
+}
+
+test "a question begins where a condition leaves the fewest nodes" {
+    // Each of them, and the same written from the best node on.
+    let texts: Vec<(str, str)> = [
+        ("MATCH (a:P)-[:k]->(b:P) WHERE b.name ENDS WITH '77' RETURN a.id", "MATCH (b:P)<-[:k]-(a:P) WHERE b.name ENDS WITH '77' RETURN a.id")
+        ("MATCH (a:P)-[:k]->(:P)-[:k]->(b:P) WHERE b.name ENDS WITH '77' RETURN a.id", "MATCH (b:P)<-[:k]-(:P)<-[:k]-(a:P) WHERE b.name ENDS WITH '77' RETURN a.id")
+        ("MATCH (a)-[:k]->(b) WHERE b.name ENDS WITH '77' AND a.name <> 'n5' RETURN a.id", "MATCH (b)<-[:k]-(a) WHERE b.name ENDS WITH '77' AND a.name <> 'n5' RETURN a.id")
+        ("MATCH (a:P)-[:k]->(b:P) WHERE toUpper(b.name) ENDS WITH '77' RETURN a.id", "MATCH (b:P)<-[:k]-(a:P) WHERE toUpper(b.name) ENDS WITH '77' RETURN a.id")
+        ("MATCH (a:P)-[:k]->(b:P) WHERE b.x % 100 = 5 RETURN a.id, b.x", "MATCH (b:P)<-[:k]-(a:P) WHERE b.x % 100 = 5 RETURN a.id, b.x")
+        ("MATCH (a:P)-[:k]->(b:P)-[:k]->(c:P) WHERE b.x % 100 = 5 RETURN a.id, c.x + 1", "MATCH (b:P)<-[:k]-(a:P) WHERE b.x % 100 = 5 MATCH (b)-[:k]->(c:P) RETURN a.id, c.x + 1")
+        ("MATCH (a:P)-[:k]->(b:P)-[:k]->(c:P) WHERE b.name ENDS WITH '77' RETURN a.id, c.id", "MATCH (b:P)<-[:k]-(a:P) WHERE b.name + '' ENDS WITH '77' MATCH (b)-[:k]->(c:P) RETURN a.id, c.id")
+        ("MATCH (a:P)-[:k]->(b:P)-[:k]->(c:P) WHERE b.x = 77 RETURN a.id, c.id", "MATCH (b:P {x: 77})<-[:k]-(a:P) MATCH (b)-[:k]->(c:P) RETURN a.id, c.id")
+        ("UNWIND [1, 2] AS i MATCH (a:P)-[:k]->(b:P) WHERE b.x % 100 = 5 RETURN a.id, i", "UNWIND [1, 2] AS i MATCH (b:P)<-[:k]-(a:P) WHERE b.x % 100 = 5 RETURN a.id, i")
+        ("MATCH (a:P)-[:k*1..2]->(b:P) WHERE b.x % 200 = 5 RETURN a.id", "MATCH (b:P)<-[:k*1..2]-(a:P) WHERE b.x % 200 = 5 RETURN a.id")
+        // Those without the label don't count.
+        ("MATCH (a:P)-[:k]->(b:P) WHERE b.name STARTS WITH 'q' OR b.name STARTS WITH 'n7' RETURN a.id", "MATCH (b:P)<-[:k]-(a:P) WHERE b.name STARTS WITH 'q' OR b.name STARTS WITH 'n7' RETURN a.id")
+        ("MATCH (a:P)-[:k]->(b:P) WHERE toLower(b.name) STARTS WITH 'q' OR b.name STARTS WITH 'n7' RETURN a.id", "MATCH (b:P)<-[:k]-(a:P) WHERE toLower(b.name) STARTS WITH 'q' OR b.name STARTS WITH 'n7' RETURN a.id")
+        // No link leads to one of them.
+        ("MATCH (a:P)-[:k]->(b:P), (q:Q) WHERE q.x % 300 = 5 RETURN q.id, count(*), 'for each'", "MATCH (q:Q) WHERE q.x % 300 = 5 MATCH (a:P)-[:k]->(b:P) RETURN q.id, count(*), 'for each'")
+        ("MATCH (a:P), (b:P) WHERE b.x % 200 = 5 AND a.x < b.x - 180 RETURN a.id, b.id", "MATCH (b:P), (a:P) WHERE b.x % 200 = 5 AND a.x < b.x - 180 RETURN a.id, b.id")
+        // Two have one, and the first one leaves fewer.
+        ("MATCH (a:P)-[:k]->(b:P)-[:k]->(c:P) WHERE b.x % 100 = 5 AND c.x % 20 < 3 RETURN a.id, c.id", "MATCH (b:P)<-[:k]-(a:P) WHERE b.x % 100 = 5 MATCH (b)-[:k]->(c:P) WHERE c.x % 20 < 3 RETURN a.id, c.id")
+        ("MATCH (a:P)-[:k]->(b:P) WHERE a.x % 200 = 5 AND b.x % 20 < 3 RETURN a.id, b.id", "MATCH (a:P)-[:k]->(b:P) WHERE a.x % 200 = 5 WITH a, b WHERE b.x % 20 < 3 RETURN a.id, b.id")
+        ("MATCH (a:P)-[:k]->(:P)-[:k]->(b:P) WHERE a.name ENDS WITH '70' AND b.name ENDS WITH '8' RETURN a.id, b.id", "MATCH (a:P)-[:k]->(:P)-[:k]->(b:P) WHERE a.name ENDS WITH '70' WITH a, b WHERE b.name ENDS WITH '8' RETURN a.id, b.id")
+    ]
+    let before: Vec<(u64, str)> = []
+    for batch in [1024u64, 5] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = wide_graph("wide", Sizes { batch, first_batch: std.num.min(batch, 16), far: 1000 })?
+            defer g.close_quiet()
+            let h = wide_graph("same", Sizes { batch, far: std.u64.MAX, look: 1_000_000 })?
+            defer h.close_quiet()
+            let (all, others) = (0u64, 0u64)
+            for (text, best) in texts {
+                let (needs, rows) = visits_of(mut g, text)
+                let (least, same) = visits_of(mut g, best)
+                if rows != same || needs > least + least / 4 + 8 { dbg("batch $batch: $text needs $needs, and not $least") }
+                assert rows == same && needs <= least + least / 4 + 8
+                assert rows.len() > 20
+                all += needs
+                before.push((needs, move rows))
+                others += visits_of(mut h, text).0
+            }
+            // The second graph never takes a look at some nodes first.
+            if others < 2 * all { dbg("batch $batch: $all, and $others from the other end") }
+            assert others > 2 * all
+        }
+    }
+    // A limit is the same for each size of a batch.
+    for i in 0..texts.len() { assert before[i] == before[texts.len() + i] }
+}
+
+test "a question only begins somewhere else when that's worth it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = wide_graph("wide", Sizes { far: 1000 })?
+        defer g.close_quiet()
+        // This one never takes a look.
+        let h = wide_graph("same", Sizes { far: std.u64.MAX, look: 1_000_000 })?
+        defer h.close_quiet()
+        for text in [
+            "MATCH (a:P)-[:k]->(b:P) WHERE b.x * 2 > 99 RETURN a.id"
+            "MATCH (a:P)-[:k]->(b:P) WHERE b.name CONTAINS '1' RETURN a.id"
+            "MATCH (a:P)-[:k]->(b:P)-[:k]->(c:P) WHERE b.x > 99 RETURN a.id, c.id"
+            // A few rows are there at once.
+            "MATCH (a:P)-[:k]->(b:P) WHERE b.x * 2 > 99 RETURN a.id LIMIT 3"
+            "MATCH (a:P)-[:k]->(b:P)-[:k]->(c:P) WHERE b.x > 99 RETURN a.id, c.id LIMIT 3"
+            "MATCH (a:P)-[:k]->(b:P) WHERE b.x % 50 = 5 RETURN a.id LIMIT 3"
+            // Few nodes are known, or a single one.
+            "MATCH (a:P {x: 5})-[:k]->(b:P) WHERE b.x % 100 = 5 RETURN a.id"
+            "MATCH (a:P {id: 'p5'})-[:k]->(b:P)-[:k]->(c:P) WHERE b.x % 100 = 5 RETURN a.id"
+        ] {
+            let (some, all) = (visits_of(mut g, text), visits_of(mut h, text))
+            if some != all { dbg("$text needs ${some.0}, and not ${all.0}") }
+            assert some == all
+            for few in 1..std.num.min(some.0, 80) { assert sorted_said(mut g, text, Options { max_visits: few }).contains("TooManyVisits") }
+            let (some, all) = (visits_of(mut g, text, true).0, visits_of(mut h, text, true).0)
+            if some > all { dbg("$text needs $some bytes, and not $all") }
+            assert some <= all
+        }
+    }
+}
+
+test "a look at some nodes is never an error" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = wide_graph("wide", Sizes { far: 1000 })?
+        defer g.close_quiet()
+        for (text, want) in [
+            // It's an error for every node that has links, or for some without any, or for none.
+            ("MATCH (a:P)-[:k]->(b:P) WHERE 1 / (b.x - b.x) > 5 RETURN a.id", "1:33 a whole number can't be divided by zero")
+            ("MATCH (a:P)-[:k]->(b) WHERE 1 / (size(b.name) - size(b.id)) > 5 RETURN a.id", "1:31 a whole number can't be divided by zero")
+            ("MATCH (a:P)-[:k]->(b) WHERE CASE WHEN b.id STARTS WITH 'q' THEN 1 / 0 ELSE b.x % 300 END = 5 RETURN b.id", "'p305' | 'p305' | 'p305' | 'p5' | 'p5' | 'p5'")
+            ("MATCH (a:P)-[:k]->(b) WHERE b.x % 300 = $$n RETURN a.id", "1:41 there's no value for the parameter \"n\"")
+        ] { assert sorted_said(mut g, text) == want }
+        // Nor a limit, when only the look comes to such long texts.
+        g.write("MATCH (p:P) WHERE p.x % 10 = 3 SET p.long = '${"x".repeat(70_000)}'")?
+        assert sorted_said(mut g, "MATCH (a:P)-[:k]->(b:P) WHERE size(toUpper(coalesce(b.long, b.id))) = 2 AND b.x % 5 = 1 RETURN a.id") == "'p257' | 'p342' | 'p415' | 'p425' | 'p500' | 'p510'"
+        // A change begins there too.
+        assert g.write("MATCH (a:P)-[:k]->(b:P) WHERE b.x % 300 = 5 SET a.seen = true", [], Options { max_visits: 3600 })?.changes.len() == 6
+    }
+}

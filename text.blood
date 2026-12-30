@@ -86,6 +86,8 @@ priv struct AsQuery {
     priv returned: Returned
     /// See [[Checker]].
     priv is_exact: bool = true
+    /// See [[may_be_far]].
+    priv may_be_far: bool = false
     /// The finished question, when there are no parameters.
     priv ready: Option<Query>
 }
@@ -136,14 +138,56 @@ priv fn rows_until(r: ReadText, mut g: Graph, start: u64, time: std.time.Duratio
 
 priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
     // Most texts end here, so nothing is copied for them.
-    if r.how is .Walk(walk) && walk.ready is .Some(q) { return answer_query(r, mut g, q, options)? }
+    if r.how is .Walk(walk) && walk.ready is .Some(q) && !walk.may_be_far { return answer_query(r, mut g, q, options)? }
     let asked = try { questions_for(r, params)? } catch {
         // A walk can't look for such a value, but the steps can.
         TextError { kind: .Unsupported, .. } if !(r.road is .ParamsApart | .Bare) => return answer_text(read_question(r.text, .ParamsApart)?, mut g, params, options)?
         e => fail e
     }
+    let moment = moment_now()
+    let is_early = match r.how {
+        .Walk(walk) if walk.may_be_far => asked[0].limit is .Some(_) && asked[0].order.is_empty()
+        .Rows(course) if !course.finds.is_empty() && course.finds[0].query.may_be_far && r.road is .Best | .ParamsApart => course.finds[0].stops
+        _ => return answer_with(r, mut g, params, move asked, moment, options)?
+    }
+    // The first rows can be there very soon.
+    if is_early && !r.explains && soon_answered(r, mut g, params, asked, moment, options)? is .Some(rows) { return rows }
+    let work = work_from_ends(mut g, asked[0])?
+    if work <= g.sizes.far { return answer_with(r, mut g, params, move asked, moment, options)? }
+    if course_from_between(mut g, r.text, false, params, moment, work)? is .Some(course) { return answer_course(mut g, course, params, [], moment, options, r.explains)? }
+    answer_with(r, mut g, params, move asked, moment, options)?
+}
+
+/// The rows, if a walk finds enough of them without looking far.
+priv fn soon_answered(r: ReadText, mut g: Graph, params: [Param], asked: Vec<Query>, moment: DateTime, options: Options) -> Option<Vec<Vec<Cell>>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    let few = Options { max_visits: std.num.min(options.max_visits, g.sizes.far), ..options }
+    try { .Some(answer_with(r, mut g, params, move asked.clone(), moment, few)?) } catch {
+        Error.TooManyVisits { .. } if few.max_visits < options.max_visits => .None
+        e => fail e
+    }
+}
+
+priv fn answer_with(r: ReadText, mut g: Graph, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
     let .Rows(course) = r.how else { return answer_query(r, mut g, asked[0], options)? }
-    if r.explains { lines_as_rows(course_lines(mut g, ready_course(mut g, course, course, params)?, asked, options)?) } else { run_course(mut g, course, params, asked, moment_now(), options)? }
+    answer_course(mut g, course, params, move asked, moment, options, r.explains)?
+}
+
+priv fn answer_course(mut g: Graph, course: Course, params: [Param], move asked: Vec<Query>, moment: DateTime, options: Options, explains: bool) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error, TextError } {
+    if explains { lines_as_rows(course_lines(mut g, ready_course(mut g, course, course, params, moment)?, asked, options)?) } else { run_course(mut g, course, params, move asked, moment, options)? }
+}
+
+/// The steps of the same text without a walk, if these begin at another node and that's far less than `work`.
+priv fn course_from_between(mut g: Graph, text: str, changes: bool, params: [Param], moment: DateTime, work: u64) -> Option<Course> needs { std.sys.Fs, Patience } fails { Error } {
+    let course: Course = try { if changes {
+        let w = read_change(text, .AnyNode)?
+        let .Rows(steps) = w.how else { return .None }
+        steps.clone()
+    } else {
+        let r = read_question(text, .AnyNode)?
+        let .Rows(steps) = r.how else { return .None }
+        steps.clone()
+    } } catch { TextError { .. } => return .None }
+    if is_far_better(mut g, course, params, moment, work)? { .Some(move course) } else { .None }
 }
 
 priv fn answer_query(r: ReadText, mut g: Graph, q: Query, options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, Patience } fails { Error } {
@@ -277,8 +321,16 @@ priv fn make_changes(w: WriteText, mut g: Graph, params: [Param], options: Optio
                     e => fail e
                 })
             }
-            if w.explains { return Written { changes: [], answer: Table { columns: ["plan"], rows: lines_as_rows(course_lines(mut g, ready_course(mut g, course, course, params)?, asked, options)?) } } }
-            let done = change_with(mut g, course, params, move asked, moment_now(), options, keeps)?
+            let moment = moment_now()
+            let other: Option<Course> = .None
+            if !course.finds.is_empty() && course.finds[0].query.may_be_far {
+                let work = work_from_ends(mut g, asked[0])?
+                if work > g.sizes.far { other = course_from_between(mut g, w.text, true, params, moment, work)? }
+            }
+            if other is .Some(_) { asked = [] }
+            let best = move other ?? course.clone()
+            if w.explains { return Written { changes: [], answer: Table { columns: ["plan"], rows: answer_course(mut g, best, params, move asked, moment, options, true)? } } }
+            let done = change_with(mut g, best, params, move asked, moment, options, keeps)?
             Written { changes: std.mem.take(mut done.changes), answer: Table { columns: w.names.clone(), rows: std.mem.take(mut done.rows) } }
         }
     }

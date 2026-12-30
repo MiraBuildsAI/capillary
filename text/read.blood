@@ -14,6 +14,8 @@ priv enum Road {
     ParamsApart
     /// The same, with walks that don't sort and don't put rows into groups.
     Bare
+    /// Steps without a walk in front of them, so they can begin at any node of a pattern.
+    AnyNode
 }
 
 /// Reads a question. Nothing in it can change a graph, except after `EXPLAIN`, because then nothing runs.
@@ -37,6 +39,7 @@ priv fn read_question(text: str, road: Road = .Best) -> ReadText fails { TextErr
     c.sets_apart = true
     c.sets_params_apart = road is .ParamsApart | .Bare
     c.is_bare = road is .Bare
+    c.from_any_node = road is .AnyNode
     let course = course_from(mut c)?
     ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, road, how: .Rows(move course) }
 }
@@ -57,7 +60,7 @@ priv fn query_from(mut c: Checker, road: Road) -> ReadText fails { TextError } {
     if road is .Best && meets_between(route) { fail unsupported_clause(c, clause_at(c, 0)) }
     let returned = returned_from(mut c, c.tree.gives[give], route.stops[route.stops.len() - 1].thing)?
     refuse_big(c)?
-    let walk = AsQuery { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), route, returned, ready: .None }
+    let walk = AsQuery { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), may_be_far: road is .Best && may_be_far(c, route), route, returned, ready: .None }
     if walk.slots.is_empty() { walk.ready = try { .Some(question_for(c.tree.text, walk, [])?) } catch {
         e => {
             c.things = std.mem.take(mut walk.things)
@@ -65,6 +68,31 @@ priv fn query_from(mut c: Checker, road: Road) -> ReadText fails { TextError } {
         }
     } }
     ReadText { text: std.mem.take(mut c.tree.text), names: std.mem.take(mut c.names), explains: c.tree.explains, dot_id: c.dot_id, how: .Walk(walk) }
+}
+
+/// Whether steps that begin at another node may have far less to look at than a walk, which only begins at an end and only checks what a [[Query]] can
+/// say. That's when a node between the ends has a condition, or when one that calculates is about a single node.
+priv fn may_be_far(c: Checker, route: Route) -> bool {
+    let n = route.moves.len()
+    if n == 0 || has_id(route.stops[0]) || has_id(route.stops[n]) { return false }
+    for i in 1..n { if route.stops[i].tests.any({ cond => !(cond.what is .Labelled { .. }) }) { return true } }
+    route.rest.any({ e => route.stops.any({ stop => is_only_about(c, e, stop.thing) }) })
+}
+
+/// Whether nothing else from a pattern is in a condition.
+priv fn is_only_about(c: Checker, e: u64, thing: u64) -> bool {
+    let parts: Vec<u64> = [e]
+    let is_there: bool = false
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if thing_in(c.tree, part) is .Some(other) {
+            if other != thing { return false }
+            is_there = true
+        }
+        if form_of(c.tree, part) is .Ask { .. } | .Path(_) | .PathsOf(_) | .Call { function: .Rand | .RandomUUID, .. } { return false }
+        add_inner(c.tree, part, mut parts)
+    }
+    is_there
 }
 
 priv fn clause_at(c: Checker, i: u64) -> Clause { c.tree.clauses[kid(c.tree, c.tree.whole, i)] }
@@ -94,6 +122,7 @@ priv fn read_change(text: str, road: Road = .Best) -> WriteText fails { TextErro
     }
     c.sets_apart = true
     c.sets_params_apart = road is .ParamsApart
+    c.from_any_node = road is .AnyNode
     let course = course_from(mut c)?
     WriteText { text: std.mem.take(mut c.tree.text), names: if clause_at(c, c.tree.whole.n - 1).what is .Return(_) { std.mem.take(mut c.names) } else { [] }, explains: c.tree.explains, dot_id: c.dot_id, road, how: .Rows(move course) }
 }

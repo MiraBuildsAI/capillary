@@ -6,6 +6,13 @@ namespace capillary
 /// here knows for sure what comes after the first two links.
 priv const CLEARLY: u64 = 4
 
+/// When a look at some of the nodes says that another one is better to begin with, it only has to be so many times less work.
+priv const WORTH_IT: u64 = 2
+
+/// So many nodes of an end are checked at most to see how many of all pass, and so many of them first.
+priv const CHECKED: u64 = 32
+priv const CHECKED_FIRST: u64 = 8
+
 /// Turns the plan around when that's clearly less work.
 priv fn choose_end(mut g: Graph, move plan: Plan, mut work: Work) -> Plan needs { std.sys.Fs, Patience } fails { Error } {
     let last = plan.stages.len() - 1
@@ -15,21 +22,31 @@ priv fn choose_end(mut g: Graph, move plan: Plan, mut work: Work) -> Plan needs 
     // What comes after the first two links is only a guess, which has to be worth it.
     if last == 0 || last > 2 && plan.after is .Some(_) { return plan }
     let far = entry_for(g, plan.stages[last].tests)
+    let is_known: bool = true
     if far.named_by is .None {
         // A label alone says little, so it isn't worth a look when the first node is known, or when a
         // few answers are enough.
         let says_much = far.finders.any({ f => !f.name.is_empty() })
-        if far.finders.is_empty() || !says_much && (plan.early || plan.entry.named_by is .Some(_)) { return plan }
+        is_known = !far.finders.is_empty() && (says_much || !plan.early && plan.entry.named_by is .None)
+        if !is_known && !leaves_out(plan.stages[last].tests, far) { return plan }
     }
-    if is_far_quicker(mut g, plan, far, mut work)? { turn(g, move plan) } else { plan }
+    if is_far_quicker(mut g, plan, far, is_known, mut work)? { turn(g, move plan) } else { plan }
+}
+
+/// Whether there's a condition that no index knows anything about.
+priv fn leaves_out(tests: [Test], entry: Entry) -> bool {
+    if entry.named_by is .Some(_) { return false }
+    for i in 0..tests.len { if !entry.finders.any({ f => f.answers.contains(i) }) { return true } }
+    false
 }
 
 /// Measures how much there is at both ends, first a little and then more, so that this never costs much
 /// more than the better end does. The first look is so short that it doesn't count as visits.
 ///
 /// It counts the nodes at an end and the first links from there. Few links can still lead to very many,
-/// so when the far end looks better, it also counts the links after those, and compares again.
-priv fn is_far_quicker(mut g: Graph, plan: Plan, far: Entry, mut work: Work) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+/// so when the far end looks better, it also counts the links after those, and compares again. Without `is_known`, the indexes say too
+/// little about the far end for that.
+priv fn is_far_quicker(mut g: Graph, plan: Plan, far: Entry, is_known: bool, mut work: Work) -> bool needs { std.sys.Fs, Patience } fails { Error } {
     let near_end = end_of(mut g, plan, plan.entry, false)?
     let held: u64 = 0
     defer free(mut work, held)
@@ -43,6 +60,14 @@ priv fn is_far_quicker(mut g: Graph, plan: Plan, far: Entry, mut work: Work) -> 
         return false
     }
     let far_end = end_of(mut g, plan, far, true)?
+    if leaves_few(mut g, plan, near_end, far_end, mut work)? {
+        work.left = left
+        return true
+    }
+    if !is_known {
+        work.left = left
+        return false
+    }
     let better = compare_ends(mut g, plan, mut near_end, mut far_end, most, mut links, mut work, mut held)?
     work.left = left
     // When the links at an end are only counted, that's an end which nobody would have looked at if they were
@@ -67,6 +92,126 @@ priv fn compare_ends(mut g: Graph, plan: Plan, mut near: End, mut far: End, most
         links += 1
     }
     .None
+}
+
+/// Whether the far end has conditions that leave out so many nodes there that it's less work to look at all of them first. The indexes don't
+/// know that, so it checks a few nodes at both ends.
+priv fn leaves_few(mut g: Graph, plan: Plan, near: End, far: End, mut work: Work) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let last = plan.stages.len() - 1
+    if !leaves_out(plan.stages[last].tests, far.entry) { return false }
+    let all = nodes_at(mut g, near)?
+    let around = nodes_around(mut g, near.entry.finders)?
+    let most = links_about(g, near.hops, all, around) / WORTH_IT
+    let there = nodes_at(mut g, far)?
+    if there > most { return false }
+    let .Some(passing) = count_passing(mut g, plan.stages[last].tests, far.entry.finders, plan.early, mut work)? else { return false }
+    let far_work = there.saturating_add(links_about(g, far.hops, std.num.min(passing, there), nodes_around(mut g, far.entry.finders)?))
+    if far_work > most { return false }
+    if !leaves_out(plan.stages[0].tests, near.entry) { return true }
+    // The near end may have such conditions too.
+    let .Some(here) = count_passing(mut g, plan.stages[0].tests, near.entry.finders, false, mut work)? else { return true }
+    far_work <= all.saturating_add(links_about(g, near.hops, std.num.min(here, all), around)) / WORTH_IT
+}
+
+/// About how many nodes and links a question has to look at from the end where that's less, if the indexes know all of it.
+priv fn work_from_ends(mut g: Graph, q: Query) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let plan = plan_for(g, q, .Rows)?
+    know_names(mut g, mut plan)?
+    let last = plan.stages.len() - 1
+    if last == 0 {
+        let least = g.nodes.count
+        for f in plan.entry.finders { least = count_found(mut g, f, least)? }
+        return least
+    }
+    let near = end_of(mut g, plan, plan.entry, false)?
+    let far = end_of(mut g, plan, entry_for(g, plan.stages[last].tests), true)?
+    let least = links_about(g, near.hops, nodes_at(mut g, near)?, nodes_around(mut g, near.entry.finders)?)
+    std.num.min(least, links_about(g, far.hops, nodes_at(mut g, far)?, nodes_around(mut g, far.entry.finders)?))
+}
+
+/// How many nodes have the label that the fewest have, or how many there are without one. The links that a question follows from nodes with a
+/// label are often at those alone, and other nodes have none.
+priv fn nodes_around(mut g: Graph, finders: [Finder]) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    let least = g.nodes.count
+    for f in finders { if f.name.is_empty() { least = count_found(mut g, f, least)? } }
+    least
+}
+
+/// How many nodes have to be looked at to begin at an end.
+priv fn nodes_at(mut g: Graph, e: End) -> u64 needs { std.sys.Fs, Patience } fails { Error } {
+    if e.starts is .Some(nodes) { return nodes.len() }
+    let least = g.nodes.count
+    for f in e.entry.finders { least = count_found(mut g, f, least)? }
+    least
+}
+
+/// About how many nodes pass these tests, after a look at a few of them. With `.None` it could be most of them, and then nobody looks any
+/// longer. When a question `stops` early, its answers soon come from any end as long as some nodes pass.
+priv fn count_passing(mut g: Graph, tests: [Test], finders: [Finder], stops: bool, mut work: Work) -> Option<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let (range, all) = most_even(mut g, finders)?
+    let passed: u64 = 0
+    let bytes = work.bytes_left
+    for (from, to) in [(0u64, CHECKED_FIRST), (CHECKED_FIRST, CHECKED)] {
+        let nodes: Vec<NodeRef> = []
+        nodes_apart(mut g, range, from, to - from, mut nodes)?
+        try { keep_passing(mut g, tests, mut nodes, mut work)? } catch {
+            // One of them doesn't fit into the memory. The question itself may never come to it.
+            Error.TooManyBytes { .. } => {
+                work.bytes_left = bytes
+                return .None
+            }
+            e => fail e
+        }
+        passed += nodes.len()
+        if passed > (if stops { 0 } else { 2 }) && from == 0 { return .None }
+    }
+    .Some(scaled(all, passed + 1, CHECKED + 1))
+}
+
+/// The index with the fewest nodes, among those where all entries have the same value: only then are they in the order of their nodes. Without one,
+/// that's all nodes. It also returns how many those are.
+priv fn most_even(mut g: Graph, finders: [Finder]) -> (Option<IndexRange>, u64) needs { std.sys.Fs, Patience } fails { Error } {
+    let all = g.nodes.count
+    let best: Option<u64> = .None
+    for i in 0..finders.len {
+        if !finders[i].is_even { continue }
+        let n = count_found(mut g, finders[i], all)?
+        if best is .Some(_) && n >= all { continue }
+        best = .Some(i)
+        all = n
+    }
+    (if best is .Some(at) { .Some(finders[at].range.clone()) } else { .None }, all)
+}
+
+/// Adds `n` nodes of an index where all entries have the same value, or of all nodes. They are far apart, and never at the same distance from
+/// each other.
+@overflow(wrap)
+priv fn nodes_apart(mut g: Graph, range: Option<IndexRange>, from: u64, n: u64, mut into: Vec<NodeRef>) needs { std.sys.Fs } fails { Error } {
+    let (least, most) = (1u64, g.next_node.to_u64())
+    if range is .Some(part) {
+        // Nodes with the same label are often next to each other.
+        let ends = Entries {}
+        for down in [false, true] {
+            let left = part.clone()
+            let before = ends.nodes.len()
+            while ends.nodes.len() == before { if !read_range(mut g, mut left, down, false, false, 1, mut ends)? { return } }
+        }
+        least = ends.nodes[0].number.to_u64()
+        most = ends.nodes[ends.nodes.len() - 1].number.to_u64() + 1
+    }
+    for i in from..from + n {
+        let at = least + (((i + 1) * 0x9e37_79b9 & 0xffff_ffff) * (most - least) >> 32)
+        if range is .Some(part) {
+            let left = part.clone()
+            left.from.push_u32_be(at.to_u32())
+            let found = Entries {}
+            while found.nodes.is_empty() { if !read_range(mut g, mut left, false, false, false, 1, mut found)? { break } }
+            if found.nodes.get_cloned(0) is .Some(node) { into.push(node) }
+        } else {
+            let hits: Vec<Hit> = []
+            if next_numbers(g, mut at, 1, mut hits) > 0 { into.push(hits[0].node) }
+        }
+    }
 }
 
 /// One end of a question: how to find its nodes, and which links to follow from there.
@@ -140,16 +285,18 @@ priv fn is_within(mut g: Graph, plan: Plan, mut e: End, most: u64, links: u64, e
     count_on(mut g, plan, mut e, most, links, mut work, mut held)?
 }
 
-/// About how many nodes and links there are, if these nodes are like all the others.
-priv fn links_about(g: Graph, hops: [Hop], nodes: u64) -> u64 {
+/// About how many nodes and links there are, if these nodes are like all the others, or like those `among` which they are.
+priv fn links_about(g: Graph, hops: [Hop], nodes: u64, among: u64 = 0) -> u64 {
     let all = nodes
     let here = nodes
+    let others = if among > 0 { among } else { g.nodes.count }
     for hop in hops {
         let links: u64 = 0
         for kind in g.kinds.by_name.values_view() {
             if hop.kinds.contains(.None) || hop.kinds.contains(.Some(KindRef { number: kind.number })) { links = links.saturating_add(kind.links) }
         }
-        here = std.num.min(here.saturating_mul(links) / std.num.max(g.nodes.count, 1), links)
+        here = std.num.min(here.saturating_mul(links) / std.num.max(others, 1), links)
+        others = g.nodes.count
         all = all.saturating_add(here)
     }
     all

@@ -9,7 +9,7 @@ namespace capillary
 priv const MAYBE_MADE: u64 = 1000
 
 /// The same course with real steps in the place of each `MATCH`. `whole` is the course that has the text and the names of its parameters.
-priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param], more: u64 = 0) -> Course needs { std.sys.Fs, Patience } fails { Error } {
+priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param], moment: DateTime, more: u64 = 0) -> Course needs { std.sys.Fs, Patience } fails { Error } {
     let out = c.clone()
     out.steps = []
     // A question inside of another one is asked again and again, and a `MERGE` asks one for each row.
@@ -17,14 +17,14 @@ priv fn ready_course(mut g: Graph, c: Course, whole: Course, params: [Param], mo
     for i in 0..c.inners.len() {
         let inner = c.inners[i].course.clone()
         inner.new_kinds = whole.new_kinds.clone()
-        out.inners[i].course = ready_course(mut g, inner, whole, params, inside)?
+        out.inners[i].course = ready_course(mut g, inner, whole, params, moment, inside)?
         out.inners[i].goes_together = can_go_together(out.inners[i])
     }
     let (first, last): (Vec<u64>, Vec<u64>) = ([], [])
     let made = more
     for step in c.steps {
         first.push(out.steps.len())
-        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], whole, params, made)? } else { out.steps.push(RowStep { what: step.what }) }
+        if step.what is .Match(i) { add_match_steps(mut g, mut out, c.matches[i], whole, params, moment, made)? } else { out.steps.push(RowStep { what: step.what }) }
         if step.what is .Change(i) && makes_more(c.changes[i]) { made = MAYBE_MADE }
         last.push(out.steps.len() - 1)
         out.steps[out.steps.len() - 1].drops = step.drops
@@ -73,18 +73,13 @@ priv struct MatchState {
     priv is_over: bool = false
 }
 
-/// The next thing to do, and about how many rows it makes out of one.
+/// The next thing to do. No link leads to a `First` one, and it's the one with the fewest nodes that an index knows of.
 @derive(Copy)
-priv enum NextFind { Link(u64), Node { node: u64, key: Option<u64> } }
+priv enum NextFind { Link(u64), Node { node: u64, key: Option<u64> }, First(u64) }
 
-priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course, params: [Param], more: u64) needs { std.sys.Fs, Patience } fails { Error } {
+priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course, params: [Param], moment: DateTime, more: u64) needs { std.sys.Fs, Patience } fails { Error } {
     if m.adds > 0 { c.steps.push(RowStep { what: .Blank(m.adds) }) }
-    let s = MatchState { nodes: [node.is_known for node in m.nodes], links: Vec.filled(m.links.len(), false), tests: Vec.filled(m.tests.len(), true), more }
-    for node in m.nodes {
-        let filters = if node.is_known { [] } else { filters_for_index(whole, node.conds, params) }
-        s.counts.push(if node.is_known { 1 } else { count_for_index(mut g, filters, more)? })
-        s.filters.push(move filters)
-    }
+    let s = match_state(mut g, m, whole, params, more)?
     if m.optional {
         c.steps.push(RowStep { what: .Open(c.regions) })
         c.regions += 1
@@ -93,23 +88,25 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
     loop {
         Patience.check()?
         let next = next_find(g, m, s) ?? break
+        if next is .First(node) { next = .Node { node: better_first(mut g, c, m, s, whole, params, moment, node)?.0, key: .None } }
         match next {
+            .First(_) => {}
             .Link(i) => if partner_of(m, s, i) is .Some(j) { add_meet_step(g, mut c, m, mut s, i, j) } else { add_link_step(g, mut c, m, mut s, i) }
             .Node { node, key } => {
                 let seek = RowSeek { column: m.nodes[node].column, called: m.nodes[node].called, width: m.width + m.adds, is_first: m.is_first && !s.nodes.contains(true), by: if key is .Some(k) { .Key { name: m.nodes[node].keys[k].name.clone(), formula: m.nodes[node].keys[k].formula } } else { .Same(std.mem.take(mut s.filters[node])) } }
                 s.nodes.items.set(node, true)
                 let before = s.tests.clone()
                 seek.tests = tests_of_node(m, mut s, node)
-                let asked = if key is .Some(k) { m.nodes[node].keys[k].asked } else { 0 }
-                let is_open = key is .Some(_) && s.tests[asked]
-                if is_open && !m.tests[asked].can_fail { s.tests.items.set(asked, false) }
+                let by_key = if key is .Some(k) { m.nodes[node].keys[k].asked } else { 0 }
+                let is_open = key is .Some(_) && s.tests[by_key]
+                if is_open && !m.tests[by_key].can_fail { s.tests.items.set(by_key, false) }
                 if is_only_counted(m, s, .Some(node), []) { seek.ways = m.ways } else if seek.by is .Key { name: .None, .. } {
                     // There's one node at most, so that is as quick for each row.
                     seek.tests = []
                     s.tests = move before
                 } else if is_open {
                     // Each row has to be checked again, because an index doesn't know everything.
-                    s.tests.items.set(asked, true)
+                    s.tests.items.set(by_key, true)
                 }
                 c.seeks.push(move seek)
                 c.steps.push(RowStep { what: .Seek(c.seeks.len() - 1) })
@@ -125,6 +122,17 @@ priv fn add_match_steps(mut g: Graph, mut c: Course, m: RowMatch, whole: Course,
     if m.optional { c.steps.push(RowStep { what: .Shut(c.regions - 1) }) }
     // A pattern of things that are all known may have nothing to do at all.
     if c.steps.is_empty() { c.steps.push(RowStep { what: .Start }) }
+}
+
+/// Nothing is found yet, but the indexes know about how many nodes there are to look at.
+priv fn match_state(mut g: Graph, m: RowMatch, whole: Course, params: [Param], more: u64) -> MatchState needs { std.sys.Fs, Patience } fails { Error } {
+    let s = MatchState { nodes: [node.is_known for node in m.nodes], links: Vec.filled(m.links.len(), false), tests: Vec.filled(m.tests.len(), true), more }
+    for node in m.nodes {
+        let filters = if node.is_known { [] } else { filters_for_index(whole, node.conds, params) }
+        s.counts.push(if node.is_known { 1 } else { count_for_index(mut g, filters, more)? })
+        s.filters.push(move filters)
+    }
+    s
 }
 
 /// Adds a step for the conditions that can be checked now.
@@ -228,7 +236,7 @@ priv fn next_find(g: Graph, m: RowMatch, s: MatchState) -> Option<NextFind> {
     if best is .Some(_) { return best }
     let node: Option<u64> = .None
     for i in 0..m.nodes.len() { if !s.nodes[i] && (if node is .Some(other) { s.counts[i] < s.counts[other] } else { true }) { node = .Some(i) } }
-    .Some(.Node { node: node?, key: .None })
+    .Some(.First(node?))
 }
 
 /// A node that should be there before anybody goes along link `i`, because it can only be a single one. From two known ends, nobody has to look
@@ -253,8 +261,8 @@ priv fn one_first(m: RowMatch, s: MatchState, i: u64) -> Option<NextFind> {
 /// from the end that is known. Two searches that meet in the middle go along about twice the square root of all those links.
 priv fn cheap_ends(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: bool) -> f64 { std.f64.sqrt(rows_of_link(g, m, s, l, from)) / 2.0 }
 
-/// About how many places a link leads to from one node.
-priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: bool) -> f64 {
+/// About how many places a link leads to from one node, however few of them are right. All of these links are at so many nodes.
+priv fn links_from_one(g: Graph, s: MatchState, l: MatchLink, around: u64) -> f64 {
     let links = s.more
     if l.kinds.is_empty() {
         for kind in g.kinds.by_name.values_view() { links += kind.links }
@@ -262,15 +270,22 @@ priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: b
     for name in l.kinds {
         if g.kinds.by_name.get_view_str(name) is .Some(kind) { links += kind.links }
     }
-    let nodes = std.num.max(g.nodes.count + s.more, 1).to_f64()
+    let nodes = std.num.max(around, 1).to_f64()
     let each = links.to_f64() * (if l.way is .Both { 2.0 } else { 1.0 }) / nodes
-    let end = s.counts[if from { l.to } else { l.from }].to_f64() / nodes
     if l.hops is .Some(hops) {
         let ways = 4.0
         for _ in 0..std.num.min(hops.most, 8) { ways *= std.num.max(each, 1.0) }
         // The shortest way to each node is only one.
         return if l.how is .Shortest { std.num.min(ways, nodes) } else { ways }
     }
+    each
+}
+
+/// About how many places a link leads to from one node.
+priv fn rows_of_link(g: Graph, m: RowMatch, s: MatchState, l: MatchLink, from: bool) -> f64 {
+    let each = links_from_one(g, s, l, g.nodes.count + s.more)
+    if l.hops is .Some(_) { return each }
+    let end = s.counts[if from { l.to } else { l.from }].to_f64() / std.num.max(g.nodes.count + s.more, 1).to_f64()
     // What the other end has to be leaves out some of them, but each has to be looked at.
     each * (0.1 + 0.9 * end)
 }
