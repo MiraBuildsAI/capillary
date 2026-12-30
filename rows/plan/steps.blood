@@ -113,15 +113,19 @@ priv fn find_last_uses(mut p: Planner, mut c: Checker) fails { TextError } {
                 let give = c.tree.gives[give].clone()
                 for j in 0..give.stars.n { note_thing(mut p, mut c, kid(c.tree, give.stars, j), time_of(p, i)) }
                 let columns: Vec<ColumnPart> = [c.tree.columns[kid(c.tree, give.columns, j)] for j in 0..give.columns.n]
-                for column in columns { note_uses(mut p, mut c, column.expr, time_of(p, i))? }
-                p.grouped_by.clear()
                 let has_groups = columns.any({ column => column.has_sum })
+                // The id of a node that was deleted is an error, and that has to come first.
+                let ids: Vec<u64> = if has_groups && !p.sees_changes { [column.expr for column in columns if node_of_id(c, column.expr) is .Some(_)] } else { [] }
+                for column in columns { if !ids.contains(column.expr) { note_uses(mut p, mut c, column.expr, time_of(p, i))? } }
+                p.grouped_by.clear()
                 let order: Vec<u64> = [c.tree.columns[kid(c.tree, give.order, j)].expr for j in 0..give.order.n]
                 if has_groups {
                     // What to sort by can add up more, and that belongs to the groups, too.
                     let calls: Vec<u64> = []
                     for e in order { find_sums(c, e, mut calls) }
                     for e in calls { note_uses(mut p, mut c, e, time_of(p, i))? }
+                    for column in columns { if column.has_sum { find_sums(c, column.expr, mut calls) } }
+                    note_keys(mut p, mut c, i, [column.expr for column in columns if !column.has_sum], ids, calls)?
                     p.is_grouped = true
                     for column in columns { if !column.has_sum { p.grouped_by.push(column.expr) } }
                 }
@@ -158,6 +162,29 @@ priv fn note_uses(mut p: Planner, mut c: Checker, e: u64, time: u64, after_group
         if thing_in(c.tree, part) is .Some(i) { note_thing(mut p, mut c, i, time) }
         add_inner(c.tree, part, mut parts)
     }
+}
+
+/// Notes the ids among the keys of groups. An id belongs to a single node, so steps make a group for each node, and only read its id once at the
+/// end. When the walk before them makes the groups itself, it gets the ids.
+priv fn note_keys(mut p: Planner, mut c: Checker, clause: u64, keys: [u64], ids: Vec<u64>, calls: [u64]) fails { TextError } {
+    if ids.is_empty() { return }
+    let is_on_way = !p.is_bare && clause > 0 && planned_clause(p, c, clause - 1).what is .Match { .. } && p.hunts[clause - 1] is .None && p.routes[p.route_at].rest.is_empty() && keys.all({ e => ids.contains(e) || is_drawn_node(p, c, e) || plain_field(p, c, e) is .Some(_) }) && calls.all({ call => summed_field(p, c, call) is .Some(_) })
+    for e in ids {
+        let node = node_of_id(c, e) ?? e
+        let is_drawn = is_drawn_node(p, c, node)
+        if !(is_on_way && is_drawn) { p.by_node.push(e) }
+        note_uses(mut p, mut c, if is_on_way && is_drawn { e } else { node }, time_of(p, clause))?
+    }
+}
+
+/// The node whose id this is, if it's an id and nothing else than a node can be there.
+priv fn node_of_id(c: Checker, e: u64) -> Option<u64> {
+    let of = match form_of(c.tree, e) {
+        .Prop { of, name } if token_name(c.tree, name) == "id" => of
+        .Call { function: .Id, args, .. } if args.n == 1 => kid(c.tree, args, 0)
+        _ => return .None
+    }
+    if is_only_node(c, of) { .Some(of) } else { .None }
 }
 
 /// Whatever a question inside of an expression needs from outside.

@@ -1,0 +1,61 @@
+/// Groups by the id of a node, which are groups by the node itself.
+namespace capillary
+
+/// 40 nodes with some links between them. `x` is the same for several, and node 7 has no link at all.
+priv fn forty_graph(sizes: Sizes) -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = open_sized("/forty", sizes)?
+    errdefer g.close_quiet()
+    g.write("UNWIND range(0, 39) AS i CREATE (:P {id: 'p' + i, x: i % 6})")?
+    g.write("UNWIND range(0, 39) AS i UNWIND [1, 5, 14] AS far MATCH (a:P {id: 'p' + i}), (b:P {id: 'p' + (i * 3 + far) % 40}) WHERE i <> 7 CREATE (a)-[:k {w: far}]->(b)")?
+    g
+}
+
+test "groups by the id of a node are the same as by any text" {
+    for sizes in [Sizes {}, Sizes { batch: 3, first_batch: 1, far: 0 }, Sizes { batch: 3, known: 0 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = forty_graph(sizes)?
+            defer g.close_quiet()
+            for text in [
+                "MATCH (p:P)-[:k]->(f) RETURN #p AS i, count(*) AS n, sum(f.x) AS s"
+                "MATCH (p:P)-[:k]->(f) RETURN #f AS i, count(*) AS n, avg(p.x) AS s"
+                "MATCH (p:P)-[:k]->(f) RETURN #f AS i, #p AS j, count(*) AS n"
+                "MATCH (p:P)-[:k]->(f) RETURN p.x AS x, #f AS i, count(*) AS n"
+                "MATCH (p:P) OPTIONAL MATCH (p)-[:k]->(f) WHERE f.x > 3 RETURN #f AS i, count(*) AS n, count(f) AS m"
+                "MATCH (p:P) OPTIONAL MATCH (p)-[:k]->(f) RETURN #p AS i, count(f) AS n"
+                "MATCH (p:P)-[:k]->(f) RETURN p, #p AS i, count(*) AS n"
+                "MATCH (p:P)-[:k]->(f) RETURN #p AS i, #p AS j, count(*) AS n"
+                "MATCH (p:P)-[:k]->(f) WITH *, 1 AS one RETURN #f AS i, sum(one) AS n"
+                "MATCH (p:P)-[r:k]->(f) WITH p, #f AS i, collect(r.w) AS all RETURN p.x + size(all) AS n, i"
+                "MATCH (p:P)-[:k]->(f) WITH #p AS i, count(*) AS n WHERE n > 1 RETURN i, n"
+                "MATCH (p:P)-[:k]->(f) WITH f AS q, p.x AS x RETURN #q AS i, max(x) AS n"
+                "MATCH (p:P) RETURN #p AS i, count(*) AS n UNION MATCH (:P)-[:k]->(p) RETURN #p AS i, count(*) AS n"
+                "MATCH (p:P {x: 1}) RETURN p.x, COLLECT { MATCH (p)-[:k]->(f) RETURN #f + count(*) AS n } AS all"
+            ] {
+                let (got, want) = (sorted_said(mut g, text.replace("#p", "p.id").replace("#f", "f.id").replace("#q", "id(q)")), sorted_said(mut g, text.replace("#p", "(p.id + '')").replace("#f", "(f.id + '')").replace("#q", "(q.id + '')")))
+                if got != want { dbg("$text\n$got\n$want") }
+                assert got == want && got.len() > 20
+            }
+        }
+    }
+}
+
+test "an id that groups go by can still be used in the order" {
+    for sizes in [Sizes {}, Sizes { batch: 3, first_batch: 1, far: 0 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = forty_graph(sizes)?
+            defer g.close_quiet()
+            for (text, want) in [
+                ("MATCH (p:P)-[:k]->(f) RETURN p.id, count(*) ORDER BY p.id LIMIT 3", "'p0', 3 | 'p1', 3 | 'p10', 3")
+                ("MATCH (p:P)-[:k]->(f) RETURN p.id, sum(f.x) ORDER BY id(p) DESC LIMIT 2", "'p9', 7 | 'p8', 8")
+                ("MATCH (p:P)-[:k]->(f) RETURN id(p), sum(f.x) AS s ORDER BY s + size(p.id) DESC, p.id LIMIT 2", "'p1', 11 | 'p10', 10")
+                ("MATCH (p:P)-[:k]->(f) RETURN f.id, count(*) AS n ORDER BY n DESC, id(f) LIMIT 2", "'p0', 3 | 'p1', 3")
+                ("MATCH (p:P)-[:k]->(f) WHERE p.x = 4 RETURN p.id, count(*) + sum(f.x), p.id + count(*) ORDER BY p.id LIMIT 1", "'p10', 13, 'p103'")
+            ] { assert said(mut g, text) == want }
+            // Without rows there are no groups, and a node that isn't there has no id.
+            assert said(mut g, "MATCH (p:P)-[:none]->(f) RETURN p.id, count(*)") == ""
+            // Only a node has an id that nothing else has.
+            assert said(mut g, "UNWIND [{id: 1, x: 1}, {id: 1, x: 2}] AS q RETURN q.id, count(*)") == "1, 2"
+            assert said(mut g, "MATCH (p:P {x: 5}) OPTIONAL MATCH (p)-[:none]->(f) RETURN f.id, count(*)") == "null, 6"
+        }
+    }
+}
