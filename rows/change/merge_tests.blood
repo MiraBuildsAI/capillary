@@ -15,12 +15,17 @@ priv fn draw_merge(mut t: std.Tape, has_rule: bool) -> str {
     let props = choose(mut t, ["{a: r.a}", "{a: r.a}", "{a: r.a, b: r.b}", "{b: r.b, a: r.a}", "{b: r.b}", "{a: 1}", ""])
     let node = "(p${choose(mut t, [":P", ":P", ":P:Q", ""])} $props)"
     let link = choose(mut t, ["-[:in]->", "-[:in]->", "<-[:in]-", "-[:in]-", "-[:in {a: r.b}]->"])
-    let (begins, pattern): (str, str) = match t.pick(8) {
+    let (begins, pattern): (str, str) = match t.pick(13) {
         0 | 1 | 2 => ("", node)
         3 | 4 => ("MATCH (h:Hub {n: r.h}) ", if t.bool() { "(h)$link$node" } else { "$node$link(h)" })
         5 => ("MATCH (h:Hub) ", "(h)$link$node")
         6 => ("", "(h:P {a: r.b})$link$node")
-        _ => ("MATCH (h:Hub {n: r.h}) ", "(h)$link$node-[:of]->(q:Q {b: r.b})")
+        7 | 8 => ("MATCH (h:Hub {n: r.h}) ", "(h)$link$node-[:of]->(q:Q {b: r.b})")
+        // Both ends are known, and sometimes that's the same node.
+        9 => ("MATCH (h:Hub {n: r.h}) MATCH (k:Hub {n: r.k}) ", "(h)$link$node${choose(mut t, ["-[:of]->", "<-[:of]-", "-[:in]->", "<-[:in]-"])}(k)")
+        10 => ("MATCH (h:Hub {n: r.h}) MATCH (k:Hub {n: r.k}) ", "(h)$link$node-[:of]->(q:P {b: r.b})${choose(mut t, ["-[:at]->", "<-[:at]-", "-[:in]->", "<-[:of]-"])}(k)")
+        11 => ("MATCH (h:Hub {n: r.h}) ", "$node$link(h)-[:of]->(q:Q {b: r.b})")
+        _ => ("", "$node$link(q:Q {b: r.b})-[:of]->(p)")
     }
     let made = "p.made = r.i${if pattern.starts_with("(h:P") { ", h.made = -r.i" } else { "" }}${if pattern.contains("(q") { ", q.made = 1000 + r.i" } else { "" }}"
     if t.bool() { made.push(", ${draw_setting(mut t, has_rule)}") }
@@ -71,7 +76,7 @@ priv fn random_merges(mut t: std.Tape, mut counts: [u64; 4]) -> Option<str> need
         h.set_rules([.Once("P", "a")])?
     }
     let text = draw_merge(mut t, has_rule)
-    let rows: Vec<Cell> = [.Map([.{ name: "i", value: .Int(i.to_i64()) }, .{ name: "h", value: .Int(t.pick(2).to_i64()) }, .{ name: "a", value: draw_merged(mut t)? }, .{ name: "b", value: draw_merged(mut t)? }, .{ name: "c", value: draw_merged(mut t)? }]) for i in 0..1 + t.pick(12)]
+    let rows: Vec<Cell> = [.Map([.{ name: "i", value: .Int(i.to_i64()) }, .{ name: "h", value: .Int(t.pick(2).to_i64()) }, .{ name: "k", value: .Int(t.pick(2).to_i64()) }, .{ name: "a", value: draw_merged(mut t)? }, .{ name: "b", value: draw_merged(mut t)? }, .{ name: "c", value: draw_merged(mut t)? }]) for i in 0..1 + t.pick(12)]
     let shown = "$text\n${std.text.join([cell_text(row) for row in rows], "\n")}\non\n${without_ids(mut g)?}\n"
     // A limit is the same for all batches.
     let options = if t.bool() { Options { max_visits: t.pick(300) } } else { Options { max_bytes: 200 + t.pick(20_000) } }
@@ -104,7 +109,7 @@ priv fn random_merges(mut t: std.Tape, mut counts: [u64; 4]) -> Option<str> need
 test "MERGE for many rows is the same as for each row alone" {
     // How many texts came to a limit, were refused, did it, and gave more rows than they got.
     let counts: [u64; 4] = [0u64; 4]
-    let proof = verify.check(name: "random_merges", seed: 20261230, trials: 300, shrink_replays: 300) { mut t =>
+    let proof = verify.check(name: "random_merges", seed: 20261230, trials: 500, shrink_replays: 300) { mut t =>
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
             try {
                 let wrong = random_merges(mut t, mut counts)?
