@@ -27,15 +27,16 @@ priv struct WaitingLine {
     priv bytes: u64 = 0
     /// What the cores have done and nobody has taken yet. The first one is at the end.
     priv done: Vec<DonePart> = []
-    /// The rows in front of the first step go through it like through any other. The very first ones do, because they work out what is the same for all.
+    /// The rows in front of the first step go through it like through any other. The very first ones do, because they work out what is the same for all,
+    /// and show whether there are many groups. This is how many did so by then.
     priv is_usual: bool = false
-    priv is_begun: bool = false
+    priv begun: u64 = 0
     /// How often a core did something that couldn't be used, and how often it wasn't worth it yet to read what all of them need.
     priv failures: u64 = 0
     priv waits: u64 = 0
     /// Several cores gain nothing here.
     priv is_idle: bool = false
-    /// The cores made nearly as many groups as they had rows. So from the next time on, they only do the steps before that.
+    /// There are nearly as many groups as rows. So from the next time on, the cores only do the steps before that.
     priv has_many_groups: bool = false
 }
 
@@ -81,8 +82,9 @@ priv fn wait_for_cores(mut g: Graph, mut r: Runner, c: Course, at: u64) -> bool 
     let i = r.stations[at].section
     if r.crew[0].lines[i].is_usual { return false }
     if r.stations[at].sheet.rows > 0 {
-        if !r.crew[0].lines[i].is_begun || one_goes_on(r.crew[0].lines[i]) {
-            r.crew[0].lines[i].is_begun = true
+        if begins(r.crew[0], i, r.desk.work.sizes) || one_goes_on(r.crew[0].lines[i]) {
+            r.crew[0].lines[i].begun += r.stations[at].sheet.rows
+            if r.crew[0].sections[i].gathers && !begins(r.crew[0], i, r.desk.work.sizes) && gives_many(r.stations[r.crew[0].sections[i].last]) { leave_groups(mut r, c, i) }
             r.crew[0].lines[i].is_usual = true
             let sheet = std.mem.replace(mut r.stations[at].sheet, Sheet {})
             r.stations[at].sheet = usual_sheet(mut g, mut r, c, at, move sheet)?
@@ -107,6 +109,12 @@ priv fn wait_for_cores(mut g: Graph, mut r: Runner, c: Course, at: u64) -> bool 
     work_together(mut g, mut r, c, i)?
     true
 }
+
+/// Whether the first rows of a section still go by.
+priv fn begins(crew: Crew, i: u64, sizes: Sizes) -> bool { crew.lines[i].begun < if crew.sections[i].gathers { std.num.max(sizes.core_rows / 2, 1) } else { 1 } }
+
+/// Whether hardly any rows are in the same group.
+priv fn gives_many(s: Station) -> bool { s.kept > s.taken / 2 && s.taken > 0 }
 
 /// Whether so many rows wait that each core gets enough of them, or as many as there is room for.
 priv fn is_enough(r: Runner, i: u64) -> bool { r.crew[0].lines[i].rows >= r.crew[0].cores * rows_for_core(r, r.crew[0].sections[i]) || r.crew[0].lines[i].bytes >= std.num.min(r.desk.work.bytes_left / CREW_PART, MOST_IN_SHEETS) }
@@ -202,7 +210,7 @@ priv fn work_together(mut g: Graph, mut r: Runner, c: Course, i: u64) needs { st
     if !hands.any({ h => h.is_ready }) { r.crew[0].lines[i].waits += 1 }
     if Patience.cores() > 1 { Patience.share_out(g, r.desk.known, r.lookup, labels, mut hands, c, s) } else { for h in mut hands { work_alone(g, r.desk.known, r.lookup, labels, mut h, c, s) } }
     free(mut r.desk.work, held)
-    let groups: u64 = 0
+    let (groups, taken): (u64, u64) = (0, 0)
     while hands.try_pop() is .Some(h) {
         if !h.is_done {
             if h.is_ready { r.crew[0].lines[i].failures += 1 }
@@ -212,6 +220,7 @@ priv fn work_together(mut g: Graph, mut r: Runner, c: Course, i: u64) needs { st
         if s.gathers {
             let station = std.mem.replace(mut h.runner.stations[s.last], Station { size: 1 })
             groups += station.kept
+            taken += station.taken
             r.crew[0].lines[i].done.push(.Groups(move station))
         }
         while h.out.try_pop() is .Some(sheet) { r.crew[0].lines[i].done.push(.Rows(move sheet)) }
@@ -220,7 +229,7 @@ priv fn work_together(mut g: Graph, mut r: Runner, c: Course, i: u64) needs { st
         h.is_done = false
         r.crew[0].hands.push(move h)
     }
-    r.crew[0].lines[i].has_many_groups = groups > rows / 2
+    r.crew[0].lines[i].has_many_groups = groups > taken / 2
 }
 
 /// Whether several rows have the same large value. Each core would need a copy of it, and that takes longer than anything a section does with it.
@@ -234,7 +243,7 @@ priv fn leave_groups(mut r: Runner, c: Course, i: u64) {
     let last = r.crew[0].sections[i].last
     r.crew[0].sections[i].gathers = false
     r.crew[0].lines[i].has_many_groups = false
-    if last == r.crew[0].sections[i].first { r.crew[0].lines[i].is_idle = true } else { r.crew[0].sections[i].last = c.kids[c.steps[last].before.from] }
+    if !r.crew[0].sections[i].works { r.crew[0].lines[i].is_idle = true } else { r.crew[0].sections[i].last = c.kids[c.steps[last].before.from] }
 }
 
 /// So many hands that know everything that the steps know by now.

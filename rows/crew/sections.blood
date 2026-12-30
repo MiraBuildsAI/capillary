@@ -10,6 +10,8 @@ priv struct Section {
     priv last: u64
     /// The last step makes groups. Each core has groups of its own, and those are put together afterwards.
     priv gathers: bool = false
+    /// The steps before that would be worth it alone.
+    priv works: bool = false
     /// The step that follows links, by its [[RowHop]], or [[NO_FORMULA]], and the column in front of the section with the nodes that it begins at.
     priv hop: u64 = NO_FORMULA
     priv hop_from: u64 = 0
@@ -156,6 +158,8 @@ priv fn section_from(c: Course, first: u64, columns: [ColumnHas]) -> Option<Sect
             .Fail { tests, .. } => stands_alone(c, tests, here, mut s)
             .Blank(_) | .Pick(_) | .Open(_) => true
             .Shut(_) => is_open
+            // How many links a node has is known without reading them. That's only worth it when there are far more rows than nodes.
+            .Hop(k) if c.hops[k].only_counts && c.hops[k].ways != NO_FORMULA && s.hop == NO_FORMULA && s.follows.is_empty() => false
             .Hop(k) => s.hop == NO_FORMULA && can_follow(c.hops[k], here) || can_follow_any(c.hops[k], here)
             .Meet { one, two } => counts_pairs(c.hops[one], c.hops[two]) && has_at(here, c.hops[one].from) is .Nodes(_) && has_at(here, c.hops[two].from) is .Nodes(_)
             .Group { sums, .. } => !is_open && can_put_together(c, sums)
@@ -179,9 +183,12 @@ priv fn section_from(c: Course, first: u64, columns: [ColumnHas]) -> Option<Sect
             }
             .Group { .. } => {
                 s.gathers = true
+                s.works = is_work
                 return .Some(move s)
             }
             .Blank(_) | .Pick(_) => {}
+            // One core reads the values of nodes for all others, so then nothing is left to do.
+            .Columns(all) => for i in 0..all.n { is_work = is_work || c.kids[all.from + i] != NO_FORMULA && !only_reads(c, c.kids[all.from + i]) }
             _ => is_work = true
         }
         here = columns_after(c, at, move here, if step.what is .Hop(k) && k == s.hop { NO_FORMULA } else { ANY_NODE })
@@ -190,6 +197,15 @@ priv fn section_from(c: Course, first: u64, columns: [ColumnHas]) -> Option<Sect
     }
     // With a limit, most of the rows may be too many.
     if best is .Some(found) && !is_cut_short(c, found.last) { best } else { .None }
+}
+
+/// Whether a formula is nothing but a value that is there, or one of a node.
+priv fn only_reads(c: Course, e: u64) -> bool {
+    match c.formulas[e].what {
+        .Known(_) | .Param(_) | .Slot { .. } => true
+        .Prop { of, .. } => c.formulas[of].what is .Slot { .. }
+        _ => false
+    }
 }
 
 /// Whether the rows of a step come to a `LIMIT` before anything needs all of them.
