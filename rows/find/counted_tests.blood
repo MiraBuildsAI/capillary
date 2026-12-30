@@ -120,3 +120,51 @@ test "a long list that rows share goes with more of them" {
     for i in 1..least.len() { assert answers[i] == answers[0] && least[i] == least[0] }
     assert answers[0][2] == "261, 38370"
 }
+
+test "a group for each node is the same whoever begins where" {
+    let texts = [
+        "MATCH (p)-[:k]->(f) RETURN p.id, count(f) AS n ORDER BY n DESC, p.id"
+        "MATCH (f)-[:k]->(p) RETURN p.id, count(f) AS n ORDER BY n DESC, p.id LIMIT 7"
+        "MATCH (f)-[r:j]-(p:A) RETURN p.id, p.v, count(r) AS n, count(*), sum(p.v) ORDER BY p.id SKIP 5"
+        "MATCH (p)-[:k]->()-[:j]->(f) RETURN p.id, count(*) AS n ORDER BY n DESC, p.id"
+        "MATCH (p)-[:k]->()-[:j]->(f) RETURN f.id, count(*) AS n, count(p) ORDER BY n DESC, f.id"
+        "MATCH (a)-[:j]->(p)<-[:k]-(b) RETURN p.id, count(b) AS n ORDER BY n, p.id"
+        "MATCH (p)-[:k]-()-[:k]-()-[:j]-(f) RETURN p.id, count(*) AS n ORDER BY n DESC, p.id LIMIT 20"
+        "MATCH (p)-[:k]->()-[:j]->(f) WHERE f.v > 2 AND p.v < 6 RETURN p.id, count(*) AS n ORDER BY n DESC, p.id"
+        "MATCH (p)-[:k]->()-[:j]->(f) WHERE f.v > p.v RETURN p.id, count(*) AS n ORDER BY n DESC, p.id"
+        "MATCH (p)-[:k]->()-[:j]->(f) RETURN p.id, f.v, count(*) AS n ORDER BY p.id, f.v"
+        "MATCH (p)-[:k]->()-[:j]->(f) RETURN p.id, count(DISTINCT f.v) AS n ORDER BY p.id"
+        "MATCH (p)-[:k]->()-[:j]->(f) RETURN DISTINCT p.id ORDER BY p.id"
+        "MATCH (p)-[:k*1..2]->(f) RETURN p.id, count(*) AS n ORDER BY p.id"
+        "MATCH (p)-[:k]->()-[:j]->(f) WITH p, count(*) AS n WHERE n > 1 RETURN p.id, n ORDER BY p.id"
+        "MATCH (p {id: 'n5'})-[:k]->()-[:j]->(f) RETURN p.id, count(*) AS n"
+        "MATCH (f)-[:j]->(p {id: 'n5'}) RETURN p.id, count(f) AS n"
+        "MATCH (p:Nobody)-[:k]->()-[:j]->(f) RETURN p.id, count(*) AS n"
+    ]
+    let answers: Vec<Vec<str>> = []
+    for sizes in [Sizes { far: std.u64.MAX }, Sizes { far: 0 }, Sizes { far: 0, batch: 3, few_links: 0 }, Sizes { far: 0, cores: 3, core_rows: 4, batch: 7 }] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = crowd_graph("/g", RING, sizes)?
+            defer g.close_quiet()
+            let some: Vec<str> = []
+            for text in texts {
+                let got = said(mut g, text)
+                // With a limit on visits, and when there isn't enough memory for the faster way, it's the same answer.
+                assert said(mut g, text, [], Options { max_visits: 10_000_000 }) == got && said(mut g, text, [], Options { max_bytes: least_for(mut g, text, false) }) == got
+                some.push(move got)
+            }
+            answers.push(move some)
+        }
+    }
+    for some in answers { for i in 0..texts.len() {
+        if some[i] != answers[0][i] { dbg("${texts[i]}\n  gives ${some[i]}\n  not   ${answers[0][i]}") }
+        assert some[i] == answers[0][i] && !some[i].contains("1:")
+    } }
+}
+
+test "a longer walk that begins with the groups goes by steps" {
+    let (first, last) = ("MATCH (p)-[:k]->()-[:j]->(f) RETURN p.id, count(*)", "MATCH (f)-[:k]->()-[:j]->(p) RETURN p.id, count(*)")
+    for (text, is_so) in [(first.clone(), true), (last, false), ("$first ORDER BY p.id LIMIT 3", true), ("MATCH (p)-[:k]->()-[:j]->(f) RETURN p.v, count(*)", false), ("MATCH (p)-[:k]->()-[:j]->(f) RETURN p.id, f.v, count(*)", false), ("MATCH (p)-[:k]->()-[:j]->(f) WITH p, count(*) AS n RETURN p.id, n", true)] {
+        assert begins_with_groups(read_question(text)?) == is_so
+    }
+}
