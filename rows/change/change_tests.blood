@@ -2,34 +2,43 @@
 namespace capillary
 
 /// Three nodes: `a` and `c` have the label A, and there's `(a)-[:m]->(a)`, `(c)-[:k]->(a)` and `(c)-[:k {m: 2}]->(b)`.
-priv fn three_nodes() -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
-    let g = Graph.open("/s")?
+priv fn three_nodes(dir: str) -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = Graph.open(dir)?
     errdefer g.close_quiet()
     g.write("MATCH (n) DETACH DELETE n")?
     g.write("CREATE (a:A {id: 'a', n: 2}), (b {id: 'b', n: 0}), (c:A {id: 'c', n: 1}), (a)-[:m]->(a), (c)-[:k]->(a), (c)-[:k {m: 2}]->(b)")?
     g
 }
 
-/// The rows of a text and its changes, or its error.
-priv fn told(mut g: Graph, text: str, params: Vec<Param> = []) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+/// The rows of a text, or without `RETURN` its changes, or its error. The changes also go into the copy.
+priv fn told(mut g: Graph, text: str, params: Vec<Param>, mut copy: Graph) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     try {
         let done = g.write(text, params)?
+        copy.apply_all(done.changes)?
         let rows = std.text.join([std.text.join([cell_text(cell) for cell in row], ", ") for row in done.answer.rows], " | ")
         if done.answer.columns.is_empty() { std.text.join([line.clone() for line in changes_text(done.changes).trim().lines()], ", ") } else { rows }
     } catch { TextError { why, .. } => why.clone(), e => fail e }
 }
 
-/// Each text on a graph of its own, compared with what is next to it.
-priv fn wrongly_told(all: [(str, str)]) -> str fails { Error, TextError } {
+/// Each text on a graph of its own, compared with what is next to it. A second graph only gets the list of changes, and is the same then.
+/// Both of them may be changed `first`.
+priv fn wrongly_told(all: [(str, str)], params: Vec<Param> = [], first: str = "") -> str fails { Error, TextError } {
     let wrong: Vec<str> = []
     for (text, want) in all {
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
-            let g = three_nodes()?
+            let g = three_nodes("/s")?
             defer g.close_quiet()
-            let got = told(mut g, text)?
+            let copy = three_nodes("/copy")?
+            defer copy.close_quiet()
+            if !first.is_empty() {
+                g.write(first)?
+                copy.write(first)?
+            }
+            let got = told(mut g, text, params, mut copy)?
             if got != want { wrong.push("$text\n  $got") }
             let faults = faults_in(mut g)?
             if !faults.is_empty() { wrong.push("$text\n  leaves $faults") }
+            if picture_of(mut copy)? != picture_of(mut g)? { wrong.push("$text\n  gives changes that lead to\n${picture_of(mut copy)?}\n  and not to\n${picture_of(mut g)?}") }
         }
     }
     std.text.join(wrong, "\n")
@@ -59,6 +68,21 @@ test "a clause sees what the ones before it changed, and nothing of its own" {
         ("MATCH (a {id: 'a'}) SET a = {x: 1}, a.y = a.x + 1, a += {x: null}", "put (a:A {y: 2})")
         ("MATCH (a {id: 'a'}), (b {id: 'b'}) SET a = properties(b), b = a", "put (a:A {n: 0})")
         ("OPTIONAL MATCH (z:None) SET z.n = 1, z:X REMOVE z.n DETACH DELETE z RETURN z", "null")
+        // Each part of a UNION sees what the ones before it changed.
+        ("CREATE (x:X {n: 1}) RETURN x.n AS n UNION ALL MATCH (x:X) RETURN x.n + 1 AS n", "1 | 2")
+        ("MATCH (n:A) DETACH DELETE n RETURN 0 AS n UNION ALL MATCH (n) RETURN count(n) AS n", "0 | 0 | 1")
+    ])? == ""
+}
+
+test "a change does all of its rows, however few are needed later" {
+    assert wrongly_told([
+        ("MATCH (n) SET n.s = 1 WITH n LIMIT 0 MATCH (m) RETURN m", "")
+        ("UNWIND range(1, 5) AS i CREATE (:X {n: i}) RETURN i LIMIT 2", "1 | 2")
+        ("UNWIND range(1, 5) AS i CREATE (:X {n: i}) WITH i LIMIT 0 RETURN count(*) AS n UNION ALL MATCH (x:X) RETURN count(x) AS n", "0 | 5")
+        ("UNWIND range(1, 5) AS i CREATE (:X {n: i}) RETURN i AS n LIMIT 0 UNION ALL MATCH (x:X) RETURN count(x) AS n", "5")
+        ("UNWIND range(1, 5) AS i CREATE (x:X {n: i}) WITH x, i LIMIT 3 SET x.n = 0 RETURN i AS n LIMIT 0 UNION ALL MATCH (x:X {n: 0}) RETURN count(x) AS n", "3")
+        ("UNWIND range(1, 5) AS i CREATE (x:X {n: i}) SET x.n = 0 WITH x LIMIT 1 DELETE x RETURN 1 AS n LIMIT 0 UNION ALL MATCH (x:X {n: 0}) RETURN count(x) AS n", "4")
+        ("UNWIND range(1, 5) AS i MERGE (x:X {n: i % 3}) RETURN 1 AS n LIMIT 0 UNION ALL MATCH (x:X) RETURN count(x) AS n", "3")
     ])? == ""
 }
 
@@ -96,6 +120,8 @@ test "what is deleted is gone for all that comes after" {
         ("MATCH (x {id: 'b'})<-[r]-() DELETE r CREATE (x)-[:k]->(x) DELETE x", "\"b\" still has links. DETACH DELETE deletes those too")
         ("MATCH p = (c {id: 'c'})-[*2]->(x) DETACH DELETE p RETURN count(*)", "1")
         ("MATCH (x:A) WITH collect(x) AS all DETACH DELETE all[0], all[1] RETURN 1", "1")
+        // A link goes on until the text ends when only a node at its end is deleted, but no pattern finds it.
+        ("MATCH (x {id: 'b'})<-[r]-() DELETE x WITH r OPTIONAL MATCH (p)-[r]->(q) DELETE r RETURN id(p), type(r)", "null, k")
     ])? == ""
 }
 
@@ -112,9 +138,36 @@ test "a node or a link that comes back is compared with the one before" {
         ("CREATE (:New {id: 'x'}) CREATE (:Other {id: 'x'})", "this makes the node \"x\" a second time. CREATE runs once for each row that MATCH finds")
         ("MATCH (a {id: 'a'}) SET a.n = 5, a:X SET a.n = 2 REMOVE a:X", "nothing")
         ("MATCH ()-[r:m]->(a) DELETE r WITH count(*) AS o, a MATCH (x)-[q]->(a) RETURN type(q)", "k")
+        // More links between the same two nodes, one of them made or deleted before. Another one gets the first number after those that are left.
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) CREATE (a)-[:z]->(b), (a)-[r:z {n: 1}]->(b) DELETE r CREATE (a)-[:z {n: 2}]->(b)", "connect (a)-[:z]->(b), connect (a)-[:z number 1 {n: 2}]->(b)")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) CREATE (a)-[r:z]->(b), (a)-[:z {n: 1}]->(b) DELETE r CREATE (a)-[:z {n: 2}]->(b)", "connect (a)-[:z number 1 {n: 1}]->(b), connect (a)-[:z number 2 {n: 2}]->(b)")
+        ("MATCH (c)-[r:k]->(x {id: 'b'}) DELETE r CREATE (c)-[s:k {m: 9}]->(x) WITH c, r, s MATCH (c)-[q:k]->() RETURN count(q), type(r), r = s, s.m", "2, k, false, 9")
+        ("MATCH (c)-[r:k]->(x {id: 'b'}) DELETE r WITH c, r, x MATCH (y {id: 'a'}) CREATE (c)-[s:k {m: 2}]->(x) RETURN r = s, number(s)", "false, 0")
+        ("MATCH (c)-[r:k]->(x {id: 'b'}) DELETE r WITH c, r, x MATCH (y {id: 'a'}) CREATE (c)-[s:k {m: 2}]->(x) RETURN r.m", "this link is deleted before this")
+        ("MATCH (c)-[r:k]->(x {id: 'b'}) CREATE (c)-[:k {m: 3}]->(x) WITH c, r, x MATCH (y {id: 'a'}) DELETE r WITH c, x MATCH (y {id: 'a'}) CREATE (c)-[:k {m: 4}]->(x)", "disconnect (c)-[:k]->(b), connect (c)-[:k number 1 {m: 3}]->(b), connect (c)-[:k number 2 {m: 4}]->(b)")
+        ("MATCH (c)-[r:k]->(x {id: 'b'}) CREATE (c)-[s:k {m: 3}]->(x) WITH c, x, s MATCH (y {id: 'a'}) DELETE s WITH c, s, x MATCH (y {id: 'a'}) CREATE (c)-[t:k {m: 4}]->(x) RETURN s = t, number(t)", "false, 1")
         // The last link of a kind goes, somebody looks, and the kind comes back.
         ("MATCH ()-[r:m]->(a) DELETE r WITH a MATCH (x)-[:k]->(a) CREATE (a)-[:m]->(x) WITH a MATCH (a)-[q:m]->(x) RETURN x.id, number(q)", "c, 0")
     ])? == ""
+}
+
+test "a link that is made again is another one, also when the one before is gone from the graph" {
+    assert wrongly_told([
+        ("MATCH (c)-[r:k {m: 3}]->(x) DELETE r WITH c, r, x MATCH (y {id: 'a'}) CREATE (c)-[s:k {m: 3}]->(x) RETURN r = s, number(r), number(s)", "false, 1, 1")
+        ("MATCH (c)-[r:k {m: 3}]->(x) DELETE r WITH c, r, x MATCH (y {id: 'a'}) CREATE (c)-[s:k {m: 3}]->(x)", "nothing")
+        ("MATCH (c)-[r:k {m: 3}]->(x) DELETE r WITH c, r, x MATCH (y {id: 'a'}) CREATE (c)-[s:k {m: 4}]->(x) WITH r, s MATCH ()-[q:k]->() RETURN count(q), r = s, s.m", "3, false, 4")
+        ("MATCH (c)-[r:k {m: 3}]->(x) DELETE r WITH c, r, x MATCH (y {id: 'a'}) CREATE (c)-[s:k]->(x) RETURN r.m", "this link is deleted before this")
+    ], [], "MATCH (c {id: 'c'}), (b {id: 'b'}) CREATE (c)-[:k {m: 3}]->(b)")? == ""
+}
+
+test "a map with an id makes a node with this id, and no property" {
+    assert wrongly_told([
+        ("CREATE (x:X $$all) RETURN x.id, x.n, keys(x)", "new, 3, [n]")
+        ("CREATE (x:X $$all) SET x += $$all, x = $$all RETURN x.id, x.n, keys(x)", "new, 3, [n]")
+        ("MERGE (x:X {id: $$all.id}) SET x += $$all RETURN x.id, x.n, keys(x)", "new, 3, [n]")
+        ("MATCH (x {id: 'a'}) CREATE (y:X $$all) RETURN y.id, y.n, keys(y)", "new, 3, [n]")
+        ("MATCH (x {id: 'a'}) SET x += $$all", "the id of a node can't change")
+    ], [.new("all", .Map([Cell.Entry { name: "id", value: .Text("new") }, Cell.Entry { name: "n", value: .Int(3) }, Cell.Entry { name: "z", value: .Null }]))])? == ""
 }
 
 test "MERGE goes from row to row" {
@@ -128,6 +181,10 @@ test "MERGE goes from row to row" {
         ("MATCH (c {id: 'c'}) MERGE (c)-[r:k]->(x) RETURN x.id ORDER BY x.id", "a | b")
         ("MATCH (c {id: 'c'}) MERGE (c)-[:k]->(x {n: 9}) RETURN COUNT { (c)-->() }", "3")
         ("MERGE (x:A) RETURN x.id ORDER BY x.id", "a | c")
+        ("MERGE (x:A {n: reduce(all = 0, i IN [1, 1] | all + i)}) RETURN x.id", "a")
+        ("WITH [1, 1] AS some MERGE (x:A {n: reduce(all = 0, i IN some | all + i)})-[:m]->(y {n: size([i IN some WHERE i > 0])}) RETURN x.id, y.id", "a, a")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) CREATE (a)-[:z {n: 1}]->(b), (a)-[:z {n: 2}]->(b), (a)-[:z {n: 3}]->(b) MERGE (a)-[r:z]->(b) RETURN r.n", "1 | 2 | 3")
+        ("MATCH (a {id: 'a'}), (b {id: 'b'}) CREATE (a)-[:z {n: 1}]->(b), (a)-[:z {n: 2}]->(b) WITH a, b MATCH (c {id: 'c'}) CREATE (a)-[:z {n: 3}]->(b) MERGE (a)-[r:z]->(b) RETURN r.n", "1 | 2 | 3")
         ("MERGE (x:A {n: null})", "MERGE can't look for null")
         ("UNWIND ['x', null] AS i MERGE (:X {id: i})", "MERGE can't look for null")
         ("OPTIONAL MATCH (z:None) MERGE (z)-[:k]->(:X)", "\"z\" is null, and a link needs a node at both ends")
@@ -155,7 +212,7 @@ test "a list of changes says the same as the steps" {
     ] {
         for road in [Road.Best, .AsQuery, .Steps] {
             provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
-                let g = three_nodes()?
+                let g = three_nodes("/s")?
                 defer g.close_quiet()
                 g.write("MATCH (c {id: 'c'}), (a {id: 'a'}) CREATE (c)-[:k]->(a)")?
                 let got = try { std.text.join([line.clone() for line in changes_text(read_change(text, road)?.run(mut g)?.changes).trim().lines()], ", ") } catch { TextError { why, .. } => why.clone(), e => fail e }
@@ -168,8 +225,10 @@ test "a list of changes says the same as the steps" {
 
 test "an error leaves nothing behind, also after many rows" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
-        let g = three_nodes()?
+        let g = three_nodes("/s")?
         defer g.close_quiet()
+        let copy = three_nodes("/copy")?
+        defer copy.close_quiet()
         let before = picture_of(mut g)?
         for text in [
             "UNWIND range(0, 5000) AS i CREATE (:X {n: 1 / (5000 - i)})"
@@ -178,9 +237,24 @@ test "an error leaves nothing behind, also after many rows" {
             "UNWIND range(0, 300) AS i MERGE (x:X {n: i}) SET x.m = 1 / (300 - i)"
             "MATCH (n) DETACH DELETE n WITH count(*) AS o CREATE (:X {n: 1 / 0})"
         ] {
-            assert !told(mut g, text)?.starts_with("put") && picture_of(mut g)? == before
+            assert !told(mut g, text, [], mut copy)?.starts_with("put") && picture_of(mut g)? == before
         }
         assert faults_in(mut g)? == ""
+    }
+}
+
+test "many versions of long values leave the last one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = three_nodes("/s")?
+        defer g.close_quiet()
+        let copy = three_nodes("/copy")?
+        defer copy.close_quiet()
+        let long = ""
+        for i in 0u64..1000 { long.push("x") }
+        // The node `b` and the link to `a` are known before the old versions go, and stay as they are.
+        let text = "MATCH (a)-[q:m]->(a), (c)-[r:k]->(b {id: 'b'}) SET q.n = null, b.x = null WITH a, b, c, q, r UNWIND range(1, 2000) AS i SET r.note = $$long + i, c.note = $$long + i WITH DISTINCT b, c, q, r SET q.n = 7, b.x = 8 RETURN r.note = $$long + 2000, c.note = $$long + 2000, r.m, c.n, q.n, b.x, b.n"
+        assert told(mut g, text, [.new("long", .Text(long))], mut copy)? == "true, true, 2, 1, 7, 8, 0"
+        assert picture_of(mut copy)? == picture_of(mut g)? && faults_in(mut g)? == ""
     }
 }
 

@@ -221,6 +221,60 @@ priv fn work_of(mut g: Graph, text: str) -> u64 needs { std.sys.Fs, std.sys.Cloc
     }
 }
 
+test "each thing that a clause writes is a visit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        // The first clause makes ten rows, so none of these is a list of changes. A property that is null isn't written.
+        for (more, want) in [
+            ("CREATE ()", 22u64)
+            ("CREATE (:X {n: i, m: null})", 42)
+            ("CREATE (:X:Y {n: i, m: 1})", 62)
+            ("CREATE ()-[:k {n: i}]->()", 52)
+            ("CREATE (:X {bio: '${again("x", 128)}'})", 62)
+            // The next clause gets ten rows again.
+            ("CREATE (x) SET x.n = 1, x:Y", 72)
+            ("CREATE (x) DELETE x", 42)
+            ("MERGE (:X {id: 'x' + i})", 42)
+        ] {
+            let n = work_of(mut g, "UNWIND range(1, 10) AS i $more")?
+            assert "$n for $more" == "$want for $more"
+        }
+    }
+}
+
+test "a change fails at the same point, however many rows go together" {
+    let wrong: Vec<str> = []
+    for text in [
+        // The last row can't be worked out, and what is the same for all rows counts for the first one.
+        "UNWIND [3, 2, 1, 0] AS i CREATE (:X {all: reduce(a = 0, k IN range(1, 50) | a + k), n: 6 / i})"
+        "UNWIND [3, 2, 1, 0] AS i MERGE (:X {id: 'x' + i, all: reduce(a = 0, k IN range(1, 50) | a + k), n: 6 / i})"
+        "UNWIND [3, 2, 1, 0] AS i MERGE (:X {all: reduce(a = 0, k IN range(1, 50) | a + k), n: 6 / i})"
+        "UNWIND [3, 2, 1, 0] AS i MATCH (p {id: 'sara'}) SET p.all = reduce(a = 0, k IN range(1, 50) | a + k), p.x = 6 / i"
+        "UNWIND [3, 2, 1, 0] AS i CREATE (x) WITH x, i DELETE [null, null][reduce(a = 0, k IN range(1, 50) | a + k) - 1275], [x][6 / i - 6 / i]"
+    ] {
+        let said: Vec<str> = []
+        for batch in [1u64, 3, 1000] {
+            provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+                let g = open_sized("/s", Sizes { batch, first_batch: batch })?
+                defer g.close_quiet()
+                g.apply(person("sara", []))?
+                let change = WriteText.parse(text)?
+                let all: Vec<str> = []
+                for max in 0u64..420 {
+                    all.push(try { "${change.to_changes(mut g, [], Options { max_visits: max })?.len()}" } catch {
+                        TextError { why, .. } => why.clone()
+                        e => std.text.show(e)
+                    })
+                }
+                said.push(std.text.join(all, "\n"))
+            }
+        }
+        if said[0] != said[1] || said[0] != said[2] || !said[0].contains("divide") { wrong.push("$text\n${said[0]}") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
 test "deleting a node counts the links that go with it" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let g = town()?
@@ -300,6 +354,19 @@ test "a change counts the memory that it needs" {
             if !is_about(n, want) { wrong.push("$n for $text") }
         }
         assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "rows give their memory back after each change" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = town()?
+        defer g.close_quiet()
+        let first = "UNWIND range(1, 1000) AS i MERGE (x:X {id: 'x' + i}) SET x.n = i"
+        for more in [" SET x.n = i", " WITH x, i MATCH (y:Person {id: 'sara'}) SET x.n = i", " MERGE (:Person {id: 'sara'})", " MERGE (:X {id: 'x' + i})"] {
+            // However often the same rows go through this, it takes as much as the first time.
+            let (one, many) = (bytes_for(mut g, "$first$more")?, bytes_for(mut g, "$first${again(more, 9)}")?)
+            assert "$more: ${many.to_f64() < one.to_f64() * 1.01}, $one and $many" == "$more: true, $one and $many"
+        }
     }
 }
 
