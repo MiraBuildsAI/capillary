@@ -59,7 +59,8 @@ priv fn query_from(mut c: Checker, road: Road) -> ReadText fails { TextError } {
     if road is .Best && meets_between(route) { fail unsupported_clause(c, clause_at(c, 0)) }
     let returned = returned_from(mut c, c.tree.gives[give], route.stops[route.stops.len() - 1].thing)?
     refuse_big(c)?
-    let walk = AsQuery { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), may_be_far: road is .Best && may_be_far(c, route), is_wide: road is .Best && is_wide(route, returned), route, returned, ready: .None }
+    let is_wide = road is .Best && is_wide(c.things, route, returned)
+    let walk = AsQuery { slots: std.mem.take(mut c.tree.params), things: std.mem.take(mut c.things), may_be_far: road is .Best && may_be_far(c, route), is_wide, route, returned, ready: .None }
     if walk.slots.is_empty() { walk.ready = try { .Some(question_for(c.tree.text, walk, [])?) } catch {
         e => {
             c.things = std.mem.take(mut walk.things)
@@ -81,8 +82,8 @@ priv fn may_be_far(c: Checker, route: Route) -> bool {
 /// Whether each row or group of an answer needs values from more than one node or link, or there's a row for each way. A walk reads a record for
 /// each of those, and steps read whole pages of values. Groups by the values of a single node are something that a walk adds up faster, unless
 /// each node is a group of its own.
-priv fn is_wide(route: Route, r: Returned) -> bool {
-    if r.limit is .Some(_) && r.order.is_empty() { return false }
+priv fn is_wide(things: [Thing], route: Route, r: Returned) -> bool {
+    if r.limit is .Some(_) && r.order.is_empty() || adds_on_way(things, route, r) { return false }
     let of: Option<u64> = .None
     let is_grouped = r.distinct
     for i in 0..r.order.len() + r.columns.len() {
@@ -92,6 +93,28 @@ priv fn is_wide(route: Route, r: Returned) -> bool {
         if of is .Some(one) { if asked_column(r, one).of != column.of { return true } } else { of = .Some(i) }
     }
     if is_grouped { is_for_each_node(route, r) } else { !route.moves.is_empty() || r.limit is .None }
+}
+
+/// Whether a walk can add everything up on its way to the nodes at one end, because each group is about one of those. That's less work than a row
+/// for each way. With a single link, it's only good at what is stored where the links begin. See [[plan_sums]].
+priv fn adds_on_way(things: [Thing], route: Route, r: Returned) -> bool {
+    let n = route.moves.len()
+    if n == 0 || r.distinct || route.moves.any({ step => step.hops is .Some(_) }) { return false }
+    let (link, first): (str, str) = (things[route.moves[0].thing].name.clone(), things[route.stops[0].thing].name.clone())
+    let of: Option<u64> = .None
+    let adds_link: bool = false
+    for i in 0..r.order.len() + r.columns.len() {
+        let column = asked_column(r, i)
+        if counts_ways(column) { continue }
+        if column.distinct { return false }
+        if column.tally is .Some(_) { adds_link = adds_link || !link.is_empty() && column.of == link } else {
+            if !column.of.is_empty() && column.of != first || of is .Some(one) && asked_column(r, one).of != column.of { return false }
+            of = .Some(i)
+        }
+    }
+    let .Some(one) = of else { return false }
+    let toward: Way = if asked_column(r, one).of.is_empty() { .Out } else { .Back }
+    n > 1 || adds_link && route.moves[0].way == toward
 }
 
 /// Whether there's a group for each node of a kind, as in `MATCH (p)-->(q) RETURN p, count(q)`. Steps can begin at these nodes, and a walk is only
