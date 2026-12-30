@@ -1,0 +1,30 @@
+/// What is counted without a look at it.
+namespace capillary
+
+/// The number `i` is `i % 7` for `v`. Each has three links of the kind `k`, and every third one also has one of the kind `j`.
+priv const RING: str = "UNWIND range(0, 59) AS i CREATE (:A {id: 'n' + i, v: i % 7}) WITH count(*) AS n UNWIND range(0, 59) AS i MATCH (a {id: 'n' + i}) UNWIND [1, 1, 5] AS d MATCH (b {id: 'n' + (i + d * i) % 60}) CREATE (a)-[:k {w: i}]->(b) WITH a, i, count(*) AS n WHERE i % 3 = 0 MATCH (c {id: 'n' + (i + 1) % 60}) CREATE (a)-[:j]->(c)"
+
+test "a long list that rows share goes with more of them" {
+    let long = Series { kind: .Cells, len: 1, sizes: [40 * 16 * 1024] }
+    assert rows_at_once(1024, [null_series(1), long.clone()]) == 16 * 1024 && rows_at_once(1024, [null_series(1)]) == 1024
+    long.sizes = [3 * 16 * 1024]
+    assert rows_at_once(1024, [long]) == 3 * 1024 && rows_at_once(0, []) == 1
+    let texts = [
+        "WITH [x IN range(0, 300) | 'n' + x] AS l UNWIND range(1, 5) AS i MATCH (p) WHERE p.id IN l RETURN count(*), sum(size(l)), max(i)"
+        "WITH [x IN range(0, 300) | x % 5] AS l MATCH (p)-[:k]->(q) WHERE q.v IN l UNWIND l AS i WITH p, i, l WHERE i < 3 RETURN count(p), sum(i), max(size(l))"
+        "WITH [x IN range(0, 300) | x] AS l UNWIND l AS i MATCH (p {id: 'n' + i % 70}) RETURN count(p), sum(l[i])"
+        "WITH 0 AS o MATCH (p) WITH p, [x IN range(0, 40 * p.v) | x] AS l MATCH (p)-[:j]->(q) UNWIND l AS i RETURN q.v, count(i), sum(size(l))"
+    ]
+    let least: Vec<Vec<u64>> = []
+    let answers: Vec<Vec<str>> = []
+    for batch in [1u64, 3, 20, 1024] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = crowd_graph("/g", RING, Sizes { batch, first_batch: std.num.min(batch, 16) })?
+            defer g.close_quiet()
+            answers.push([sorted_said(mut g, text) for text in texts])
+            least.push([least_for(mut g, texts[i / 2], i % 2 == 0) for i in 0..2 * texts.len()])
+        }
+    }
+    for i in 1..least.len() { assert answers[i] == answers[0] && least[i] == least[0] }
+    assert answers[0][2] == "261, 38370"
+}
