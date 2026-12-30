@@ -856,7 +856,7 @@ connect (mina)-[:knows]->(omar)
 connect (omar)-[:knows]->(sara)
 ```
 
-These find nodes by their id, and look up many of them at a time. A `MERGE` with a longer pattern, or without an id, asks the graph for one row after the other. For a whole file, `Graph.load_nodes` and `Graph.load_links` are the fastest.
+These find nodes by their id, and look up many of them at a time. So does a `MERGE` of a single node without an id, and of a single link with a new node at one end. One with a longer pattern asks the graph for one row after the other. For a whole file, `Graph.load_nodes` and `Graph.load_links` are the fastest.
 
 ## How a question runs
 

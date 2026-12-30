@@ -1,0 +1,156 @@
+/// Compares a `MERGE` for many rows with one text for each row, and counts what the writes in between look at.
+namespace capillary
+
+/// Values that are often the same as another one, or only look like it.
+priv fn draw_merged(mut t: std.Tape) -> Cell fails { Error } {
+    let long = "a text that is much longer than what fits into its place, "
+    choose(mut t, [Cell.Int(1), .Int(1), .Float(1.0), .Int(2), .Float(0.5), .Float(-0.0), .Int(0), .Int(9007199254740993), .Float(9007199254740992.0), .Text("1"), .Text(""), .Text("${long}1"), .Text("${long}2"), .Bool(true), .List([]), .List([.Int(1), .Int(2)]), .List([.Float(1.0), .Int(2)]), .List([.Text("${long}1")]), .Date(Date.from_str("1970-01-02")?)])
+}
+
+/// What comes behind `ON CREATE` or `ON MATCH`. The first two change something that the pattern asks for.
+priv fn draw_setting(mut t: std.Tape, has_rule: bool) -> str { choose(mut t, [if has_rule { "p.b = r.c" } else { "p.a = r.c" }, "p.b = r.c", "p.c = r.c", "p.c = coalesce(p.c, 0) + 1", "p:Seen", "p.c = COUNT { (p)--() }", "p += {c: r.a, d: r.b}"]) }
+
+/// `UNWIND $rows AS r` and a `MERGE`, whose every new node gets the number of its row.
+priv fn draw_merge(mut t: std.Tape, has_rule: bool) -> str {
+    let props = choose(mut t, ["{a: r.a}", "{a: r.a}", "{a: r.a, b: r.b}", "{b: r.b, a: r.a}", "{b: r.b}", "{a: 1}", ""])
+    let node = "(p${choose(mut t, [":P", ":P", ":P:Q", ""])} $props)"
+    let link = choose(mut t, ["-[:in]->", "-[:in]->", "<-[:in]-", "-[:in]-", "-[:in {a: r.b}]->"])
+    let (begins, pattern): (str, str) = match t.pick(8) {
+        0 | 1 | 2 => ("", node)
+        3 | 4 => ("MATCH (h:Hub {n: r.h}) ", if t.bool() { "(h)$link$node" } else { "$node$link(h)" })
+        5 => ("MATCH (h:Hub) ", "(h)$link$node")
+        6 => ("", "(h:P {a: r.b})$link$node")
+        _ => ("MATCH (h:Hub {n: r.h}) ", "(h)$link$node-[:of]->(q:Q {b: r.b})")
+    }
+    let made = "p.made = r.i${if pattern.starts_with("(h:P") { ", h.made = -r.i" } else { "" }}${if pattern.contains("(q") { ", q.made = 1000 + r.i" } else { "" }}"
+    if t.bool() { made.push(", ${draw_setting(mut t, has_rule)}") }
+    "UNWIND $$rows AS r ${begins}MERGE $pattern ON CREATE SET $made${if t.pick(3) > 0 { " ON MATCH SET ${draw_setting(mut t, has_rule)}" } else { "" }} RETURN r.i, p.made, p.old, ${if pattern.contains("(h") { "h.made" } else { "0" }}"
+}
+
+/// Everything in a graph, without the ids that nobody chose.
+priv fn without_ids(mut g: Graph) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error, TextError } {
+    let out: Vec<str> = []
+    for text in ["MATCH (n) RETURN labels(n), properties(n)", "MATCH (a)-[r]->(b) RETURN properties(a), type(r), properties(r), properties(b)"] {
+        for row in g.read(text)?.rows {
+            out.push(std.text.join([std.text.join(sorted([if part.starts_with("id:") { "" } else { part.clone() } for part in "${cell_text(cell)}".replace("{", "").replace("}", "").split(", ")]), ", ") for cell in row], " "))
+        }
+    }
+    std.text.join(sorted(out), "\n")
+}
+
+/// The rows of a text in any order, or why it failed.
+priv fn merged(mut g: Graph, text: str, rows: Vec<Cell>, options: Options, keeps: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let done = try { write_patiently(read_change(text, .Steps)?, mut g, [.new("rows", .List(rows.clone()))], options, keeps)? } catch {
+        TextError { why, .. } => return ["refused: $why"]
+        Error.ValueTaken { .. } => return ["refused: a rule"]
+        e => return ["refused: ${std.text.show(e)}"]
+    }
+    sorted([std.text.join([cell_text(cell) for cell in row], " ") for row in done.answer.rows])
+}
+
+priv fn random_merges(mut t: std.Tape, mut counts: [u64; 4]) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let has_rule = t.pick(4) == 0
+    let start: Vec<Change> = []
+    for i in 0u64..2 { start.push(.Put(Node { id: "h$i", labels: ["Hub"], props: [prop("n", .Int(i.to_i64())), prop("old", .Int(i.to_i64()))] })) }
+    for i in 0u64..t.pick(4) {
+        let props: Vec<Prop> = [prop("old", .Int(10 + i.to_i64()))]
+        for name in ["a", "b"] { if t.pick(4) > 0 && !(has_rule && name == "a") { props.push(prop(name, draw_merged(mut t)?.to_value() ?? .Int(1))) } }
+        start.push(.Put(Node { id: "p$i", labels: if t.bool() { ["P"] } else { ["P", "Q"] }, props }))
+        if t.bool() { start.push(.Connect(Link { from: "h${t.pick(2)}", kind: "in", to: "p$i", props: [], number: 0 })) }
+    }
+    let sizes = if t.pick(3) == 0 { tiny_sizes(mut t) } else { Sizes { batch: choose(mut t, [2u64, 3, 1000]), first_batch: 1 + t.pick(3) } }
+    let single = sizes.clone()
+    single.batch = 1
+    let indexes = if t.pick(3) == 0 { IndexOptions { without: ["a", "b"] } } else { IndexOptions {} }
+    let g = graph_with("/a", sizes, start, indexes)?
+    defer g.close_quiet()
+    let h = graph_with("/b", single, start, indexes)?
+    defer h.close_quiet()
+    if has_rule {
+        g.set_rules([.Once("P", "a")])?
+        h.set_rules([.Once("P", "a")])?
+    }
+    let text = draw_merge(mut t, has_rule)
+    let rows: Vec<Cell> = [.Map([.{ name: "i", value: .Int(i.to_i64()) }, .{ name: "h", value: .Int(t.pick(2).to_i64()) }, .{ name: "a", value: draw_merged(mut t)? }, .{ name: "b", value: draw_merged(mut t)? }, .{ name: "c", value: draw_merged(mut t)? }]) for i in 0..1 + t.pick(12)]
+    let shown = "$text\n${std.text.join([cell_text(row) for row in rows], "\n")}\non\n${without_ids(mut g)?}\n"
+    // A limit is the same for all batches.
+    let options = if t.bool() { Options { max_visits: t.pick(300) } } else { Options { max_bytes: 200 + t.pick(20_000) } }
+    let (first, second) = (merged(mut g, text, rows, options, false), merged(mut h, text, rows, options, false))
+    if first != second { return .Some("${shown}with ${std.text.show(options)}\n${std.text.join(first, "\n")}\nand row by row\n${std.text.join(second, "\n")}") }
+    if first.any({ line => line.contains("TooMany") }) { counts[0] += 1 }
+    // Each row in a text of its own, up to the first one that is refused.
+    let all: Vec<str> = []
+    let before = without_ids(mut h)?
+    for row in rows {
+        let some = merged(mut h, text, [row.clone()], Options {}, true)
+        if some.any({ line => line.starts_with("refused") }) {
+            all = move some
+            break
+        }
+        all.append_move(move some)
+    }
+    let is_refused = all.any({ line => line.starts_with("refused") })
+    counts[if is_refused { 1 } else { 2 }] += 1
+    let got = merged(mut g, text, rows, Options {}, true)
+    // Rules only hold in the end, so whatever a later row does wrong comes first.
+    if got != sorted(all) && !(all.contains("refused: a rule") && got[0].starts_with("refused")) { return .Some("$shown${std.text.join(got, "\n")}\nand not\n${std.text.join(sorted(all), "\n")}") }
+    if got.len() > rows.len() { counts[3] += 1 }
+    let (left, want) = (without_ids(mut g)?, if is_refused { before } else { without_ids(mut h)? })
+    if left != want { return .Some("${shown}leaves\n$left\nand not\n$want") }
+    let wrong = faults_in(mut g)?
+    if wrong.is_empty() { .None } else { .Some("$shown$wrong") }
+}
+
+test "MERGE for many rows is the same as for each row alone" {
+    // How many texts came to a limit, were refused, did it, and gave more rows than they got.
+    let counts: [u64; 4] = [0u64; 4]
+    let proof = verify.check(name: "random_merges", seed: 20261230, trials: 300, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            try {
+                let wrong = random_merges(mut t, mut counts)?
+                if wrong is .Some(text) { dbg(text.clone()) }
+                wrong is .None
+            } catch {
+                TextError { why, .. } => {
+                    dbg(why)
+                    false
+                }
+                e => {
+                    dbg(std.text.show(e))
+                    false
+                }
+            }
+        }
+    }
+    proof.assert_ok()
+    assert counts[0] > 100 && counts[1] > 10 && counts[2] > 200 && counts[3] > 20
+}
+
+/// At how many nodes and links the writes of a text look that gets this many rows.
+priv fn looked_for(text: str, rows: i64) -> u64 fails { Error, TextError } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Patience = NoRush } {
+        let g = open_sized("/s", Sizes {})?
+        defer g.close_quiet()
+        g.write("UNWIND range(1, $$n) AS i CREATE (:A {n: i, all: 1})-[:to]->(:Old {n: i})", [.new("n", .Int(rows))])?
+        let .Rows(course) = read_change(text, .Steps)?.how else { return 0 }
+        let asked: Vec<Query> = [question_of(text, find.query, [.new("n", .Int(rows))])? for find in course.finds]
+        change_with(mut g, course, [.new("n", .Int(rows))], move asked, moment_now(), Options {})?.looked
+    }
+}
+
+test "a row costs no more when there were many before it" {
+    let wrong: Vec<str> = []
+    for text in [
+        "UNWIND range(1, $$n) AS i MERGE (:P {n: i})"
+        "MATCH (a:A) MERGE (a)-[:in]->(:G {n: a.n})"
+        "MATCH (a:A) MERGE (a)-[:in]->(:G {n: a.n})-[:of]->(:H {n: a.n})"
+        "UNWIND range(1, $$n) AS i MERGE (p:P {n: i}) ON CREATE SET p.m = COUNT { (:P) }"
+        "UNWIND range(1, $$n) AS i MERGE (p:P {n: i}) ON CREATE SET p.n = -i"
+        "MATCH (o:Old) DETACH DELETE o WITH DISTINCT 1 AS x MATCH (a:A) MERGE (a)-[:in]->(:G {n: a.n})-[:of]->(:H {n: a.n})"
+        "UNWIND range(1, $$n) AS i CREATE (x:X {n: i}) DELETE x WITH DISTINCT 1 AS y MATCH (a:A), (b:A {n: 1}) MERGE (a)-[:in]->(b)-[:of]->(a)"
+    ] {
+        let (few, many) = (looked_for(text, 20)?, looked_for(text, 80)?)
+        if few == 0 || many > 5 * few { wrong.push("$text\n  $few, and $many with four times the rows") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}

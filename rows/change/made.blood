@@ -1,0 +1,70 @@
+/// What a `MERGE` made so far, by the values that its pattern asks for.
+///
+/// The graph is only written once, before the first row. So all rows can look there together, and what this `MERGE` made since then is in a table.
+/// That's how a million new names need no more than one look at the graph and one at the table each.
+///
+/// It only works when the values of a row say everything about what it made: a single node, or a single link with a new node at one end. In a
+/// longer pattern, a row could also find something that others made only a part of. See [[can_remember]].
+namespace capillary
+
+@derive(std.Default)
+priv struct MadeTable {
+    /// The graph has everything that a row could find there.
+    priv is_ready: bool = false
+    /// For each pattern that was made, all of its values and the nodes that were known before.
+    priv set: RowSet = RowSet {}
+    /// What was made for it, with a series for each of [[Merger.parts]].
+    priv things: Vec<Series> = []
+    /// How many bytes that takes.
+    priv room: u64 = 0
+}
+
+/// Value `k` of what the rows of a frame look for: first `got`, the values of their pattern, and then the nodes in the columns `ends`.
+priv fn key_lane(got: [Worked], ends: [u64], f: Frame, c: Course, o: Onces, k: u64) -> Lane from { got, f, c, o } { if k < got.len { lane_of(got[k], c, o, f) } else { Lane { of: f.columns[ends[k - got.len]], from: f.from } } }
+
+/// The columns of nodes that a new link begins or ends at and that were there before the `MERGE`, which has `known` columns in front of it.
+priv fn known_ends(m: Merger, known: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in m.parts { if part is .Link(link) { for column in [link.from, link.to] { if column < known { out.push(column) } } } }
+    out
+}
+
+/// The hash of what row `j` looks for.
+priv fn made_hash(got: [Worked], ends: [u64], f: Frame, c: Course, o: Onces, salt: Salt, j: u64) -> u64 {
+    let out: u64 = 0
+    for k in 0..got.len + ends.len { out = hash_on(salt, out, peek_mark(salt, peek(key_lane(got, ends, f, c, o, k), j))) }
+    out
+}
+
+/// Where the pattern of row `j` is in the table, when a row before it made that.
+priv fn place_made(t: MadeTable, got: [Worked], ends: [u64], f: Frame, c: Course, o: Onces, hash: u64, j: u64) -> Option<u64> {
+    place_where(t.set, hash) { n =>
+        let is_same = true
+        for k in 0..t.set.keys.len() {
+            let l = key_lane(got, ends, f, c, o, k)
+            is_same = is_same && is_same_at(t.set.keys[k], n, l.of, spot_in(l, j))
+        }
+        is_same
+    }
+}
+
+/// Remembers what row `j` just made, which is the last one in each of `new`.
+priv fn add_made_keys(mut t: MadeTable, mut w: Work, got: [Worked], ends: [u64], f: Frame, c: Course, o: Onces, hash: u64, j: u64, new: Vec<Series>) fails { Error } {
+    if t.things.is_empty() {
+        for _ in 0..got.len + ends.len { t.set.keys.push(Series {}) }
+        for _ in 0..new.len() { t.things.push(Series {}) }
+    }
+    let room = SET_ROOM + LINK_ROOM * new.len()
+    for k in 0..t.set.keys.len() {
+        let l = key_lane(got, ends, f, c, o, k)
+        room += ITEM_ROOM + cell_bytes(l, j)
+    }
+    hold(mut w, room)?
+    t.room += room
+    for k in 0..t.set.keys.len() {
+        let l = key_lane(got, ends, f, c, o, k)
+        push_at(mut t.set.keys[k], l.of, spot_in(l, j))?
+    }
+    add_to_set(mut t.set, hash)
+    for i in 0..new.len() { push_at(mut t.things[i], new[i], new[i].len - 1)? }
+}
