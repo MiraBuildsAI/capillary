@@ -86,8 +86,9 @@ priv struct AsQuery {
     priv returned: Returned
     /// See [[Checker]].
     priv is_exact: bool = true
-    /// See [[may_be_far]].
+    /// See [[may_be_far]] and [[is_wide]].
     priv may_be_far: bool = false
+    priv is_wide: bool = false
     /// The finished question, when there are no parameters.
     priv ready: Option<Query>
 }
@@ -138,7 +139,7 @@ priv fn rows_until(r: ReadText, mut g: Graph, start: u64, time: std.time.Duratio
 
 priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options) -> Vec<Vec<Cell>> needs { std.sys.Fs, std.sys.Clock, Patience } fails { Error, TextError } {
     // Most texts end here, so nothing is copied for them.
-    if r.how is .Walk(walk) && walk.ready is .Some(q) && !walk.may_be_far { return answer_query(r, mut g, q, options)? }
+    if r.how is .Walk(walk) && walk.ready is .Some(q) && !walk.may_be_far && !walk.is_wide { return answer_query(r, mut g, q, options)? }
     let asked = try { questions_for(r, params)? } catch {
         // A walk can't look for such a value, but the steps can.
         TextError { kind: .Unsupported, .. } if !(r.road is .ParamsApart | .Bare) => return answer_text(read_question(r.text, .ParamsApart)?, mut g, params, options)?
@@ -146,7 +147,7 @@ priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options
     }
     let moment = moment_now()
     let is_early = match r.how {
-        .Walk(walk) if walk.may_be_far => asked[0].limit is .Some(_) && asked[0].order.is_empty()
+        .Walk(walk) if walk.may_be_far || walk.is_wide => asked[0].limit is .Some(_) && asked[0].order.is_empty()
         .Rows(course) if !course.finds.is_empty() && course.finds[0].query.may_be_far && r.road is .Best | .ParamsApart => course.finds[0].stops
         _ => return answer_with(r, mut g, params, move asked, moment, options)?
     }
@@ -154,8 +155,16 @@ priv fn answer_text(r: ReadText, mut g: Graph, params: [Param], options: Options
     if is_early && !r.explains && soon_answered(r, mut g, params, asked, moment, options)? is .Some(rows) { return rows }
     let work = work_from_ends(mut g, asked[0])?
     if work <= g.sizes.far { return answer_with(r, mut g, params, move asked, moment, options)? }
-    if course_from_between(mut g, r.text, false, params, moment, work)? is .Some(course) { return answer_course(mut g, course, params, [], moment, options, r.explains)? }
-    answer_with(r, mut g, params, move asked, moment, options)?
+    if !(r.how is .Walk(walk) && !walk.may_be_far) && course_from_between(mut g, r.text, false, params, moment, work)? is .Some(course) { return answer_course(mut g, course, params, [], moment, options, r.explains)? }
+    if !(r.how is .Walk(walk) && walk.is_wide) || options.max_visits != std.u64.MAX { return answer_with(r, mut g, params, move asked, moment, options)? }
+    // The walk only finds the rows, and steps do the rest. That may take more memory, because the walk keeps rows and groups in a shorter form.
+    // It takes more visits too, so with a limit on those nothing changes.
+    let bare = read_question(r.text, .Bare)?
+    let parts = try { questions_for(bare, params)? } catch { TextError { .. } => return answer_with(r, mut g, params, move asked, moment, options)? }
+    try { answer_with(bare, mut g, params, move parts, moment, options)? } catch {
+        Error.TooManyBytes { .. } => answer_with(r, mut g, params, move asked, moment, options)?
+        e => fail e
+    }
 }
 
 /// The rows, if a walk finds enough of them without looking far.
