@@ -292,7 +292,7 @@ priv fn run_plain(mut r: PlainRun, clause: PlainClause) fails { Refused, Unsure 
         }
         .Merge { path, made, found } => for row in old { merge_plain(mut r, row, path, made, found)? }
         .Set(items) | .Remove(items) => for row in old {
-            for item in items { set_plain(mut r.g, before, row, item)? }
+            set_all_plain(mut r.g, before, row, items)?
             r.rows.push(row.clone())
         }
         .Delete { names, detach } => for row in old {
@@ -393,33 +393,47 @@ priv fn merge_plain(mut r: PlainRun, row: Vec<PlainValue>, path: PlainPath, made
     // Nothing says what is found first either.
     mix_rows(mut some, mut r.seed)
     for next in some {
-        for item in if is_there { found } else { made } { set_plain(mut r.g, PlainGraph {}, next, item)? }
+        set_all_plain(mut r.g, PlainGraph {}, next, if is_there { found } else { made })?
         r.rows.push(next.clone())
     }
 }
 
-priv fn set_plain(mut g: PlainGraph, before: PlainGraph, row: Vec<PlainValue>, item: PlainItem) fails { Refused, Unsure } {
+/// Properties of the same name that stand next to each other all see the values from before the first of them.
+priv fn set_all_plain(mut g: PlainGraph, before: PlainGraph, row: Vec<PlainValue>, items: Vec<PlainItem>) fails { Refused, Unsure } {
+    let seen = PlainGraph {}
+    for i in 0..items.len() {
+        let of = sets_one_of(items[i])
+        if of is .None || i == 0 || sets_one_of(items[i - 1]) != of { seen = PlainGraph { nodes: [node.clone() for node in g.nodes], links: [link.clone() for link in g.links] } }
+        set_plain(mut g, seen, before, row, items[i])?
+    }
+}
+
+/// Whose property it changes, if it's only one.
+priv fn sets_one_of(item: PlainItem) -> Option<u64> { match item { .Prop { of, .. } | .Remove { of, .. } => .Some(of), _ => .None } }
+
+/// `seen` is how the values are that it reads.
+priv fn set_plain(mut g: PlainGraph, seen: PlainGraph, before: PlainGraph, row: Vec<PlainValue>, item: PlainItem) fails { Refused, Unsure } {
     let of = match item { .Prop { of, .. } => of, .Props { of, .. } => of, .Copy { of, .. } => of, .Label { of, .. } => of, .Remove { of, .. } => of }
     let is_nothing = !(row[of] is .Node(_) | .Link(_))
     let props = try { plain_props(g, row[of])? ?? PlainProps {} } catch { Refused {} => fail Refused {} }
     match item {
         .Prop { is_m, to, .. } => {
             // Whether an error in a value for nobody counts isn't said anywhere.
-            let value = try { plain_sum(g, before, row, to)? } catch {
+            let value = try { plain_sum(seen, before, row, to)? } catch {
                 Refused {} if is_nothing => fail Unsure {}
                 other => fail other
             }
             if is_m { props.m = value } else { props.n = value }
         }
         .Props { n, keeps, .. } => {
-            let value = try { plain_sum(g, before, row, n)? } catch {
+            let value = try { plain_sum(seen, before, row, n)? } catch {
                 Refused {} if is_nothing => fail Unsure {}
                 other => fail other
             }
             props = PlainProps { n: value, m: if keeps { props.m } else { .None } }
         }
         .Copy { from, keeps, .. } => {
-            let other = try { plain_props(g, row[from])? } catch { Refused {} => if is_nothing { fail Unsure {} } else { fail Refused {} } }
+            let other = try { plain_props(seen, row[from])? } catch { Refused {} => if is_nothing { fail Unsure {} } else { fail Refused {} } }
             let .Some(all) = other else { if is_nothing { return } else { fail Refused {} } }
             props = if keeps { PlainProps { n: if all.n is .Some(_) { all.n } else { props.n }, m: if all.m is .Some(_) { all.m } else { props.m } } } else { all }
         }

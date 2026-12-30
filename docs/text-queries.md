@@ -740,10 +740,20 @@ connect (sara)-[:knows {since: 2020}]->(ali)
 
 After `=` and `+=` there can also be a map from anywhere, like a parameter, or another node.
 
-`SET` does one thing after the other, for one row after the other. So the second thing here sees what the first one did:
+`SET` works out properties together when they belong to the same name, here `a`, and stand next to each other. They all see the values from before, so this swaps two of them:
 
 ```cypher
-MATCH (a {id: 'sara'}) SET a.age = a.age + 1, a.note = a.name + ' is ' + a.age
+MATCH (a {id: 'sara'}) SET a.name = a.city, a.city = a.name
+```
+
+```text
+put (sara:Person {name: Leeds, age: 41, city: Sara, born: 1984-03-09, speaks: [en, fa]})
+```
+
+Everything else happens one after the other, for one row after the other. With a second `SET`, a property sees what the first one did:
+
+```cypher
+MATCH (a {id: 'sara'}) SET a.age = a.age + 1 SET a.note = a.name + ' is ' + a.age
 ```
 
 ```text
@@ -1006,7 +1016,7 @@ put (sam:Person {name: Sam})
 - A condition about a shortest way can only ask about each of its nodes or links, with `all`, `none` or `NOT any`. Any other one can come after `WITH`, where it leaves out ways that were found. Neo4j looks for another way then, which can take very long.
 - `properties(n)`, `keys(n)` and `n {.*}` don't have the id of a node in them. `n.id` and `n {.id}` give it.
 - A question inside a change sees the graph as it was before that clause. In Neo4j, it can depend on the rows before.
-- `SET a.x = 1, a.y = a.x` gives `a.y = 1`, because each item sees what the ones before it changed. In Neo4j, `a.y` gets the old `a.x`. With many rows, all items happen for one row before the next one, where Neo4j does each item for all rows.
+- With many rows, `SET` does all of its items for one row before the next one, where Neo4j does each item for all rows.
 - A node that a text deleted and then returns has only its id, and a link has no properties.
 - In a condition with a pattern in it, or about every link of a walk, items of different types inside a list have an order, where Neo4j says unknown. [query.blood](../query.blood) says how values compare.
 - `x IN p.tags` is `null` when `tags` isn't a list. Neo4j takes it as a list with one item.

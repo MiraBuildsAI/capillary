@@ -300,6 +300,38 @@ test "MERGE goes from row to row" {
     ])? == ""
 }
 
+test "properties next to each other are worked out together" {
+    let first = "CREATE (p:P {id: 'p', x: 5, y: 50})-[:to {x: 3}]->(q:Q {id: 'q', x: 7, y: 70})"
+    let shown = "RETURN p.x, p.y"
+    // This is the rule of Neo4j.
+    assert wrongly_told([
+        ("MATCH (p:P) SET p.x = 1, p.y = p.x $shown", "1, 5")
+        ("MATCH (p:P) SET p.x = p.y, p.y = p.x $shown", "50, 5")
+        ("MATCH (p:P) SET p.x = p.x + 1, p.x = p.x + 1 $shown", "6, 50")
+        ("MATCH (p:P) SET p.x = null, p.y = p.x $shown", "null, 5")
+        ("MATCH (p:P) SET p.x = 1, p.y = [n IN [p] | n.x][0] $shown", "1, 5")
+        ("MATCH ()-[r:to]->() SET r.x = 1, r.y = r.x RETURN r.x, r.y", "1, 3")
+        ("MERGE (p:P) ON MATCH SET p.x = 1, p.y = p.x $shown", "1, 5")
+        ("MERGE (p:R {id: 'r'}) ON CREATE SET p.x = 1, p.y = p.x $shown", "1, null")
+        ("UNWIND [1, 2] AS i MATCH (p:P) SET p.x = p.x + 1, p.y = p.x WITH DISTINCT p $shown", "7, 6")
+        // But only properties, only of one name, and only next to each other.
+        ("MATCH (p:P) SET p = {x: 1}, p.y = p.x $shown", "1, 1")
+        ("MATCH (p:P) SET p += {x: 1}, p.y = p.x $shown", "1, 1")
+        ("MATCH (p:P) SET p.x = 1, p += {y: p.x} $shown", "1, 1")
+        ("MATCH (p:P) SET p:New, p.y = size(labels(p)) $shown", "5, 2")
+        ("MATCH (p:P), (q:Q) SET p.x = 1, q.y = p.x RETURN p.x, q.y", "1, 1")
+        ("MATCH (p:P), (q:Q) SET p.x = q.x, q.x = p.x RETURN p.x, q.x", "7, 7")
+        ("MATCH (p:P), (q:Q) SET p.x = 1, q.z = 2, p.y = p.x $shown", "1, 1")
+        ("MATCH (p:P) SET p.x = 1, p:New, p.y = p.x $shown", "1, 1")
+        ("MATCH (p:P) SET p.x = 1 SET p.y = p.x $shown", "1, 1")
+        ("MATCH (p:P)-[r:to]->() SET r.x = 1, p.y = r.x $shown", "5, 1")
+        ("MATCH (p:P), (q:P) SET p.x = 1, q.y = p.x $shown", "1, 1")
+        ("MERGE (p:P) ON MATCH SET p.x = 1 ON MATCH SET p.y = p.x $shown", "1, 1")
+        ("UNWIND [1, 2] AS i MATCH (p:P), (q:Q) SET p.x = p.x + 1, q.y = p.x WITH DISTINCT p, q RETURN p.x, q.y", "7, 7")
+        ("MATCH (p:P) SET p.x = 1, p.y = p.x, p += {z: p.x}, p.x = p.y, p.y = p.x RETURN p.x, p.y, p.z", "5, 1, 1")
+    ], [], first)? == ""
+}
+
 test "a list of changes says the same as the steps" {
     let wrong: Vec<str> = []
     for (text, want) in [

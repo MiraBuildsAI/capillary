@@ -218,8 +218,14 @@ priv fn plan_set(mut p: Planner, c: Checker, settings: Kids, time: u64) fails { 
 
 priv fn setter_from(mut p: Planner, c: Checker, all: [Setting]) -> Setter fails { TextError } {
     let out = Setter { items: [] }
-    let changed = ChangedParts {}
+    // What the items change that come before those which are worked out together with this one, and what those change.
+    let (changed, together) = (ChangedParts {}, ChangedParts {})
+    let before: Option<u64> = .None
     for s in all {
+        let thing: Option<u64> = if s.what is .Prop { of, .. } { thing_in(c.tree, of) } else { .None }
+        let joins = !s.begins && thing is .Some(_) && thing == before
+        if !joins { add_changed(mut changed, std.mem.replace(mut together, ChangedParts {})) }
+        before = thing
         let (of, what): (u64, SetWhat) = match s.what {
             .Prop { of, name, value } => {
                 let name_here = token_name(c.tree, name)
@@ -248,9 +254,10 @@ priv fn setter_from(mut p: Planner, c: Checker, all: [Setting]) -> Setter fails 
         let formula = formula_from(mut p, c, of)?
         // Only the columns say which rows change the same.
         if !(p.course.formulas[formula].what is .Slot { up: 0, .. }) { out.in_order = true }
-        out.items.push(SetItem { at: s.at, of: formula, called: if thing_in(c.tree, of) is .Some(i) { c.things[i].name.clone() } else { "" }, what: move what })
-        note_changed(c, s.what, mut changed)
+        out.items.push(SetItem { at: s.at, of: formula, called: if thing_in(c.tree, of) is .Some(i) { c.things[i].name.clone() } else { "" }, what: move what, joins })
+        note_changed(c, s.what, mut together)
     }
+    add_changed(mut changed, move together)
     // What a row changes can be read in any of the items of another row.
     for s in all {
         match s.what {
@@ -272,6 +279,12 @@ priv fn note_changed(c: Checker, what: SettingWhat, mut into: ChangedParts) {
         .Labels { .. } => into.labels = true
         .Whole(_) => {}
     }
+}
+
+priv fn add_changed(mut into: ChangedParts, move more: ChangedParts) {
+    into.names.append_move(move more.names)
+    into.all_props = into.all_props || more.all_props
+    into.labels = into.labels || more.labels
 }
 
 /// Something that an expression reads of a node or a link: of which thing, and the name of the property, or `.None` for all of them.
