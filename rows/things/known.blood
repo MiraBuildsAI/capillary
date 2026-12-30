@@ -1,0 +1,48 @@
+/// The values of properties that a text asks for again and again.
+///
+/// Reading them node by node is best for a few nodes. Once a text has asked for as many values as there are in a part of all nodes, whole pages of
+/// them are read, and stay as long as there's room. They don't count as something that the text keeps: it would give the same without them.
+namespace capillary
+
+priv struct KnownValues {
+    priv columns: Vec<NodeColumn> = []
+    /// For how many nodes each of them was asked.
+    priv asked: Vec<u64> = []
+    /// How many bytes all of them take.
+    priv held: u64 = 0
+    /// They took too much, so everything is read node by node from then on.
+    priv is_off: bool = false
+}
+
+/// Which part of the memory that is left they may take.
+priv const KNOWN_PART: u64 = 4
+
+/// The property of each of these nodes, or the ids, if whole pages of that are worth it. `.None` means that they have to be read node by node.
+priv fn known_values(mut g: Graph, mut d: Desk, name: Option<str>, nodes: [NodeRef]) -> Option<Series> needs { std.sys.Fs, Patience } fails { Error } {
+    let part = d.work.sizes.known
+    // Pages don't have what this text has changed.
+    if d.known.is_off || part == 0 || !d.ledger.is_empty() || !d.work.sizes.in_blocks { return .None }
+    let at = d.known.columns.find_index({ c => c.name == name }) ?? d.known.columns.len()
+    if at == d.known.columns.len() {
+        d.known.columns.push(NodeColumn { name: name.clone() })
+        d.known.asked.push(0)
+    }
+    let asked = d.known.asked[at].saturating_add(nodes.len)
+    d.known.asked.items.set(at, asked)
+    if asked.saturating_mul(part) < g.nodes.count { return .None }
+    let left = d.work.bytes_left
+    let most = left / KNOWN_PART
+    let has_room = d.known.held <= most && try { know_nodes(mut g, mut d.work, mut d.known.columns[at], nodes, most, mut d.known.held)? } catch {
+        Error.TooManyBytes { .. } => false
+        e => fail e
+    }
+    d.work.bytes_left = left
+    if !has_room {
+        d.known = KnownValues { is_off: true }
+        return .None
+    }
+    let out = Series {}
+    make_room_for(mut out, d.known.columns[at], nodes.len)
+    add_values_of(mut out, d.known.columns[at], g.sizes.page_bits, nodes)?
+    .Some(move out)
+}
