@@ -12,6 +12,13 @@ priv enum OnWay {
 
 /// Which of these nodes or links pass a condition. `rows` says which row of the frame each of them is for, and that takes what it costs.
 priv fn those_that_fit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, asked: OnWay, f: Frame, things: Series, rows: [u32]) -> Vec<u32> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+    let wrong: Vec<u32> = []
+    those_that_may_fit(mut g, mut d, mut o, c, asked, f, things, rows, false, mut wrong)?
+}
+
+/// The same. But with `forgives`, one that the condition is an error for passes too, and is in `wrong` as well. With several rows, that's still
+/// an error, so that each of them goes alone.
+priv fn those_that_may_fit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, asked: OnWay, f: Frame, things: Series, rows: [u32], forgives: bool, mut wrong: Vec<u32>) -> Vec<u32> needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let filter = match asked { .Each(i) => c.loops[i].filter, .End { formula, .. } => formula }
     let kept: Vec<u32> = []
     let (at, most) = (0u64, d.work.sizes.walk_places)
@@ -26,7 +33,13 @@ priv fn those_that_fit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, asked
         let states = try {
             let got = work_out(mut g, mut d, mut o, c, filter, inner, Picked { n })?
             states_of(c, c.formulas[filter].at, lane_of(got, c, o, inner), n)?
-        } catch { e => {
+        } catch { TextError { .. } if forgives && d.is_single => {
+            go_out_failed(mut d, move outer)
+            kept.push(at.to_u32())
+            wrong.push(at.to_u32())
+            at = to
+            continue
+        }, e => {
             go_out_failed(mut d, move outer)
             if !can_halve(d, n) { fail e }
             forget_onces(mut o, onces)
@@ -41,8 +54,9 @@ priv fn those_that_fit(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, asked
     kept
 }
 
-/// The nodes where a walk begins, and the row of each. Those that no way can have are left out.
-priv fn walk_starts(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame) -> (Vec<NodeRef>, Vec<u32>) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
+/// The nodes where a walk begins, and the row of each. Those that no way can have are left out. `is_wrong` says that a condition is an error for the
+/// only one, see [[RowHop.mark]].
+priv fn walk_starts(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame, mut is_wrong: bool) -> (Vec<NodeRef>, Vec<u32>) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let (nodes, rows): (Vec<NodeRef>, Vec<u32>) = ([], [])
     let l = Lane { of: f.columns[h.from], from: f.from }
     for j in 0..f.rows {
@@ -56,7 +70,9 @@ priv fn walk_starts(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHo
         }
     }
     for i in h.nodes {
-        let kept = those_that_fit(mut g, mut d, mut o, c, .Each(i), f, node_series(nodes), rows)?
+        let wrong: Vec<u32> = []
+        let kept = those_that_may_fit(mut g, mut d, mut o, c, .Each(i), f, node_series(nodes), rows, h.mark != NO_FORMULA, mut wrong)?
+        is_wrong = is_wrong || !wrong.is_empty()
         if kept.len() == nodes.len() { continue }
         nodes = [nodes[k.to_u64()] for k in kept]
         rows = [rows[k.to_u64()] for k in kept]

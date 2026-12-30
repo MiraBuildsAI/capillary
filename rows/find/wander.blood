@@ -15,6 +15,9 @@ priv struct Wander {
     // Whether a way was at a node before is looked up for so many places at once. See [[was_there]].
     priv jumps: Vec<u32> = []
     priv seen: Vec<u64> = []
+    /// Only with [[RowHop.mark]]: whether a condition is an error for something on the way there.
+    priv wrong: Vec<bool> = []
+    priv marks: bool = false
     priv frames: Vec<WanderFrame> = []
     /// For each row, how many places it has, and what it took since its last way.
     priv counts: Vec<u64> = []
@@ -43,9 +46,10 @@ priv const FRAME_ROOM: u64 = 32
 
 /// Begins at the node of each row.
 priv fn open_wander(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame) -> Wander needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
-    let w = Wander { counts: Vec.filled(f.rows, 0u64), owed: Vec.filled(f.rows, Toll {}), frames: [WanderFrame { from: 0, given: 0, next: 0 }] }
-    let (nodes, rows) = walk_starts(mut g, mut d, mut o, c, h, f)?
-    for i in 0..nodes.len() { come_to(mut w, NO_PLACE, NO_LINK, nodes[i], rows[i]) }
+    let w = Wander { counts: Vec.filled(f.rows, 0u64), owed: Vec.filled(f.rows, Toll {}), frames: [WanderFrame { from: 0, given: 0, next: 0 }], marks: h.mark != NO_FORMULA }
+    let is_wrong = false
+    let (nodes, rows) = walk_starts(mut g, mut d, mut o, c, h, f, mut is_wrong)?
+    for i in 0..nodes.len() { come_to(mut w, NO_PLACE, NO_LINK, nodes[i], rows[i], is_wrong) }
     w
 }
 
@@ -56,7 +60,7 @@ priv const TOGETHER: u64 = 16
 priv fn node_bit(node: NodeRef) -> u64 { 1 << (node.number.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) }
 
 @inline
-priv fn come_to(mut w: Wander, parent: u32, link: LinkRef, node: NodeRef, row: u32) {
+priv fn come_to(mut w: Wander, parent: u32, link: LinkRef, node: NodeRef, row: u32, is_wrong: bool = false) {
     let i = w.nodes.len()
     if parent == NO_PLACE || (w.frames.len() - 1) % TOGETHER == 0 {
         w.jumps.push(i.to_u32())
@@ -69,6 +73,7 @@ priv fn come_to(mut w: Wander, parent: u32, link: LinkRef, node: NodeRef, row: u
     w.links.push(link)
     w.nodes.push(node)
     w.rows.push(row)
+    if w.marks { w.wrong.push(is_wrong || parent != NO_PLACE && w.wrong[parent.to_u64()]) }
     w.counts.items.set(row.to_u64(), w.counts[row.to_u64()] + 1)
 }
 
@@ -81,6 +86,7 @@ priv fn cut_places(mut w: Wander, from: u64) {
     w.rows.truncate(from)
     w.jumps.truncate(from)
     w.seen.truncate(from)
+    if w.marks { w.wrong.truncate(from) }
 }
 
 /// Whether the way to a place was at its node before. If not, none of the links that go on from there can be on the way already, except for
@@ -114,8 +120,9 @@ priv fn is_on_way(w: Wander, place: u64, l: LinkRef) -> bool {
     false
 }
 
-/// The ways that were found, with the row of each and what it took. Only when somebody needs their links, these are in `walks`.
-priv struct WanderWays { priv rows: Vec<u32> = [], priv nodes: Vec<NodeRef> = [], priv walks: Vec<LinkRef> = [], priv ends: Vec<u64> = [], priv tolls: Vec<Toll> = [] }
+/// The ways that were found, with the row of each and what it took. Only when somebody needs their links, these are in `walks`. `marks` says which
+/// have an error on them, see [[RowHop.mark]].
+priv struct WanderWays { priv rows: Vec<u32> = [], priv nodes: Vec<NodeRef> = [], priv walks: Vec<LinkRef> = [], priv ends: Vec<u64> = [], priv tolls: Vec<Toll> = [], priv marks: Vec<bool> = [] }
 
 /// Adds the next ways, and returns whether that was all. For several rows it has to be all, or it fails with [[TooWide]].
 priv fn wander_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, hops: HopRange, f: Frame, mut w: Wander, mut out: WanderWays) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
@@ -215,11 +222,14 @@ priv fn go_further(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop
 
 /// Leaves out the places from `from` on whose last link or node doesn't pass a condition about each of them.
 priv fn keep_places(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, each: u64, f: Frame, mut w: Wander, from: u64, things: Series) needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
-    let kept = those_that_fit(mut g, mut d, mut o, c, .Each(each), f, things, w.rows.view_of()[from..])?
+    let wrong: Vec<u32> = []
+    let kept = those_that_may_fit(mut g, mut d, mut o, c, .Each(each), f, things, w.rows.view_of()[from..], w.marks, mut wrong)?
+    for i in wrong { w.wrong.items.set(from + i.to_u64(), true) }
     if kept.len() == things.len { return }
     let some: Vec<(u32, LinkRef, NodeRef, u32)> = [(w.parents[from + i.to_u64()], w.links[from + i.to_u64()], w.nodes[from + i.to_u64()], w.rows[from + i.to_u64()]) for i in kept]
+    let marks: Vec<bool> = if w.marks { [w.wrong[from + i.to_u64()] for i in kept] } else { [] }
     cut_places(mut w, from)
-    for (parent, l, node, row) in some { come_to(mut w, parent, l, node, row) }
+    for k in 0..some.len() { come_to(mut w, some[k].0, some[k].1, some[k].2, some[k].3, w.marks && marks[k]) }
 }
 
 /// Fails when one of several rows has so many places that it would go on from only some of them at once if it were alone.
@@ -282,7 +292,12 @@ priv fn add_way(mut out: WanderWays, mut w: Wander, h: RowHop, f: Frame, place: 
     }
     out.rows.push(row.to_u32())
     out.nodes.push(w.nodes[place])
+    if w.marks { out.marks.push(w.wrong[place]) }
     if h.link == NO_FORMULA { return }
+    if h.only_marked && !w.wrong[place] {
+        out.ends.push(out.walks.len())
+        return
+    }
     let from = out.walks.len()
     let at = place
     while w.parents[at] != NO_PLACE {
@@ -303,7 +318,8 @@ priv fn add_way(mut out: WanderWays, mut w: Wander, h: RowHop, f: Frame, place: 
 
 /// The ways for each row together, in the order of the rows. `owed` is what the rows took after their last ways, when that was all.
 priv fn ways_found(h: RowHop, move ways: WanderWays, owed: Vec<Toll>, is_done: bool, rows: u64) -> RowFinds {
-    let out = RowFinds { node_column: if h.closes { NO_FORMULA } else { h.to }, link_column: h.link }
+    // A walk that comes to each node only once doesn't know its links, and nobody asks.
+    let out = RowFinds { node_column: if h.closes { NO_FORMULA } else { h.to }, link_column: if ways.ends.is_empty() && !h.is_one { NO_FORMULA } else { h.link }, mark_column: h.mark }
     if is_done && owed.any({ toll => is_worth(toll) }) { out.tails = owed.clone() }
     let counts = Vec.filled(rows + 1, 0u64)
     let is_sorted = true
@@ -316,11 +332,12 @@ priv fn ways_found(h: RowHop, move ways: WanderWays, owed: Vec<Toll>, is_done: b
         out.spans.push(Span { from: sum, to: sum + counts[row] })
         sum += counts[row]
     }
-    let WanderWays { rows: owners, nodes, walks, ends, tolls } = move ways
+    let WanderWays { rows: owners, nodes, walks, ends, tolls, marks } = move ways
     if !tolls.is_empty() { need_tolls(mut tolls, owners.len()) }
     if is_sorted {
         out.nodes = move nodes
         out.tolls = move tolls
+        out.marks = move marks
         if h.is_one { out.links = move walks } else {
             out.walks = move walks
             out.ends = move ends
@@ -337,6 +354,7 @@ priv fn ways_found(h: RowHop, move ways: WanderWays, owed: Vec<Toll>, is_done: b
     for i in order {
         out.nodes.push(nodes[i])
         if !tolls.is_empty() { out.tolls.push(tolls[i]) }
+        if !marks.is_empty() { out.marks.push(marks[i]) }
         if ends.is_empty() { continue }
         for l in walks.view_of()[(if i == 0 { 0 } else { ends[i - 1] })..ends[i]] { out.walks.push(l) }
         out.ends.push(out.walks.len())
@@ -394,6 +412,14 @@ priv fn go_on_wandering(mut g: Graph, mut r: Runner, c: Course, at: u64) needs {
         } }
         owed = [one.owed]
         w.short = .Some(move one)
+    } else if reach is .Some(all) && all.is_wrong {
+        // One of the ways has an error on it. Which nodes that leads to only shows when it goes along all of them.
+        w = try { open_wander(mut g, mut r.desk, mut r.onces, c, h, f)? } catch { e => {
+            fail_on_way(mut r, at, all.owed[0])
+            r.stations[at].wander = .Some(Wander { reach: move reach })
+            fail e
+        } }
+        w.owed.items.set(0, all.owed[0])
     } else if move reach is .Some(all) {
         all.part = std.num.min(4 * all.part, MOST_WAYS)
         is_done = try { reach_on(mut g, mut r.desk, mut r.onces, c, h, hops, f, mut all, mut out)? } catch { e => {

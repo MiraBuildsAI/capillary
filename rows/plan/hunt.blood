@@ -11,9 +11,10 @@ priv struct Hunt {
     priv loops: Vec<EachTest> = []
 }
 
-/// The link in the tree that is a walk, and the place of the loop.
+/// The link in the tree that is a walk, and the place of the loop. `whole` is the same condition as an expression about the finished walk, when
+/// somebody still needs that: it can be an error, or it needs something else that this `MATCH` has to find. Else it's [[NO_FORMULA]].
 @derive(Copy)
-priv struct EachTest { priv part: u64, priv at: u64, priv is_node: bool }
+priv struct EachTest { priv part: u64, priv at: u64, priv is_node: bool, priv whole: u64 = NO_FORMULA }
 
 priv fn hunt_for(p: Planner, mut c: Checker, paths: Kids, filter: u64) -> Hunt {
     let out = Hunt {}
@@ -21,7 +22,7 @@ priv fn hunt_for(p: Planner, mut c: Checker, paths: Kids, filter: u64) -> Hunt {
         let path = c.tree.paths[kid(c.tree, paths, j)]
         for k in 0..path.parts.n {
             let part = kid(c.tree, path.parts, k)
-            if k % 2 == 0 { hunt_node(mut c, mut out, part) } else { hunt_link(mut c, mut out, part, !(path.how is .Every)) }
+            if k % 2 == 0 { hunt_node(mut c, mut out, part) } else { hunt_link(p, mut c, mut out, part, !(path.how is .Every)) }
         }
     }
     if is_missing(c.tree, filter) { return out }
@@ -46,7 +47,7 @@ priv fn hunt_node(mut c: Checker, mut out: Hunt, part: u64) {
 }
 
 /// `is_shortest` says that there's `shortestPath(...)` or `allShortestPaths(...)` around it.
-priv fn hunt_link(mut c: Checker, mut out: Hunt, part: u64, is_shortest: bool) {
+priv fn hunt_link(p: Planner, mut c: Checker, mut out: Hunt, part: u64, is_shortest: bool) {
     let (thing, at, props) = (c.tree.links[part].thing, c.tree.links[part].at, c.tree.links[part].props)
     if c.tree.links[part].hops is .None && !is_shortest {
         out.tests.append_copy(prop_tests(mut c, thing, props))
@@ -60,28 +61,33 @@ priv fn hunt_link(mut c: Checker, mut out: Hunt, part: u64, is_shortest: bool) {
     let all = c.tree.exprs.len()
     c.tree.exprs.push(Expr { form: .And(Kids { from, n: tests.len() }), at, depth: 4 })
     let filter = if tests.len() == 1 { tests[0] } else { all }
-    if c.tree.links[part].is_new { return add_each_test(mut c, mut out, part, false, Loop { at, list: all, filter, then: all, thing: item }) }
+    let is_new = c.tree.links[part].is_new
+    if is_new && (is_shortest || is_safe_condition(p, c, filter)) { return add_each_test(mut c, mut out, part, false, Loop { at, list: all, filter, then: all, thing: item }, NO_FORMULA) }
     // A list of links that is there already is only checked.
     c.tree.exprs.push(Expr { form: .Thing(thing), at, depth: 1 })
     c.tree.exprs.push(Expr { form: .Missing, at, depth: 1 })
     c.tree.loops.push(Loop { at, list: all + 1, filter, then: all + 2, thing: item })
     c.tree.exprs.push(Expr { form: .Each(.All, c.tree.loops.len() - 1), at, depth: 6 })
     out.tests.push(all + 3)
+    if is_new && !throws_dice(c.tree, filter) { add_each_test(mut c, mut out, part, false, Loop { at, list: all, filter, then: all, thing: item }, all + 3) }
 }
 
 /// Lets a walk check a condition for each of its links or nodes on the way.
-priv fn add_each_test(mut c: Checker, mut out: Hunt, part: u64, is_node: bool, move l: Loop) {
+priv fn add_each_test(mut c: Checker, mut out: Hunt, part: u64, is_node: bool, move l: Loop, whole: u64) {
     let none = c.tree.exprs.len()
     c.tree.exprs.push(Expr { form: .Missing, at: l.at, depth: 1 })
     l.list = none
     l.then = none
     c.tree.loops.push(move l)
-    out.loops.push(EachTest { part, at: c.tree.loops.len() - 1, is_node })
+    out.loops.push(EachTest { part, at: c.tree.loops.len() - 1, is_node, whole })
 }
 
 /// Whether a condition is about each link of a walk, like `all(x IN r WHERE x.since > 2015)`, or about each of its nodes. Then the walk checks
-/// it on the way, unless that needs something else that this `MATCH` has to find or could be an error. A shortest way depends on such a condition, so there
-/// it's always checked on the way.
+/// it on the way, and never goes on from where it isn't true. When that needs something else that this `MATCH` has to find, it depends on what
+/// is found first. A shortest way depends on such a condition, so there it can't need anything else.
+///
+/// It counts as one condition for each link. So an error for one of them only matters when it's true for all others, whichever end the walk
+/// begins at. See [[RowLoop.forgives]].
 priv fn goes_along(p: Planner, mut c: Checker, mut out: Hunt, paths: Kids, e: u64) -> bool {
     let (inside, is_not) = if form_of(c.tree, e) is .Not(inner) { (inner, true) } else { (e, false) }
     let .Each(how, at) = form_of(c.tree, inside) else { return false }
@@ -115,16 +121,33 @@ priv fn goes_along(p: Planner, mut c: Checker, mut out: Hunt, paths: Kids, e: u6
         }
     }
     let link = part ?? return false
+    // Random numbers are for whole rows.
+    if !is_shortest && throws_dice(c.tree, l.filter) { return false }
     let filter = if how is .All { l.filter } else { not_of(mut c, l.filter) }
-    if !is_shortest && !is_safe_condition(p, c, filter) { return false }
+    let needs_more = !is_shortest && !is_safe_condition(p, c, filter)
     let parts: Vec<u64> = [filter]
     while !parts.is_empty() {
         let inner = parts.pop() ?? break
-        if thing_in(c.tree, inner) is .Some(thing) && (if is_shortest { own.contains(thing) } else { things.contains(thing) }) { return false }
+        if thing_in(c.tree, inner) is .Some(thing) {
+            if own.contains(thing) { return false }
+            needs_more = needs_more || !is_shortest && things.contains(thing)
+        }
         add_inner(c.tree, inner, mut parts)
     }
-    add_each_test(mut c, mut out, link, is_node, Loop { filter, ..l })
+    if needs_more { out.tests.push(e) }
+    add_each_test(mut c, mut out, link, is_node, Loop { filter, ..l }, if needs_more { e } else { NO_FORMULA })
     true
+}
+
+/// Whether there's a random number in an expression.
+priv fn throws_dice(t: Tree, e: u64) -> bool {
+    let parts: Vec<u64> = [e]
+    while !parts.is_empty() {
+        let part = parts.pop() ?? break
+        if form_of(t, part) is .Call { function: .Rand | .RandomUUID, .. } { return true }
+        add_inner(t, part, mut parts)
+    }
+    false
 }
 
 /// Fails for any other condition about a shortest way. It would have to say which way to look for, and not only what to do with it.
@@ -190,7 +213,8 @@ priv fn note_hunt(mut p: Planner, mut c: Checker, clause: u64, paths: Kids, time
         }
     }
     let .Some(hunt) = p.hunts[clause] else { return }
-    let all = hunt.tests.clone()
+    // What only a walk checks doesn't need the walk itself afterwards.
+    let all: Vec<u64> = [e for e in hunt.tests if !hunt.loops.any({ each => each.whole == e })]
     for each in hunt.loops { all.push(c.tree.loops[each.at].filter) }
     for e in all { note_uses(mut p, mut c, e, time)? }
 }
@@ -240,11 +264,16 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
     for i in 0..m.links.len() {
         for j in 0..m.links.len() { if i != j && may_be_same(m.links[i], m.links[j]) { m.links[i].others.push(j) } }
         m.links[i].is_mark = p.last[where.links[i]] <= time
-        if !m.links[i].is_known && (!m.links[i].is_mark || !m.links[i].others.is_empty()) { m.links[i].column = new_thing_column(mut p, where.links[i], time, mut own) }
-        let is_free = m.links[i].column == NO_FORMULA && m.links[i].others.is_empty() && m.links[i].hops is .Some(hops) && hops.least <= 1
-        if is_free && hides_later(p, c, clause) { if m.links[i].how is .Every { m.links[i].reaches = true } else { m.links[i].how = .Shortest } }
+        m.links[i].is_passing = !m.links[i].is_known && p.last[where.links[i]] <= time + 2
     }
     for (thing, cond) in hunt.conds { if where.nodes.find_index({ other => other == thing }) is .Some(at) && !m.nodes[at].is_known { m.nodes[at].conds.push(cond.clone()) } }
+    // A condition for each link of a walk can be about any of the others, so all of them have a place first.
+    for i in 0..m.links.len() {
+        // Whoever has to say what is wrong with a condition for each of its links needs to know which ones those are.
+        let has_whole = hunt.loops.any({ each => each.whole != NO_FORMULA && c.tree.links[each.part].thing == where.links[i] })
+        if !m.links[i].is_known && (!m.links[i].is_mark || !m.links[i].others.is_empty() || has_whole) { m.links[i].column = new_thing_column(mut p, where.links[i], time, mut own) }
+    }
+    let on_way: Vec<(u64, WalkTest)> = []
     let i: u64 = 0
     for j in 0..paths.n {
         let path = c.tree.paths[kid(c.tree, paths, j)]
@@ -252,18 +281,32 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
             let part = kid(c.tree, path.parts, 2 * k + 1)
             for each in hunt.loops { if each.part == part {
                 let (loop_at, _) = loop_from(mut p, c, each.at)?
+                let needs = needs_in(p, c, where, c.tree.loops[each.at].filter)
+                if each.whole != NO_FORMULA {
+                    on_way.push((each.whole, WalkTest { link: i, loop_at, is_node: each.is_node, needs }))
+                    continue
+                }
                 if each.is_node { m.links[i].each_node.push(loop_at) } else { m.links[i].each.push(loop_at) }
-                m.links[i].each_needs.append_move(needs_in(p, c, where, c.tree.loops[each.at].filter))
+                m.links[i].each_needs.append_move(needs)
             } }
             i += 1
         }
     }
     for e in hunt.tests {
         need_no_shortest(p, c, paths, e)?
+        let along: Option<WalkTest> = if on_way.find_index({ one => one.0 == e }) is .Some(at) { .Some(on_way[at].1.clone()) } else { .None }
+        // For a condition about each link, only the one inside of it can be an error.
+        let inside = if along is .Some(_) { filter_of_each(c.tree, e) } else { e }
+        p.forgives = if along is .Some(_) { loop_of_each(c.tree, e) } else { NO_FORMULA }
         let formula = formula_from(mut p, c, e)?
         let needs = needs_in(p, c, where, e)
         add_keys(mut p, c, mut m, where, hunt, e, needs)?
-        m.tests.push(MatchTest { formula, needs, needs_row: needs_row(p, c, where, e), can_fail: !is_safe_condition(p, c, e), is_random: p.needs[formula] == EVERY_LEVEL, asks: has_question(p, c, e) })
+        m.tests.push(MatchTest { formula, needs, needs_row: needs_row(p, c, where, e), can_fail: !is_safe_condition(p, c, inside), is_random: p.needs[formula] == EVERY_LEVEL, asks: has_question(p, c, e), along: move along })
+    }
+    for i in 0..m.links.len() {
+        let l: view MatchLink = m.links[i]
+        let is_free = l.is_passing && l.others.is_empty() && l.hops is .Some(hops) && hops.least <= 1 && !m.tests.any({ asked => asked.needs.contains(2 * i + 1) && !(asked.along is .Some(along) && along.link == i && along.needs.is_empty()) }) && !m.links.any({ other => other.each_needs.contains(2 * i + 1) })
+        if is_free && hides_later(p, c, clause) { if l.how is .Every { m.links[i].reaches = true } else { m.links[i].how = .Shortest } }
     }
     // With a single node, everything is there at once, and only another one of these could still rule out a row.
     let risky = m.tests.filter({ asked => asked.can_fail && !asked.is_random }).len()
@@ -288,6 +331,20 @@ priv fn plan_match(mut p: Planner, c: Checker, clause: u64, paths: Kids, optiona
     for thing in own { if p.last[thing] <= time { p.spots.items.set(thing, ThingSpot {}) } }
     if mark != NO_FORMULA { release(mut p, mark) }
     drop_old(mut p, time + 2)
+}
+
+/// The place of the loop in `all(...)`, `none(...)` or `NOT any(...)`, and the condition in there.
+priv fn loop_of_each(t: Tree, e: u64) -> u64 {
+    match form_of(t, e) {
+        .Each(_, at) => at
+        .Not(inner) if form_of(t, inner) is .Each(_, _) => loop_of_each(t, inner)
+        _ => NO_FORMULA
+    }
+}
+
+priv fn filter_of_each(t: Tree, e: u64) -> u64 {
+    let at = loop_of_each(t, e)
+    if at == NO_FORMULA { e } else { t.loops[at].filter }
 }
 
 /// The name of a path that somebody needs later, when nothing in it shows whether this `MATCH` found it: not the node where it begins, and

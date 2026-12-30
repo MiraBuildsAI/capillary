@@ -30,11 +30,13 @@ priv struct Reach {
     priv owed: Vec<Toll> = []
     /// How many to give at once.
     priv part: u64 = FIRST_WAYS
+    /// A condition is an error for something on the way. Then it matters which ways there are, and it's no use to go on like this.
+    priv is_wrong: bool = false
 }
 
 priv fn open_reach(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, f: Frame) -> Reach needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let w = Reach { counts: Vec.filled(f.rows, 0u64), owed: Vec.filled(f.rows, Toll {}), starts: Vec.filled(f.rows, .None), is_back: Vec.filled(f.rows, false), is_over: Vec.filled(f.rows, false), slots: Vec.filled(64, 0u32) }
-    let (nodes, rows) = walk_starts(mut g, mut d, mut o, c, h, f)?
+    let (nodes, rows) = walk_starts(mut g, mut d, mut o, c, h, f, mut w.is_wrong)?
     for i in 0..nodes.len() {
         w.starts.items.set(rows[i].to_u64(), .Some(nodes[i]))
         reach_place(mut w, nodes[i], rows[i], NO_PLACE)
@@ -84,6 +86,8 @@ priv fn fill_slot(mut w: Reach, i: u64) {
 priv fn reach_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, hops: HopRange, f: Frame, mut w: Reach, mut out: WanderWays) -> bool needs { std.sys.Fs, Patience } fails { Error, TextError, TooWide } {
     let is_alone = f.rows == 1
     loop {
+        // That's only so for a single row.
+        if w.is_wrong { return false }
         // The first places are those where the rows begin.
         while w.given < w.nodes.len() {
             if w.given >= w.levels[1] || hops.least == 0 { give_place(mut w, mut out, h, f, w.nodes[w.given], w.rows[w.given]) }
@@ -99,7 +103,7 @@ priv fn reach_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, 
         }
         if far >= hops.most { return true }
         if is_alone {
-            if w.is_over[0] { return true }
+            if needs_no_more(w, h, 0) { return true }
             if out.rows.len() >= w.part { return false }
             // Everything before it was counted already. So if it doesn't fit now, it never does.
             let is_large = w.owed[0].high > d.work.bytes_left
@@ -117,6 +121,10 @@ priv fn reach_on(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHop, 
         if !is_alone && w.nodes.len() * WANDER_ROOM + ways_room(out) > std.num.max(d.most, LIGHT) { fail TooWide {} }
     }
 }
+
+/// Whether nobody has to look further for a row. When a condition can be an error, another way to the same node may have one.
+@inline
+priv fn needs_no_more(w: Reach, h: RowHop, row: u64) -> bool { w.is_over[row] && h.mark == NO_FORMULA }
 
 priv fn give_place(mut w: Reach, mut out: WanderWays, h: RowHop, f: Frame, node: NodeRef, row: u32) {
     let j = row.to_u64()
@@ -138,7 +146,7 @@ priv fn look_around(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHo
     let is_alone = f.rows == 1
     let to = last
     // Rows that found what they look for need nothing more.
-    let picked: Vec<u32> = [i.to_u32() for i in w.next..last if !w.is_over[w.rows[i].to_u64()]]
+    let picked: Vec<u32> = [i.to_u32() for i in w.next..last if !needs_no_more(w, h, w.rows[i].to_u64())]
     let near = NodeLinks {}
     let places: Vec<u32> = []
     loop {
@@ -169,12 +177,16 @@ priv fn look_around(mut g: Graph, mut d: Desk, mut o: Onces, c: Course, h: RowHo
         for at in 0..h.each.len() + h.nodes.len() {
             let is_link = at < h.each.len()
             let i = if is_link { h.each[at] } else { h.nodes[at - h.each.len()] }
-            let kept = those_that_fit(mut g, mut d, mut o, c, .Each(i), f, if is_link { link_series(links) } else { node_series(others) }, [w.rows[k.to_u64()] for k in befores])?
+            let wrong: Vec<u32> = []
+            let kept = those_that_may_fit(mut g, mut d, mut o, c, .Each(i), f, if is_link { link_series(links) } else { node_series(others) }, [w.rows[k.to_u64()] for k in befores], h.mark != NO_FORMULA, mut wrong)?
+            w.is_wrong = w.is_wrong || !wrong.is_empty()
             if kept.len() == others.len() { continue }
             if is_link { links = [links[k.to_u64()] for k in kept] }
             befores = [befores[k.to_u64()] for k in kept]
             others = [others[k.to_u64()] for k in kept]
         }
+        // Nobody goes on from here then.
+        if w.is_wrong { befores.clear() }
         for i in 0..befores.len() { meet_links(mut w, h, hops, befores[i].to_u64(), others.view_of()[i..i + 1]) }
     }
     if !is_alone { check_level(w, d.work.sizes.walk_places)? }
