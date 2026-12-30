@@ -1,0 +1,166 @@
+/// One property of many links at once.
+///
+/// Links that a step found one after the other are often in the same list. So this goes from list to list and not from link to link, and it takes the
+/// lists at that end of the links where fewer of them are needed. Both ends know the properties.
+namespace capillary
+
+/// Reads the lists, and remembers where it is in one.
+priv struct ValueReader {
+    priv scan: ListScan = ListScan {}
+    priv back: bool
+    /// Where the property is in this row, or 0 when nothing in there has it. `row` counts the rows that came by.
+    priv row: u64 = 0
+    priv strip: u64 = 0
+    /// The next link of the list, and with STEPS what comes before it: where its step is, and where the last link leads.
+    priv place: u64 = 0
+    priv step: u64 = 0
+    priv other: u64 = 0
+    priv value: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Whether these links share fewer lists where they begin than where they end.
+priv fn shares_ends(links: [LinkRef]) -> bool {
+    let (from, to): (u64, u64) = (0, 0)
+    for i in 1..links.len {
+        if links[i - 1].from != links[i].from { from += 1 }
+        if links[i - 1].to != links[i].to { to += 1 }
+    }
+    to < from
+}
+
+/// The node whose list has a link, and the place of the link in there.
+@inline
+priv fn list_node(l: LinkRef, back: bool) -> NodeRef { if back { l.to } else { l.from } }
+
+@inline
+priv fn key_in_list(l: LinkRef, back: bool) -> LinkAt { LinkAt { other: (if back { l.from } else { l.to }).number, number: l.number } }
+
+/// Adds the value that each of these links has for a property. They are in the order in which their lists are stored, each one time.
+priv fn push_link_values(mut g: Graph, mut d: Desk, name: str, links: [LinkRef], back: bool, mut values: Series) needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    let r = ValueReader { back }
+    let i: u64 = 0
+    while i < links.len {
+        let kind = links[i].kind
+        let end = i
+        let nodes: Vec<NodeRef> = []
+        while end < links.len && links[end].kind == kind {
+            let node = list_node(links[end], back)
+            if nodes.is_empty() || nodes[nodes.len() - 1] != node { nodes.push(node) }
+            end += 1
+        }
+        start_scan(mut r.scan, g, [.Some(kind)], back, false)
+        while next_run(mut g, mut r.scan, nodes)? {
+            while r.scan.next < r.scan.run_to {
+                let node = nodes[r.scan.next]
+                let first = i
+                while i < end && list_node(links[i], back) == node { i += 1 }
+                push_from_list(mut g, mut d, mut r, name, node, links[first..i], mut values)?
+                r.scan.next += 1
+            }
+        }
+        if i < end { fail damaged("link") }
+    }
+}
+
+/// The same for links that are all in the list of one node.
+priv fn push_from_list(mut g: Graph, mut d: Desk, mut r: ValueReader, name: str, node: NodeRef, links: [LinkRef], mut values: Series) needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    keep_row(mut g, mut r.scan)?
+    let slot = (node.number - r.scan.first).to_u64()
+    let .Some(long) = long_at(row_at(g, r.scan, r.scan.place).list, slot) else {
+        let row: view HeldRow = row_at(g, r.scan, r.scan.place)
+        return push_from_row(mut g, mut d, mut r, name, list_span(row.bytes.view_of(), row.list, slot)?, links, mut values)?
+    }
+    // A long one is in pieces. Those without any of these links aren't read.
+    let done: u64 = 0
+    let is_far: bool = true
+    while done < links.len {
+        if is_far { start_pieces(mut r.scan, node, long, key_in_list(links[done], r.back)) }
+        if r.scan.pieces == 0 { fail damaged("link") }
+        let f = next_piece(mut g, mut r.scan, node)?
+        let first = done
+        while done < links.len && key_in_list(links[done], r.back) <= r.scan.high { done += 1 }
+        is_far = first == done
+        push_from_row(mut g, mut d, mut r, name, f.span, links[first..done], mut values)?
+    }
+    r.scan.pieces = 0
+    r.scan.is_piece = false
+    r.scan.rows += 1
+}
+
+/// The same for links in the row that the scan is at.
+priv fn push_from_row(mut g: Graph, mut d: Desk, mut r: ValueReader, name: str, span: ListSpan, links: [LinkRef], mut values: Series) needs { std.sys.Fs, Patience } fails { Error, TooWide } {
+    r.place = span.from
+    r.step = span.start
+    r.other = 0
+    let done: u64 = 0
+    loop {
+        let before = series_bytes(values)
+        done += push_stored_here(g, mut r, name, span, links[done..], mut values)?
+        note_grown(mut d, series_bytes(values).saturating_sub(before))?
+        busy(mut d.work, 8 * links.len)?
+        if done == links.len { return }
+        // This one is in a record of its own.
+        let props = std.bytes.Bytes.new()
+        let scan = ListScan {}
+        if !read_link(mut g, mut scan, links[done], mut props)? { fail damaged("link") }
+        let stored: u64 = 0
+        let size = series_bytes(values)
+        push_stored(mut values, find_prop(props.view_of(), name, mut stored)? ?? b"")?
+        note_grown(mut d, series_bytes(values).saturating_sub(size))?
+        busy(mut d.work, props.len())?
+        done += 1
+        keep_row(mut g, mut r.scan)?
+    }
+}
+
+/// Adds the values as long as they are in the row itself, and returns how many those are.
+priv fn push_stored_here(g: Graph, mut r: ValueReader, name: str, span: ListSpan, links: [LinkRef], mut values: Series) -> u64 fails { Error } {
+    let place = if r.scan.is_piece { OWN } else { r.scan.place }
+    let row: view HeldRow = row_at(g, r.scan, place)
+    let bytes = row.bytes.view_of()
+    if r.row != r.scan.rows {
+        r.row = r.scan.rows
+        r.strip = 0
+        for at in NAMED..row.block.strips.len() {
+            let inside = row.block.strips[at].name.from
+            if std.bytes.eq(read_sized(bytes, mut inside)?, name) { r.strip = at }
+        }
+    }
+    for i in 0..links.len {
+        let at = find_place(mut r, bytes, row, span, key_in_list(links[i], r.back))?
+        if !row.list.has_props {
+            push_null(mut values)
+            continue
+        }
+        if shape_at(bytes, row.block, at) == BIG_NODE { return i }
+        r.value.clear()
+        if r.strip > 0 && push_if_there(mut r.value, bytes, row.block, r.strip, at)? && r.value.byte(0) == LONG { return i }
+        push_stored(mut values, r.value.view_of())?
+    }
+    links.len
+}
+
+/// Goes on to this link in the list, and returns its place in the row.
+priv fn find_place(mut r: ValueReader, bytes: [u8], row: HeldRow, span: ListSpan, want: LinkAt) -> u64 fails { Error } {
+    let other = want.other.to_u64()
+    if row.list.other_bytes > 0 {
+        // Most often it's the next one.
+        if r.place < span.to && other_at(bytes, row.list, r.place) == other && link_number(bytes, row.list, row.block, r.place) == want.number {
+            r.place += 1
+            return r.place - 1
+        }
+        let (first, end) = links_to(bytes, row.list, ListSpan { from: r.place, ..span }, NodeRef { number: want.other })?
+        for i in first..end { if link_number(bytes, row.list, row.block, i) == want.number {
+            r.place = i + 1
+            return i
+        } }
+        fail damaged("link")
+    }
+    while r.place < span.to {
+        r.other += next_step(bytes[..span.stop], mut r.step)?
+        r.place += 1
+        if r.other == other && link_number(bytes, row.list, row.block, r.place - 1) == want.number { return r.place - 1 }
+        if r.other > other { break }
+    }
+    fail damaged("link")
+}

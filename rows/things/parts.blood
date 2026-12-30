@@ -90,16 +90,20 @@ priv fn parts_of_nodes(mut g: Graph, mut d: Desk, asked: ThingPart, nodes: [Node
 /// The same for links, which have no labels and no id.
 priv fn parts_of_links(mut g: Graph, mut d: Desk, part: ThingPart, links: [LinkRef], rows: [u32], f: Frame, p: Picked) -> Series needs { std.sys.Fs, Patience } fails { Error, TooWide } {
     if d.counts { for row in rows { take_visits(mut d, f.rows, row_in(p, row.to_u64()), 1)? } }
-    let (once, places) = each_link_once(links)
+    let is_plain = part is .Prop(_) && d.ledger.is_empty()
+    let back = is_plain && shares_ends(links)
+    let (once, places) = each_link_once(links, back)
     let values = Series {}
-    let scan = ListScan {}
-    let props = std.bytes.Bytes.new()
-    for l in once {
-        read_link_now(mut g, d.ledger, mut scan, l, mut props)?
-        busy(mut d.work, props.len())?
-        let before = series_bytes(values)
-        push_props_part(mut values, part, props.view_of())?
-        note_grown(mut d, series_bytes(values).saturating_sub(before))?
+    if is_plain && part is .Prop(name) { push_link_values(mut g, mut d, name, once, back, mut values)? } else {
+        let scan = ListScan {}
+        let props = std.bytes.Bytes.new()
+        for l in once {
+            read_link_now(mut g, d.ledger, mut scan, l, mut props)?
+            busy(mut d.work, props.len())?
+            let before = series_bytes(values)
+            push_props_part(mut values, part, props.view_of())?
+            note_grown(mut d, series_bytes(values).saturating_sub(before))?
+        }
     }
     given_to_rows(mut d, move values, places, rows, f, p)?
 }
@@ -141,10 +145,13 @@ priv fn each_once(nodes: [NodeRef]) -> (Vec<NodeRef>, Vec<u32>) {
     (move once, move places)
 }
 
-/// The same for links. Those from one node come one after the other.
-priv fn each_link_once(links: [LinkRef]) -> (Vec<LinkRef>, Vec<u32>) {
+/// The same for links, in the order of the lists of the nodes where they begin, or `back` of those where they end.
+priv fn each_link_once(links: [LinkRef], back: bool) -> (Vec<LinkRef>, Vec<u32>) {
+    let is_sorted = true
+    for i in 1..links.len { is_sorted = is_sorted && order_stored(links[i - 1], links[i], back) == .Less }
+    if is_sorted { return (links.to_vec(), [i.to_u32() for i in 0..links.len]) }
     let order: Vec<u32> = [i.to_u32() for i in 0..links.len]
-    order.sort_by { a, b => order_stored(links[a.to_u64()], links[b.to_u64()]) }
+    order.sort_by { a, b => order_stored(links[a.to_u64()], links[b.to_u64()], back) }
     let once: Vec<LinkRef> = []
     let places = Vec.filled(links.len, 0u32)
     for i in order {
@@ -155,8 +162,12 @@ priv fn each_link_once(links: [LinkRef]) -> (Vec<LinkRef>, Vec<u32>) {
     (move once, move places)
 }
 
-/// The order in which links are stored: by their kind, then by the node where they start.
-priv fn order_stored(a: LinkRef, b: LinkRef) -> Ordering { if a.kind != b.kind { a.kind.number.cmp(b.kind.number) } else { order_links(a, b) } }
+/// The order in which links are stored: by their kind, then by the node whose list it is.
+priv fn order_stored(a: LinkRef, b: LinkRef, back: bool) -> Ordering {
+    if a.kind != b.kind { return a.kind.number.cmp(b.kind.number) }
+    let (one, two) = (list_node(a, back), list_node(b, back))
+    if one != two { one.number.cmp(two.number) } else { key_in_list(a, back).cmp(key_in_list(b, back)) }
+}
 
 /// Adds a part of a node from its record.
 priv fn push_node_part(mut s: Series, part: ThingPart, record: [u8]) fails { Error } {

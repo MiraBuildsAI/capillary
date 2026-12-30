@@ -1,0 +1,93 @@
+/// Properties that are read from the lists of links, next to the slow way of reading them: `properties(r).x` takes one link after the other.
+namespace capillary
+
+/// Links in rings with other steps for each, so the lists have many forms. Two nodes have very many links to them, some of them between the same
+/// two nodes, and some have values that are too long for a list.
+priv fn rings(sizes: Sizes, dir: str) -> Graph needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, TextError } {
+    let g = open_sized(dir, sizes)?
+    errdefer g.close_quiet()
+    let _ = g.write("UNWIND range(0, 319) AS i CREATE (:N {id: 'n' + right('00' + i, 3), v: i})")?
+    let _ = g.write("UNWIND range(0, 319) AS i MATCH (a {v: i}) UNWIND [1, 1, 2, 3, 7, 30, 30] AS step MATCH (b {v: (i + step) % 320}) CREATE (a)-[:near {x: i * step, y: 'y' + step, z: i / 4.0}]->(b)")?
+    let _ = g.write("MATCH (b) WHERE b.v % 160 = 5 MATCH (a) CREATE (a)-[:to {x: a.v + b.v}]->(b)")?
+    let _ = g.write("MATCH (b) WHERE b.v % 160 = 5 MATCH (a) WHERE a.v % 3 = 0 CREATE (a)-[:to]->(b), (a)-[:to {y: 'again'}]->(b)")?
+    // Lists of numbers that are far apart in all, but near to the next one.
+    let _ = g.write("MATCH (b) WHERE b.v IN [200, 201] MATCH (a) WITH a, b CREATE (a)-[r:wide]->(b) WITH a, b, r WHERE a.v % 50 = 3 SET r.y = 'y' + a.v CREATE (a)-[:wide {y: 'second'}]->(b)")?
+    // A long list, and next to it short ones with other properties.
+    let _ = g.write("MATCH (b) WHERE b.v IN [100, 101, 102] MATCH (a) WHERE b.v = 100 AND a.v < 60 OR b.v > 100 AND a.v % 100 = 7 CREATE (a)-[r:mixed {y: 'm' + a.v}]->(b) WITH r, b WHERE b.v > 100 SET r.x = b.v, r.z = b.v / 3.0")?
+    let _ = g.write("MATCH (a)-[r:near]->(b) WHERE a.v % 11 = 0 SET r.y = left($$long, 200 + a.v), r.x = null", [.new("long", .Text("long ".repeat(400)))])?
+    // Some lists changed since all of them were put in order.
+    g.tidy()?
+    let _ = g.write("MATCH (a)-[r:near]->(b) WHERE a.v IN [7, 8, 40] SET r.x = -a.v, r.z = [a.v, 1]")?
+    let _ = g.write("MATCH (a)-[r:to]->(b) WHERE a.v = 9 DELETE r")?
+    g
+}
+
+/// All links of a graph, in the order of the nodes where they begin.
+priv fn every_link(mut g: Graph) -> Vec<LinkRef> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<LinkRef> = []
+    let nodes: Vec<NodeRef> = [NodeRef { number: i } for i in 1..g.next_node]
+    let s = scan_lists(g, [.None], false, false)
+    while next_list(mut g, mut s, nodes)? is .Some(f) {
+        let others: Vec<NodeRef> = []
+        add_others(g, s, f, mut others)?
+        let row: view HeldRow = row_at(g, s, f.place)
+        for i in 0..others.len() { out.push(LinkRef { from: f.node, kind: f.kind, to: others[i], number: link_number(row.bytes.view_of(), row.list, row.block, f.span.from + i) }) }
+    }
+    out
+}
+
+/// The same as [[push_link_values]], one link after the other.
+priv fn slow_values(mut g: Graph, name: str, links: [LinkRef]) -> Series needs { std.sys.Fs } fails { Error } {
+    let out = Series {}
+    for l in links {
+        let (scan, props) = (ListScan {}, std.bytes.Bytes.new())
+        assert read_link(mut g, mut scan, l, mut props)?
+        push_props_part(mut out, .Prop(name.clone()), props.view_of())?
+    }
+    out
+}
+
+test "values from the lists of links are those of each link" {
+    let all = [Sizes {}, Sizes { long_list: 200, piece: 5, big_link: 12 }, Sizes { list_bytes: 200, long_list: 100, piece: 3, page_bits: 2 }, Sizes { page_bits: 1, list_bytes: 32, big_link: 20 }]
+    for k in 0..all.len {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Patience = NoRush } {
+            let g = rings(all[k].clone(), "/g")?
+            defer g.close_quiet()
+            let links = every_link(mut g)?
+            assert links.len() > 3600
+            for back in [false, true] { for apart in [1u64, 2, 9, 70, 800] { for name in ["x", "y", "z", "nothing"] {
+                let some: Vec<LinkRef> = [links[i] for i in 0..links.len() if (i + apart / 2) % apart == 0]
+                let (once, _) = each_link_once(some, back)
+                let work = Work { left: 0, max: 0, bytes_left: 1 << 30, max_bytes: 1 << 30, sizes: Sizes {}, key: same_key() }
+                let d = Desk { work, counts: false, most: 0, moment: moment_now(), dice: RowDice { key: same_key() }, salt: salt_from(same_key()) }
+                let values = Series {}
+                push_link_values(mut g, mut d, name, once, back, mut values)?
+                let want = slow_values(mut g, name, once)?
+                assert values.len == once.len()
+                for i in 0..once.len() { assert "$k $back $apart $name $i ${peek_text(peek_at(values, i))} ${size_at(values, i)}" == "$k $back $apart $name $i ${peek_text(peek_at(want, i))} ${size_at(want, i)}" }
+            } } }
+        }
+    }
+}
+
+test "a text gets the same properties from lists as from each link" {
+    let names = ["x", "y", "z", "nothing"]
+    let props = std.text.join(["r.$name, properties(r).$name" for name in names], ", ")
+    let texts = [
+        "MATCH (a) WITH a ORDER BY a.v MATCH (a)-[r]->(b) RETURN $props"
+        "MATCH (b) WITH b ORDER BY b.v DESC MATCH (b)<-[r]-(a) RETURN $props"
+        "MATCH (a)-[r]->(b) WITH r ORDER BY (a.v * 7 + b.v * 11) % 13 RETURN $props"
+        "MATCH (a) WITH a ORDER BY a.v LIMIT 200 MATCH p = (a)-[:near*2..2]->(b) UNWIND relationships(p) AS r RETURN $props"
+    ]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = rings(Sizes { long_list: 500, piece: 20 }, "/g")?
+        defer g.close_quiet()
+        for i in 0..texts.len {
+            let table = g.read(texts[i])?
+            assert table.rows.len() > 3600
+            for row in table.rows { for j in 0..names.len {
+                if row[2 * j] != row[2 * j + 1] { assert "text $i: ${names[j]} is ${cell_text(row[2 * j])}" == cell_text(row[2 * j + 1]) }
+            } }
+        }
+    }
+}
