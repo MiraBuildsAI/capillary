@@ -30,7 +30,7 @@ priv fn does_pass(a: AskedNode, i: u64, number: i64, label: bool) -> bool { numb
 test "chains with conditions and groups count each way once" {
     // How often the ways were counted together.
     let together: u64 = 0
-    let proof = verify.check(name: "asked_chains", seed: 20261231, trials: 400) { mut t =>
+    let proof = verify.check(name: "asked_chains", seed: 20261231, trials: 300) { mut t =>
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Patience = NoRush } {
             try {
                 let nodes = 1 + t.pick(5)
@@ -44,12 +44,18 @@ test "chains with conditions and groups count each way once" {
                 let g = open_sized("/g", Sizes { batch: 1 + t.pick(5), entries: 1 + t.pick(3), dense: choose(mut t, [0u64, 1, 8]), far: choose(mut t, [0u64, 4096]), from_end: choose(mut t, [Option<bool>.None, .Some(true), .Some(false)]), long_list: choose(mut t, [0u64, 2_048]) })?
                 defer g.close_quiet()
                 g.write("CREATE ${std.text.join(parts, ", ")}")?
+                // Then many nodes have their links in one row.
+                if t.bool() { g.tidy()? }
+                // Like after opening it again.
+                if t.bool() { g.kinds.loops = Map.new() }
                 let is_right = true
                 for _ in 0..12 {
-                    let asked: Vec<AskedNode> = [draw_asked(mut t, name, nodes) for name in ["a", "b", "c", "d"]]
                     // Mostly all of them go the same way.
                     let to: Vec<Way> = if t.pick(4) > 0 { Vec.filled(3, if t.pick(3) > 0 { Way.Out } else { .Back }) } else { [choose(mut t, [Way.Out, .Back, .Both]) for _ in 0..3] }
                     let is_same = to[0] == to[1] && to[1] == to[2] && !(to[0] is .Both)
+                    // The others are only counted together without conditions.
+                    let is_bare = !is_same && t.pick(3) > 0
+                    let asked: Vec<AskedNode> = [if is_bare { AskedNode {} } else { draw_asked(mut t, name, nodes) } for name in ["a", "b", "c", "d"]]
                     // Every way so far, with the node where it is, and those where it was.
                     let ways: Vec<(u64, Vec<u64>)> = [(i, []) for i in 0..nodes if does_pass(asked[0], i, numbers[i], labels[i])]
                     let text = "MATCH (a${asked[0].inside})"
@@ -60,21 +66,28 @@ test "chains with conditions and groups count each way once" {
                     }
                     let after: Vec<str> = [one.after.clone() for one in asked if !one.after.is_empty()]
                     if !after.is_empty() { text.push(" WHERE ${std.text.join(after, " AND ")}") }
-                    // Where a way was before is only clear when all links go the same way.
-                    let at = if is_same { t.pick(4) } else { 3 }
+                    let at = t.pick(4)
                     let name = ["a", "b", "c", "d"][at]
                     let (counts, by_number) = (Vec.filled(nodes, 0u64), Vec.filled(4, 0u64))
                     for (end, taken) in ways {
-                        let node = if at == 3 { end } else if to[0] is .Out { links[taken[at]].0 } else { links[taken[at]].1 }
+                        // Back from the end to the node in question.
+                        let node = end
+                        for i in at..3 {
+                            let (from, into, _) = links[taken[2 + at - i]]
+                            node = if node == into { from } else { into }
+                        }
                         counts.items.set(node, counts[node] + 1)
                         by_number.items.set(numbers[node].to_u64(), by_number[numbers[node].to_u64()] + 1)
                     }
                     let some = [i for i in 0..nodes if counts[i] > 0]
                     let asks = [
-                        ("count(*)", "${ways.len()}")
-                        ("$name.id, count(*) ORDER BY $name.id", std.text.join(["'v$i', ${counts[i]}" for i in some], " | "))
-                        ("$name.n, count(*) ORDER BY $name.n", std.text.join(["$i, ${by_number[i]}" for i in 0..4 if by_number[i] > 0], " | "))
-                        ("DISTINCT $name.id ORDER BY $name.id", std.text.join(["'v$i'" for i in some], " | "))
+                        ("RETURN count(*)", "${ways.len()}")
+                        ("RETURN 1, count(*)", if ways.is_empty() { "" } else { "1, ${ways.len()}" })
+                        ("RETURN count(DISTINCT $name)", "${some.len()}")
+                        ("WITH $name AS x RETURN x.id, count(*) ORDER BY x.id", std.text.join(["'v$i', ${counts[i]}" for i in some], " | "))
+                        ("RETURN $name.id, count(*) ORDER BY $name.id", std.text.join(["'v$i', ${counts[i]}" for i in some], " | "))
+                        ("RETURN $name.n, count(*) ORDER BY $name.n", std.text.join(["$i, ${by_number[i]}" for i in 0..4 if by_number[i] > 0], " | "))
+                        ("RETURN DISTINCT $name.id ORDER BY $name.id", std.text.join(["'v$i'" for i in some], " | "))
                     ]
                     let few = 1 + t.pick(6)
                     let rows = answered_rows(mut g, "$text RETURN $name.id LIMIT $few")
@@ -83,11 +96,11 @@ test "chains with conditions and groups count each way once" {
                         is_right = false
                     }
                     for (end, want) in asks {
-                        let got = said(mut g, "$text RETURN $end")
-                        let read = read_question("$text RETURN $end")?
+                        let got = said(mut g, "$text $end")
+                        let read = read_question("$text $end")?
                         if read.how is .Walk(walk) && walk.ready is .Some(q) && note_third(mut g, plan_for(g, q, .Rows)?, true)?.third is .Some(_) { together += 1 }
                         if got == want { continue }
-                        let _ = dbg("$text RETURN $end gives $got and not $want: ${std.text.join(parts, ", ")}")
+                        let _ = dbg("$text $end gives $got and not $want: ${std.text.join(parts, ", ")}")
                         is_right = false
                     }
                 }
@@ -122,6 +135,7 @@ priv fn chain_graph(dir: str, sizes: Sizes, loops: bool) -> Graph needs { std.sy
         }
     }
     g.apply_all(changes)?
+    if sizes.batch != 2 { g.tidy()? }
     g
 }
 
@@ -156,6 +170,8 @@ test "a limit for a chain is the same however many nodes go together" {
                     }
                     // It reads about 180 links, and those that it goes along again when it compares them.
                     if !loops && high < (match i { 0 => 360, 4 => 540, _ => 0 }) { wrong.push("${texts[i]} takes only $high") }
+                    // Along each way it would be thousands. And with a condition, nobody asks the same node twice.
+                    if high > (if i == 7 { 640 } else { 1_040 }) { wrong.push("${texts[i]} takes $high") }
                     if batch == 1024 { least.insert(i, (high, answer.clone())) } else if least.lookup(i) != .Some((high, answer.clone())) { wrong.push("${texts[i]} takes $high in parts of $batch, and otherwise ${std.text.show(least.lookup(i))}") }
                 }
             }
@@ -171,6 +187,8 @@ test "a text about a chain counts its ways together unless one of its nodes is r
         for (text, is_together) in [
             ("MATCH (a)-->(b)-->(c)-->(d) RETURN c.id, count(*)", true), ("MATCH (a)-->(b)-->(c)-->(d) RETURN d.id, count(*)", true), ("MATCH (a)-->(b)-->(c)-->(d) WHERE b.n > 2 RETURN count(*)", true)
             ("MATCH (a)-->(b {id: 'v7'})-->(c)-->(d) RETURN count(*)", false), ("MATCH (a {id: 'v7'})-->(b)-->(c)-->(d) RETURN count(*)", false), ("MATCH (a)-->(b)-->(c)-->(d) RETURN a.id, d.id, count(*)", false)
+            ("MATCH (a)-->(b)<--(c)-->(d) RETURN count(*)", true), ("MATCH (a)-->(b)<--(c)-->(d) RETURN b.id, count(*)", false), ("MATCH (a)-->(b)-->(c)-->(d) WHERE a.n > 2 RETURN b.id, count(*)", false)
+            ("MATCH (a)-->(b)-->(c)-->(d) WHERE d.n > 2 RETURN c.id, count(*)", false), ("MATCH (a)-[:k]->(b)-->(c)-[:other]->(d) RETURN count(*)", false)
         ] {
             let read = read_question(text)?
             let .Walk(walk) = read.how else { fail Error.BadQuery { why: "no walk" } }

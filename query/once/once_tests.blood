@@ -94,6 +94,27 @@ test "a new link from a node to itself is never overlooked" {
         put_file("/links", "from,kind,to\nx,k,x\n")?
         g.load_links("/links")?
         assert said(mut g, two) == "1"
+        // Here it's neither at the last node nor alone.
+        let all = small_graph("/all", "CREATE (x {id: 'x'}), (y {id: 'y'}), (z {id: 'z'}), (x)-[:k]->(x), (x)-[:k]->(y), (y)-[:k]->(z)", true)?
+        defer all.close_quiet()
+        all.tidy()?
+        all.kinds.loops = Map.new()
+        assert said(mut all, two) == "2"
+        assert all.kinds.loops.values_view().to_vec() == [true]
+    }
+}
+
+test "a node that no way is left for is not in the answer" {
+    for (batch, dense, from_end) in [(1u64, 0u64, false), (1, 1, false), (1, 8, true), (4, 0, true), (4, 1, true), (4, 8, false)] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let g = open_sized("/g", Sizes { batch, dense, from_end: .Some(from_end) })?
+            defer g.close_quiet()
+            g.write("CREATE (x {id: 'x'})-[:k]->(y {id: 'y'}), (z {id: 'z'})-[:k]->(q {id: 'q'}), (r {id: 'r'})-[:k]->(q)")?
+            for link in ["-[:k]->(b)<-[:k]-", "-[:k]-(b)-[:k]-"] {
+                assert said(mut g, "MATCH (a)$link(c) RETURN c.id, count(*) ORDER BY c.id") == "'r', 1 | 'z', 1"
+                assert said(mut g, "MATCH (a)$link(c) RETURN DISTINCT a.id ORDER BY a.id") == "'r' | 'z'"
+            }
+        }
     }
 }
 
