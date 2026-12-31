@@ -12,11 +12,19 @@ priv fn has_no_loops(g: Graph, kinds: [Option<KindRef>]) -> bool {
 priv fn learn_loops(mut g: Graph, plan: Plan) needs { std.sys.Fs, Patience } fails { Error } {
     let kinds: Vec<KindRef> = []
     for i in 0..plan.stages.len() {
-        let (.Some(a), .Some(b)) = (hop_into(plan, i), hop_from(plan, i)) else { continue }
+        let (into, from) = (hop_into(plan, i), hop_from(plan, i))
+        // Both ways, such a link is in two lists of its node.
+        if into is .Some(h) && goes_both_ways(h) { add_kinds(g, h.kinds, mut kinds) }
+        if from is .Some(h) && goes_both_ways(h) { add_kinds(g, h.kinds, mut kinds) }
+        let (.Some(a), .Some(b)) = (into, from) else { continue }
         if a.hops is .None && b.hops is .None && meet_at(g, a.way, a.kinds, b) is .Loops { add_kinds(g, shared_kinds(a.kinds, b.kinds), mut kinds) }
     }
+    kinds.retain { kind => !g.kinds.loops.contains(kind.number) }
+    if kinds.is_empty() || plan.third is .None && !starts_everywhere(mut g, plan)? { return }
     for kind in kinds { let _ = has_loops(mut g, kind)? }
 }
+
+priv fn goes_both_ways(h: Hop) -> bool { h.way is .Both && h.hops is .None }
 
 /// The hop that leads to the node at stage `i`, seen from there, and the one that goes on.
 priv fn hop_into(plan: Plan, i: u64) -> Option<Hop> { if i == 0 { plan.ahead.clone() } else if plan.stages[i - 1].hop is .Some(h) { .Some(turned_hop(h)) } else { .None } }
@@ -28,7 +36,8 @@ priv fn has_loops(mut g: Graph, kind: KindRef) -> bool needs { std.sys.Fs, Patie
     if g.kinds.loops.lookup(kind.number) is .Some(known) { return known }
     let is_found = false
     let next: u64 = 0
-    let others: Vec<NodeRef> = []
+    let others = NodeRoom {}
+    let ends: Vec<u64> = []
     while next != std.u64.MAX && !is_found {
         let hits: Vec<Hit> = []
         let _ = next_numbers(g, mut next, g.sizes.entries, mut hits)
@@ -36,11 +45,15 @@ priv fn has_loops(mut g: Graph, kind: KindRef) -> bool needs { std.sys.Fs, Patie
         let lists = scan_lists(g, [.Some(kind)], false, true)
         while !is_found {
             Patience.check()?
-            let .Some(f) = next_list(mut g, mut lists, nodes)? else { break }
-            others.clear()
-            add_others(g, lists, f, mut others)?
-            let (from, to) = links_to_node(others, 0, others.len(), f.node)
-            is_found = from < to
+            others.len = 0
+            ends.clear()
+            let .Some(at) = next_many(mut g, mut lists, nodes, mut others, mut ends)? else { break }
+            let from: u64 = 0
+            for k in 0..ends.len() {
+                let (first, last) = links_to_node(others.nodes, from, ends[k], nodes[at + k])
+                is_found = is_found || first < last
+                from = ends[k]
+            }
         }
     }
     g.kinds.loops.insert(kind.number, is_found)
