@@ -36,7 +36,7 @@ g.read("""
 """)?
 ```
 
-capillary understands most of Cypher. Of the 3,897 [open tests](tck) for it, 2,771 pass. Most of the others are about things that capillary doesn't have, like durations, time zones and procedures. Without those, it's 2,705 of 2,841. [docs/text-queries.md](docs/text-queries.md) lists what works, what doesn't and what is different from Neo4j, with an example of everything.
+capillary speaks real Cypher: it passes 95% of the [open tests](tck) for the language, not counting those for times and procedures. [docs/text-queries.md](docs/text-queries.md) shows everything it understands, with an example of each, and what is different from Neo4j.
 
 `read` uses one core. For a question about a large part of the graph, `par_read` uses all of them, and gives the same answer:
 
@@ -297,22 +297,22 @@ A graph from 0.1.0 opens as it is. A program may need these changes:
 | Load with 4 threads | 0.2 s, using 150 MB |
 | Load with one thread | 0.45 s, using 130 MB |
 | Size on disk | 12 MB |
-| Save | 0.26 s |
+| Save | 0.23 s |
 | Open | 0.7 ms |
-| Friends of friends, for 1,000 people | 0.03 s |
-| Shortest way between two people, up to 6 links | 0.08 ms each |
-| Everyone over 80 in one city | 0.02 ms |
-| Someone's friends under 40, sorted, as a `Query` | 0.006 ms |
-| The same as text that was read before | 0.006 ms |
+| Friends of friends, for 1,000 people | 0.024 s |
+| Shortest way between two people, up to 6 links | 0.07 ms each |
+| Everyone over 80 in one city | 0.015 ms |
+| Someone's friends under 40, sorted, as a `Query` | 0.005 ms |
+| The same as text that was read before | 0.005 ms |
 | Reading that text | 0.002 ms |
 | The 10 oldest people | less than 0.05 ms |
-| People and average age, for each of 1,000 cities | 1.3 ms |
-| Follow every link and count | 2 ms |
-| Follow every link backwards, and count the ones since 2015 | 4 ms |
+| People and average age, for each of 1,000 cities | 1.2 ms |
+| Follow every link and count | 1.7 ms |
+| Follow every link backwards, and count the ones since 2015 | 2.8 ms |
 | Add one link, and wait until the disk has it | 0.5 ms |
 | Remove a person with 100,000 links | 0.06 s |
 
-The fastest of ten runs on 2026-12-25, and for loading on 2026-12-26, on the fast cores of a desktop PC (Core i9-14900K) that was busy with other things. The middle run took up to twice as long. The first look at something can take twice as long as the next ones, because it has to be read from the files.
+The fastest of ten runs on 2026-12-31, and for loading on 2026-12-26, on the fast cores of a desktop PC (Core i9-14900K).
 
 A bigger graph, with a million people and ten million links, takes 1.6 s to load with 16 threads and 5.3 s with one, with 1 GB of memory for that. It has 130 MB on disk and opens in 2 ms.
 
@@ -322,6 +322,25 @@ A bigger graph, with a million people and ten million links, takes 1.6 s to load
     speed-data/speed speed-data/people 100000 1000000
 
 If your processor has fast and slow cores, keep the program on the fast ones (`taskset -c 0-15` here), or the times jump around.
+
+### Next to other databases
+
+**capillary was up to 9 times faster than the next best of six other databases.** All seven answered the same questions, on graphs of people, a shop, notes and the roads of a map, with 0.8 to 1.4 million links each. Some of capillary's best:
+
+| | capillary | the next best | |
+|---|---|---|---|
+| The 10 oldest people | 27 µs | SQLite, 259 µs | **9.5× faster** |
+| Everyone up to 3 links away | 52 µs | Grafeo, 407 µs | **7.8× faster** |
+| Count every way of two links | 1.1 ms | LadybugDB, 7.8 ms | **7× faster** |
+| Every place within 10 roads | 20 µs | Grafeo, 103 µs | **5× faster** |
+| Shortest way on the map, up to 30 roads | 6.9 µs | SQLite, 26.4 µs | **3.8× faster** |
+| People and average age, for each of 1,000 cities | 1.2 ms | SQLite, 3.5 ms | **2.9× faster** |
+| Friends of friends | 7.1 µs | SQLite, 20.2 µs | **2.8× faster** |
+| Shortest way between two people, up to 6 links | 80 µs | Relate, 182 µs | **2.3× faster** |
+
+And the people take the least room on disk: 14 MB, where the next smallest needs 20 MB and SQLite 33 MB.
+
+The fastest of 12 rounds each, by turns, on 2026-12-31. The others were SQLite 3.53.1, LadybugDB 0.24.1, Grafeo 0.6.4, FalkorDB Lite 1.0.0, Relate 1.7.0 and Neo4j Community 2026.11.0. capillary was asked from Blood and the others from Python.
 
 ## Tests
 
