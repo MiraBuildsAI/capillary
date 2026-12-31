@@ -8,9 +8,18 @@ priv fn leave_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
     if hop.apart.notes is .Ways | .WaysByPlace { note_ways(g, mut w, i, batch, passed)? }
     let near = near_places(plan, batch, passed)
     let block = Block {}
+    // Then all that matters is how many ways lead to each node.
+    let only_adds = w.waiting[i + 1].width == 0 && near.nodes.len() == passed.len && hop.keep is .None
     for back in [false, true] {
         if hop.way is .Out && back || hop.way is .Back && !back { continue }
         let lists = scan_lists(g, hop.kinds, back, batch.is_sweep)
+        if only_adds && ways_less(g, hop, back) is .Some(less) {
+            if less == 0 { add_ways_along(mut g, mut w.work, mut w.waiting[i + 1], mut lists, near.nodes, near.ways)? } else {
+                let on: Vec<u64> = [p for p in 0..passed.len if near.ways[p] > less]
+                add_ways_along(mut g, mut w.work, mut w.waiting[i + 1], mut lists, [near.nodes[p] for p in on], [near.ways[p] - less for p in on])?
+            }
+            continue
+        }
         block.row = 0
         while next_block(mut g, mut w.work, hop, near.nodes, mut lists, mut block)? {
             await_block(g, plan, mut w, i, hop, batch, near, block, back)?
@@ -19,10 +28,38 @@ priv fn leave_together(mut g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, 
     free(mut w.work, block.held + block.copied)
 }
 
+/// Whether some of the links were taken before, or the next hop has to know about those from a node to itself.
+priv fn needs_care(hop: Hop) -> bool { hop.apart.less != .Nothing || !hop.apart.marks.is_empty() || hop.apart.notes is .Loops | .LoopsByPlace }
+
+/// How many of the ways to a node took each of the links before that go on from there in one direction. It's `.None` when that isn't the same for all.
+priv fn ways_less(g: Graph, hop: Hop, back: bool) -> Option<u64> {
+    // Both ways, a link from a node to itself was already there going forwards.
+    if !hop.apart.marks.is_empty() || hop.apart.notes is .Loops | .LoopsByPlace || back && hop.way is .Both && !has_no_loops(g, hop.kinds) { return .None }
+    if hop.apart.less is .Nothing { return .Some(0) }
+    let .Some(before) = hop.apart.before else { return .None }
+    if !(hop.apart.less is .One) { return .None }
+    if before.way == (if back { Way.Out } else { Way.Back }) { return if has_no_loops(g, shared_kinds(before.kinds, hop.kinds)) { .Some(0) } else { .None } }
+    if before.kinds.contains(.None) || hop.kinds.all({ kind => before.kinds.contains(kind) }) { .Some(1) } else { .None }
+}
+
+/// Adds the ways to each node to those of all nodes where its links lead.
+priv fn add_ways_along(mut g: Graph, mut work: Work, mut into: Waiting, mut lists: ListScan, nodes: [NodeRef], ways: [u64]) needs { std.sys.Fs, Patience } fails { Error } {
+    let others = NodeRoom {}
+    let ends: Vec<u64> = []
+    loop {
+        others.len = 0
+        ends.clear()
+        let .Some(at) = next_many(mut g, mut lists, nodes, mut others, mut ends)? else { return }
+        count_work(mut work, others.len)?
+        busy(mut work, 8 * others.len)?
+        await_many(mut into, mut work, others.nodes.view_of()[..others.len], ends, ways[at..at + ends.len()], g.next_node.to_u64())?
+    }
+}
+
 /// Lets the ends of all links in a block wait for the next stage, once for each place that they were followed from.
 priv fn await_block(g: Graph, plan: Plan, mut w: Walk, i: u64, hop: Hop, batch: Batch, near: Near, block: Block, back: bool) needs { Patience } fails { Error } {
     let is_new = leads_to_new(plan, i, hop)
-    let is_apart = hop.apart.less != .Nothing || !hop.apart.marks.is_empty() || hop.apart.notes is .Loops | .LoopsByPlace
+    let is_apart = needs_care(hop)
     let marks: Vec<Mark> = []
     let runs: Vec<WaysRun> = []
     let again: u64 = 0
