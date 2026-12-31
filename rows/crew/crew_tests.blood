@@ -256,3 +256,28 @@ test "several cores never need more memory than one" {
         assert std.text.join(wrong, "\n") == ""
     }
 }
+
+test "memory that is only enough for some of the cores changes nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = open_sized("/n", Sizes { page_bits: 3, batch: 4, core_rows: 4, core_bytes: 1, known: 8 })?
+        defer g.close_quiet()
+        let changes: Vec<Change> = []
+        // The rows of the later cores are about nodes with longer texts. So there's room for what the first ones need, and not for theirs.
+        for i in 0..64 { changes.push(.Put(Node { id: "n$i", props: [prop("v", .Int((i % 9).to_i64())), prop("w", .Text(again("text $i ", 1 + 2 * (i % 8))))] })) }
+        for i in 0..320 { changes.push(link("n${i % 64}", if i % 5 == 0 { "j" } else { "k" }, "n${(i * 7 + i / 64) % 64}", [])) }
+        g.apply_all(changes)?
+        let wrong: Vec<str> = []
+        for text in [
+            "WITH 1 AS x MATCH (a)-[:k]->(b) MATCH (a)-[:k]->(c)<-[:k]-(b) RETURN count(*), max(size(a.w))"
+            "WITH 1 AS x MATCH (a)-[:k]->(b) OPTIONAL MATCH (a)-[:j]->(x)<-[:j]-(b) RETURN size(a.w) AS n, count(x), count(*)"
+            "WITH 1 AS x MATCH (z)-[:k]->(a) OPTIONAL MATCH (a)-[:j]->(x) RETURN size(z.w) AS n, count(x), count(*)"
+        ] {
+            for i in 0..100 {
+                let max = 2_000 + 300 * i
+                let one = said_with(mut g, text, 1, Options { max_bytes: max })
+                for cores in [2u64, 5] { if said_with(mut g, text, cores, Options { max_bytes: max }) != one { wrong.push("$text\n  with $max bytes and $cores cores") } }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
