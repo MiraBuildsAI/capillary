@@ -1,0 +1,72 @@
+/// Checks that reading many lists of links together gives what is in each of them.
+namespace capillary
+
+priv fn numbers_said(nodes: [NodeRef]) -> str { std.text.join(["${node.number}" for node in nodes], " ") }
+
+/// Where the links of each node lead, in order, read together from a graph and as they went in. `sorts` counts what kinds of lists came by.
+priv fn many_trouble(mut t: std.Tape, mut sorts: [u64; 3]) -> str needs { std.sys.Fs, std.sys.Random, Patience } fails { Error } {
+    let g = open_sized("/g", tiny_sizes(mut t))?
+    defer g.close_quiet()
+    let n = 1 + t.pick(30)
+    let there: Vec<(u64, u64, str)> = []
+    let changes: Vec<Change> = [.Put(Node { id: "n$i" }) for i in 0..n]
+    // Mostly any links, sometimes the same step from each node to the next, and sometimes most of them at one node.
+    let (step, hub) = (t.pick(4), if t.bool() { Option<u64>.Some(t.pick(n)) } else { Option<u64>.None })
+    for i in 0..n { if step > 0 { there.push((i, (i + step) % n, "k")) } }
+    for _ in 0..t.pick(3 * n + 1) { there.push((if hub is .Some(h) && t.pick(4) > 0 { h } else { t.pick(n) }, t.pick(n), choose(mut t, ["k", "k", "kk"]))) }
+    for i in 0..there.len() {
+        let (a, b, kind) = there[i].clone()
+        changes.push(.Connect(Link { from: "n$a", kind, to: "n$b", number: i }))
+    }
+    // Some of them come later, when the others have their place already.
+    let first = n + t.pick(changes.len() - n + 1)
+    g.apply_all(changes.slice(0, first))?
+    if t.bool() { while put_back(mut g, 1)? {} }
+    g.apply_all(changes.slice(first, changes.len()))?
+    if t.pick(4) == 0 { while put_back(mut g, 1)? {} }
+    let numbers: Vec<NodeRef> = []
+    for i in 0..n { numbers.push(find_node(mut g, "n$i")? ?? return "n$i isn't there") }
+    let order: Vec<u64> = [i for i in 0..n if t.pick(4) > 0]
+    order.sort_by_key { i => numbers[i].number }
+    let nodes: Vec<NodeRef> = [numbers[i] for i in order]
+    for kind in ["k", "kk"] {
+        let .Some(known) = find_kind(g, kind) else { continue }
+        for back in [false, true] {
+            let want: Vec<Vec<NodeRef>> = []
+            for i in order {
+                let others: Vec<NodeRef> = [numbers[if back { a } else { b }] for (a, b, other) in there if other == kind && i == (if back { b } else { a })]
+                others.sort_by_key { node => node.number }
+                want.push(move others)
+            }
+            let got: Vec<Vec<NodeRef>> = [[] for _ in nodes]
+            let lists = scan_lists(g, [.Some(known)], back, t.bool())
+            let others = NodeRoom {}
+            let ends: Vec<u64> = []
+            while next_many(mut g, mut lists, nodes, mut others, mut ends)? is .Some(at) {
+                let from: u64 = 0
+                for k in 0..ends.len() {
+                    got[at + k].append_copy(others.nodes.slice(from, ends[k]))
+                    from = ends[k]
+                }
+                sorts[if ends.len() > 1 { 0 } else if lists.pieces > 0 { 1 } else { 2 }] += 1
+                others.len = 0
+                ends.clear()
+            }
+            if got != want { return "$kind ${if back { "back" } else { "out" }}: ${std.text.show([numbers_said(l) for l in got])}, and not ${std.text.show([numbers_said(l) for l in want])}" }
+            let work = work_for(g, Options {})
+            let .Some(all) = links_from(mut g, mut work, [.Some(known)], if back { .Back } else { .Out }, nodes, false, 1000)? else { return "too many" }
+            for i in 0..nodes.len() { if all.others.view_of()[all.first[i]..all.first[i + 1]] != want[i] { return "$kind of n${order[i]} are ${numbers_said(all.others.slice(all.first[i], all.first[i + 1]))}" } }
+        }
+    }
+    ""
+}
+
+test "many lists of links are read as well together as one by one" {
+    let sorts: [u64; 3] = [0; 3]
+    let proof = verify.check(name: "many_lists", seed: 20261231, trials: 500, shrink_replays: 300) { mut t =>
+        provide { std.sys.MemFs, std.sys.Random.Fixed, Patience = NoRush } { is_fine(try many_trouble(mut t, mut sorts)) }
+    }
+    proof.assert_ok()
+    // Lists in one row, pieces of a long list, and single lists.
+    for n in sorts { assert n > 50 }
+}

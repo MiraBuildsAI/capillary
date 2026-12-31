@@ -1,0 +1,114 @@
+/// Reads the links of many nodes together, for a question that follows all of them.
+///
+/// The lists of neighbouring nodes are in one row, one right after the other. So the other ends of many lists are taken out at once, and only then
+/// it matters where each list ends.
+namespace capillary
+
+/// A list of nodes that is filled again and again. Only the first `len` count, and the others are left from before.
+priv struct NodeRoom { priv nodes: Vec<NodeRef> = [], priv len: u64 = 0 }
+
+/// Makes place for so many more nodes at its end, which count already.
+@inline
+priv fn add_room(mut r: NodeRoom, more: u64) {
+    r.len += more
+    if r.len > r.nodes.len() { r.nodes.append_copy(Vec.filled(std.num.max(r.len, 2 * r.nodes.len()) - r.nodes.len(), NodeRef { number: 0 })) }
+}
+
+/// Adds where the links of the next nodes lead, and for each of these nodes where its links end in `others`. That's as many nodes as are in one row,
+/// or one node with a list or a piece of its own. Returns the place of the first of them, or `.None` when all nodes are done. Nodes that nobody has
+/// a row for are left out.
+priv fn next_many(mut g: Graph, mut s: ListScan, nodes: [NodeRef], mut others: NodeRoom, mut ends: Vec<u64>) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if s.pieces == 0 {
+        leave_piece(mut s)
+        if s.next >= s.run_to && !next_run(mut g, mut s, nodes)? { return .None }
+        keep_row(mut g, mut s)?
+        let row: view HeldRow = row_at(g, s, s.place)
+        let to = if s.place == OWN { s.next } else { before_long(row.list, nodes, s.next, s.run_to, s.first) }
+        if to > s.next {
+            let at = s.next
+            read_many(row.bytes.view_of(), row.list, nodes[at..to], s.first, g.next_node - 1, mut others, mut ends)?
+            s.next = to
+            return .Some(at)
+        }
+    }
+    let .Some(f) = next_list(mut g, mut s, nodes)? else { return .None }
+    let some: Vec<NodeRef> = []
+    add_others(g, s, f, mut some)?
+    copy_nodes(mut others, some)
+    ends.push(others.len)
+    .Some(f.at)
+}
+
+/// Where the first of these nodes from `from` on is whose list is long, or `to` when there's none.
+@overflow(wrap)
+priv fn before_long(h: ListHead, nodes: [NodeRef], from: u64, to: u64, first: u32) -> u64 {
+    let i = from
+    for long in h.long {
+        let high = to
+        while i < high {
+            let middle = (i + high) / 2
+            if (nodes[middle].number - first).to_u64() < long.slot { i = middle + 1 } else { high = middle }
+        }
+        if i < to && (nodes[i].number - first).to_u64() == long.slot { return i }
+    }
+    to
+}
+
+/// Adds the links of these nodes, whose slots are in this row and not long.
+priv fn read_many(row: [u8], h: ListHead, nodes: [NodeRef], first: u32, highest: u32, mut others: NodeRoom, mut ends: Vec<u64>) fails { Error } {
+    if h.few > 0 || h.slots == 1 || h.other_bytes == 0 {
+        let some: Vec<NodeRef> = []
+        for node in nodes {
+            let span = list_span(row, h, (node.number - first).to_u64())?
+            if span.from < span.to { read_others(row, h, span, highest, mut some)? }
+            ends.push(others.len + some.len())
+        }
+        return copy_nodes(mut others, some)
+    }
+    match h.end_bytes {
+        1 => read_joined(row, h, nodes, first, highest, mut others, mut ends, 1)?
+        2 => read_joined(row, h, nodes, first, highest, mut others, mut ends, 2)?
+        width => read_joined(row, h, nodes, first, highest, mut others, mut ends, width)?
+    }
+}
+
+/// The same for a row where every slot has an end and every other end takes as many bytes.
+@inline(always)
+@overflow(wrap)
+priv fn read_joined(row: [u8], h: ListHead, nodes: [NodeRef], first: u32, highest: u32, mut others: NodeRoom, mut ends: Vec<u64>, width: u64) fails { Error } {
+    // The links from `from` up to `to` are still to be read, and `gaps` were left out since the first ones.
+    let (from, to): (u64, u64) = (0, 0)
+    let len = others.len
+    for node in nodes {
+        let slot = (node.number - first).to_u64()
+        if slot < h.lists {
+            let start = if slot == 0 { 0 } else { packed_number(row, h.ends, width, slot - 1) }
+            let end = packed_number(row, h.ends, width, slot)
+            if start > end || end > h.links { fail damaged("links") }
+            if start != to && start < end {
+                if from < to { read_into(row, h, from, to, highest, mut others)? }
+                from = start
+                to = start
+            }
+            if start < end {
+                len += end - start
+                to = end
+            }
+        }
+        ends.push(len)
+    }
+    if from < to { read_into(row, h, from, to, highest, mut others)? }
+}
+
+@inline
+priv fn read_into(row: [u8], h: ListHead, from: u64, to: u64, highest: u32, mut others: NodeRoom) fails { Error } {
+    let at = others.len
+    add_room(mut others, to - from)
+    unpack_others(row, h, from, to, highest, mut others.nodes.items.slice_mut(at, at + to - from))?
+}
+
+priv fn copy_nodes(mut others: NodeRoom, more: [NodeRef]) {
+    let at = others.len
+    add_room(mut others, more.len)
+    let _ = std.slice.copy_from(mut others.nodes.items.slice_mut(at, at + more.len), more)
+}

@@ -9,6 +9,8 @@ priv struct NodeLinks {
     priv others: Vec<NodeRef> = []
     /// The links themselves, when somebody needs those.
     priv links: Vec<LinkRef> = []
+    /// Those of each node are in the order of where they lead.
+    priv in_order: bool = false
 }
 
 /// The links of one kind and one way that a node has, or some of them.
@@ -32,6 +34,7 @@ priv fn kind_named(g: Graph, name: str, new: [(str, KindRef)]) -> Option<KindRef
 /// Reads all links of these nodes. It gives `.None` when there are more than `most`. With `!alone`, a single node may have more.
 priv fn links_from(mut g: Graph, mut work: Work, kinds: [Option<KindRef>], way: Way, nodes: [NodeRef], whole: bool, most: u64, sweep: bool = false, alone: bool = false) -> Option<NodeLinks> needs { std.sys.Fs, Patience } fails { Error } {
     let out = NodeLinks {}
+    if !whole && kinds.len == 1 && (kinds[0] is .Some(_) || g.kinds.by_name.len() == 1) && !(way is .Both) { return if read_lists_of(mut g, mut work, kinds, way is .Back, nodes, most, sweep || is_most(g, nodes.len), alone || nodes.len > 1, mut out)? { .Some(move out) } else { .None } }
     let runs: Vec<LinkRun> = []
     let numbers: Vec<u64> = []
     let is_sweep = sweep || is_most(g, nodes.len)
@@ -57,6 +60,37 @@ priv fn links_from(mut g: Graph, mut work: Work, kinds: [Option<KindRef>], way: 
     }
     put_in_order(mut out, runs, nodes.len)
     .Some(move out)
+}
+
+/// The same for one kind and one way, when nobody needs the links themselves. Then they come in the right order. When it `is_strict`, it returns false
+/// when there are more than `most`.
+priv fn read_lists_of(mut g: Graph, mut work: Work, kinds: [Option<KindRef>], back: bool, nodes: [NodeRef], most: u64, sweep: bool, is_strict: bool, mut out: NodeLinks) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let lists = scan_lists(g, kinds, back, sweep)
+    let others = NodeRoom {}
+    out.first.reserve(nodes.len + 1)
+    out.first.push(0)
+    loop {
+        let (done, links) = (out.first.len(), others.len)
+        let .Some(at) = next_many(mut g, mut lists, nodes, mut others, mut out.first)? else { break }
+        if at >= done {
+            // The nodes in between have no links.
+            let ends = out.first.view_of()[done..].to_vec()
+            out.first.truncate(done)
+            for _ in done..=at { out.first.push(links) }
+            out.first.append_copy(ends)
+        } else if at + 1 < done {
+            // It's one more piece of the last list.
+            out.first.truncate(done)
+            out.first.items.set(done - 1, others.len)
+        }
+        busy(mut work, 8 * (others.len - links))?
+        if others.len > most && is_strict { return false }
+    }
+    for _ in out.first.len()..=nodes.len { out.first.push(others.len) }
+    out.others = std.mem.take(mut others.nodes)
+    out.others.truncate(others.len)
+    out.in_order = true
+    true
 }
 
 /// Both ways, a link from a node to itself was already there going forwards.
@@ -105,6 +139,7 @@ priv fn put_in_order(mut l: NodeLinks, runs: [LinkRun], nodes: u64) {
 
 /// Puts the links of each node in the order of where they lead. Those of one kind and one way are in it already.
 priv fn sort_others(mut l: NodeLinks) {
+    if l.in_order { return }
     for i in 0..l.first.len() - 1 {
         let (from, to) = (l.first[i], l.first[i + 1])
         let is_sorted = true
