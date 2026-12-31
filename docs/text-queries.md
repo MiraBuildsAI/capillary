@@ -453,7 +453,7 @@ MATCH (p:Person) RETURN p.name AS who ORDER BY p.age DESC, who SKIP 1 LIMIT 2
 | Sara |
 | Ali |
 
-Without `ORDER BY`, rows can come in any order, and another version of capillary can give them in another one. Then it's also open which rows `LIMIT` gives. They don't have to be the first ones of the whole answer, and another `SKIP` can give some of them again. So going through an answer page by page needs `ORDER BY`.
+Without `ORDER BY`, rows can come in any order, and the same question can give them in another one the next time. Then it's also open which rows `LIMIT` gives. They don't have to be the first ones of the whole answer, and another `SKIP` can give some of them again. So going through an answer page by page needs `ORDER BY`.
 
 `SKIP` still looks at everything that it leaves out. In Blood, `Query.after` goes on after the last row of the page before.
 
@@ -967,7 +967,7 @@ let far = g.par_read("MATCH (a:Person)-[:knows]-(b)-[:knows]-(c) WHERE NOT (a)--
 
 The program has to provide `std.tasks.PoolTasks` for that, like one that [loads a file](../README.md#asking-and-changing). `BLOOD_THREADS` sets how many threads there are.
 
-- The answer is the same as from `read`, with its rows in the same order. So are the errors and the limits.
+- The rows are the same as from `read`, and so are the errors and the limits. The number of cores doesn't change their order either. Still, only `ORDER BY` makes sure of one.
 - It helps with questions that go through many thousands of rows, and follow links, calculate, compare or make groups. One core reads the graph, and then all of them work on what it read.
 - A question that is over in a few milliseconds gains nothing, and some take a little longer than with `read`.
 - Sorting, `OPTIONAL MATCH` with a condition, and following links without doing anything else use one core. So does everything with `Options.max_visits`.
