@@ -19,6 +19,12 @@ priv fn draw_asked(mut t: std.Tape, name: str, nodes: u64) -> AskedNode {
     }
 }
 
+/// Each row of an answer, written out.
+priv fn answered_rows(mut g: Graph, text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let all = said(mut g, text)
+    if all.is_empty() { [] } else { all.split(" | ") }
+}
+
 priv fn does_pass(a: AskedNode, i: u64, number: i64, label: bool) -> bool { number >= a.least && (label || !a.label) && (if a.id is .Some(only) { i == only } else { true }) }
 
 test "chains with conditions and groups count each way once" {
@@ -41,22 +47,25 @@ test "chains with conditions and groups count each way once" {
                 let is_right = true
                 for _ in 0..12 {
                     let asked: Vec<AskedNode> = [draw_asked(mut t, name, nodes) for name in ["a", "b", "c", "d"]]
-                    let is_out = t.pick(3) > 0
+                    // Mostly all of them go the same way.
+                    let to: Vec<Way> = if t.pick(4) > 0 { Vec.filled(3, if t.pick(3) > 0 { Way.Out } else { .Back }) } else { [choose(mut t, [Way.Out, .Back, .Both]) for _ in 0..3] }
+                    let is_same = to[0] == to[1] && to[1] == to[2] && !(to[0] is .Both)
                     // Every way so far, with the node where it is, and those where it was.
                     let ways: Vec<(u64, Vec<u64>)> = [(i, []) for i in 0..nodes if does_pass(asked[0], i, numbers[i], labels[i])]
                     let text = "MATCH (a${asked[0].inside})"
                     for i in 0..3 {
                         let kinds: Vec<str> = match t.pick(5) { 0 => [], 1 => ["m"], _ => ["k"] }
-                        text.push("${if is_out { "" } else { "<" }}-[${if kinds.is_empty() { "" } else { ":${kinds[0]}" }}]-${if is_out { ">" } else { "" }}(${["b", "c", "d"][i]}${asked[i + 1].inside})")
-                        ways = [way.clone() for way in next_ways(links, ways, if is_out { .Out } else { .Back }, kinds) if does_pass(asked[i + 1], way.0, numbers[way.0], labels[way.0])]
+                        text.push("${if to[i] is .Back { "<" } else { "" }}-[${if kinds.is_empty() { "" } else { ":${kinds[0]}" }}]-${if to[i] is .Out { ">" } else { "" }}(${["b", "c", "d"][i]}${asked[i + 1].inside})")
+                        ways = [way.clone() for way in next_ways(links, ways, to[i], kinds) if does_pass(asked[i + 1], way.0, numbers[way.0], labels[way.0])]
                     }
                     let after: Vec<str> = [one.after.clone() for one in asked if !one.after.is_empty()]
                     if !after.is_empty() { text.push(" WHERE ${std.text.join(after, " AND ")}") }
-                    let at = t.pick(4)
+                    // Where a way was before is only clear when all links go the same way.
+                    let at = if is_same { t.pick(4) } else { 3 }
                     let name = ["a", "b", "c", "d"][at]
                     let (counts, by_number) = (Vec.filled(nodes, 0u64), Vec.filled(4, 0u64))
                     for (end, taken) in ways {
-                        let node = if at == 3 { end } else if is_out { links[taken[at]].0 } else { links[taken[at]].1 }
+                        let node = if at == 3 { end } else if to[0] is .Out { links[taken[at]].0 } else { links[taken[at]].1 }
                         counts.items.set(node, counts[node] + 1)
                         by_number.items.set(numbers[node].to_u64(), by_number[numbers[node].to_u64()] + 1)
                     }
@@ -67,6 +76,12 @@ test "chains with conditions and groups count each way once" {
                         ("$name.n, count(*) ORDER BY $name.n", std.text.join(["$i, ${by_number[i]}" for i in 0..4 if by_number[i] > 0], " | "))
                         ("DISTINCT $name.id ORDER BY $name.id", std.text.join(["'v$i'" for i in some], " | "))
                     ]
+                    let few = 1 + t.pick(6)
+                    let rows = answered_rows(mut g, "$text RETURN $name.id LIMIT $few")
+                    if rows.len() != std.num.min(few, ways.len()) || [i for i in 0..nodes].any({ i => rows.count({ row => row == "'v$i'" }) > counts[i] }) {
+                        let _ = dbg("$text RETURN $name.id LIMIT $few gives ${std.text.join(rows, " | ")}, and there are ${std.text.show(counts)}: ${std.text.join(parts, ", ")}")
+                        is_right = false
+                    }
                     for (end, want) in asks {
                         let got = said(mut g, "$text RETURN $end")
                         let read = read_question("$text RETURN $end")?
@@ -99,7 +114,7 @@ priv fn chain_graph(dir: str, sizes: Sizes, loops: bool) -> Graph needs { std.sy
     errdefer g.close_quiet()
     let changes: Vec<Change> = [.Put(Node { id: "v$i", labels: if i % 3 > 0 { ["L"] } else { [] }, props: [Prop { name: "n", value: .Int((i % 7).to_i64()) }] }) for i in 0..40]
     for i in 0..40 {
-        let ends: [u64; 4] = [(i * 7 + 1) % 40, (i * 3 + 2) % 40, (i + 39) % 40, 5]
+        let ends: [u64; 4] = [(i * 7 + 1) % 40, (i * 3 + 6) % 40, (i + 39) % 40, 5]
         for number in 0u64..4 {
             let to = ends[number]
             if to != i || loops { changes.push(.Connect(Link { from: "v$i", kind: "k", to: "v$to", number })) }
@@ -121,7 +136,7 @@ test "a limit for a chain is the same however many nodes go together" {
         let least: Map<u64, (u64, str)> = Map.new()
         for batch in [1024u64, 1, 2, 7] {
             provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
-                let g = chain_graph("/g", Sizes { batch, entries: if batch == 1024 { 65_536 } else { 1 + batch } }, loops)?
+                let g = chain_graph("/g", Sizes { batch, entries: if batch == 1024 { 65_536 } else { 1 + batch }, dense: batch % 8 }, loops)?
                 defer g.close_quiet()
                 for i in 0..texts.len() {
                     // Such a way can turn round at a node, so with these links it's one of the few that go along each way.
@@ -132,6 +147,15 @@ test "a limit for a chain is the same however many nodes go together" {
                         let mid = (low + high) / 2
                         if said(mut g, texts[i], [], Options { max_visits: mid }).starts_with("Error.TooMany") { low = mid } else { high = mid }
                     }
+                    // With hardly enough memory, it takes fewer nodes at a time.
+                    let bytes: u64 = 200
+                    while bytes < 100_000 {
+                        let got = said(mut g, texts[i], [], Options { max_bytes: bytes })
+                        if got != answer && !got.starts_with("Error.TooManyBytes") { wrong.push("${texts[i]} with $bytes bytes gives $got") }
+                        bytes = bytes * 5 / 4
+                    }
+                    // It reads about 180 links, and those that it goes along again when it compares them.
+                    if !loops && high < (match i { 0 => 360, 4 => 540, _ => 0 }) { wrong.push("${texts[i]} takes only $high") }
                     if batch == 1024 { least.insert(i, (high, answer.clone())) } else if least.lookup(i) != .Some((high, answer.clone())) { wrong.push("${texts[i]} takes $high in parts of $batch, and otherwise ${std.text.show(least.lookup(i))}") }
                 }
             }
