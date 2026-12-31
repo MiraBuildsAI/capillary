@@ -1,0 +1,110 @@
+/// Finds the nodes that are in two lists of links.
+///
+/// Most lists are short. Then every node of one is compared with eight of the other at once, which needs no guess about which comes first. Long
+/// lists are gone through side by side, and when one is far longer, the nodes of the short one are looked up in it.
+namespace capillary
+
+// Kernel: pairs_of_few compares each node of one list with eight of the other at once.
+// Reference: pairs_side_by_side, and trying all pairs in the test.
+// Test: "pairs of the same node are counted however long the lists are"
+
+/// So many nodes are compared at once.
+priv const PAIR_LANES: u64 = 8
+/// How many times longer a list has to be to look nodes up in it.
+priv const FAR_LONGER: u64 = 16
+
+/// Adds how many pairs of the same node the links of each node make in two lists. Both have to be in order, see [[sort_others]].
+@overflow(wrap)
+priv fn count_pairs(a: NodeLinks, b: NodeLinks, mut out: [u64]) {
+    for i in 0..out.len {
+        let (one, two) = (a.first[i + 1] - a.first[i], b.first[i + 1] - b.first[i])
+        if one == 0 || two == 0 { continue }
+        out[i] += if one <= two { pairs_in(a.others.view_of()[a.first[i]..a.first[i + 1]], b.others, b.first[i], b.first[i + 1]) } else { pairs_in(b.others.view_of()[b.first[i]..b.first[i + 1]], a.others, a.first[i], a.first[i + 1]) }
+    }
+}
+
+/// How many pairs of the same node there are between a short list and the one from `from` up to `to` in others.
+@inline
+@overflow(wrap)
+priv fn pairs_in(short: [NodeRef], others: [NodeRef], from: u64, to: u64) -> u64 {
+    let long = to - from
+    if short.len * (long / PAIR_LANES + 1) <= 4 * (short.len + long) { return pairs_of_few(short, others, from, to) }
+    if long / short.len < FAR_LONGER { return pairs_side_by_side(short, others[from..to]) }
+    let n: u64 = 0
+    let at = from
+    for node in short {
+        let (first, end) = links_to_node(others, at, to, node)
+        n += end - first
+        // The same node may come again.
+        at = first
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn pairs_of_few(short: [NodeRef], others: [NodeRef], from: u64, to: u64) -> u64 {
+    let (none, one) = (std.simd.u32x8.splat(0), std.simd.u32x8.splat(1))
+    let sum = none
+    let at = from
+    while at < to {
+        // No node has number 0, so that stands for the places after the last one.
+        let some = if at + PAIR_LANES <= to { eight_nodes(others[at..at + PAIR_LANES]) } else if at + PAIR_LANES <= others.len {
+            std.simd.u32x8.select(std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) < std.simd.u32x8.splat((to - at).to_u32()), eight_nodes(others[at..at + PAIR_LANES]), none)
+        } else { last_nodes(others[at..to]) }
+        for node in short { sum = sum + std.simd.u32x8.select(some == std.simd.u32x8.splat(node.number), one, none) }
+        at += PAIR_LANES
+    }
+    sum.reduce_add().to_u64()
+}
+
+@inline(always)
+priv fn eight_nodes(n: [NodeRef]) -> simd<u32, 8> { std.simd.u32x8.from_array([n[0].number, n[1].number, n[2].number, n[3].number, n[4].number, n[5].number, n[6].number, n[7].number]) }
+
+/// The same for fewer than eight, at the end of all lists.
+@cold
+priv fn last_nodes(nodes: [NodeRef]) -> simd<u32, 8> {
+    let all: [u32; 8] = [0; 8]
+    for k in 0..nodes.len { all[k] = nodes[k].number }
+    std.simd.u32x8.from_array(all)
+}
+
+/// The nodes that node `i` has in both lists, each once, and how many pairs of it there are.
+@overflow(wrap)
+priv fn shared_nodes(one: NodeLinks, two: NodeLinks, i: u64, mut nodes: Vec<NodeRef>, mut pairs: Vec<u64>) {
+    nodes.clear()
+    pairs.clear()
+    let (a, b) = (one.others.view_of()[one.first[i]..one.first[i + 1]], two.others.view_of()[two.first[i]..two.first[i + 1]])
+    let j: u64 = 0
+    let k: u64 = 0
+    while k < a.len {
+        let node = a[k]
+        let end = k + 1
+        while end < a.len && a[end] == node { end += 1 }
+        let (first, last) = links_to_node(b, j, b.len, node)
+        if first < last {
+            nodes.push(node)
+            pairs.push((end - k) * (last - first))
+        }
+        j = last
+        k = end
+    }
+}
+
+@overflow(wrap)
+priv fn pairs_side_by_side(a: [NodeRef], b: [NodeRef]) -> u64 {
+    let (i, j, n): (u64, u64, u64) = (0, 0, 0)
+    while i < a.len && j < b.len {
+        let (x, y) = (a[i].number, b[j].number)
+        if x != y {
+            // Nobody can guess which one is lower, so this doesn't ask.
+            i += if x < y { 1 } else { 0 }
+            j += if y < x { 1 } else { 0 }
+            continue
+        }
+        let (first, second) = (i, j)
+        while i < a.len && a[i].number == x { i += 1 }
+        while j < b.len && b[j].number == x { j += 1 }
+        n += (i - first) * (j - second)
+    }
+    n
+}

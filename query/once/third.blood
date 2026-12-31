@@ -1,74 +1,252 @@
-/// Three links in a row, where the ones at both ends are only counted.
+/// Three links in a row, where the third one can be the first one again.
 ///
-/// The third link can be the first one again: along `->` that's so when the second one leads back to where the first one began. Nobody knows
-/// then which links those were. So all ways are counted at first, and at the third node, as many are taken away as go along a link, come back
-/// along another one, and take the first one again.
+/// Along `->` that's so when the second link leads back to where the first one began: `a -> b -> a -> b`. Nobody has to remember links for that. All
+/// ways are counted at first, and then as many are taken away as go along a link, come back along another one, and take the first one again. That
+/// happens at the node where the walk ends, which knows from its own links how many those are.
 namespace capillary
 
-/// Both are seen from the third node: the links that can be the first one and the third one of a way, and those that lead back in between.
-priv struct Third { priv again: Hop, priv between: Hop }
-
-/// Finds out whether a question is of that kind. When `learns`, it goes through links to be sure that none of the ones in between leads from
-/// a node to itself, and otherwise it only believes that.
-priv fn note_third(mut g: Graph, mut plan: Plan, learns: bool) needs { std.sys.Fs, Patience } fails { Error } {
-    if plan.early || !g.sizes.in_blocks || !g.sizes.weighs || plan.stages.len() != 4 || !plan.stages.all({ stage => stage.tests.is_empty() }) { return }
-    for i in [0u64, 1, 3] { if plan.stages[i].names > 0 { return } }
-    let (.Some(first), .Some(second), .Some(third)) = (plan.stages[0].hop.clone(), plan.stages[1].hop.clone(), plan.stages[2].hop.clone()) else { return }
-    if !is_plain(plan.stages[0].hop) || !is_plain(plan.stages[1].hop) || !is_plain(plan.stages[2].hop) { return }
-    let kinds = shared_kinds(first.kinds, third.kinds)
-    if kinds.is_empty() { return }
-    // With such a link, a way could also take the first link again backwards.
-    let all: Vec<KindRef> = []
-    add_kinds(g, second.kinds, mut all)
-    for kind in all { if if learns { has_loops(mut g, kind)? } else { g.kinds.loops.lookup(kind.number) == .Some(true) } { return } }
-    let way = shared_way(first.way, third.way)
-    let again = Hop { kinds: if way is .None { [] } else { move kinds }, way: way ?? .Out, keep: .None, named: false, hops: .None }
-    plan.third = .Some(Third { again: move again, between: turned_hop(second) })
+priv struct Third {
+    /// The links that can be the first one and the third one of a way, and those in between. When it's settled, both are seen from the node where
+    /// the walk ends.
+    priv again: Hop
+    priv between: Hop
+    /// What has to be true of the four nodes, one after the other.
+    priv tests: Vec<Vec<Test>>
+    /// Such a way is at two nodes twice, so each of them has to pass the tests for both of its places. These are what is left to ask of the node where
+    /// the walk ends, and of the other one.
+    priv here: Vec<Test> = []
+    priv there: Vec<Test> = []
 }
 
-/// How many ways that begin at each of these nodes come back to it over another link, and then go along the first one again.
-priv fn ways_again(mut g: Graph, mut work: Work, t: Third, nodes: [NodeRef], sweep: bool) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
-    let out = Vec.filled(nodes.len, 0u64)
-    if t.again.kinds.is_empty() || t.between.kinds.is_empty() { return out }
-    let from: u64 = 0
-    let size = nodes.len
-    while from < nodes.len {
-        let to = std.num.min(from.saturating_add(size), nodes.len)
-        let most = std.num.max(std.num.min(MANY_LINKS, work.bytes_left / 64), 1)
-        let (.Some(there), .Some(back)) = (links_from(mut g, mut work, t.again.kinds, t.again.way, nodes[from..to], false, most, sweep)?, links_from(mut g, mut work, t.between.kinds, t.between.way, nodes[from..to], false, most, sweep)?) else {
-            size = std.num.max((to - from) / 2, 1)
-            continue
-        }
-        let bytes = 4 * (there.others.len() + back.others.len())
-        hold(mut work, bytes)?
-        spend(mut work, there.others.len() + back.others.len())?
-        sort_others(mut there)
-        sort_others(mut back)
-        for i in 0..to - from { out.items.set(from + i, pairs_in(there.others.view_of()[there.first[i]..there.first[i + 1]], back.others.view_of()[back.first[i]..back.first[i + 1]])) }
-        free(mut work, bytes)
-        from = to
+/// What is known about nodes at the other end of links: which ones somebody asked about, and which of those passed.
+priv struct Checked { priv seen: NodeSet = NodeSet {}, priv fine: NodeSet = NodeSet {}, priv held: u64 = 0 }
+
+/// Finds out whether a question is of that kind. Then it may be turned around, so that the node that the answer is about comes last. When it
+/// `learns`, it goes through links to be sure that some of them don't lead from a node to itself, and otherwise it only believes that.
+priv fn note_third(mut g: Graph, move plan: Plan, learns: bool) -> Plan needs { std.sys.Fs, Patience } fails { Error } {
+    if plan.early || !g.sizes.in_blocks || !g.sizes.weighs || plan.stages.len() != 4 { return plan }
+    for i in 0..3 { if !is_plain(plan.stages[i].hop) { return plan } }
+    let (.Some(first), .Some(second), .Some(third)) = (plan.stages[0].hop.clone(), plan.stages[1].hop.clone(), plan.stages[2].hop.clone()) else { return plan }
+    let kinds = shared_kinds(first.kinds, third.kinds)
+    if kinds.is_empty() { return plan }
+    if !(first.way is .Both) && first.way == second.way && second.way == third.way {
+        if !may_end_at_answer(mut g, plan)? { return plan }
+        if plan.stages[0].names + plan.stages[1].names > 0 { plan = turn(g, move plan) }
+    } else {
+        if plan.stages.any({ stage => !stage.tests.is_empty() }) || plan.stages[0].names + plan.stages[1].names > 0 || needs_end(plan) { return plan }
+        // With such a link in between, a way could also take the first link again backwards.
+        let all: Vec<KindRef> = []
+        add_kinds(g, second.kinds, mut all)
+        for kind in all { if if learns { has_loops(mut g, kind)? } else { g.kinds.loops.lookup(kind.number) == .Some(true) } { return plan } }
     }
-    // The way back is another link than the one there.
-    let kinds = shared_kinds(t.again.kinds, t.between.kinds)
-    if !kinds.is_empty() && shared_way(t.again.way, t.between.way) is .Some(way) {
-        let same = weigh(mut g, mut work, Hop { kinds, way, keep: .None, named: false, hops: .None }, nodes, sweep)?
-        for i in 0..nodes.len { out.items.set(i, out[i].saturating_sub(same[i])) }
+    let (.Some(one), .Some(two), .Some(three)) = (plan.stages[0].hop.clone(), plan.stages[1].hop.clone(), plan.stages[2].hop.clone()) else { return plan }
+    let way = shared_way(one.way, three.way)
+    let again = Hop { kinds: if way is .None { [] } else { move kinds }, way: way ?? .Out, keep: .None, named: false, hops: .None }
+    plan.third = .Some(Third { again: move again, between: turned_hop(two), tests: [stage.tests.clone() for stage in plan.stages] })
+    plan
+}
+
+/// Whether a question is about one of its nodes at most, so that it can end there or right before its last links. When it begins or ends with only a
+/// few nodes, it's less work to go along each way.
+priv fn may_end_at_answer(mut g: Graph, plan: Plan) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let asked: u64 = if needs_end(plan) { 1 } else { 0 }
+    for stage in plan.stages { if stage.names > 0 { asked += 1 } }
+    if asked > 1 { return false }
+    // The links behind the node in question are only counted, so any node has to do there.
+    if plan.stages[1].names > 0 && !plan.stages[0].tests.is_empty() || plan.stages[2].names > 0 && !plan.stages[3].tests.is_empty() { return false }
+    !has_few_ways(mut g, plan, plan.entry, false)? && !has_few_ways(mut g, plan, entry_for(g, plan.stages[3].tests), true)?
+}
+
+/// Whether there are so few ways from one end that nobody needs to count all of them together.
+priv fn has_few_ways(mut g: Graph, plan: Plan, entry: Entry, is_far: bool) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    if entry.named_by is .Some(_) { return true }
+    let e = end_of(mut g, plan, entry, is_far)?
+    if entry.finders.is_empty() { return false }
+    let hops = hops_between(plan, 0, plan.stages.len() - 1)
+    if is_far { hops.reverse() }
+    links_about(g, hops, nodes_at(mut g, e)?, nodes_around(mut g, e.entry.finders)?) < links_about(g, hops[..1], g.nodes.count) / FEW_WAYS
+}
+
+/// Whether a question counts all ways together, and none of its nodes is one of only a few. Steps that begin there would have more to do.
+priv fn counts_together(mut g: Graph, q: Query, learns: bool) -> bool needs { std.sys.Fs, Patience } fails { Error } {
+    let plan = plan_for(g, q, .Rows)?
+    know_names(mut g, mut plan)?
+    plan = note_third(mut g, move plan, learns)?
+    let .Some(third) = plan.third else { return false }
+    for tests in third.tests { if has_few_ways(mut g, plan, entry_for(g, tests), false)? { return false } }
+    true
+}
+
+/// Going along a single way takes about as long as counting so many links.
+priv const FEW_WAYS: u64 = 8
+
+/// Whether the walk may also end at the other end. That has to be where the answer is. And where a way can turn round, it's only simple when the last
+/// links are counted.
+priv fn may_turn_third(plan: Plan, t: Third) -> bool {
+    if needs_end(plan) || plan.stages.any({ stage => stage.names > 0 }) { return false }
+    plan.ahead is .Some(_) || shared_way(t.again.way, t.between.way) is .None
+}
+
+/// The same seen from the other end of the question.
+priv fn turned_third(move t: Third) -> Third {
+    t.tests.reverse()
+    Third { again: turned_hop(t.again), between: turned_hop(t.between), tests: std.mem.take(mut t.tests) }
+}
+
+/// Makes it ready for the node where the walk ends, once that's clear.
+priv fn settle_third(mut plan: Plan) {
+    let t = std.mem.take(mut plan.third) ?? return
+    plan.counts = true
+    let is_counted = plan.after is .Some(_)
+    if is_counted {
+        t.here = t.tests[0].clone()
+        t.there = t.tests[1].clone()
+    } else {
+        t.here = t.tests[1].clone()
+        t.there = t.tests[0].clone()
+        t.there.append_move(t.tests[2].clone())
+        t.again = turned_hop(t.again)
+        t.between = turned_hop(t.between)
+    }
+    plan.third = .Some(move t)
+}
+
+/// Takes the ways away that took their first link again, where a walk ends that has no more links to count. Returns the places that are left.
+priv fn drop_again(mut g: Graph, mut w: Walk, t: Third, mut batch: Batch, passed: [u64]) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let again = ways_again(mut g, mut w.work, mut w.checked, t, [batch.nodes[j] for j in passed], batch.is_sweep)?
+    let out = Vec.with_capacity<u64>(passed.len)
+    for p in 0..passed.len {
+        let ways = batch.ways[passed[p]].saturating_sub(again[p])
+        batch.ways.items.set(passed[p], ways)
+        if ways > 0 { out.push(passed[p]) }
     }
     out
 }
 
-/// How many pairs of the same node two lists have that are in order.
-@overflow(wrap)
-priv fn pairs_in(a: [NodeRef], b: [NodeRef]) -> u64 {
-    let (i, j, n): (u64, u64, u64) = (0, 0, 0)
-    while i < a.len && j < b.len {
-        let (x, y) = (a[i].number, b[j].number)
-        if x < y { i += 1 } else if y < x { j += 1 } else {
-            let (first, second) = (i, j)
-            while i < a.len && a[i].number == x { i += 1 }
-            while j < b.len && b[j].number == x { j += 1 }
-            n = add_ways(n, times_ways(i - first, j - second))
+/// How many ways of all that end at each of these nodes took their first link again. The nodes are in order.
+priv fn ways_again(mut g: Graph, mut work: Work, mut checked: Checked, t: Third, nodes: [NodeRef], sweep: bool) -> Vec<u64> needs { std.sys.Fs, Patience } fails { Error } {
+    let out = Vec.filled(nodes.len, 0u64)
+    if t.again.kinds.is_empty() || t.between.kinds.is_empty() { return out }
+    if t.here.is_empty() {
+        count_again(mut g, mut work, mut checked, t, nodes, sweep, mut out)?
+        return out
+    }
+    // When nothing has to be read for that, it comes first. Otherwise only the few nodes are asked that have such ways.
+    let some = nodes.to_vec()
+    let is_known = asks_numbers(t.here, [true for _ in t.here])
+    if is_known { keep_fine(mut g, t.here, mut some, mut work)? }
+    let counts = Vec.filled(some.len(), 0u64)
+    count_again(mut g, mut work, mut checked, t, some, sweep, mut counts)?
+    let fine: Vec<NodeRef> = [some[k] for k in 0..some.len() if counts[k] > 0]
+    if !is_known { keep_fine(mut g, t.here, mut fine, mut work)? }
+    let (k, next): (u64, u64) = (0, 0)
+    for i in 0..nodes.len {
+        if next == fine.len() { break }
+        if some[k] != nodes[i] { continue }
+        if fine[next] == nodes[i] {
+            out.items.set(i, counts[k])
+            next += 1
+        }
+        k += 1
+    }
+    out
+}
+
+/// Leaves out the nodes that don't pass all these tests. It's not a visit when the number of a node is enough to know that.
+priv fn keep_fine(mut g: Graph, tests: [Test], mut nodes: Vec<NodeRef>, mut work: Work) needs { std.sys.Fs, Patience } fails { Error } {
+    if !asks_numbers(tests, [true for _ in tests]) { return keep_passing(mut g, tests, mut nodes, mut work)? }
+    let places: Vec<u64> = [j for j in 0..nodes.len()]
+    for t in tests {
+        match t {
+            .Labelled { known, .. } => keep_labelled(g, known, nodes, mut places)
+            .Id { node, .. } => keep_named(node, nodes, mut places)
+            _ => {}
         }
     }
-    n
+    nodes = [nodes[j] for j in places]
+}
+
+priv fn count_again(mut g: Graph, mut work: Work, mut checked: Checked, t: Third, nodes: [NodeRef], sweep: bool, mut out: Vec<u64>) needs { std.sys.Fs, Patience } fails { Error } {
+    let shared = shared_kinds(t.again.kinds, t.between.kinds)
+    let same_way = shared_way(t.again.way, t.between.way)
+    let has_same = !shared.is_empty() && (same_way is .Some(_) || !has_no_loops(g, shared))
+    let from: u64 = 0
+    let size = nodes.len
+    while from < nodes.len {
+        let to = std.num.min(from.saturating_add(size), nodes.len)
+        let some = nodes[from..to]
+        let most = std.num.max(std.num.min(MANY_LINKS, work.bytes_left / 64), 1)
+        let .Some(lists) = lists_each_way(mut g, mut work, t.again, some, most, sweep)? else {
+            size = std.num.max((to - from) / 2, 1)
+            continue
+        }
+        let first_back: u64 = if t.again.way == t.between.way && t.again.kinds == t.between.kinds { 0 } else { lists.len() }
+        if first_back > 0 {
+            let .Some(more) = lists_each_way(mut g, mut work, t.between, some, most, sweep)? else {
+                size = std.num.max((to - from) / 2, 1)
+                continue
+            }
+            lists.append_move(move more)
+        }
+        // How many nodes come together doesn't matter for a limit, so only the one with the most links counts.
+        let longest: u64 = 0
+        for i in 0..some.len { longest = std.num.max(longest, lists.fold(0u64, { n, l => n + l.first[i + 1] - l.first[i] })) }
+        hold(mut work, 4 * longest)?
+        for l in lists { spend(mut work, l.others.len())? }
+        for a in 0..if first_back == 0 { lists.len() } else { first_back } { for b in first_back..lists.len() { count_pairs(lists[a], lists[b], mut out.items.slice_mut(from, to)) } }
+        // All of these questions go in one direction.
+        if !t.there.is_empty() { count_fine(mut g, mut work, mut checked, t.there, lists[0], lists[1], mut out.items.slice_mut(from, to))? }
+        // The way back is another link than the one there. In one direction, only a link from a node to itself could be both.
+        if has_same && same_way is .None { leave_out_same(mut g, mut work, checked, t, shared, some, lists[0], mut out.items.slice_mut(from, to))? }
+        free(mut work, 4 * longest)
+        from = to
+    }
+    if has_same && same_way is .Some(way) {
+        let same = weigh(mut g, mut work, Hop { kinds: shared, way, keep: .None, named: false, hops: .None }, nodes, sweep)?
+        for i in 0..nodes.len { out.items.set(i, out[i].saturating_sub(same[i])) }
+    }
+}
+
+/// The links of these nodes, in order, and those of each direction apart. It gives `.None` when there are more than `most`.
+priv fn lists_each_way(mut g: Graph, mut work: Work, hop: Hop, nodes: [NodeRef], most: u64, sweep: bool) -> Option<Vec<NodeLinks>> needs { std.sys.Fs, Patience } fails { Error } {
+    let out: Vec<NodeLinks> = []
+    for way in [Way.Out, .Back] {
+        if shared_way(hop.way, way) is .None { continue }
+        let links = links_from(mut g, mut work, hop.kinds, way, nodes, false, most, sweep)? ?? return .None
+        sort_others(mut links)
+        out.push(move links)
+    }
+    .Some(move out)
+}
+
+/// Counts again for the nodes that have any, and only with nodes at the other end that pass these tests. Each of those is asked once in a question.
+priv fn count_fine(mut g: Graph, mut work: Work, mut checked: Checked, tests: [Test], there: NodeLinks, back: NodeLinks, mut out: [u64]) needs { std.sys.Fs, Patience } fails { Error } {
+    let (both, pairs): (Vec<NodeRef>, Vec<u64>) = ([], [])
+    let new: Vec<NodeRef> = []
+    for i in 0..out.len {
+        if out[i] == 0 { continue }
+        shared_nodes(there, back, i, mut both, mut pairs)
+        for node in both { if add_node(mut checked.seen, node, g.next_node) { new.push(node) } }
+    }
+    sort_nodes(mut new)
+    keep_fine(mut g, tests, mut new, mut work)?
+    for node in new { let _ = add_node(mut checked.fine, node, g.next_node) }
+    hold_most(mut work, mut checked.held, set_bytes(checked.seen) + set_bytes(checked.fine))?
+    for i in 0..out.len {
+        if out[i] == 0 { continue }
+        shared_nodes(there, back, i, mut both, mut pairs)
+        let n: u64 = 0
+        for k in 0..both.len() { if has_node(checked.fine, both[k]) { n += pairs[k] } }
+        out[i] = n
+    }
+}
+
+/// Links from a node to itself make a pair with themselves, too.
+priv fn leave_out_same(mut g: Graph, mut work: Work, checked: Checked, t: Third, kinds: [Option<KindRef>], nodes: [NodeRef], there: NodeLinks, mut out: [u64]) needs { std.sys.Fs, Patience } fails { Error } {
+    for i in 0..out.len {
+        if out[i] == 0 { continue }
+        let (from, to) = links_to_node(there.others, there.first[i], there.first[i + 1], nodes[i])
+        if from == to || !t.there.is_empty() && !has_node(checked.fine, nodes[i]) { continue }
+        out[i] = out[i].saturating_sub(count_loops(mut g, mut work, kinds, [nodes[i]], false)?[0])
+    }
 }
