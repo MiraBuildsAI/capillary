@@ -57,7 +57,7 @@ grants: [Grant { via: ["capillary", "kv"], caps: [.Fs] }]
 Then add capillary:
 
 ```sh
-blood pkg add github:MiraBuildsAI/capillary@v0.2.0 --caps=Clock,Fs,Random,Scheduler
+blood pkg add github:MiraBuildsAI/capillary@v0.2.1 --caps=Clock,Fs,Random,Scheduler
 ```
 
 It needs the clock for time limits, for dates and for the ids that it makes up, random numbers for a key that each new graph gets, and the scheduler to load, repair and answer with several cores. `blood check` looks at all of capillary and wants all four, also when your program doesn't use them.
@@ -272,6 +272,12 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
 - Keep a graph in a browser. capillary can be built for WebAssembly, but there it only works in memory, with Blood's `std.sys.MemFs`. Texts can ask for the date, and new ids have the time in them, so `read` and `write` also need a clock there. `std.sys.Clock.Fixed` is one that stands still. So far, that's only tried with a small graph.
 
+## What changed since 0.2.0
+
+- Counting the ways of three links in a row is about four times faster. The 100 million of them among 100,000 people take 6 ms on one core.
+- The same goes for ways in any direction, for conditions on the people along the way, and for counting per person or city. Some of these are hundreds of times faster.
+- Nothing else is different. A graph from 0.2.0 opens as it is, and no program needs a change.
+
 ## What changed since 0.1.0
 
 - Texts understand most of Cypher now, and not only what a `Query` can say. New are `OPTIONAL MATCH`, `WITH`, `UNWIND`, `UNION`, several patterns at once, `shortestPath`, `EXISTS { }`, `COUNT { }`, `CASE`, calculating, lists, maps, and more than 60 functions. A text that changes the graph can do all of that too, and end with a `RETURN`.
@@ -337,10 +343,11 @@ If your processor has fast and slow cores, keep the program on the fast ones (`t
 | People and average age, for each of 1,000 cities | 1.2 ms | SQLite, 3.5 ms | **2.9× faster** |
 | Friends of friends | 7.1 µs | SQLite, 20.2 µs | **2.8× faster** |
 | Shortest way between two people, up to 6 links | 80 µs | Relate, 182 µs | **2.3× faster** |
+| Count all 100 million ways of three links | 6.2 ms | LadybugDB, 11.5 ms | **1.9× faster** |
 
 And the people take the least room on disk: 14 MB, where the next smallest needs 20 MB and SQLite 33 MB.
 
-The fastest of 12 rounds each, by turns, on 2026-12-31. The others were SQLite 3.53.1, LadybugDB 0.24.1, Grafeo 0.6.4, FalkorDB Lite 1.0.0, Relate 1.7.0 and Neo4j Community 2026.11.0. capillary was asked from Blood and the others from Python.
+The fastest of at least 12 rounds each, by turns, on 2026-12-31. The others were SQLite 3.53.1, LadybugDB 0.24.1, Grafeo 0.6.4, FalkorDB Lite 1.0.0, Relate 1.7.0 and Neo4j Community 2026.11.0. capillary was asked from Blood and the others from Python.
 
 ## Tests
 
