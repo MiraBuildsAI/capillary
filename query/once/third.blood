@@ -16,6 +16,9 @@ priv struct Third {
     /// the walk ends, and of the other one.
     priv here: Vec<Test> = []
     priv there: Vec<Test> = []
+    /// Only the number of all ways matters. Such a way is at both of its nodes twice, so it can as well be taken off at the first of its last two
+    /// places. The links to go on along are read there anyway.
+    priv at_first: bool = false
 }
 
 /// What is known about nodes at the other end of links: which ones somebody asked about, and which of those passed.
@@ -109,6 +112,44 @@ priv fn settle_third(mut plan: Plan) {
         t.between = turned_hop(t.between)
     }
     plan.third = .Some(move t)
+}
+
+/// Whether they can be taken off at the first of those two places. For `a -> b -> c -> d` that's so when no link leads from a node to itself.
+priv fn note_first(g: Graph, mut plan: Plan) {
+    let .Some(hop) = plan.stages[0].hop.clone() else { return }
+    let is_total = plan.stages.len() == 2 && plan.after is .Some(_) && only_rows(plan.output) && plan.stages.all({ stage => is_anything(stage) })
+    if !is_total || hop.way is .Both || ways_less(g, hop, hop.way is .Back) != .Some(0) || !has_no_loops(g, hop.kinds) { return }
+    let t = std.mem.take(mut plan.third) ?? return
+    t.at_first = t.again.way == turned(t.between.way)
+    plan.third = .Some(move t)
+}
+
+/// Goes along the links of these nodes, each with so many ways, and notes how many of those will take the link again that led there. Every node is
+/// the second one of its ways here, so both kinds of links are seen from the other end.
+priv fn leave_first(mut g: Graph, mut w: Walk, t: Third, into: u64, nodes: [NodeRef], ways: [u64], sweep: bool) needs { std.sys.Fs, Patience } fails { Error } {
+    let from: u64 = 0
+    let size = nodes.len
+    while from < nodes.len {
+        let to = std.num.min(from.saturating_add(size), nodes.len)
+        let some = nodes[from..to]
+        let most = std.num.max(std.num.min(MANY_LINKS, w.work.bytes_left / 64), 1)
+        let (.Some(on), .Some(back)) = (links_from(mut g, mut w.work, t.between.kinds, turned(t.between.way), some, false, most, sweep)?, links_from(mut g, mut w.work, t.again.kinds, turned(t.again.way), some, false, most, sweep)?) else {
+            size = std.num.max((to - from) / 2, 1)
+            continue
+        }
+        let longest: u64 = 0
+        for i in 0..some.len { longest = std.num.max(longest, on.first[i + 1] - on.first[i] + back.first[i + 1] - back.first[i]) }
+        hold(mut w.work, 4 * longest)?
+        spend(mut w.work, on.others.len() + back.others.len())?
+        sort_others(mut on)
+        sort_others(mut back)
+        let pairs = Vec.filled(some.len, 0u64)
+        count_pairs(on, back, mut pairs)
+        for n in pairs { w.again = add_ways(w.again, n) }
+        await_many(mut w.waiting[into], mut w.work, on.others, on.first.view_of()[1..], ways[from..to], g.next_node.to_u64())?
+        free(mut w.work, 4 * longest)
+        from = to
+    }
 }
 
 /// Takes the ways away that took their first link again, where a walk ends that has no more links to count. Returns the places that are left.
