@@ -148,6 +148,35 @@ test "what a graph keeps for good only changes with the version of the layout" {
 /// The record with a small version.
 priv fn version_text(version: u64) -> str { std.text.from_utf8_lossy([version.to_u8()]) }
 
+test "a graph whose files are from another Blood isn't opened, but can be repaired" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        {
+            let g = Graph.open("/g")?
+            defer g.close_quiet()
+            for i in 0..50 { g.put("n$i", "Any")? }
+            g.tidy()?
+        }
+        // When `kv` makes tables of another version, `TABLE_VERSION` has to be that one.
+        assert other_tables("/g") is .None
+        let table = std.sys.Fs.list("/g")?.filter({ f => is_table(f.name) })[0].name.clone()
+        let bytes = std.sys.Fs.read("/g/$table")?
+        let at = bytes.len() - kv.internal.SST_FOOTER_LEN + 8
+        bytes[at] = 3
+        std.sys.Fs.write("/g/$table", bytes)?
+        let before = files_of("/g")?
+        assert open_error("/g") == .Some(.OtherVersion { found: 3, needed: TABLE_VERSION })
+        assert files_of("/g")? == before
+        let said = repair("/g", "/new")?
+        assert said.nodes == 50 && said.lost.is_empty() && said.unsure.is_empty()
+        assert open_error("/new") is .None
+        // Damage in another place isn't about a version.
+        bytes[at] = TABLE_VERSION.to_u8()
+        bytes[at + 20] ^= 1
+        std.sys.Fs.write("/g/$table", bytes)?
+        assert open_error("/g") == .Some(.Storage { cause: .Corrupt })
+    }
+}
+
 test "a graph of another version isn't opened, and isn't changed" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         // The first layout had no version. Its keys had a zero byte after the first one.

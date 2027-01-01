@@ -1,7 +1,7 @@
 /// Reads the files of the key/value store without opening it, because `kv` changes files when it opens a store: it cuts the
 /// end of a log and deletes what it doesn't need. Nothing here writes anything.
 ///
-/// It follows the layout that `kv` 0.0.25 describes in `wal/scan.blood` and `sst/block.blood`.
+/// It follows the layout that `kv` 0.0.30 describes in `wal/scan.blood` and `sst/block.blood`.
 namespace capillary
 
 priv fn parent_of(path: str) -> str { std.path.parent(path) catch { NotFound {} => "." } }
@@ -53,6 +53,34 @@ priv fn file_name(path: str) -> str { if std.path.file_name_view(path) is .Some(
 priv fn table_name(id: u32) -> str { "sst-${std.text.fmt_hex_u64(id.to_u64(), 8)}.sst" }
 priv fn log_name(id: u32) -> str { "wal-${std.text.fmt_hex_u64(id.to_u64(), 8)}.log" }
 priv fn list_name(id: u32) -> str { "MANIFEST-${std.text.fmt_hex_u64(id.to_u64(), 8)}" }
+
+/// A table ends with what `kv` says about it. That starts with these letters and the version of its tables, and `kv` refuses
+/// all but its own one, as if they were damaged.
+priv const TABLE_MAGIC: u64 = 0x0031_3054_5353_3242
+priv const TABLE_VERSION: u64 = 4
+
+/// The version of a table in this folder that another `kv` made, if there is one.
+priv fn other_tables(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(files) = try std.sys.Fs.list(dir) else { return .None }
+    let end = std.bytes.Bytes.new()
+    for f in files {
+        if !is_table(f.name) || (try read_end(std.path.join(dir, f.name), kv.internal.SST_FOOTER_LEN, mut end)).is_err() { continue }
+        if end.len() < 12 || std.bytes.load_u64_le(end, 0) != TABLE_MAGIC { continue }
+        let version = std.bytes.load_u32_le(end, 8).to_u64()
+        if version != TABLE_VERSION { return .Some(version) }
+    }
+    .None
+}
+
+priv fn is_table(name: str) -> bool { name.starts_with("sst-") && name.ends_with(".sst") }
+
+/// Reads the last bytes of a file.
+priv fn read_end(path: str, want: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.read_at(file, std.sys.Fs.stat_fd(file)?.len.saturating_sub(want), want, mut into)?
+}
 
 /// What is in the file `CURRENT` when this list of files counts.
 priv fn current_for(list: u32) -> Vec<u8> {
