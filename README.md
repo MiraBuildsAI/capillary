@@ -2,7 +2,7 @@
 
 A graph database that lives inside your Blood program. It stores things and the links between them on disk, and answers questions about both. No server.
 
-> Early and experimental. Built for Blood 0.0.25, and so far only tested on Linux with x86-64. When another version of capillary stored a graph in another way, opening it fails with `OtherVersion`, and nothing in the folder changes. Blood is young too, so also save what you can't lose as text now and then, with `save_json`.
+> Early and experimental. Built for Blood 0.0.30, and so far only tested on Linux with x86-64. When another version of capillary or of Blood stored a graph in another way, opening it fails with `OtherVersion`, and nothing in the folder changes. Blood is young too, so also save what you can't lose as text now and then, with `save_json`.
 
 ```blood
 let g = capillary.Graph.open("people.graph")?
@@ -51,13 +51,13 @@ A program that calls it has to provide `std.tasks.PoolTasks`, like one that [loa
 Put this line into your `package.blood`, between the outer brackets. It lets `kv`, the store that capillary is built on, use files. If you have a `workspace.blood`, it goes there instead.
 
 ```blood
-grants: [Grant { via: ["capillary", "kv"], caps: [.Fs] }]
+grants: [Grant { via: ["capillary", "kv"], source: .Blood, caps: [.Fs] }]
 ```
 
 Then add capillary:
 
 ```sh
-blood pkg add github:MiraBuildsAI/capillary@v0.2.1 --caps=Clock,Fs,Random,Scheduler
+blood pkg add github:MiraBuildsAI/capillary@v0.2.2 --caps=Clock,Fs,Random,Scheduler
 ```
 
 It needs the clock for time limits, for dates and for the ids that it makes up, random numbers for a key that each new graph gets, and the scheduler to load, repair and answer with several cores. `blood check` looks at all of capillary and wants all four, also when your program doesn't use them.
@@ -267,10 +267,17 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Compare two things with each other in a `Query`, like "friends who are older than Sara", or go on from a thing that an earlier step named. A text can do both.
 - Remember the time zone of a moment. It can be given with one, but it's kept in UTC.
 - Store lists inside lists.
-- Open a graph that another version of capillary made, when that one stores something in another way. A file from `save_json` can be loaded into a new one.
+- Open a graph that another version of capillary made, when that one stores something in another way. A file from `save_json` can be loaded into a new one. When only Blood was older, `repair` is enough.
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
 - Keep a graph in a browser. capillary can be built for WebAssembly, but there it only works in memory, with Blood's `std.sys.MemFs`. Texts can ask for the date, and new ids have the time in them, so `read` and `write` also need a clock there. `std.sys.Clock.Fixed` is one that stands still. So far, that's only tried with a small graph.
+
+## What changed since 0.2.1
+
+- It's built for Blood 0.0.30. The line with `grants` in your `package.blood` needs a `source` now, as under [Install](#install).
+- Since Blood 0.0.26, its key/value store writes files in another way. So a graph from before has to go through `capillary.repair(from, to)` once. That makes a new graph with everything in it, and leaves the old folder as it is.
+- The sums that notice damaged records are capillary's own now, and no new version of Blood can change them.
+- How much memory a group takes doesn't depend on the order of its rows anymore, when they have values like 1 and 1.0.
 
 ## What changed since 0.2.0
 
