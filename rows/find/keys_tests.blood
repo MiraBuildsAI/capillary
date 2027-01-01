@@ -165,6 +165,28 @@ test "nodes with a value that others have too are found right" {
     assert found > 800 && stopped > 400
 }
 
+test "a long value is found when only an index over two properties has it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = Graph.open("/g")?
+        defer g.close_quiet()
+        g.set_indexes(IndexOptions { without: ["p"], pairs: [("o", "p"), ("p", "q")] })?
+        // An index has only the first part of these, so it can't tell them apart.
+        let long = "long ".repeat(100)
+        g.apply_all([
+            .Put(Node { id: "a", props: [prop("p", .Text("${long}1")), prop("q", .Int(1))] })
+            .Put(Node { id: "b", props: [prop("p", .Text("${long}2")), prop("q", .Int(1))] })
+            .Put(Node { id: "c", props: [prop("p", .Text("${long}1"))] })
+            .Put(Node { id: "d", props: [prop("p", .Text("short")), prop("q", .Int(2))] })
+            .Put(Node { id: "e", props: [prop("q", .Int(1))] })
+        ])?
+        let params: Vec<Param> = [.new("all", .List([.Text("${long}1"), .Text("short"), .Text("${long}3"), .Text("${long}2")]))]
+        let found = g.read("UNWIND $$all AS p MATCH (n) WHERE n.p = p RETURN n.id ORDER BY n.id", params)?
+        assert std.text.join([cell_said(row[0]) for row in found.rows], " ") == "'a' 'b' 'c' 'd'"
+        let counted = g.read("UNWIND $$all AS p MATCH (n {p: p}) RETURN count(*)", params)?
+        assert cell_said(counted.rows[0][0]) == "4"
+    }
+}
+
 test "a value that is worked out is found with its labels" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         for has_index in [true, false] {
