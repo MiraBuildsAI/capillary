@@ -2,7 +2,7 @@
 
 A graph database that lives inside your Blood program. It stores things and the links between them on disk, and answers questions about both. No server.
 
-> Early and experimental. Built for Blood 0.0.30, and so far only tested on Linux with x86-64. When another version of capillary or of Blood stored a graph in another way, opening it fails with `OtherVersion`, and nothing in the folder changes. Blood is young too, so also save what you can't lose as text now and then, with `save_json`.
+> Early and experimental. Built for Blood 0.0.30, and tested on Linux with x86-64, on Macs with Apple silicon, and on Windows, where Blood itself is still experimental. When another version of capillary or of Blood stored a graph in another way, opening it fails with `OtherVersion`, and nothing in the folder changes. Blood is young too, so also save what you can't lose as text now and then, with `save_json`.
 
 ```blood
 let g = capillary.Graph.open("people.graph")?
@@ -57,7 +57,7 @@ grants: [Grant { via: ["capillary", "kv"], source: .Blood, caps: [.Fs] }]
 Then add capillary:
 
 ```sh
-blood pkg add github:MiraBuildsAI/capillary@v0.2.2 --caps=Clock,Fs,Random,Scheduler
+blood pkg add github:MiraBuildsAI/capillary@v0.2.3 --caps=Clock,Fs,Random,Scheduler
 ```
 
 It needs the clock for time limits, for dates and for the ids that it makes up, random numbers for a key that each new graph gets, and the scheduler to load, repair and answer with several cores. `blood check` looks at all of capillary and wants all four, also when your program doesn't use them.
@@ -271,6 +271,14 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - Give out more than about 4 billion numbers. Each new thing gets one, and it isn't used again after the thing is removed. When they run out, adding fails with an error. Saving the graph and loading it into a new folder starts again.
 - Give space back to the disk right after removing things. The key/value store does that later, when it merges its files, or `Graph.tidy` does it at once.
 - Keep a graph in a browser. capillary can be built for WebAssembly, but there it only works in memory, with Blood's `std.sys.MemFs`. Texts can ask for the date, and new ids have the time in them, so `read` and `write` also need a clock there. `std.sys.Clock.Fixed` is one that stands still. So far, that's only tried with a small graph.
+
+## What changed since 0.2.2
+
+- It works on Macs with Apple silicon and on Windows too, and every change is tested on all three systems now.
+- On Windows, `back_up` and `repair` failed before they made anything. They work now.
+- `repair` never puts the new graph inside of the damaged one. It notices that now too when the folder is written in another way, like `graph` and `Graph` on a Mac.
+- A question about groups could stop the whole program when a record was damaged in a way that its sum didn't show. It gives an error now.
+- Nothing else is different. A graph from 0.2.2 opens as it is, and no program needs a change.
 
 ## What changed since 0.2.1
 
