@@ -259,6 +259,10 @@ test "files that don't fit to the open graph don't become a backup" {
     }
 }
 
+/// Whether files have the permissions and links of Unix. On Windows, a new folder gets the permissions of the one it's in, and
+/// not everybody may make a link.
+priv fn is_unix() -> bool { std.path.host_flavor() is .Posix }
+
 test "a backup of real files shares them, and a copy shares nothing" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("capillary-backup-")?
@@ -274,21 +278,21 @@ test "a backup of real files shares them, and a copy shares nothing" {
             g.apply(.Put(Node { id: "long", props: [Prop { name: "text", value: .Text("0123456789abc".repeat(200_000)) }] }))?
             g.tidy()?
         }
-        std.sys.Fs.symlink("g", "$at/way")?
-        let g = open_sized("$at/way", small_sizes())?
+        if is_unix() { std.sys.Fs.symlink("g", "$at/way")? }
+        let g = open_sized(if is_unix() { "$at/way" } else { "$at/g" }, small_sizes())?
         defer g.close_quiet()
         g.put("n4", "T")?
         let held = picture_of(mut g)?
         for (name, links) in [("shared", 2u64), ("copied", 1)] {
             g.back_up("$at/$name", BackupOptions { copy: links == 1 })?
-            assert std.sys.Fs.stat("$at/$name")?.mode & 0o777 == 0o700
+            assert !is_unix() || std.sys.Fs.stat("$at/$name")?.mode & 0o777 == 0o700
             for file in names_like("$at/$name", "")? {
                 let want = if file.starts_with("wal-") { 1 } else { links }
                 assert std.sys.Fs.stat("$at/$name/$file")?.nlink == want
                 assert std.sys.Fs.read("$at/$name/$file")? == std.sys.Fs.read("$at/g/$file")?
             }
         }
-        assert names_like(at, "")? == ["copied", "g", "shared", "way"]
+        assert names_like(at, "")?.filter({ name => name != "way" }) == ["copied", "g", "shared"]
         let held_now: Map<str, str> = Map.new()
         for name in ["shared", "copied"] {
             let b = open_sized("$at/$name", small_sizes())?
