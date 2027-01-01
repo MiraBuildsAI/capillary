@@ -28,7 +28,14 @@ From version 1.0 on, a sample of a layout that is out never changes and never go
 
 ## When Blood gets newer
 
-The files themselves come from `kv`, a package of Blood, and have versions of their own. Blood promises nothing about old files before its version 1.0. So after changing `toolchain` in `workspace.blood` and running `blood pkg update`, run `blood test samples`. If the samples can't be read, don't make new ones. capillary can stay on the older `kv` for a while: in both `package.blood` files, take it from the last tag that works, with `source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.25", path: "pkg/kv" }`.
+The files themselves come from `kv`, a package of Blood, and have versions of their own. Blood promises nothing about old files before its version 1.0. So after changing `toolchain` in `workspace.blood` and running `blood pkg update`, run `blood test samples`. If the samples can't be read:
+
+1. Look at what changed in `kv`, above all in `sst` and `wal`. [storage/store_files.blood](storage/store_files.blood), [storage/broken_files.blood](storage/broken_files.blood) and [storage/cut_log.blood](storage/cut_log.blood) read its files themselves, so they have to follow.
+2. Set `TABLE_VERSION` in [storage/store_files.blood](storage/store_files.blood) to the version that its tables have now. Then opening an older graph says what the matter is.
+3. Repair a copy of each sample, and compare what `save_json` writes with its `content.jsonl`. Older graphs should still come along that way.
+4. Make the samples again under the same names. Only the tables in them may be different, and `VERSION` stays as it is.
+
+Don't take an older `kv` instead. It uses hashes from Blood's `std`, and when those change, it doesn't find what is there. For the same reason, nothing that capillary writes to the disk uses them: `stored_hash` in [storage/sealed.blood](storage/sealed.blood) is its own.
 
 ## License of your changes
 
