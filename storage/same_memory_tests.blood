@@ -18,7 +18,7 @@ priv fn other_memory(mut g: Graph) -> str needs { std.sys.Fs } {
     // What a question brings into memory was compared, or `check_memory`, `check_labels` and `check_among` compare it with the store.
     // The keys and sizes are the same as long as a graph is open. What is about writing isn't in the store: which changes nobody
     // waited for, and where the log was.
-    let Graph { db, held, inside: _, folder: _, config: _, next_record: _, in_doubt: _, on_disk: _, has_found: _, kept: _, kept_bytes: _, kept_before: _, nodes, kinds, labels: _, key: _, next_node, next_kind, log, settled, first_record: _, among: _, sizes: _, dice: _ } = move opened
+    let Graph { db, held, inside: _, folder: _, config: _, next_record: _, in_doubt: _, on_disk: _, has_found: _, kept: _, kept_bytes: _, kept_before: _, nodes, kinds, labels: _, key: _, next_node, next_kind, log, settled, first_record: _, among: _, sizes: _, dice: _, last_id: _ } = move opened
     for store in move db { g.db.push_linear(move store) }
     for store in move held { kv.KvDb.close_quiet(move store) }
     if read is .Err(e) { return "it can't be read again: ${std.text.show(e)}" }
@@ -28,7 +28,7 @@ priv fn other_memory(mut g: Graph) -> str needs { std.sys.Fs } {
     if g.settled && !(settled && g.log == log) { wrong.push("it doesn't know that something waits in the memory of kv\n") }
     if is_inside(g) || !g.inside.news.is_empty() || g.inside.last + g.inside.least > 0 || !is_nothing(g.inside.before) { wrong.push("something is left of a transaction\n") }
     same_nodes(g.nodes, move nodes, mut wrong)
-    let Kinds { by_name, names } = move kinds
+    let Kinds { by_name, names, loops: _ } = move kinds
     same_field(mut wrong, "the kinds", kind_lines(g.kinds.by_name), kind_lines(by_name))
     same_field(mut wrong, "the names of the kinds", sorted_lines([std.text.show((n, g.kinds.names.lookup(n))) for n in g.kinds.names.keys_view()]), sorted_lines([std.text.show((n, names.lookup(n))) for n in names.keys_view()]))
     wrong
@@ -52,7 +52,8 @@ priv fn trimmed(bits: Vec<u64>) -> Vec<u64> {
     out
 }
 
-/// What was read because a question asked for it: what is known about indexes and how many nodes have a label.
+/// What was read because a question asked for it: what is known about indexes, how many nodes have a label, and which kinds have no
+/// links from a node to itself.
 priv fn same_asked(g: Graph, mut opened: Graph, mut wrong: str) needs { std.sys.Fs } fails { Error } {
     let known: view std.SecureMap<Vec<u8>, u32> = g.nodes.indexes.places
     for i in 0..known.len() {
@@ -62,6 +63,11 @@ priv fn same_asked(g: Graph, mut opened: Graph, mut wrong: str) needs { std.sys.
         let have: Option<Index> = if place == NO_INDEX { .None } else { .Some(g.nodes.indexes.all[place.to_u64()].clone()) }
         let want: Option<Index> = if find_index(mut opened, key.view_of())? is .Some(at) { .Some(opened.nodes.indexes.all[at].clone()) } else { .None }
         if have != want { wrong.push("another index ${shown_key(key.view_of())} is in memory\n") }
+    }
+    for i in 0..g.kinds.loops.len() {
+        let kind = KindRef { number: g.kinds.loops.keys_view()[i] }
+        // It may think that there are some when they're gone, but not the other way around.
+        if !g.kinds.loops.values_view()[i] && (provide { Patience = NoRush } { has_loops(mut opened, kind)? }) { wrong.push("it doesn't know that kind ${kind.number} has links from a node to itself\n") }
     }
     if g.nodes.indexes.has_id is .Some(has) { same_field(mut wrong, "whether a property is called id", has, has_id_prop(mut opened)?) }
     for i in 0..g.labels.by_name.len() {
