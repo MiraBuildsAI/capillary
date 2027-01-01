@@ -7,7 +7,34 @@ namespace capillary
 /// How many bytes the sum takes.
 priv const SEAL: u64 = 4
 
-priv fn sum_of(key: [u8], body: [u8]) -> u32 { std.hash.wyhash(body, std.hash.wyhash(key, 0)).to_u32() }
+priv fn sum_of(key: [u8], body: [u8]) -> u32 { stored_hash(body, stored_hash(key, 0)).to_u32() }
+
+/// A hash that is on the disk, so it never changes. Those of `std.hash` may, with any new version of Blood. It's good at noticing
+/// damage, and nothing else: whoever knows it can make bytes that fit.
+@overflow(wrap)
+priv fn stored_hash(bytes: [u8], seed: u64) -> u64 {
+    let state = seed ^ folded(seed ^ 0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db)
+    let at: u64 = 0
+    while bytes.len - at >= 8 {
+        state = folded(std.bytes.load_u64_le(bytes, at) ^ 0xe703_7ed1_a0b4_28db, state)
+        at += 8
+    }
+    state ^= bytes.len * 0x5899_65cc_7537_4cc3
+    if at < bytes.len { state = folded(last_bytes(bytes[at..]) ^ 0x8ebc_6af0_9c88_c6e3, state) }
+    folded(state ^ 0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db)
+}
+
+/// Up to seven bytes as one number.
+@inline(always)
+@overflow(wrap)
+priv fn last_bytes(bytes: [u8]) -> u64 {
+    let at: u64 = if bytes.len >= 4 { 4 } else { 0 }
+    let out: u64 = if at == 4 { std.bytes.load_u32_le(bytes, 0).to_u64() } else { 0 }
+    if at < bytes.len { out |= bytes[at].to_u64() << (8 * at) }
+    if at + 1 < bytes.len { out |= bytes[at + 1].to_u64() << (8 * at + 8) }
+    if at + 2 < bytes.len { out |= bytes[at + 2].to_u64() << (8 * at + 16) }
+    out
+}
 
 /// Ends the record that will be under this key.
 priv fn seal(key: [u8], mut body: std.bytes.Bytes) {
