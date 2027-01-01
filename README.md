@@ -277,6 +277,7 @@ The damaged folder stays as it is. The report says what is lost, what came back 
 - It's built for Blood 0.0.30. The line with `grants` in your `package.blood` needs a `source` now, as under [Install](#install).
 - Since Blood 0.0.26, its key/value store writes files in another way. So a graph from before has to go through `capillary.repair(from, to)` once. That makes a new graph with everything in it, and leaves the old folder as it is.
 - The sums that notice damaged records are capillary's own now, and no new version of Blood can change them.
+- After a transaction that was undone, a question could count a link from a node to itself twice. That doesn't happen anymore.
 - How much memory a group takes doesn't depend on the order of its rows anymore, when they have values like 1 and 1.0.
 
 ## What changed since 0.2.0
