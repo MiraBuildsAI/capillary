@@ -355,6 +355,30 @@ test "an undone transaction also forgets whether some node has a property called
     }
 }
 
+test "an undone transaction also forgets that there were no links from a node to itself" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let g = small_graph("/g", "CREATE (x {id: 'x'}), (y {id: 'y'}), (x)-[:k]->(x), (x)-[:k]->(y)", true)?
+        defer g.close_quiet()
+        // A graph that was just opened doesn't know it yet.
+        g.kinds.loops = Map.new()
+        let two = "MATCH ()-[:k]->()-[:k]->() RETURN count(*)"
+        let ended = try {
+            g.transaction() { mut t =>
+                t.apply(.Disconnect { from: "x", kind: "k", to: "x", number: 0 })?
+                assert said(mut t, two) == "0"
+                fail Halt.Stop
+            }?
+            false
+        } catch {
+            Halt.Stop => true
+            e => fail e
+        }
+        assert ended
+        assert said(mut g, two) == "1"
+        assert faults_in(mut g)? == ""
+    }
+}
+
 test "some things can't be done inside a transaction" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let g = Graph.open("/g")?
